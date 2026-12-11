@@ -433,7 +433,15 @@ impl DockSystem {
         let shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
         let band = edge_band().or(shared.band).or(own_band());
         // The active band may still belong to the previous edge during a change.
-        let edge = band.map_or(shared.edge, |b| if b.width() < b.height() { DockEdge::Right } else { DockEdge::Bottom });
+        let edge = band.map_or(shared.edge, |b| {
+            if b.width() >= b.height() {
+                DockEdge::Bottom
+            } else if b.left - m.rect.left < m.rect.right - b.right {
+                DockEdge::Left
+            } else {
+                DockEdge::Right
+            }
+        });
         Some((m, placement_area_on_edge(m.work, band, m.rect, edge)))
     }
 
@@ -797,6 +805,7 @@ impl AppBarCalls for RealBar {
         d.uEdge = match self.edge {
             DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
             DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
+            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
         };
         d.rc = windows::Win32::Foundation::RECT { left: edge.left, top: edge.top, right: edge.right, bottom: edge.bottom };
         unsafe { bar_message(windows::Win32::UI::Shell::ABM_QUERYPOS, &mut d) };
@@ -808,6 +817,7 @@ impl AppBarCalls for RealBar {
         d.uEdge = match self.edge {
             DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
             DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
+            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
         };
         d.rc = windows::Win32::Foundation::RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom };
         unsafe { bar_message(windows::Win32::UI::Shell::ABM_SETPOS, &mut d) };

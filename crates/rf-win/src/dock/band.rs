@@ -162,7 +162,7 @@ impl Band {
         // then the band is cut to its thickness at the bottom of what is left
         let mut logical = edge_axes(api.query(monitor), edge);
         logical.top = logical.bottom - thickness;
-        let rc = edge_axes(logical, edge);
+        let rc = super::layout::screen_axes(logical, edge);
         if self.granted != Some(rc) {
             self.reasserts = 0;
         } else if in_effect(logical, edge_axes(work, edge)) {

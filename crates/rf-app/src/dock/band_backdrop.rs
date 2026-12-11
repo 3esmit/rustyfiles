@@ -180,7 +180,7 @@ fn inset_start_rect(start_raw: Rect, win_rect: Rect, radius_px: f32, edge: DockE
                 start_raw.bottom.clamp(win_rect.top, win_rect.bottom),
             )
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let t = (start_raw.top + inset).min((start_raw.top + start_raw.bottom) / 2);
             let b = (start_raw.bottom - inset).max(t + 1);
             Rect::new(
