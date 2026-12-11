@@ -158,7 +158,6 @@ fn open_now(req: MenuRequest, started: Instant, cx: &mut App) {
         return;
     };
     let dark = req.glass.borrow().dark();
-    let vertical = host::vertical(cx);
     let glass_top = host::inner_edge(glass, cx);
     let anchor_x = req.anchor_x.round() as i32;
     let serial = {
@@ -188,7 +187,7 @@ fn open_now(req: MenuRequest, started: Instant, cx: &mut App) {
             (model::WIDTH, v.height())
         })
         .unwrap_or((model::WIDTH, 160.0));
-    let rect = if vertical { place::beside_icon(anchor_x, host::inner_edge(glass, cx), size, scale, host::size_on(host::active(cx), cx), work, host::dock_edge(cx)) } else { place::above_icon(anchor_x, glass.top, size, scale, host::size_on(host::active(cx), cx), work) };
+    let rect = place::at_icon(anchor_x, glass_top, size, scale, host::size_on(host::active(cx), cx), work, host::dock_edge(cx));
     host_g(cx).rect = rect;
     // show, bring to the front, then glass (in this order: the engine attaches to a window that is on the screen)
     cx.spawn(async move |cx| {
@@ -247,7 +246,7 @@ fn sections_arrived(serial: u64, sections: Vec<Section>, cx: &mut App) {
     }) else {
         return;
     };
-    let rect = if host::vertical(cx) { place::beside_icon(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work, host::dock_edge(cx)) } else { place::above_icon(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work) };
+    let rect = place::at_icon(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work, host::dock_edge(cx));
     if cx.global::<MenuHost>().rect == rect {
         return;
     }

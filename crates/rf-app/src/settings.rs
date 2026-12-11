@@ -2699,7 +2699,7 @@ static EXPLORER_METRICS: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 static COMPACT_MENUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static DOCK_VERTICAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The Dock stands on the screen's right edge: its islands are top, middle and bottom (the texts that name them follow).
+/// The Dock stands on a side edge: its islands are top, middle and bottom (the texts that name them follow).
 pub fn dock_is_vertical() -> bool {
     DOCK_VERTICAL.load(Ordering::Relaxed)
 }

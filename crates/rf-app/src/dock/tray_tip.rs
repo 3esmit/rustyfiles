@@ -33,6 +33,7 @@ const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// What a tip is for: the icon, its cleaned text, and where the icon is on the screen (device px).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Anchor {
+    pub mon: host::MonId,
     pub key: IconKey,
     pub text: String,
     pub rect: Rect,
@@ -207,11 +208,10 @@ fn on_window_close(cx: &mut App) {
 }
 
 /// The window, made now if it was not. `None` when it cannot be made.
-fn ensure_window(island_glass: &Rc<RefCell<IslandGlass>>, cx: &mut App) -> Option<(WindowHandle<TipView>, isize, bool)> {
+fn ensure_window(island_glass: &Rc<RefCell<IslandGlass>>, glass: Rect, scale: f32, cx: &mut App) -> Option<(WindowHandle<TipView>, isize, bool)> {
     if let Some(m) = cx.try_global::<TipHost>().and_then(|h| h.made.as_ref()) {
         return Some((m.handle, m.hwnd, false));
     }
-    let (scale, _, glass) = popup_win::anchor_basis(cx)?;
     let display = cx.primary_display().map(|d| d.id());
     let isl = island_glass.clone();
     let initial = rules::size(0.0, 1);
@@ -241,13 +241,14 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
         return;
     }
     let Some(anchor) = h.anchor.clone().filter(|a| a.key == key) else { return };
-    if host::is_fullscreen(cx) {
+    if host::is_fullscreen_on(anchor.mon, cx) {
         dismiss(cx);
         return;
     }
-    let Some((scale, work, _)) = popup_win::anchor_basis(cx) else { return };
-    let Some(island_glass) = super::tray_strip::island_glass(cx) else { return };
-    let Some((handle, hwnd, made_now)) = ensure_window(&island_glass, cx) else {
+    let Some((scale, work)) = host::monitor_work_on(anchor.mon, cx) else { return };
+    let Some(right) = host::right_island_on(anchor.mon, cx) else { return };
+    let island_glass = right.read(cx).island_glass();
+    let Some((handle, hwnd, made_now)) = ensure_window(&island_glass, anchor.rect, scale, cx) else {
         log::warn!("tray: cannot make the tip window");
         return;
     };
@@ -255,14 +256,14 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
     let (width, lines) = handle.update(cx, |_, window, _| measure(&anchor.text, window)).ok().flatten()
         .unwrap_or_else(|| (rules::MAX_TEXT_W, anchor.text.lines().count().max(4)));
     let size = rules::size(width, lines);
-    let rect = if host::vertical(cx) && let Some(glass) = host::current_glass_rect_on(host::MonId::HOME, host::Kind::Right, cx).filter(|g| g.covers(&anchor.rect)) {
-        rf_win::dock::preview::beside_icon((anchor.rect.top + anchor.rect.bottom) / 2, host::inner_edge(glass, cx), size, scale, host::side_size_on(host::MonId::HOME, cx), work, host::dock_edge(cx))
+    let rect = if host::vertical(cx) && let Some(glass) = host::current_glass_rect_on(anchor.mon, host::Kind::Right, cx).filter(|g| g.covers(&anchor.rect)) {
+        rf_win::dock::preview::at_icon((anchor.rect.top + anchor.rect.bottom) / 2, host::inner_edge(glass, cx), size, scale, host::side_size_on(anchor.mon, cx), work, host::dock_edge(cx))
     } else {
         rules::rect((anchor.rect.left + anchor.rect.right) / 2, anchor.clear_top.min(anchor.rect.top), anchor.rect.bottom, size, scale, work)
     };
     let dark = island_glass.borrow().dark();
     let text = anchor.text.clone();
-    let _ = handle.update(cx, |v, _, cx| v.set_text(text, cx));
+    let _ = handle.update(cx, |v, _, cx| v.set_text(text, island_glass, cx));
     let generation = {
         let host = host_g(cx);
         host.generation += 1;
@@ -285,7 +286,7 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
         cx.update(|cx| {
             let _ = handle.update(cx, |v, _, cx| v.on_shown(dark, cx));
             log::debug!("tray: tip shown in {:?}{}", started.elapsed(), if made_now { "; window made for it" } else { "" });
-            start_looking(generation, anchor.rect, cx);
+            start_looking(generation, anchor.mon, anchor.rect, cx);
         });
     })
     .detach();
@@ -327,11 +328,11 @@ fn hide_begin(cx: &mut App) -> Option<(WindowHandle<TipView>, isize)> {
     Some((handle, hwnd))
 }
 
-fn start_looking(generation: u64, icon: Rect, cx: &mut App) {
+fn start_looking(generation: u64, mon: host::MonId, icon: Rect, cx: &mut App) {
     let task = cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(LOOK_EVERY).await;
-            if !cx.update(|cx| look_once(generation, icon, cx)) {
+            if !cx.update(|cx| look_once(generation, mon, icon, cx)) {
                 break;
             }
         }
@@ -343,12 +344,12 @@ fn start_looking(generation: u64, icon: Rect, cx: &mut App) {
 }
 
 /// One look of the open tip: the dock hid, or the pointer left the icon without the toolkit saying so (the tip closes).
-fn look_once(generation: u64, icon: Rect, cx: &mut App) -> bool {
+fn look_once(generation: u64, mon: host::MonId, icon: Rect, cx: &mut App) -> bool {
     let Some(h) = cx.try_global::<TipHost>() else { return false };
     if !h.shown || h.generation != generation {
         return false;
     }
-    if host::is_fullscreen(cx) {
+    if host::is_fullscreen_on(mon, cx) {
         dismiss(cx);
         return false;
     }
@@ -375,7 +376,8 @@ impl TipView {
         TipView { island, hwnd: 0, popup: None, _watch: None, shown: false, text: SharedString::default() }
     }
 
-    fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
+    fn set_text(&mut self, text: String, island: Rc<RefCell<IslandGlass>>, cx: &mut Context<Self>) {
+        self.island = island;
         self.text = text.into();
         self.shown = true;
         cx.notify();
