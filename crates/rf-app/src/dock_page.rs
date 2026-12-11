@@ -55,12 +55,12 @@ impl Section {
         }
     }
 
-    /// The title where the Dock is: on the right edge of the screen its islands stand top, middle and bottom (issue 907: "LEFT
+    /// The title where the Dock is: on either vertical edge its islands stand top, middle and bottom (issue 907: "LEFT
     /// ISLAND" named the island at the top).
     pub(crate) fn title_at(self, position: crate::settings::DockPosition) -> &'static str {
-        match (self, position) {
-            (Section::Left, crate::settings::DockPosition::Right) => t!("ÜST ADA"),
-            (Section::Right, crate::settings::DockPosition::Right) => t!("ALT ADA"),
+        match (self, position.edge().is_vertical()) {
+            (Section::Left, true) => t!("ÜST ADA"),
+            (Section::Right, true) => t!("ALT ADA"),
             _ => self.title(),
         }
     }
@@ -114,6 +114,7 @@ pub(crate) enum Control {
     Size(fn(&Settings) -> DockSizePref, #[cfg_attr(not(test), allow(dead_code))] fn(&mut Settings, DockSizePref)),
     /// Optional opacity override (`None` keeps shipped defaults: 100% opaque in solid mode, default HyperGlass tint in glass mode).
     Opacity(fn(&Settings) -> Option<u8>, #[cfg_attr(not(test), allow(dead_code))] fn(&mut Settings, Option<u8>)),
+    Position(fn(&Settings) -> crate::settings::DockPosition, fn(&mut Settings, crate::settings::DockPosition)),
     Magnify(fn(&Settings) -> DockMagnify, fn(&mut Settings, DockMagnify)),
     /// Backdrop behind the Dock when a window is maximised and space is reserved (a dropdown); the setter ties the entry to its field in the tests while the live control uses [`Settings::set_dock_maximized_backdrop`].
     MaximizedBackdrop(fn(&Settings) -> DockMaximizedBackdrop, #[cfg_attr(not(test), allow(dead_code))] fn(&mut Settings, DockMaximizedBackdrop)),
@@ -287,9 +288,9 @@ pub(crate) fn entries() -> Vec<Entry> {
             General,
             dock,
             L::PanelRight,
-            t!("Dock sağ kenarda"),
-            Some(t!("Dock'u ekranın sağ kenarına taşı. Kapalıyken alt kenarda kalır.")),
-            Control::Switch(|s| s.dock_position == crate::settings::DockPosition::Right, |s, v| s.dock_position = if v { crate::settings::DockPosition::Right } else { crate::settings::DockPosition::Bottom }),
+            t!("Dock konumu"),
+            Some(t!("Dock'un gösterileceği ekran kenarını seçin.")),
+            Control::Position(|s| s.dock_position, |s, v| s.dock_position = v),
         ),
         e(
             "dock-size",
@@ -478,7 +479,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             General,
             dock,
             L::PanelLeft,
-            if crate::settings::dock_on_right() { t!("Çalışmayan sabit uygulamalar üstte") } else { t!("Çalışmayan sabit uygulamalar solda") },
+            if crate::settings::dock_is_vertical() { t!("Çalışmayan sabit uygulamalar üstte") } else { t!("Çalışmayan sabit uygulamalar solda") },
             Some(t!("Sabitlenmiş ama açık olmayan uygulamalar sol adada başlatıcı olarak durur; ortadaki adada yalnızca çalışan uygulamalar olur.")),
             Control::Switch(|s| s.dock_pins_left, |s, v| s.dock_pins_left = v),
         ),
@@ -1433,6 +1434,11 @@ fn radius_choices() -> Vec<(u8, String)> {
     vec![(0, t!("Köşeli").into()), (8, t!("Az yuvarlak").into()), (16, t!("Yuvarlak").into()), (24, t!("Varsayılan").into()), (32, t!("Çok yuvarlak").into())]
 }
 
+fn position_choices() -> Vec<(crate::settings::DockPosition, String)> {
+    use crate::settings::DockPosition;
+    vec![(DockPosition::Bottom, t!("Alt kenar").into()), (DockPosition::Left, t!("Sol kenar").into()), (DockPosition::Right, t!("Sağ kenar").into())]
+}
+
 fn magnify_choices() -> Vec<(DockMagnify, String)> {
     vec![(DockMagnify::Off, t!("Kapalı").into()), (DockMagnify::Highlight, t!("Highlight").into()), (DockMagnify::Subtle, t!("Hafif").into()), (DockMagnify::Full, t!("Tam").into())]
 }
@@ -1454,6 +1460,7 @@ fn live_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
         }
         // (the slider is built by the caller and handed to `page`; with none the row shows the value)
         Control::Size(..) | Control::Opacity(..) => inert_control(p, s, e),
+        Control::Position(get, set) => dropdown(e.id, p, get(s), position_choices(), set),
         Control::Magnify(get, set) => dropdown(e.id, p, get(s), magnify_choices(), set),
         Control::MaximizedBackdrop(get, _) => {
             let always = s.dock_backdrop_always;
@@ -1643,6 +1650,7 @@ fn inert_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
         }
         Control::Size(get, _) => label(get(s).percent_text(crate::i18n::is_tr())),
         Control::Opacity(get, _) => label(format!("{}%", displayed_opacity_of(s, get(s)))),
+        Control::Position(get, _) => label(position_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::Magnify(get, _) => label(magnify_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::MaximizedBackdrop(get, _) => label(maximized_backdrop_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::Pick(get, _, choices) => label(choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_else(|| get(s).to_string())),
@@ -1859,6 +1867,7 @@ mod tests {
             Control::Switch(get, set) => set(s, !get(s)),
             Control::Size(get, set) => set(s, DockSizePref::at_position((get(s).position() + 1) % (rf_win::dock::size_live::POSITIONS + 1))),
             Control::Opacity(get, set) => set(s, Some(match get(s) { Some(v) => (v + 10) % 101, None => 70 })),
+            Control::Position(get, set) => set(s, position_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::Magnify(get, set) => set(s, magnify_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::MaximizedBackdrop(get, set) => set(s, maximized_backdrop_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::Pick(get, set, choices) => set(s, choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),

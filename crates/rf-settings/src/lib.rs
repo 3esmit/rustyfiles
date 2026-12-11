@@ -442,13 +442,19 @@ pub enum DockPosition {
     #[default]
     Bottom,
     Right,
+    Left,
 }
 
 impl DockPosition {
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
     pub fn edge(self) -> rf_win::dock::layout::DockEdge {
         match self {
             Self::Bottom => rf_win::dock::layout::DockEdge::Bottom,
             Self::Right => rf_win::dock::layout::DockEdge::Right,
+            Self::Left => rf_win::dock::layout::DockEdge::Left,
         }
     }
 }
@@ -2934,11 +2940,11 @@ pub static WINDOWS_PLACEHOLDER_ICONS: AtomicU8 = AtomicU8::new(0);
 pub static SOLID_CLEARTYPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static EXPLORER_METRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static COMPACT_MENUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub static DOCK_ON_RIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static DOCK_VERTICAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The Dock stands on the screen's right edge: its islands are top, middle and bottom (the texts that name them follow).
-pub fn dock_on_right() -> bool {
-    DOCK_ON_RIGHT.load(Ordering::Relaxed)
+/// The Dock stands on a side edge: its islands are top, middle and bottom (the texts that name them follow).
+pub fn dock_is_vertical() -> bool {
+    DOCK_VERTICAL.load(Ordering::Relaxed)
 }
 pub static COMMAND_BAR_HEIGHT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static TEXT_PERCENT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(100);

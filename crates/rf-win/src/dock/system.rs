@@ -487,7 +487,15 @@ impl DockSystem {
         let shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
         let band = edge_band().or(shared.band).or(own_band());
         // The active band may still belong to the previous edge during a change.
-        let edge = band.map_or(shared.edge, |b| if b.width() < b.height() { DockEdge::Right } else { DockEdge::Bottom });
+        let edge = band.map_or(shared.edge, |b| {
+            if b.width() >= b.height() {
+                DockEdge::Bottom
+            } else if b.left - m.rect.left < m.rect.right - b.right {
+                DockEdge::Left
+            } else {
+                DockEdge::Right
+            }
+        });
         Some((m, placement_area_on_edge(m.work, band, m.rect, edge)))
     }
 
@@ -836,21 +844,21 @@ fn secondary_taskbars() -> Vec<Rect> {
 /// stands across that monitor (its rectangle, shown or slid away, overlaps it along the edge). Any other cut (another program's
 /// toolbar) is kept. Pure.
 fn untrim_autohidden(asked: Rect, got: Rect, bars: &[Rect], edge: DockEdge) -> Rect {
-    let across = |b: &Rect| match edge {
-        DockEdge::Bottom => b.left < asked.right && b.right > asked.left && b.right - b.left >= (asked.right - asked.left) / 2,
-        DockEdge::Right => b.top < asked.bottom && b.bottom > asked.top && b.bottom - b.top >= (asked.bottom - asked.top) / 2,
-    };
-    let (cut, thick): (i32, fn(&Rect) -> i32) = match edge {
-        DockEdge::Bottom => (asked.bottom - got.bottom, |b| b.bottom - b.top),
-        DockEdge::Right => (asked.right - got.right, |b| b.right - b.left),
-    };
-    if cut <= 0 || !bars.iter().any(|b| across(b) && (thick(b) - cut).abs() <= 1) {
-        return got;
+    use super::layout::{edge_axes, screen_axes};
+    let asked = edge_axes(asked, edge);
+    let got = edge_axes(got, edge);
+    let cut = asked.bottom - got.bottom;
+    // Explorer reports the hidden bar at the cut on this edge. A bar at the
+    // opposite edge cannot explain the cut, even if its thickness matches.
+    if cut > 0 && bars.iter().any(|b| {
+        let b = edge_axes(*b, edge);
+        b.left < asked.right && b.right > asked.left && b.width() >= asked.width() / 2
+            && b.top >= got.bottom - 1 && b.top <= asked.bottom
+            && (b.height() - cut).abs() <= 1
+    }) {
+        return screen_axes(Rect { bottom: asked.bottom, ..got }, edge);
     }
-    match edge {
-        DockEdge::Bottom => Rect::new(got.left, got.top, got.right, asked.bottom),
-        DockEdge::Right => Rect::new(got.left, got.top, asked.right, got.bottom),
-    }
+    screen_axes(got, edge)
 }
 
 struct RealBar {
@@ -894,6 +902,7 @@ impl AppBarCalls for RealBar {
         d.uEdge = match self.edge {
             DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
             DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
+            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
         };
         d.rc = windows::Win32::Foundation::RECT { left: edge.left, top: edge.top, right: edge.right, bottom: edge.bottom };
         unsafe { bar_message(windows::Win32::UI::Shell::ABM_QUERYPOS, &mut d) };
@@ -913,6 +922,7 @@ impl AppBarCalls for RealBar {
         d.uEdge = match self.edge {
             DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
             DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
+            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
         };
         d.rc = windows::Win32::Foundation::RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom };
         unsafe { bar_message(windows::Win32::UI::Shell::ABM_SETPOS, &mut d) };
@@ -1559,6 +1569,19 @@ mod tests {
         assert_eq!(untrim_autohidden(mon, offered, &[Rect::new(0, 1392, 2560, 1440)], DockEdge::Bottom), offered);
         // nothing cut: as offered
         assert_eq!(untrim_autohidden(mon, mon, &[Rect::new(-2560, 1392, 0, 1440)], DockEdge::Bottom), mon);
+    }
+
+    #[test]
+    fn a_left_dock_only_restores_the_cut_for_a_taskbar_at_its_edge() {
+        let mon = Rect::new(-2560, -500, 0, 940);
+        let offered = Rect { left: mon.left + 48, ..mon };
+        let shown = Rect { right: offered.left, ..mon };
+        let hidden = Rect { left: mon.left - 46, right: mon.left + 2, ..mon };
+        let opposite = Rect { left: mon.right - 48, ..mon };
+        for bar in [shown, hidden] {
+            assert_eq!(untrim_autohidden(mon, offered, &[bar], DockEdge::Left), mon);
+        }
+        assert_eq!(untrim_autohidden(mon, offered, &[opposite], DockEdge::Left), offered);
     }
 
     #[test]

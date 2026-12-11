@@ -419,7 +419,7 @@ pub fn open(req: MenuRequest, cx: &mut App) {
 fn basis_of(mon: MonId, kind: host::Kind, cx: &App) -> Option<(f32, Rect, i32)> {
     let (scale, work) = host::monitor_work(cx)?;
     let glass = host::current_glass_rect_on(mon, kind, cx)?;
-    Some((scale, work, if host::vertical(cx) { glass.left } else { glass.top }))
+    Some((scale, work, host::inner_edge(glass, cx)))
 }
 
 fn on_window_close(cx: &mut App) {
@@ -489,7 +489,7 @@ fn open_now(req: MenuRequest, cx: &mut App) {
         place::at_pointer(c, (w, h), scale, work)
     } else if host::vertical(cx) {
         let y = geo::cursor().map_or(req.anchor_x.round() as i32, |(_, y)| y);
-        place::beside_icon(y, glass_top, (w, h), scale, k, work)
+        place::beside_icon(y, glass_top, (w, h), scale, k, work, host::dock_edge(cx))
     } else {
         place::above_icon(req.anchor_x.round() as i32, glass_top, (w, h), scale, k, work)
     };

@@ -63,6 +63,15 @@ pub fn place(glass: Rect, size: (f32, f32), scale: f32, side: Side, work: Rect) 
 pub fn place_on_edge(glass: Rect, size: (f32, f32), scale: f32, side: Side, work: Rect, edge: DockEdge) -> Rect {
     match edge {
         DockEdge::Bottom => place(glass, size, scale, side, work),
+        DockEdge::Left => {
+            let panel = place_on_edge(
+                Rect::new(-glass.right, glass.top, -glass.left, glass.bottom),
+                size, scale, side,
+                Rect::new(-work.right, work.top, -work.left, work.bottom),
+                DockEdge::Right,
+            );
+            Rect::new(-panel.right, panel.top, -panel.left, panel.bottom)
+        }
         DockEdge::Right => {
             let right = (glass.left - px(GAP, scale)).min(work.right).max(work.left + 1);
             let w = px(size.0, scale).clamp(1, right - work.left);
@@ -102,6 +111,16 @@ pub fn clear_of_islands(panel: Rect, others: &[Rect], scale: f32, work: Rect, ed
                 .max(work.top + 1);
             let top = (bottom - panel.height()).max(work.top);
             Rect::from_xywh(panel.left, top, panel.width(), (bottom - top).max(1))
+        }
+        DockEdge::Left => {
+            let left = others
+                .iter()
+                .filter(|o| o.width() > 0 && o.height() > 0 && o.top < panel.bottom && o.bottom > panel.top)
+                .map(|o| o.right + gap)
+                .fold(panel.left, i32::max)
+                .min(work.right - 1);
+            let right = (left + panel.width()).min(work.right);
+            Rect::from_xywh(left, panel.top, (right - left).max(1), panel.height())
         }
         DockEdge::Right => {
             let right = others
@@ -505,6 +524,16 @@ pub fn hide(hwnd: isize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn left_dock_opens_upright_panels_into_the_work_area() {
+        let work = Rect::new(-1920, -100, 0, 980);
+        let glass = Rect::new(-1916, 760, -1844, 960);
+        let panel = place_on_edge(glass, (360.0, 400.0), 1.0, Side::Right, work, DockEdge::Left);
+        assert_eq!(panel, Rect::new(-1836, 560, -1476, 960));
+        let popup = super::super::preview::beside_icon(860, glass.right, (360.0, 400.0), 1.0, 1.0, work, DockEdge::Left);
+        assert!(popup.left > glass.right && work.covers(&popup));
+    }
+
     use super::*;
 
     /// A 1920x1080 monitor at 100 % with the 48 px Windows taskbar: the left island's glass is 330x48 at (12, 974).
