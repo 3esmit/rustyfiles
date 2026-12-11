@@ -473,6 +473,17 @@ impl Model {
         changed
     }
 
+    /// Hit-test the cursor in the Dock's logical axes before applying hover intent.
+    pub fn observe_zone(&mut self, now: u64, pointer: Option<(i32, i32, bool)>, zone: Option<Zone>, vertical: bool, open: bool) -> (bool, bool) {
+        let at = pointer.map(|(x, y, _)| (x, y));
+        let inside = zone.map(|z| at.is_some_and(|(x, y)| z.holds(x, y, self.inputs.near)));
+        let button = pointer.is_some_and(|(_, _, down)| down);
+        // Following the icons along a side dock is an intentional hover. Motion across its narrow
+        // strip still resets the dwell timer, so passing through to another monitor doesn't expand it.
+        let dwell = if vertical { at.map(|(_, across)| (0, across)) } else { at };
+        self.observe_pointer(now, dwell, inside, button, open, zone.map_or(0, |z| z.slack))
+    }
+
     /// [`Model::observe`] for a look that knows where the pointer is: a pointer in the area that makes a thin dock grow counts as
     /// near only once it has come to rest there ([`Intent`]) or a button is pressed. `at`: the pointer, `inside` as for `observe`,
     /// `slack`: the zone's. Returns whether `near` or `open` changed, and whether a pointer is being waited on (the caller looks
@@ -643,6 +654,33 @@ mod tests {
         assert_eq!(m.observe_pointer(1_060, Some((100, 500)), Some(true), false, false, 5), (true, false));
         assert!(m.inputs.near);
         assert!(!m.look(1_060).thin);
+    }
+
+    #[test]
+    fn tracking_icons_starts_growth_only_on_a_side_dock() {
+        let full = Rect::new(100, 400, 700, 472);
+        let z = zone(full, Rect::default(), Rect::default(), Rect::new(0, 0, 800, 480), 1.0);
+        for (vertical, expected) in [(true, Some(56)), (false, None)] {
+            let mut m = Model::default();
+            m.inputs = on(true, false, false);
+            let mut first = None;
+            for ms in (0..=416).step_by(8) {
+                m.observe_zone(ms, Some((160 + ms as i32 * 7 / 8, 450, false)), Some(z), vertical, false);
+                if m.inputs.near { first = Some(ms); break; }
+            }
+            assert_eq!(first, expected, "first 8 ms sample after the 50 ms intent interval");
+        }
+    }
+
+    #[test]
+    fn crossing_a_side_dock_to_another_monitor_does_not_expand_it() {
+        let z = zone(Rect::new(100, 400, 700, 472), Rect::default(), Rect::default(), Rect::new(0, 0, 800, 480), 1.0);
+        let mut m = Model::new();
+        m.inputs = on(true, false, false);
+        for n in 0..11 {
+            m.observe_zone(n as u64 * 8, Some((300, 424 + 7 * n, false)), Some(z), true, false);
+            assert!(!m.inputs.near);
+        }
     }
 
     /// (the user, 2026-12-04: a wrong hover on the dock; "5 points and 50 ms")
