@@ -376,6 +376,7 @@ pub enum DockPosition {
     #[default]
     Bottom,
     Right,
+    Left,
 }
 
 impl DockPosition {
@@ -383,6 +384,7 @@ impl DockPosition {
         match self {
             Self::Bottom => rf_win::dock::layout::DockEdge::Bottom,
             Self::Right => rf_win::dock::layout::DockEdge::Right,
+            Self::Left => rf_win::dock::layout::DockEdge::Left,
         }
     }
 }
@@ -2695,11 +2697,11 @@ static WINDOWS_PLACEHOLDER_ICONS: AtomicU8 = AtomicU8::new(0);
 static SOLID_CLEARTYPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static EXPLORER_METRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static COMPACT_MENUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static DOCK_ON_RIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DOCK_VERTICAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The Dock stands on the screen's right edge: its islands are top, middle and bottom (the texts that name them follow).
-pub fn dock_on_right() -> bool {
-    DOCK_ON_RIGHT.load(Ordering::Relaxed)
+pub fn dock_is_vertical() -> bool {
+    DOCK_VERTICAL.load(Ordering::Relaxed)
 }
 static COMMAND_BAR_HEIGHT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static TEXT_PERCENT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(100);
@@ -3276,7 +3278,7 @@ impl Settings {
         COMPACT_MENUS.store(self.windows_file_explorer_theme && self.compact_menus, Ordering::Relaxed);
         TEXT_PERCENT.store(self.text_percent, Ordering::Relaxed);
         COMMAND_BAR_HEIGHT.store(self.command_bar_height, Ordering::Relaxed);
-        DOCK_ON_RIGHT.store(self.dock_position == DockPosition::Right, Ordering::Relaxed);
+        DOCK_VERTICAL.store(self.dock_position.edge().is_vertical(), Ordering::Relaxed);
         MAIN_ONLY.store(main_window_only(self.backdrop), Ordering::Relaxed);
         // (the Dock's performance mode: no motion in the Dock's process, whatever the app's own setting)
         let dock_still = self.dock_performance && crate::background::DOCK_PROCESS.load(Ordering::Relaxed);

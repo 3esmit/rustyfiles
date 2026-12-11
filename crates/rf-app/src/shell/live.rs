@@ -245,7 +245,7 @@ fn band_thickness(cx: &App) -> Option<i32> {
     let unit = rf_win::dock::size::unit(m.scale(), s.dock_size.factor());
     let side_factor = rf_win::dock::size_live::factor(crate::dock::size_pref::side_permille(s.dock_side_same, s.dock_side_size, s.dock_size));
     let side_unit = rf_win::dock::size::unit(m.scale(), side_factor);
-    Some(crate::dock::size_pref::band_thickness_for(unit, side_unit, s.dock_position == crate::settings::DockPosition::Right, false))
+    Some(crate::dock::size_pref::band_thickness_for(unit, side_unit, s.dock_position.edge().is_vertical(), false))
 }
 
 /// One monitor of [`work_plan`]: its device name, its rectangle, its work area now, and the band its dock keeps (device px).

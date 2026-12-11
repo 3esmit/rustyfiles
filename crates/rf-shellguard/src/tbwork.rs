@@ -32,6 +32,13 @@ pub enum DockEdge {
     #[default]
     Bottom,
     Right,
+    Left,
+}
+
+impl DockEdge {
+    pub const fn is_vertical(self) -> bool {
+        !matches!(self, Self::Bottom)
+    }
 }
 
 /// A monitor minus the dock's reservation. Leave at least one pixel of usable space.
@@ -41,6 +48,7 @@ pub fn monitor_less_band_on(monitor: [i32; 4], thickness: i32, edge: DockEdge) -
     match edge {
         DockEdge::Bottom => [left, top, right, (bottom - thickness).max(top + 1)],
         DockEdge::Right => [left, top, (right - thickness).max(left + 1), bottom],
+        DockEdge::Left => [(left + thickness).min(right - 1), top, right, bottom],
     }
 }
 
@@ -220,6 +228,7 @@ impl EdgePlan {
         Some(match edge {
             DockEdge::Bottom => [l, target[3], r, b],
             DockEdge::Right => [target[2], t, r, b],
+            DockEdge::Left => [l, t, target[0], b],
         })
     }
 }
@@ -358,6 +367,13 @@ pub fn work_restore(originals: &[WorkAreaRec], monitors: &[MonitorGeom], bars: &
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn left_dock_reserves_the_left_edge_of_a_negative_origin_monitor() {
+        let monitor = [-1920, 100, 0, 1180];
+        assert_eq!(monitor_less_band_on(monitor, 72, DockEdge::Left), [-1848, 100, 0, 1180]);
+        assert_eq!(monitor_less_band_on(monitor, 5000, DockEdge::Left), [-1, 100, 0, 1180]);
+    }
+
     use super::*;
 
     const A: [i32; 4] = [0, 0, 2560, 1440];

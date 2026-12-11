@@ -65,7 +65,7 @@ pub fn between(glass: &[Rect], edge: DockEdge) -> Vec<Rect> {
         .windows(2)
         .map(|pair| Rect::new(pair[0].right, pair[0].top.max(pair[1].top), pair[1].left, pair[0].bottom.min(pair[1].bottom)))
         .filter(|r| r.width() > 0 && r.height() > 0)
-        .map(|r| edge_axes(r, edge))
+        .map(|r| super::layout::screen_axes(r, edge))
         .collect()
 }
 
@@ -79,7 +79,7 @@ pub fn under(glass: &[Rect], area: Rect, edge: DockEdge) -> Option<Rect> {
     // (from the glass that ends furthest from the edge: the strip stands behind the islands, so it may lie under one that ends nearer)
     let top = along.iter().map(|r| r.bottom).min()?;
     let strip = Rect::new(first, top, last, edge_axes(area, edge).bottom);
-    (strip.width() > 0 && strip.height() > 0).then(|| edge_axes(strip, edge))
+    (strip.width() > 0 && strip.height() > 0).then(|| super::layout::screen_axes(strip, edge))
 }
 
 /// One gap that is wanted.
