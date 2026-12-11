@@ -449,6 +449,17 @@ impl Model {
         changed
     }
 
+    /// Hit-test the real screen pixel against this monitor's thin or grown dock before applying hover intent.
+    pub fn observe_zone(&mut self, now: u64, pointer: Option<(i32, i32, bool)>, zone: Option<Zone>, edge: super::layout::DockEdge, open: bool) -> (bool, bool) {
+        let at = pointer.map(|(x, y, _)| super::layout::edge_point((x, y), edge));
+        let inside = zone.map(|z| at.is_some_and(|(x, y)| z.holds(x, y, self.inputs.near)));
+        let button = pointer.is_some_and(|(_, _, down)| down);
+        // Following the icons along a side dock is an intentional hover. Motion across its narrow
+        // strip still resets the dwell timer, so passing through to another monitor doesn't expand it.
+        let dwell = if edge.is_vertical() { at.map(|(_, across)| (0, across)) } else { at };
+        self.observe_pointer(now, dwell, inside, button, open, zone.map_or(0, |z| z.slack))
+    }
+
     /// [`Model::observe`] for a look that knows where the pointer is: a pointer in the area that makes a thin dock grow counts as
     /// near only once it has come to rest there ([`Intent`]) or a button is pressed. `at`: the pointer, `inside` as for `observe`,
     /// `slack`: the zone's. Returns whether `near` or `open` changed, and whether a pointer is being waited on (the caller looks
@@ -571,6 +582,39 @@ mod tests {
         assert_eq!(f.step(1_000, on(true, false, false)), Verdict { thin: true, wake_at: None });
         // and it stays thin as long as nothing changes
         assert_eq!(f.step(60_000, on(true, false, false)), Verdict { thin: true, wake_at: None });
+    }
+
+    #[test]
+    fn tracking_icons_along_a_side_dock_starts_growing_while_the_pointer_is_moving() {
+        use super::super::layout::{DockEdge, screen_axes};
+        let full = Rect::new(100, 400, 700, 472);
+        let z = zone(full, Rect::default(), Rect::default(), Rect::new(0, 0, 800, 480), 1.0);
+        for edge in [DockEdge::Left, DockEdge::Right] {
+            let mut m = Model::default();
+            m.inputs = on(true, false, false);
+            let mut first = None;
+            for ms in (0..=560).step_by(8) {
+                let p = screen_axes(Rect::from_xywh(160 + ms.min(420) as i32 * 7 / 8, 450, 1, 1), edge);
+                m.observe_zone(ms, Some((p.left, p.top, false)), Some(z), edge, false);
+                if m.inputs.near { first = Some(ms); break; }
+            }
+            assert_eq!(first, Some(56), "first 8 ms sample after the 50 ms intent interval, {edge:?}");
+        }
+    }
+
+    #[test]
+    fn crossing_a_side_dock_to_another_monitor_does_not_expand_it() {
+        use super::super::layout::{DockEdge, screen_axes};
+        let z = zone(Rect::new(100, 400, 700, 472), Rect::default(), Rect::default(), Rect::new(0, 0, 800, 480), 1.0);
+        for edge in [DockEdge::Left, DockEdge::Right] {
+            let mut m = Model::new();
+            m.inputs = on(true, false, false);
+            for n in 0..11 {
+                let p = screen_axes(Rect::from_xywh(300, 424 + 7 * n, 1, 1), edge);
+                m.observe_zone(n as u64 * 8, Some((p.left, p.top, false)), Some(z), edge, false);
+                assert!(!m.inputs.near);
+            }
+        }
     }
 
     /// (the user, 2026-12-04: a wrong hover on the dock; "5 points and 50 ms")

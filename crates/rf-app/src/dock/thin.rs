@@ -593,7 +593,8 @@ fn sync_poller(cx: &mut App) {
 
 /// One look at the cursor and at what is open. Gives the time to the next look (ms); `None`: nothing more to look at.
 fn poll(cx: &mut App) -> Option<u64> {
-    let pointer = zoomwatch::pointer().map(|(x,y,down)| { let (x, y) = rf_win::dock::layout::edge_point((x, y), host::dock_edge(cx)); (x, y, down) });
+    let pointer = zoomwatch::pointer();
+    let edge = host::dock_edge(cx);
     let open = open_anything(cx);
     let active = host::active(cx);
     let h = me(cx)?;
@@ -601,7 +602,6 @@ fn poll(cx: &mut App) -> Option<u64> {
         h.poll_alive = false;
         return None;
     }
-    let button = pointer.is_some_and(|(_, _, down)| down);
     let now = h.now_ms();
     let mut waiting = false;
     let mut changed = Vec::new();
@@ -609,16 +609,12 @@ fn poll(cx: &mut App) -> Option<u64> {
         if !m.model.needs_polling() {
             continue;
         }
-        // (no zone known: neither near nor away; no cursor position, as on a locked desktop: away)
-        // (the thin glass to become near, the whole grown dock to stay near: see `Zone`)
-        let near = m.model.inputs.near;
-        // (task buttons do not grow: the pointer and an open panel leave the bar thin, see `TITLES`)
-        let titles = window_titles();
-        let inside = if titles { Some(false) } else { m.zone.map(|z| pointer.is_some_and(|(x, y, _)| z.holds(x, y, near))) };
-        // (a panel, a menu or a preview keeps the dock it belongs to grown, and no other)
-        // (a pointer over the thin glass is near only once it has come to rest there, or pressed: `thin::Intent`)
-        let at = pointer.map(|(x, y, _)| (x, y));
-        let (moved, waits) = m.model.observe_pointer(now, at, inside, button, !titles && open && active == m.mon, m.zone.map_or(0, |z| z.slack));
+        // Task buttons stay thin even when a panel opens or the pointer rests over them.
+        let (moved, waits) = if window_titles() {
+            m.model.observe_pointer(now, None, Some(false), pointer.is_some_and(|(_, _, down)| down), false, 0)
+        } else {
+            m.model.observe_zone(now, pointer, m.zone, edge, open && active == m.mon)
+        };
         waiting |= waits;
         if moved {
             changed.push(m.mon);
