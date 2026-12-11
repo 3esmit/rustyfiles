@@ -319,7 +319,12 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
         dismiss(cx);
         return;
     }
-    let grid = preview::grid(alive.len(), work.width() as f32 / scale);
+    let edge = host::dock_edge(cx);
+    let inner = host::inner_edge(glass, cx);
+    let dock_size = host::size_on(host::active(cx), cx);
+    let room = preview::icon_room(inner, scale, dock_size, work, edge);
+    let room_w = room.width() as f32 / scale;
+    let grid = preview::grid(alive.len(), room_w);
     let cards: Vec<Card> = alive.iter().take(grid.shown).map(|&w| Card { win: w, title: winops::window_title(w.hwnd), minimized: winops::is_minimized(w.hwnd) }).collect();
     // The card's height follows the window's shape, so the shapes are asked BEFORE the window is sized: each source is registered to the
     // (hidden or shown) preview window for a moment, asked and given back (`probe_size`); the windows that get no card stay unknown.
@@ -330,9 +335,9 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
     let unknown = sources.iter().take(cards.len()).filter(|s| s.is_none()).count();
     let probe_took = probe_started.elapsed();
     // Never taller than the room above the dock: a layout that would not fit has its boxes capped (the rows are not cut off).
-    let layout = preview::layout_in(&sources, work.width() as f32 / scale, if host::vertical(cx) { work.height() as f32 / scale } else { preview::room_above(glass.top, scale, host::size_on(host::active(cx), cx), work) });
+    let layout = preview::layout_in(&sources, room_w, room.height() as f32 / scale);
     let size = layout.size();
-    let rect = if host::vertical(cx) { preview::beside_icon(info.anchor_x.round() as i32, host::inner_edge(glass, cx), size, scale, host::size_on(host::active(cx), cx), work, host::dock_edge(cx)) } else { preview::above_icon(info.anchor_x.round() as i32, glass.top, size, scale, host::size_on(host::active(cx), cx), work) };
+    let rect = preview::at_icon(info.anchor_x.round() as i32, inner, size, scale, dock_size, work, edge);
     let dark = info.glass.borrow().dark();
     let (count, hidden, anchor) = (cards.len(), grid.hidden, info.anchor_x.round() as i32);
     let _ = handle.update(cx, |v, _, cx| v.set_cards(cards, layout, info.icon.clone(), info.icon_small.clone(), scale, cx));
@@ -340,7 +345,7 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
         let host = host_g(cx);
         host.generation += 1;
         host.shown = true;
-        host.basis = Some((scale, work, glass.top));
+        host.basis = Some((scale, work, inner));
         host.rect = rect;
         host.generation
     };
@@ -405,7 +410,7 @@ fn look_once(generation: u64, cx: &mut App) -> bool {
     let then = h.basis;
     let key = h.machine.shown().cloned();
     let rect = h.rect;
-    let now = popup_win::anchor_basis(cx).map(|(s, w, g)| (s, w, g.top));
+    let now = popup_win::anchor_basis(cx).map(|(s, w, g)| (s, w, host::inner_edge(g, cx)));
     // (the setting switched off while it is open: the pointer's events are not followed any more, so it must not stay)
     if host::is_fullscreen(cx) || now != then || !enabled(cx) {
         dismiss(cx);

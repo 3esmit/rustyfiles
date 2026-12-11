@@ -234,28 +234,32 @@ pub fn icon_gap(dock: f32) -> f32 {
 /// area is narrowed to it; one taller than the room above the dock is shortened to that room. `scale` is the monitor's (the pop-up's
 /// own contents do not follow the dock's size); `dock` is the dock's size factor, which only moves the pop-up higher.
 pub fn above_icon(icon_center: i32, glass_top: i32, size: (f32, f32), scale: f32, dock: f32, work: Rect) -> Rect {
-    let w = px(size.0, scale).clamp(1, work.width().max(1));
-    let gap = px(icon_gap(dock), scale);
-    let room = (glass_top - gap - work.top).max(1);
-    let h = px(size.1, scale).clamp(1, room);
-    let bottom = glass_top - gap;
-    let top = (bottom - h).max(work.top);
-    let left = (icon_center - w / 2).clamp(work.left, (work.right - w).max(work.left));
-    Rect::from_xywh(left, top, w, h)
+    at_icon(icon_center, glass_top, size, scale, dock, work, super::layout::DockEdge::Bottom)
 }
 
-/// Place an upright pop-up inward from a vertical dock, centred on its icon.
-pub fn beside_icon(icon_center: i32, glass_inner: i32, size: (f32, f32), scale: f32, dock: f32, work: Rect, edge: super::layout::DockEdge) -> Rect {
+/// The screen rectangle available to an upright popup inward of the dock.
+pub fn icon_room(inner: i32, scale: f32, dock: f32, work: Rect, edge: super::layout::DockEdge) -> Rect {
+    use super::layout::DockEdge;
     let gap = px(icon_gap(dock), scale);
-    let (left, right) = if edge == super::layout::DockEdge::Left {
-        ((glass_inner + gap).clamp(work.left, work.right - 1), work.right)
-    } else {
-        (work.left, (glass_inner - gap).clamp(work.left + 1, work.right))
-    };
-    let w = px(size.0, scale).clamp(1, right - left);
-    let h = px(size.1, scale).clamp(1, work.height().max(1));
-    let top = (icon_center - h / 2).clamp(work.top, (work.bottom - h).max(work.top));
-    Rect::from_xywh(if edge == super::layout::DockEdge::Left { left } else { right - w }, top, w, h)
+    match edge {
+        DockEdge::Bottom => Rect { bottom: (inner - gap).max(work.top + 1), ..work },
+        DockEdge::Left => Rect { left: (inner + gap).clamp(work.left, (work.right - 1).max(work.left)), ..work },
+        DockEdge::Right => Rect { right: (inner - gap).clamp((work.left + 1).min(work.right), work.right), ..work },
+    }
+}
+
+/// Place a popup in the same room used to lay out its contents.
+pub fn at_icon(center: i32, inner: i32, size: (f32, f32), scale: f32, dock: f32, work: Rect, edge: super::layout::DockEdge) -> Rect {
+    use super::layout::DockEdge;
+    let room = icon_room(inner, scale, dock, work, edge);
+    let w = px(size.0, scale).clamp(1, room.width().max(1));
+    let h = px(size.1, scale).clamp(1, room.height().max(1));
+    let centered = |start: i32, end: i32, length: i32| (center - length / 2).clamp(start, (end - length).max(start));
+    match edge {
+        DockEdge::Bottom => Rect::from_xywh(centered(room.left, room.right, w), room.bottom - h, w, h),
+        DockEdge::Left => Rect::from_xywh(room.left, centered(room.top, room.bottom, h), w, h),
+        DockEdge::Right => Rect::from_xywh(room.right - w, centered(room.top, room.bottom, h), w, h),
+    }
 }
 
 /// The rectangle (device px, screen coordinates) of a menu of `size` logical px opened by a right click on a bottom dock's empty glass
@@ -509,6 +513,20 @@ pub fn to_device(r: [f32; 4], scale: f32) -> Rect {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn five_preview_cards_wrap_in_the_space_beside_a_floating_dock() {
+        let work = Rect::from_xywh(0, 0, 1024, 768);
+        for (edge, inner) in [(super::super::layout::DockEdge::Left, 76), (super::super::layout::DockEdge::Right, 948)] {
+            let room = icon_room(inner, 1.0, 1.0, work, edge);
+            let layout = layout_in(&[Some((400, 300)); 5], room.width() as f32, room.height() as f32);
+            let (w, h) = layout.size();
+            let window = at_icon(400, inner, (w, h), 1.0, 1.0, work, edge);
+            assert!(room.covers(&window));
+            assert_eq!(window.width(), px(w, 1.0));
+            assert_eq!(layout.grid().shown, 5);
+        }
+    }
+
     use super::*;
 
     type M = Machine<&'static str>;

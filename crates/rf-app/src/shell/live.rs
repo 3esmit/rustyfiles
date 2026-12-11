@@ -331,8 +331,7 @@ fn sync_work_area(cx: &App) {
         // The bands are told to the docks' placement BEFORE the work areas shrink, so that the islands are not worked out from the
         // shrunken area (they float inside the band): the home dock's as its own band, the others' by the flag the host reads.
         if let Some(w) = plan.iter().find(|w| w.primary) {
-            let m = rf_win::dock::layout::edge_axes(w.monitor, edge);
-            rf_win::dock::system::set_own_band(Some(rf_win::dock::layout::edge_axes(Rect { top: m.bottom - w.band.max(1), ..m }, edge)));
+            rf_win::dock::system::set_own_band(Some(rf_win::dock::layout::edge_band(w.monitor, w.band.max(1), edge)));
         }
         HOLDS.store(!plan.is_empty(), Ordering::Relaxed);
         for w in &plan {

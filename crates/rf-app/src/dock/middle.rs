@@ -531,8 +531,8 @@ impl MiddleIsland {
         self.load_icons(cx);
         let w = self.width();
         if (w - self.reported).abs() > 0.5 {
-            self.reported = w;
-            super::host::set_width(self.mon, Kind::Middle, w, cx);
+            let taken = super::host::set_width(self.mon, Kind::Middle, w, cx);
+            self.reported = plan::remembered_width(self.reported, w, taken);
         }
         cx.notify();
     }
@@ -709,10 +709,6 @@ impl MiddleIsland {
         self.frozen = self.bell_x.or(self.pointer_x).map(|x| (x, self.presence.value(now)));
     }
 
-    /// A left button went down at `at` (the window's logical px), the `clicks`-th press in a row: the second of a double click on the
-    /// empty glass shows the desktop (again: brings the windows back), as the dock's own menu says beside "Masaüstünü göster" - the
-    /// gesture lived only in the right island's strip, so this row's "Çift tık" promised something the middle island never did
-    /// (issue 1835). The icons stand still either way, so the magnified row is unchanged.
     fn pointer_axes(&self, at: Point<Pixels>, cx: &App) -> Point<Pixels> {
         use rf_win::dock::layout::DockEdge;
         match host::dock_edge(cx) {
@@ -722,6 +718,10 @@ impl MiddleIsland {
         }
     }
 
+    /// A left button went down at `at` (the window's logical px), the `clicks`-th press in a row: the second of a double click on the
+    /// empty glass shows the desktop (again: brings the windows back), as the dock's own menu says beside "Masaüstünü göster" - the
+    /// gesture lived only in the right island's strip, so this row's "Çift tık" promised something the middle island never did
+    /// (issue 1835). The icons stand still either way, so the magnified row is unchanged.
     fn pressed_at(&mut self, at: Point<Pixels>, clicks: usize, cx: &mut Context<Self>) {
         let at = self.pointer_axes(at, cx);
         let k = host::size_on(self.mon, cx);

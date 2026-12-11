@@ -363,17 +363,18 @@ impl LeftIsland {
         let point = ((f32::from(at.x) - ml) / k, (f32::from(at.y) - mt) / k);
         let vertical = super::host::vertical(cx);
         let point = if vertical { (point.1, point.0) } else { point };
-        let controls = if vertical {
-            let mut c = super::empty::left_controls_secondary(Search::Button);
+        let shown = plan::shown_search(self.search);
+        let logo = self.mon.is_home() || plan::secondary_logo(shown);
+        let search = if vertical { shown.map(|_| Search::Button) } else { shown };
+        let thickness = super::host::side_height_on(self.mon, cx);
+        let mut controls = super::empty::left_controls_shown(search, logo, thickness);
+        if vertical {
             let start = self.wanted_length(cx) - plan::SIDE_PAD - pins_extra(self.pins_n) + PIN_START_GAP;
-            c.extend((0..self.pins_n).map(|i| [start + i as f32 * (PIN + PIN_GAP), (rf_win::dock::layout::SIDE_HEIGHT - PIN) / 2.0, PIN, PIN]));
-            c
+            controls.extend((0..self.pins_n).map(|i| [start + i as f32 * (PIN + PIN_GAP), (thickness - PIN) / 2.0, PIN, PIN]));
         } else {
-            let mut c = if self.mon.is_home() { super::empty::left_controls() } else { super::empty::left_controls_secondary(self.search) };
-            c.extend(self.pin_boxes());
-            c
-        };
-        super::empty::side_is_empty(self.wanted_length(cx), super::host::side_height_on(self.mon, cx), &controls, point)
+            controls.extend(self.pin_boxes());
+        }
+        super::empty::side_is_empty(self.wanted_length(cx), thickness, &controls, point)
     }
 
     /// Tells the host the width the content needs now. Also while the Start panel is grown out of this island: the row stays as it is
@@ -387,9 +388,7 @@ impl LeftIsland {
 
     fn wanted_length(&self, cx: &App) -> f32 {
         if !super::host::vertical(cx) { return self.width(); }
-        let search = plan::shown_search(self.search).is_some();
-        2.0 * plan::SIDE_PAD + plan::LOGO
-            + if search { plan::LOGO_GAP + plan::SEARCH_BUTTON } else { 0.0 }
+        plan::vertical_start_length(plan::shown_search(self.search), self.mon.is_home())
             + if self.weather.is_some() { plan::WEATHER_GAP + 36.0 } else { 0.0 }
             + pins_extra(self.pins_n)
     }
@@ -691,13 +690,12 @@ impl Render for LeftIsland {
         // on a narrow secondary monitor the field is a button: the search picture alone; the setting can make it a button anywhere, or
         // hide it (`plan::shown_search`)
         let shown = plan::shown_search(self.search);
-        // (issue 907: "Start only on the main screen" leaves the button off the other screens' docks, the vertical dock aside)
-        let show_logo = vertical || self.mon.is_home() || plan::secondary_logo(shown);
+        let show_logo = self.mon.is_home() || plan::secondary_logo(shown);
         let button = vertical || shown == Some(Search::Button);
         let search = shown.is_some().then(|| h_flex()
             .id("dock-search")
-            .when(!vertical && show_logo, |d| d.ml(px(plan::LOGO_GAP * k)))
-            .when(vertical, |d| d.mt(px(plan::LOGO_GAP * k)))
+            .when(show_logo && !vertical, |d| d.ml(px(plan::LOGO_GAP * k)))
+            .when(show_logo && vertical, |d| d.mt(px(plan::LOGO_GAP * k)))
             .w(px(if button { plan::SEARCH_BUTTON } else { plan::SEARCH_W } * k))
             .h(px(if button { plan::SEARCH_BUTTON } else { plan::SEARCH_H } * k))
             .when(!button, |d| d.px(px(plan::FIELD_PAD_X * k)).gap(px(plan::FIELD_GAP * k)))
