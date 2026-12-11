@@ -668,8 +668,13 @@ pub fn side_height_on(mon: MonId, cx: &App) -> f32 {
 
 /// The active monitor's scale and work area (device px): what a panel is kept inside.
 pub fn monitor_work(cx: &App) -> Option<(f32, Rect)> {
+    monitor_work_on(active(cx), cx)
+}
+
+/// Scale and work area of the monitor that owns a dock control.
+pub fn monitor_work_on(id: MonId, cx: &App) -> Option<(f32, Rect)> {
     let h = cx.try_global::<Host>()?;
-    let (mon, _) = h.area_of(h.active_dock())?;
+    let (mon, _) = h.area_of(h.dock(id)?)?;
     Some((mon.scale(), mon.work))
 }
 
@@ -992,8 +997,10 @@ fn lowered(glass: [f32; 4], drop: i32) -> [f32; 4] {
 
 fn lowered_on_edge(glass: [f32; 4], drop: i32, edge: DockEdge) -> [f32; 4] {
     if edge == DockEdge::Bottom { return lowered(glass, drop); }
-    let b = lowered([glass[1], glass[0], glass[3], glass[2]], drop);
-    [b[1], b[0], b[3], b[2]]
+    let [x, y, width, height] = glass;
+    let inset = (drop as f32).clamp(0.0, width.max(0.0));
+    let left = if edge == DockEdge::Right { x + inset } else { x };
+    [left, y, width - inset, height]
 }
 
 fn lowered_rect(glass: Rect, drop: i32) -> Rect {
@@ -2313,18 +2320,9 @@ fn autohide_step(cx: &mut App) -> bool {
         let covered = any_covered;
         let Some(d) = h.docks.iter_mut().find(|d| d.id == id) else { continue };
         let edge = h.prefs.position;
-        let r = layout::edge_axes(r, edge);
-        let (x, y) = layout::edge_point((x, y), edge);
-        let in_x = x >= r.left && x < r.right;
-        // (the inward coordinate must still be inside this monitor: on stacked monitors a bare
-        // `y >= bottom - band` also matches every point of the next monitor below, so the upper
-        // dock would think the pointer is at its own edge while the user works underneath it)
-        let in_y = y < r.bottom;
-        let (at_edge, near, kept) = (
-            in_x && in_y && y >= r.bottom - 2,
-            in_x && in_y && y >= r.bottom - band - 16,
-            (busy && id == active) || wanting,
-        );
+        let at_edge = layout::edge_band(r, 2, edge).contains(x, y);
+        let near = layout::edge_band(r, band + 16, edge).contains(x, y);
+        let kept = (busy && id == active) || wanting;
         // Only the pointer is made to wait: the Start panel opened by the Windows key (`kept`) still brings the dock up at once.
         d.edge_since = if at_edge { Some(d.edge_since.unwrap_or(now)) } else { None };
         let at_edge = edge_held(d.edge_since, now, reveal_after);
@@ -3669,6 +3667,15 @@ mod tests {
         let span = super::full_glass_span(&tall, true);
         assert_eq!((span.left, span.right, span.top, span.bottom), (tall.left.left, tall.right.right, tall.middle.top, tall.middle.bottom));
         assert_eq!(super::full_glass_span(&tall, false), tall.middle);
+    }
+
+    #[test]
+    fn thinning_keeps_the_outer_edge_of_each_left_dock_side_island_fixed() {
+        let glass = [8.0, 4.0, 72.0, 240.0];
+        for drop in [0, 12, 24, 100] {
+            assert_eq!(super::lowered_on_edge(glass, drop, DockEdge::Left),
+                [8.0, 4.0, (72 - drop).max(0) as f32, 240.0]);
+        }
     }
 
     #[test]

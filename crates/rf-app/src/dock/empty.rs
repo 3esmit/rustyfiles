@@ -13,22 +13,22 @@ use rf_win::dock::tray_strip as ts;
 use super::plan;
 
 /// The left island's controls: the logo and the search field, centred in the island's height.
-pub fn left_controls() -> Vec<Box4> {
-    left_controls_secondary(rf_win::dock::monitors::Search::Field)
-}
-
-/// A secondary monitor's left island's controls: the logo and the search (a field, or a button as big as the logo).
-pub fn left_controls_secondary(search: rf_win::dock::monitors::Search) -> Vec<Box4> {
+pub fn left_controls_shown(search: Option<rf_win::dock::monitors::Search>, show_logo: bool, thickness: f32) -> Vec<Box4> {
     use rf_win::dock::monitors::Search;
-    let y = |h: f32| (SIDE_HEIGHT - h) / 2.0;
-    let logo = [plan::SIDE_PAD, y(plan::LOGO), plan::LOGO, plan::LOGO];
+    let y = |h: f32| (thickness - h) / 2.0;
+    let mut controls = Vec::with_capacity(2);
+    if show_logo {
+        controls.push([plan::SIDE_PAD, y(plan::LOGO), plan::LOGO, plan::LOGO]);
+    }
     // (the search as the setting shows it: none when it is hidden, see `plan::shown_search`)
-    let (w, h) = match plan::shown_search(search) {
+    let (w, h) = match search {
         Some(Search::Field) => (plan::SEARCH_W, plan::SEARCH_H),
         Some(Search::Button) => (plan::SEARCH_BUTTON, plan::SEARCH_BUTTON),
-        None => return vec![logo],
+        None => return controls,
     };
-    vec![logo, [plan::SIDE_PAD + plan::LOGO + plan::LOGO_GAP, y(h), w, h]]
+    let start = if show_logo { plan::SEARCH_LEFT } else { plan::SIDE_PAD };
+    controls.push([start, y(h), w, h]);
+    controls
 }
 
 /// A secondary monitor's right island's controls: the clock and, when there is one, the bell, in the order and at the distances
@@ -188,7 +188,7 @@ mod tests {
         let lines = ClockLines { time: "14:05".into(), date: "12.11.2026".into() };
         let cw = plan::clock_width(&lines);
         for search in [Search::Field, Search::Button] {
-            let c = left_controls_secondary(search);
+            let c = left_controls_shown(Some(search), true, SIDE_HEIGHT);
             let last = c.last().unwrap();
             assert_eq!(last[0] + last[2] + plan::SIDE_PAD, plan::left_width_secondary(search), "{search:?}");
         }
@@ -197,8 +197,9 @@ mod tests {
             let last = c.last().unwrap();
             assert_eq!(last[0] + last[2] + if bell { plan::SIDE_PAD } else { plan::SIDE_PAD }, plan::right_width_secondary(cw, bell), "bell {bell}");
         }
-        // the field's own box is the primary's, so a right click on it is the field's on every monitor
-        assert_eq!(left_controls_secondary(Search::Field), left_controls());
+        // With just the search icon on a secondary vertical Dock, there is no leading logo gap.
+        let c = left_controls_shown(Some(Search::Button), false, SIDE_HEIGHT);
+        assert_eq!(c, [[plan::SIDE_PAD, (SIDE_HEIGHT - plan::SEARCH_BUTTON) / 2.0, plan::SEARCH_BUTTON, plan::SEARCH_BUTTON]]);
         // the clock and the bell are controls; between them is empty glass
         let w = plan::right_width_secondary(cw, true);
         let c = right_controls_secondary(cw, true);
@@ -210,7 +211,7 @@ mod tests {
     #[test]
     fn the_left_island_has_two_controls_and_the_rest_is_empty_glass() {
         let w = plan::left_width(Some("12°"));
-        let c = left_controls();
+        let c = left_controls_shown(Some(rf_win::dock::monitors::Search::Field), true, SIDE_HEIGHT);
         assert_eq!(c.len(), 2);
         // on the logo, on the field's two ends
         for p in [(24.0, 24.0), (50.0, 24.0), (265.0, 24.0)] {
@@ -225,7 +226,7 @@ mod tests {
     #[test]
     fn the_controls_are_where_the_view_puts_them() {
         // the view: padding, the logo, the gap, the field (flex row, items centred in the 48 px island)
-        let c = left_controls();
+        let c = left_controls_shown(Some(rf_win::dock::monitors::Search::Field), true, SIDE_HEIGHT);
         assert_eq!(c[0], [8.0, 8.0, 32.0, 32.0]);
         assert_eq!(c[1], [48.0, 8.0, 220.0, 32.0]);
         // the field ends where the island's content does, without the weather

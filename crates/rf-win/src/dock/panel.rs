@@ -530,7 +530,9 @@ mod tests {
         let glass = Rect::new(-1916, 760, -1844, 960);
         let panel = place_on_edge(glass, (360.0, 400.0), 1.0, Side::Right, work, DockEdge::Left);
         assert_eq!(panel, Rect::new(-1836, 560, -1476, 960));
-        let popup = super::super::preview::beside_icon(860, glass.right, (360.0, 400.0), 1.0, 1.0, work, DockEdge::Left);
+        let middle = Rect::new(-1916, 400, -1820, 700);
+        assert_eq!(clear_of_islands(panel, &[middle], 1.0, work, DockEdge::Left), Rect::new(-1812, 560, -1452, 960));
+        let popup = super::super::preview::at_icon(860, glass.right, (360.0, 400.0), 1.0, 1.0, work, DockEdge::Left);
         assert!(popup.left > glass.right && work.covers(&popup));
     }
 

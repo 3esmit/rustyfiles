@@ -487,11 +487,10 @@ fn open_now(req: MenuRequest, cx: &mut App) {
     let at_pointer = (req.spot == Spot::Glass && !host::vertical(cx)).then(geo::cursor).flatten();
     let rect = if let Some(c) = at_pointer {
         place::at_pointer(c, (w, h), scale, work)
-    } else if host::vertical(cx) {
-        let y = geo::cursor().map_or(req.anchor_x.round() as i32, |(_, y)| y);
-        place::beside_icon(y, glass_top, (w, h), scale, k, work, host::dock_edge(cx))
     } else {
-        place::above_icon(req.anchor_x.round() as i32, glass_top, (w, h), scale, k, work)
+        let center = req.anchor_x.round() as i32;
+        let center = if host::vertical(cx) { geo::cursor().map_or(center, |(_, y)| y) } else { center };
+        place::at_icon(center, glass_top, (w, h), scale, k, work, host::dock_edge(cx))
     };
     host_g(cx).rect = rect;
     cx.spawn(async move |cx| {

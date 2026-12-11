@@ -848,13 +848,6 @@ pub fn overflow_key_click(key: IconKey, kind: ClickKind, cx: &mut App) {
     super::panel::close(CloseCause::Chosen, cx);
 }
 
-/// The island's glass (the tip's tone is the island's).
-pub fn island_glass(cx: &App) -> Option<std::rc::Rc<RefCell<super::backdrop::IslandGlass>>> {
-    // (without a tray host the island's own controls still have tips: the home dock's right island, issue 147)
-    let right = cx.try_global::<TrayState>().and_then(|st| st.right.upgrade()).or_else(|| host::right_island_on(host::MonId::HOME, cx))?;
-    Some(right.read(cx).island_glass())
-}
-
 // ---------------------------------------------------------------- the pointer
 
 /// The pointer entered (`on`) or left a source. The program that owns the icon is told as well so it can show and hide
@@ -919,7 +912,7 @@ fn tip_anchor(src: Source, cx: &App) -> Option<super::tray_tip::Anchor> {
         Source::Overflow(_) => rect.top,
         _ => glass_and_unit(cx).map_or(rect.top, |(glass, _)| glass.top.min(rect.top)),
     };
-    (!text.is_empty()).then_some(super::tray_tip::Anchor { key, text, rect, clear_top })
+    (!text.is_empty()).then_some(super::tray_tip::Anchor { mon: host::MonId::HOME, key, text, rect, clear_top })
 }
 
 /// A button went down on a source.

@@ -324,10 +324,9 @@ impl RightIsland {
     /// The island's own buttons on the screen (device px): the first one's left edge, the distance from one's left edge to the next
     /// one's, a button's width, and the glass they stand in as it is drawn now.
     fn status_geo(&self, cx: &App) -> Option<(i32, i32, i32, rf_win::dock::layout::Rect)> {
-        let glass = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, super::host::dock_edge(cx));
+        let glass = super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?;
         let unit = super::host::side_unit_on(self.mon, cx)?;
-        let u = |v: f32| rf_win::dock::layout::px(v, unit);
-        Some((glass.left + u(plan::SIDE_PAD + self.tray_extra), u(plan::BUTTON + plan::RIGHT_GAP), u(plan::BUTTON), glass))
+        Some(status_geometry(glass, unit, self.tray_extra, super::host::dock_edge(cx)))
     }
 
     /// Where the pointer at `cursor` would put a dragged button: `None` when it is away from the island (more than the island's
@@ -416,8 +415,8 @@ impl RightIsland {
     pub fn drives_changed(&mut self, cx: &mut Context<Self>) {
         let w = self.wanted_width(cx);
         if (w - self.reported).abs() > 0.5 {
-            self.reported = w;
-            super::host::set_width(self.mon, Kind::Right, w, cx);
+            let taken = super::host::set_width(self.mon, Kind::Right, w, cx);
+            self.reported = plan::remembered_width(self.reported, w, taken);
         }
         cx.notify();
     }
@@ -459,8 +458,8 @@ impl RightIsland {
             self.lines = lines;
             let w = self.wanted_width(cx);
             if (w - self.reported).abs() > 0.5 {
-                self.reported = w;
-                super::host::set_width(self.mon, Kind::Right, w, cx);
+                let taken = super::host::set_width(self.mon, Kind::Right, w, cx);
+                self.reported = plan::remembered_width(self.reported, w, taken);
             }
             cx.notify();
         }
@@ -474,8 +473,8 @@ impl RightIsland {
         self.tray_extra = extra;
         let w = self.wanted_width(cx);
         if (w - self.reported).abs() > 0.5 {
-            self.reported = w;
-            super::host::set_width(self.mon, Kind::Right, w, cx);
+            let taken = super::host::set_width(self.mon, Kind::Right, w, cx);
+            self.reported = plan::remembered_width(self.reported, w, taken);
         }
         cx.notify();
     }
@@ -598,19 +597,23 @@ impl RightIsland {
 
     /// The boxes of the island's controls, dock units from its glass's top left corner (`empty.rs`).
     fn controls(&self, cx: &App) -> Vec<[f32; 4]> {
-        let clock_width = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { plan::clock_width(&self.lines) };
-        if self.mon.is_home() {
-            let mut c = super::empty::right_controls(clock_width, super::tray_strip::shape(cx), self.tray_extra, self.status_buttons(cx).len());
-            // the "Show desktop" strip after the bell (the last box), the island's full height
-            if show_desktop_on(cx)
-                && let Some(bell) = c.last().copied()
-            {
-                c.push([bell[0] + bell[2] + plan::RIGHT_GAP, 0.0, plan::SHOW_DESKTOP_W + plan::SIDE_PAD, super::host::side_height_on(self.mon, cx)]);
-            }
-            c
+        let vertical = super::host::vertical(cx);
+        let clock_width = if vertical { self.vertical_clock_h(cx) } else { plan::clock_width(&self.lines) };
+        let home = self.mon.is_home();
+        let (mut controls, clock_index) = if home {
+            let c = super::empty::right_controls(clock_width, super::tray_strip::shape(cx), self.tray_extra, self.status_buttons(cx).len());
+            let clock = c.len() - 2; // clock and bell follow the tray and status buttons
+            (c, clock)
         } else {
-            super::empty::right_controls_secondary(clock_width, self.content.bell)
+            (super::empty::right_controls_secondary(clock_width, self.content.bell), 0)
+        };
+        if vertical {
+            fit_clock_to_column(&mut controls[clock_index], super::host::side_height_on(self.mon, cx));
         }
+        if home && show_desktop_on(cx) && let Some(bell) = controls.last() {
+            controls.push([bell[0] + bell[2] + plan::RIGHT_GAP, 0.0, plan::SHOW_DESKTOP_W + plan::SIDE_PAD, super::host::side_height_on(self.mon, cx)]);
+        }
+        controls
     }
 
     /// The pointer rests on (`on`) or left one of the island's own controls: the tray's tooltip window shows its name above it, as
@@ -636,15 +639,13 @@ impl RightIsland {
 
     /// Where one of the island's own controls is on the screen (device px), with its tip's text.
     fn own_anchor(&self, which: OwnTip, cx: &App) -> Option<super::tray_tip::Anchor> {
-        let glass = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, super::host::dock_edge(cx));
+        let glass = super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?;
         let unit = super::host::side_unit_on(self.mon, cx)?;
-        let clock_w = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { plan::clock_width(&self.lines) };
-        let (controls, first_button) = if self.mon.is_home() {
-            let shape = super::tray_strip::shape(cx);
-            let cells = shape.map_or(0, |s| s.visible + usize::from(s.chevron));
-            (super::empty::right_controls(clock_w, shape, self.tray_extra, self.status_buttons(cx).len()), cells)
+        let controls = self.controls(cx);
+        let first_button = if self.mon.is_home() {
+            super::tray_strip::shape(cx).map_or(0, |s| s.visible + usize::from(s.chevron))
         } else {
-            (super::empty::right_controls_secondary(clock_w, self.content.bell), 0)
+            0
         };
         let buttons = self.status_buttons(cx);
         let clock_ix = if self.mon.is_home() { first_button + buttons.len() } else { 0 };
@@ -669,21 +670,8 @@ impl RightIsland {
             OwnTip::Bell => (clock_ix + 1, crate::t!("Bildirimler").to_string()),
             OwnTip::ShowDesktop => (clock_ix + 2, crate::t!("Masaüstünü göster").to_string()),
         };
-        let b = match (which, controls.get(ix).copied()) {
-            (_, Some(b)) => b,
-            // (the "Show desktop" strip is not among the controls: it stands after the bell, the island's full height)
-            (OwnTip::ShowDesktop, None) => {
-                let bell = controls.last().copied()?;
-                [bell[0] + bell[2] + plan::RIGHT_GAP, 0.0, plan::SHOW_DESKTOP_W + plan::SIDE_PAD, super::host::side_height_on(self.mon, cx)]
-            }
-            _ => return None,
-        };
-        let d = |v: f32| rf_win::dock::layout::px(v, unit);
-        let edge = super::host::dock_edge(cx);
-        let logical = rf_win::dock::layout::edge_axes(glass, edge);
-        let down = (super::host::side_height_on(self.mon, cx) - rf_win::dock::layout::SIDE_HEIGHT) / 2.0;
-        let rect = rf_win::dock::layout::screen_axes(rf_win::dock::layout::Rect::from_xywh(logical.left + d(b[0]), if edge == rf_win::dock::layout::DockEdge::Left { logical.bottom - d(b[1] + down + b[3]) } else { logical.top + d(b[1] + if edge.is_vertical() { down } else { 0.0 }) }, d(b[2]), d(b[3])), edge);
-        Some(super::tray_tip::Anchor { key: which.key(), text, rect, clear_top: glass.top.min(rect.top) })
+        let rect = control_screen_rect(glass, controls.get(ix).copied()?, unit, super::host::vertical(cx));
+        Some(super::tray_tip::Anchor { mon: self.mon, key: which.key(), text, rect, clear_top: glass.top.min(rect.top) })
     }
 
     /// The island's glass (the tray strip's tips take its tone).
@@ -694,6 +682,33 @@ impl RightIsland {
     /// The focus the island's keys go to while the keyboard is in the tray strip.
     pub fn focus_handle(&self) -> Option<FocusHandle> {
         self.focus.clone()
+    }
+}
+
+/// Status dragging measures the cursor and the button positions along the same dock edge.
+fn status_geometry(glass: rf_win::dock::layout::Rect, unit: f32, tray_extra: f32, edge: rf_win::dock::layout::DockEdge) -> (i32, i32, i32, rf_win::dock::layout::Rect) {
+    use rf_win::dock::layout::{edge_axes, px};
+    let glass = edge_axes(glass, edge);
+    (glass.left + px(plan::SIDE_PAD + tray_extra, unit), px(plan::BUTTON + plan::RIGHT_GAP, unit), px(plan::BUTTON, unit), glass)
+}
+
+/// The vertical clock button fills the column, including the space on either side of its text.
+fn fit_clock_to_column(clock: &mut [f32; 4], width: f32) {
+    clock[1] = (rf_win::dock::layout::SIDE_HEIGHT - width) / 2.0;
+    clock[3] = width;
+}
+
+/// Map the control box used by hit testing to its upright rectangle on the screen.
+fn control_screen_rect(glass: rf_win::dock::layout::Rect, b: [f32; 4], unit: f32, vertical: bool) -> rf_win::dock::layout::Rect {
+    use rf_win::dock::layout::{px, Rect, SIDE_HEIGHT};
+    let cross = if vertical { glass.width() } else { glass.height() };
+    let along = px(b[0], unit);
+    let across = px(b[1] + (cross as f32 / unit - SIDE_HEIGHT) / 2.0, unit);
+    let (w, h) = (px(b[2], unit), px(b[3], unit));
+    if vertical {
+        Rect::from_xywh(glass.left + across, glass.top + along, h, w)
+    } else {
+        Rect::from_xywh(glass.left + along, glass.top + across, w, h)
     }
 }
 
@@ -1126,8 +1141,8 @@ impl Render for RightIsland {
                 let _ = this.update(cx, |me, cx| {
                     let w = me.wanted_width(cx);
                     if (w - me.reported).abs() > 0.5 {
-                        me.reported = w;
-                        super::host::set_width(me.mon, Kind::Right, w, cx);
+                        let taken = super::host::set_width(me.mon, Kind::Right, w, cx);
+                        me.reported = plan::remembered_width(me.reported, w, taken);
                     }
                 });
             })
@@ -1320,6 +1335,32 @@ fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, buttons
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_hit_and_drop_follow_the_vertical_column() {
+        use rf_win::dock::layout::{DockEdge, Rect, edge_point};
+        for (edge, x) in [(DockEdge::Left, -1908), (DockEdge::Right, 1848)] {
+            let glass = Rect::from_xywh(x, 750, 48, 260);
+            let (first, step, button, logical) = super::status_geometry(glass, 1., 0., edge);
+            let cursor = edge_point((x + 24, 750 + (super::plan::SIDE_PAD + super::plan::BUTTON / 2.) as i32), edge);
+            assert!(Rect::from_xywh(first, logical.top + (logical.height() - button) / 2, button, button).contains(cursor.0, cursor.1));
+            assert_eq!(super::status_order::drop_index(3, first, step, button, cursor.0 + step), 1);
+        }
+    }
+
+    #[test]
+    fn clock_tip_tracks_upright_control_on_each_edge() {
+        use rf_win::dock::layout::Rect;
+        let mut clock = super::super::empty::right_controls_secondary(super::plan::CLOCK_H, true)[0];
+        for x in [-1916, -64, 4, 1856] {
+            let glass = Rect::from_xywh(x, 760, 89, 240);
+            super::fit_clock_to_column(&mut clock, glass.width() as f32 / 1.25);
+            let tip = super::control_screen_rect(glass, clock, 1.25, true);
+            assert!(glass.covers(&tip));
+            assert_eq!((tip.left, tip.right), (glass.left, glass.right));
+            assert_eq!(tip.top, 760 + rf_win::dock::layout::px(super::plan::SIDE_PAD, 1.25));
+        }
+    }
+
     #[test]
     fn a_wheel_notch_over_the_volume_symbol_is_two_percent() {
         assert_eq!(super::volume_after_notches(0.40, 1), 0.42);

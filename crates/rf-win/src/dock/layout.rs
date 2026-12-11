@@ -73,6 +73,12 @@ pub fn edge_point((x, y): (i32, i32), edge: DockEdge) -> (i32, i32) {
     }
 }
 
+/// The strip of pixels inside this monitor along the selected dock edge.
+pub fn edge_band(monitor: Rect, thickness: i32, edge: DockEdge) -> Rect {
+    let r = edge_axes(monitor, edge);
+    screen_axes(Rect { top: r.bottom - thickness.clamp(0, r.height().max(0)), ..r }, edge)
+}
+
 /// Distance of every island's bottom edge from the bottom of the work area, logical px. The same room is kept above the middle island
 /// (`RESERVED_HEIGHT`), so this is both gaps a maximized window's user sees: under the dock and between the dock and the window.
 /// (10, then 6, until a user asked twice for less room above and below the dock.)
@@ -407,6 +413,21 @@ pub fn placement_area_on_edge(work: Rect, band: Option<Rect>, monitor: Rect, edg
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn edge_bands_stay_on_their_monitor() {
+        let monitor = Rect::new(-1920, 80, 0, 1160);
+        for (edge, expected, neighbor) in [
+            (DockEdge::Left, Rect::new(-1920, 80, -1840, 1160), (-1921, 500)),
+            (DockEdge::Right, Rect::new(-80, 80, 0, 1160), (0, 500)),
+            (DockEdge::Bottom, Rect::new(-1920, 1080, 0, 1160), (-500, 1160)),
+        ] {
+            let band = edge_band(monitor, 80, edge);
+            assert_eq!(band, expected);
+            assert!(!band.contains(neighbor.0, neighbor.1));
+            assert!(band.contains(band.left, band.top));
+        }
+    }
+
     #[test]
     fn left_edge_keeps_the_island_order_and_gives_icons_inward_room() {
         let edge = DockEdge::Left;

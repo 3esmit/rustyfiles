@@ -373,15 +373,25 @@ pub fn right_width_secondary(clock_width: f32, bell: bool) -> f32 {
     SIDE_PAD + clock_width + if bell { RIGHT_GAP + BUTTON } else { 0.0 } + SIDE_PAD
 }
 
+/// Vertical docks always use the search icon. Leave the Start button in place
+/// when the secondary island would otherwise be empty (issue 907).
+pub fn vertical_start_length(search: Option<rf_win::dock::monitors::Search>, home: bool) -> f32 {
+    let logo = home || secondary_logo(search);
+    2.0 * SIDE_PAD + match (logo, search.is_some()) {
+        (true, true) => LOGO + LOGO_GAP + SEARCH_BUTTON,
+        (true, false) => LOGO,
+        (false, _) => SEARCH_BUTTON,
+    }
+}
+
 /// The lengths along the edge of a secondary monitor's left and right island, with the search as `search` and with the bell or
-/// without (dock units). On the right edge the islands stand: the search is a button under the Start button and the clock is a
+/// without (dock units). On either side edge the islands stand: the search is a button and the clock is a
 /// block [`CLOCK_H`] high, whatever the words of the horizontal row take (issue 2192).
 pub fn secondary_lengths(vertical: bool, search: rf_win::dock::monitors::Search, clock_width: f32, bell: bool) -> (f32, f32) {
     if !vertical {
         return (left_width_secondary(search), right_width_secondary(clock_width, bell));
     }
-    let button = if shown_search(search).is_some() { LOGO_GAP + SEARCH_BUTTON } else { 0.0 };
-    (2.0 * SIDE_PAD + LOGO + button, right_width_secondary(CLOCK_H, bell))
+    (vertical_start_length(shown_search(search), false), right_width_secondary(CLOCK_H, bell))
 }
 
 // ---- the middle island
@@ -1126,6 +1136,9 @@ mod tests {
         // (the statics are the process's: this test sets and puts back the switch, and the search's mode is left at its default)
         set_start_main_only(true);
         assert!(!secondary_logo(Some(Search::Field)));
+        assert_eq!(vertical_start_length(Some(Search::Field), false), 2.0 * SIDE_PAD + SEARCH_BUTTON);
+        assert_eq!(vertical_start_length(Some(Search::Button), true), 2.0 * SIDE_PAD + LOGO + LOGO_GAP + SEARCH_BUTTON);
+        assert_eq!(vertical_start_length(None, false), 2.0 * SIDE_PAD + LOGO);
         assert!(secondary_logo(None), "with the search hidden too the button stays: the island is never empty");
         assert_eq!(width_without_logo(Search::Field), left_width_with(Some(Search::Field), None, None) - LOGO - LOGO_GAP);
         assert_eq!(width_without_logo(Search::Button), left_width_with(Some(Search::Button), None, None) - LOGO - LOGO_GAP);

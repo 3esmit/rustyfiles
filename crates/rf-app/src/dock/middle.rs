@@ -544,8 +544,8 @@ impl MiddleIsland {
         self.load_icons(cx);
         let w = self.width();
         if (w - self.reported).abs() > 0.5 {
-            self.reported = w;
-            super::host::set_width(self.mon, Kind::Middle, w, cx);
+            let taken = super::host::set_width(self.mon, Kind::Middle, w, cx);
+            self.reported = plan::remembered_width(self.reported, w, taken);
         }
         cx.notify();
     }
