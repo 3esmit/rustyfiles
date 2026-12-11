@@ -223,8 +223,14 @@ pub fn set_entry_width(mon: MonId, width_px: Option<f32>, cx: &mut App) {
     }
     let Some(full) = host::visible_glass_rect_on(mon, Kind::Middle, cx) else { return };
     let full = rf_win::dock::layout::edge_axes(full, host::dock_edge(cx));
+    let merged = host::leading_is_merged(mon, cx);
+    let width = width_px.map_or(full.width(), |width| width.round() as i32);
     if let Some(zone) = me(cx).and_then(|h| h.mon_mut(mon)).and_then(|m| m.zone.as_mut()) {
-        zone.set_entry_width(full, width_px.map_or(full.width(), |width| width.round() as i32));
+        zone.set_entry_width(full, width);
+        if merged {
+            zone.enter.left = full.left;
+            zone.enter.right = full.left + width.clamp(0, full.width().max(0));
+        }
     }
 }
 
@@ -386,7 +392,8 @@ pub fn layout_applied(cx: &mut App) {
 
 fn zone_now(mon: MonId, cx: &App) -> Option<Zone> {
     let full = host::visible_glass_rect_on(mon, Kind::Middle, cx)?;
-    let (left, right) = (host::visible_glass_rect_on(mon, Kind::Left, cx)?, host::visible_glass_rect_on(mon, Kind::Right, cx)?);
+    let left = host::visible_glass_rect_on(mon, Kind::Left, cx).unwrap_or_default();
+    let right = host::visible_glass_rect_on(mon, Kind::Right, cx)?;
     let unit = host::dock_unit_on(mon, cx)?;
     let monitor = host::dock_monitors(cx).into_iter().find(|(id, _)| *id == mon)?.1.rect;
     let edge = host::dock_edge(cx);
@@ -574,6 +581,7 @@ fn next_poll(near: bool) -> u64 {
 /// should not grow when the tray opens).
 fn open_anything(cx: &App) -> bool {
     super::app_menu::is_open(cx) || super::island_menu::is_open_on(host::Kind::Middle, cx) || super::hover_preview::is_shown(cx)
+        || super::panel::shared_start_open(cx)
 }
 
 fn reevaluate_all(cx: &mut App) {

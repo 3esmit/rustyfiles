@@ -185,7 +185,7 @@ pub fn islands_with(work: Rect, scale: f32, widths: Widths, side_height: f32) ->
     Islands { left, middle, right }
 }
 
-fn islands_sized_cross(work: Rect, scale: f32, side_scale: f32, widths: Widths, side_tall: bool, side_base: f32, apps_left: bool) -> Islands {
+fn islands_sized_cross(work: Rect, scale: f32, side_scale: f32, widths: Widths, side_tall: bool, side_base: f32, apps_left: bool, merge_left: bool) -> Islands {
     let bottom = work.bottom - px(MARGIN_BOTTOM, scale);
     let (lw, mw, rw) = (px(widths.left, side_scale).max(0), px(widths.middle, scale).max(0), px(widths.right, side_scale).max(0));
     let mh = px(MIDDLE_HEIGHT, scale);
@@ -194,13 +194,15 @@ fn islands_sized_cross(work: Rect, scale: f32, side_scale: f32, widths: Widths, 
     let side = px(MARGIN_SIDE, scale);
     let gap = px(MIN_GAP, scale);
 
-    let left = Rect::from_xywh(work.left + side, bottom - sh, lw, sh);
+    // In the two-island layout the leading row uses the app island's scale and needs no separate gap (issue 1939).
+    let left = Rect::from_xywh(work.left + side, bottom - sh, if merge_left { 0 } else { lw }, if merge_left { 0 } else { sh });
     let right = Rect::from_xywh(work.right - side - rw, bottom - sh, rw, sh);
 
-    let room_l = left.right + gap;
+    let room_l = left.right + if merge_left { 0 } else { gap };
     let room_r = right.left - gap;
     let room = (room_r - room_l).max(0);
-    let w = mw.min(room);
+    let wanted = mw + if merge_left { px(widths.left, scale).max(0) } else { 0 };
+    let w = wanted.min(room);
     let centred = work.left + (work.width() - w) / 2;
     // The apps beside Start and search, as Windows 10 had them (issue 2004). Not right against the left island: the glass widens on
     // both sides while the icons grow under the pointer (`growth_room` takes the smaller side), so it keeps the room its window
@@ -217,7 +219,7 @@ fn islands_sized_cross(work: Rect, scale: f32, side_scale: f32, widths: Widths, 
 /// (`px(MIDDLE_HEIGHT, scale)`) while never shrinking below their own scaled height (`px(SIDE_HEIGHT, side_scale)`). When
 /// `side_scale == scale`, this matches [`islands_with`] pixel for pixel.
 pub fn islands_sized(work: Rect, scale: f32, side_scale: f32, widths: Widths, side_tall: bool) -> Islands {
-    islands_sized_cross(work, scale, side_scale, widths, side_tall, SIDE_HEIGHT, false)
+    islands_sized_cross(work, scale, side_scale, widths, side_tall, SIDE_HEIGHT, false, false)
 }
 
 /// Place the three islands along an edge. Widths are lengths along that edge.
@@ -235,8 +237,18 @@ pub fn islands_on_edge(work: Rect, scale: f32, widths: Widths, side_height: f32,
 /// vertical content like the clock never gets squeezed into a narrow `SIDE_HEIGHT` column when `side_scale > scale`.
 /// `apps_left`: the middle island stands right beside the left one instead of in the middle of the edge (the bottom edge only; issue 2004).
 pub fn islands_sized_on_edge(work: Rect, scale: f32, side_scale: f32, widths: Widths, side_tall: bool, edge: DockEdge, apps_left: bool) -> Islands {
+    sized_on_edge(work, scale, side_scale, widths, side_tall, edge, apps_left, false)
+}
+
+/// Place the shared leading/app island and the separate right island. The zero-sized left rectangle is not a placement;
+/// it only marks the leading limit in edge coordinates. Both leading and app widths use `scale`.
+pub fn two_islands_on_edge(work: Rect, scale: f32, side_scale: f32, widths: Widths, side_tall: bool, edge: DockEdge, apps_left: bool) -> Islands {
+    sized_on_edge(work, scale, side_scale, widths, side_tall, edge, apps_left, true)
+}
+
+fn sized_on_edge(work: Rect, scale: f32, side_scale: f32, widths: Widths, side_tall: bool, edge: DockEdge, apps_left: bool, merge_left: bool) -> Islands {
     let side_base = if edge == DockEdge::Right && side_tall { MIDDLE_HEIGHT } else { SIDE_HEIGHT };
-    let layout = islands_sized_cross(edge_axes(work, edge), scale, side_scale, widths, side_tall, side_base, apps_left && edge == DockEdge::Bottom);
+    let layout = islands_sized_cross(edge_axes(work, edge), scale, side_scale, widths, side_tall, side_base, apps_left && edge == DockEdge::Bottom, merge_left);
     Islands {
         left: edge_axes(layout.left, edge),
         middle: edge_axes(layout.middle, edge),
@@ -294,7 +306,10 @@ pub fn placements(islands: &Islands, monitor: Rect, scale: f32, shadow: bool) ->
     let edge = px(if shadow { SHADOW_MARGIN } else { EDGE_MARGIN }, scale);
     let (head, reserve) = (px(window_headroom(shadow), scale), px(MIDDLE_RESERVE, scale));
     let make = |glass: Rect, side: i32, top: i32| Placement { window: inflate_within(glass, side, side, top, edge, monitor), glass };
-    Placements { left: make(islands.left, edge, edge), middle: make(islands.middle, edge + reserve, head), right: make(islands.right, edge, edge) }
+    let left = if islands.left.width() == 0 && islands.left.height() == 0 {
+        Placement { window: islands.left, glass: islands.left }
+    } else { make(islands.left, edge, edge) };
+    Placements { left, middle: make(islands.middle, edge + reserve, head), right: make(islands.right, edge, edge) }
 }
 
 /// On the right edge, transparent headroom extends inward while the widening room runs vertically.
@@ -317,7 +332,12 @@ pub fn placements_on_edge(islands: &Islands, monitor: Rect, scale: f32, shadow: 
 pub fn growth_room(islands: &Islands, scale: f32) -> i32 {
     let reserve = px(MIDDLE_RESERVE, scale);
     let gap = px(MIN_GAP, scale);
-    let (to_left, to_right) = (islands.middle.left - (islands.left.right + gap), (islands.right.left - gap) - islands.middle.right);
+    let to_right = islands.right.left - gap - islands.middle.right;
+    // A shared island widens only at the trailing end, so the Start row never moves under the pointer or its popup.
+    if islands.left.width() == 0 && islands.left.height() == 0 {
+        return reserve.min(to_right).max(0);
+    }
+    let to_left = islands.middle.left - (islands.left.right + gap);
     reserve.min(to_left).min(to_right).max(0)
 }
 
@@ -361,6 +381,41 @@ pub fn placement_area_on_edge(work: Rect, band: Option<Rect>, monitor: Rect, edg
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shared_dock_leaves_no_left_gap_and_keeps_the_right_island() {
+        // An offset, 150% monitor with a short run along either edge and a separately scaled status island.
+        let work = Rect::new(-1100, -100, 0, 900);
+        let widths = Widths { left: 390.0, middle: 490.0, right: 220.0 };
+        for edge in [DockEdge::Bottom, DockEdge::Right] {
+            let original = islands_sized_on_edge(work, 1.5, 1.2, widths, true, edge, false);
+            let joined = two_islands_on_edge(work, 1.5, 1.2, widths, true, edge, false);
+            let middle = edge_axes(joined.middle, edge);
+            let right = edge_axes(joined.right, edge);
+            assert_eq!(joined.right, original.right);
+            assert_eq!((joined.left.width(), joined.left.height()), (0, 0));
+            let left_window = placements_on_edge(&joined, work, 1.5, false, edge).left.window;
+            assert_eq!(left_window, joined.left, "no invisible window margins where the left island used to be");
+            assert_eq!(middle.left, edge_axes(work, edge).left + px(MARGIN_SIDE, 1.5));
+            assert_eq!(middle.right + px(MIN_GAP, 1.5), right.left);
+            assert!(work.covers(&joined.middle));
+            assert_eq!(growth_room_on_edge(&joined, 1.5, edge), 0);
+        }
+    }
+
+    #[test]
+    fn the_shared_dock_can_widen_only_toward_the_status_island() {
+        let work = Rect::new(0, 0, 1920, 1080);
+        let widths = Widths { left: 280.0, middle: 330.0, right: 200.0 };
+        let joined = two_islands_on_edge(work, 1.25, 1.0, widths, false, DockEdge::Bottom, false);
+        assert_eq!(joined.middle.width(), px(widths.left, 1.25) + px(widths.middle, 1.25));
+        let growth = growth_room(&joined, 1.25);
+        assert!(growth > 0);
+        let window = placements(&joined, work, 1.25, false).middle.window;
+        assert!(joined.middle.right + growth < window.right);
+        assert!(joined.middle.right + growth <= joined.right.left - px(MIN_GAP, 1.25));
+    }
+
 
     const W: Widths = Widths { left: 330.0, middle: 600.0, right: 280.0 };
 

@@ -1695,7 +1695,8 @@ impl Render for StartView {
             self.icon_scale = scale;
             self.icons.clear();
         }
-        let (pal, _) = super::host::frame_palette(&self.island, window);
+        let island = super::host::island_glass(super::host::leading_kind(cx), cx).unwrap_or_else(|| self.island.clone());
+        let (pal, _) = super::host::frame_palette(&island, window);
         let dark = pal.mix < 0.5;
         // The island's glass is growing into this panel (the setting "Paneller adalardan büyüyerek açılsın"): the motion decides what is seen
         // (the glass's shape, the content's opacity, the field's place) and the panel's own 120 ms easing stays out of it.

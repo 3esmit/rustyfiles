@@ -158,6 +158,7 @@ pub struct MiddleIsland {
     /// Counts the showings of a level: the timer that ends one ends only its own.
     vol_serial: u64,
     rest_items: Vec<(f32, f32)>,
+    rest_prefix: f32,
     /// What the minimize targets were last told for (see `tell_min_targets`): the glass's place and the unit; `None` asks for a telling.
     min_told: Option<(i32, i32, i32, u32, bool)>,
     /// The glass and the icons' boxes as they were drawn last (dock units, the window's coordinates): what a right click is told
@@ -265,6 +266,7 @@ impl MiddleIsland {
             vol_rest: (String::new(), 0.0),
             vol_serial: 0,
             rest_items: Vec::new(),
+            rest_prefix: 0.0,
             min_told: None,
             last_glass: [0.0; 4],
             last_icons: Vec::new(),
@@ -622,6 +624,7 @@ impl MiddleIsland {
         let at = if host::vertical(cx) { point(at.y, at.x) } else { at };
         let k = host::size_on(self.mon, cx);
         let point = (f32::from(at.x) / k, f32::from(at.y) / k);
+        if self.over_leading(point.0) { return; }
         if shows_desktop(clicks, self.last_glass, &self.last_icons, point) {
             crate::shell::keylayer::toggle_show_desktop();
         }
@@ -761,16 +764,18 @@ impl MiddleIsland {
         self.min_told = Some(now);
         let compact_frame;
         let spans = if thin {
-            compact_frame = sq.compact_frame(&Frame::at_rest(&self.rest_items, rest_width), &self.slots);
+            let frame = sq.compact_frame(&Frame::at_rest(&self.rest_items, rest_width), &self.slots);
+            compact_frame = if host::leading_is_merged(self.mon, cx) { plan::align_leading(frame) } else { frame };
             glass.top = glass.bottom - rf_win::dock::layout::px(rf_win::dock::thin::THIN_HEIGHT, unit);
             &compact_frame.spans
         } else {
             &self.rest_items
         };
+        let prefix = host::leading_width_on(self.mon, cx);
         let mut targets = Vec::new();
         for (item, &(x, w)) in self.items.iter().zip(spans) {
             let DockItem::App(a) = item else { continue };
-            let (left, right) = min_target_span(glass.left, x, w, unit);
+            let (left, right) = min_target_span(glass.left, prefix + x, w, unit);
             let r = rf_win::dock::layout::edge_axes(rf_win::dock::layout::Rect::new(left, glass.top, right, glass.bottom), edge);
             targets.extend(a.windows.iter().map(|&h| (h, [r.left, r.top, r.right, r.bottom])));
         }
@@ -781,7 +786,7 @@ impl MiddleIsland {
     fn icon_anchor_x(&self, ix: usize, cx: &App) -> Option<f32> {
         let &(x, w) = self.rest_items.get(ix)?;
         let glass = host::visible_glass_rect_on(self.mon, Kind::Middle, cx)?;
-        Some(screen_center_x(if host::vertical(cx) { glass.top } else { glass.left }, x, w, host::env_on(self.mon, cx).unit()))
+        Some(screen_center_x(if host::vertical(cx) { glass.top } else { glass.left }, host::leading_width_on(self.mon, cx) + x, w, host::env_on(self.mon, cx).unit()))
     }
 
     /// The wheel was turned over item `ix`: a running app's own sound level goes a step up or down for each notch (issue 21: "control
@@ -910,6 +915,10 @@ impl MiddleIsland {
     /// A right click anywhere in the dock's window at `at` (logical px of the window): on the empty glass - or anywhere on the island
     /// with Shift held - opens the dock's menu (`island_menu`: Task Manager, the dock's quick switches). Without Shift, a click on an
     /// icon (or its running mark) opens that app's menu.
+    fn over_leading(&self, x: f32) -> bool {
+        self.rest_prefix > 0.0 && x < self.last_glass[0] + self.rest_prefix
+    }
+
     fn row_right_click(&mut self, at: Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
         let at = if host::vertical(cx) { point(at.y, at.x) } else { at };
         if self.right.row_up() || self.drag.is_some() {
@@ -938,6 +947,7 @@ impl MiddleIsland {
         }
         let k = host::size_on(self.mon, cx);
         let point = (f32::from(at.x) / k, f32::from(at.y) / k);
+        if self.over_leading(point.0) { return; }
         // the running mark under an icon is outside the icon's element (so the icon's own handler did not hear this click) but it is
         // the icon's: its menu
         if let Some(ix) = super::empty::mark_owner(&self.last_icons, point) {
@@ -1157,7 +1167,7 @@ impl MiddleIsland {
         let now = self.now_ms();
         // the magnification follows the icon in the hand as it follows the pointer; it was held where the button went down
         let margin = host::insets_on(self.mon, Kind::Middle, cx).margins[if host::vertical(cx) { 1 } else { 0 }];
-        let bx = (f32::from(pos.x) - margin) / k;
+        let bx = (f32::from(pos.x) - margin) / k - host::leading_width_on(self.mon, cx);
         let bell_moved = self.pointer_x.is_none_or(|old| (old - bx).abs() > 0.25);
         self.pointer_x = Some(bx);
         let slid = self.drag.as_mut().is_some_and(|d| d.moved(x, y, self.last_glass, &self.last_slots, now));
@@ -1422,10 +1432,15 @@ impl Render for MiddleIsland {
         let (physical_w, physical_h) = (f32::from(size.width) / k, f32::from(size.height) / k);
         let (vw, vh) = if vertical { (physical_h, physical_w) } else { (physical_w, physical_h) };
         let real = vw - ml - mr;
-        let rest_width = if real > 0.0 { real.min(self.width()) } else { self.width() };
+        let merged = host::leading_is_merged(mon, cx);
+        let prefix = host::leading_width_on(mon, cx);
+        let rest_width = if merged { (real - prefix).clamp(0.0, self.width()) }
+            else if real > 0.0 { real.min(self.width()) } else { self.width() };
+        // App geometry is still relative to the app row; everything that uses window coordinates gets the same leading offset.
+        inset.margins[0] += prefix;
         let rest = plan::rest_layout(&self.slots, rest_width);
         let compact = cx.try_global::<Settings>().is_some_and(|s| s.dock_compact_when_thin);
-        let entry_width = compact.then(|| (rest_width - rf_win::dock::thin::Squeeze::at(0.0).removed_width(&self.slots, &rest)) * host::env_on(mon, cx).unit());
+        let entry_width = compact.then(|| (prefix + rest_width - rf_win::dock::thin::Squeeze::at(0.0).removed_width(&self.slots, &rest)) * host::env_on(mon, cx).unit());
         super::thin::set_entry_width(mon, entry_width, cx);
         // (a pressed button holds the sizes it went down with)
         let (pointer, height) = match self.frozen {
@@ -1437,20 +1452,32 @@ impl Render for MiddleIsland {
         let height = sq.bell(height);
         let frame = match pointer {
             Some(x) if height > 0.0 && strength != magnify::Strength::Off => {
-                let x = if compact { sq.rest_pointer_x(x, rest_width, &self.slots, &rest) } else { x };
-                magnify::frame(&self.slots, &rest, rest_width, x, height, strength, rest_width + 2.0 * inset.growth)
+                let x = if compact {
+                    let shift = if merged { sq.removed_width(&self.slots, &rest) / 2.0 } else { 0.0 };
+                    sq.rest_pointer_x(x + shift, rest_width, &self.slots, &rest)
+                } else { x };
+                let limit = rest_width + if merged { inset.growth } else { 2.0 * inset.growth };
+                magnify::frame(&self.slots, &rest, rest_width, x, height, strength, limit)
             }
             _ => Frame::at_rest(&rest, rest_width),
         };
         // with the names under the icons the icons stand a line higher (issue 137)
         let labels = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_labels);
         let baseline = BASELINE + if labels { LABEL_H } else { 0.0 };
-        let pic = if compact {
-            super::thin::compact_picture(&frame, &self.slots, inset.margins, baseline, &sq)
+        let frame = if merged { plan::align_leading(frame) } else { frame };
+        let mut pic = if compact {
+            let mut margins = inset.margins;
+            if merged {
+                margins[0] -= sq.removed_width(&self.slots, &frame.spans) / 2.0;
+            }
+            super::thin::compact_picture(&frame, &self.slots, margins, baseline, &sq)
         } else {
             super::thin::picture(&frame, &self.slots, inset.margins, baseline, &sq)
         };
-        if self.rest_items != rest {
+        pic.glass[0] -= prefix;
+        pic.glass[2] += prefix;
+        if self.rest_items != rest || self.rest_prefix != prefix {
+            self.rest_prefix = prefix;
             self.min_told = None;
         }
         self.rest_items.clone_from(&rest);
@@ -1541,6 +1568,16 @@ impl Render for MiddleIsland {
             super::thin::fit_glass(&mut glass_px, bottom_px, &sq, scale, full_px);
             glass_px[3] / env.scale
         };
+        let leading = if prefix > 0.0 {
+            host::left_island_on(mon, cx).map(|row| {
+                let y = px(glass_px[1] / env.scale);
+                row.update(cx, |v, _| v.set_shared_room(prefix * k, glass_h));
+                div().absolute()
+                    .when(!vertical, |d| d.left(u(pic.glass[0])).top(y).w(u(prefix)).h(px(glass_h)))
+                    .when(vertical, |d| d.top(u(pic.glass[0])).left(y).h(u(prefix)).w(px(glass_h)))
+                    .child(row)
+            })
+        } else { None };
         let physical_glass = physical(glass_px);
         // the New Year's snow on the glass as it is drawn in this frame (seasonal.rs); none while the merged bar has taken the glass
         let snow = (crate::seasonal::on(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(mon, cx))
@@ -1767,7 +1804,12 @@ impl Render for MiddleIsland {
                         // (the pointer is on the dock: a thin dock grows now, not at the next look at the cursor)
                         super::thin::pointer_on_island(mon, cx);
                         let (p, margin) = if vertical { (ev.position.y, 1) } else { (ev.position.x, 0) };
-                        me.pointer_moved((f32::from(p) - host::insets_on(mon, Kind::Middle, cx).margins[margin]) / k, strength, ev.pressed_button.is_some(), cx)
+                        let x = (f32::from(p) - host::insets_on(mon, Kind::Middle, cx).margins[margin]) / k - prefix;
+                        if prefix > 0.0 && x < 0.0 {
+                            me.pointer_left(cx);
+                        } else {
+                            me.pointer_moved(x, strength, ev.pressed_button.is_some(), cx);
+                        }
                     }))
                     .on_mouse_down(MouseButton::Right, cx.listener(|me, _, _, cx| me.right_down(cx)))
                     .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_right_click(ev.position, ev.modifiers.shift, cx)))
@@ -1792,8 +1834,14 @@ impl Render for MiddleIsland {
                         let k = host::size_on(mon, cx);
                         super::thin::pointer_on_island(mon, cx);
                         let (p, margin) = if vertical { (ev.event.position.y, 1) } else { (ev.event.position.x, 0) };
-                        me.pointer_moved((f32::from(p) - host::insets_on(mon, Kind::Middle, cx).margins[margin]) / k, strength, false, cx)
+                        let x = (f32::from(p) - host::insets_on(mon, Kind::Middle, cx).margins[margin]) / k - prefix;
+                        if prefix > 0.0 && x < 0.0 {
+                            me.pointer_left(cx);
+                        } else {
+                            me.pointer_moved(x, strength, false, cx);
+                        }
                     }))
+                    .children(leading)
                     .children(cells),
             )
     }
