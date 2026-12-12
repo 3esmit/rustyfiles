@@ -19,6 +19,8 @@ roxmltree = "0.20"
 encoding_rs = "0.8"
 rf-core.workspace = true
 rf-convert.workspace = true
+# the glass backdrop (rf_win::glass is a re-export of it)
+rf-glass.workspace = true
 # the pure rules and the real taskbar-window code of hiding Explorer's taskbar (taskbar_hide.rs); the watchdog crate is tiny (std + windows)
 rf-shellguard = { path = "../rf-shellguard" }
 anyhow.workspace = true

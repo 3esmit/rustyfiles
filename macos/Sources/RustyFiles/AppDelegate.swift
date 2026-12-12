@@ -146,6 +146,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 wc.openSettings(nil)
                 let page = env.split(separator: ":").dropFirst().first.map(String.init) ?? ""
                 if let p = SettingsPage.allCases.first(where: { "\($0)" == page }) { wc.showSettingsPage(p) }
+            } else if env == "downloads" {
+                // RF_START=downloads: HyperDownload's page
+                openWindow(at: BrowserTab.downloadsURL)
             } else if let env, env.hasPrefix("diskusage:") {
                 // RF_START=diskusage:<folder>
                 openWindow(at: BrowserTab.diskUsageURL(URL(fileURLWithPath: String(env.dropFirst("diskusage:".count)))))

@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{OnceLock, mpsc};
 
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
@@ -107,6 +108,47 @@ impl Global for Layouts {}
 
 const MAX: usize = 4000;
 
+enum WriteJob {
+    Layouts(std::path::PathBuf, HashMap<String, FolderLayout>),
+    Columns(std::path::PathBuf, HashMap<String, crate::settings::ColumnPrefs>),
+}
+
+fn write_job(job: WriteJob) -> Result<(), String> {
+    let (path, text) = match job {
+        WriteJob::Layouts(path, map) => (path, serde_json::to_vec(&map)),
+        WriteJob::Columns(path, map) => (path, serde_json::to_vec(&map)),
+    };
+    let text = text.map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn write_jobs(rx: mpsc::Receiver<WriteJob>) {
+    for job in rx {
+        if let Err(e) = write_job(job) {
+            log::error!("layout: could not write: {e}");
+        }
+    }
+}
+
+fn write_later(job: WriteJob) {
+    static WRITER: OnceLock<mpsc::Sender<WriteJob>> = OnceLock::new();
+    let writer = WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel();
+        if let Err(e) = std::thread::Builder::new().name("rf-layout-writer".into()).spawn(move || write_jobs(rx)) {
+            log::error!("layout: could not start writer: {e}");
+        }
+        tx
+    });
+    if let Err(e) = writer.send(job) {
+        log::error!("layout: could not queue write: {e}");
+    }
+}
+
 fn file() -> Option<std::path::PathBuf> {
     crate::settings::app_dir().map(|d| d.join("layouts.json"))
 }
@@ -156,17 +198,10 @@ pub fn set(path: &Path, layout: FolderLayout, cx: &mut App) {
             if s.dirty_gen != gen_ {
                 return;
             }
-            let Ok(text) = serde_json::to_string(&s.map) else { return };
             if let Some(f) = file() {
-                std::thread::spawn(move || {
-                    if let Some(d) = f.parent() {
-                        let _ = std::fs::create_dir_all(d);
-                    }
-                    let tmp = f.with_extension("json.tmp");
-                    if std::fs::write(&tmp, text).is_ok() {
-                        let _ = std::fs::rename(&tmp, &f);
-                    }
-                });
+                write_later(WriteJob::Layouts(f, s.map.clone()));
+            } else {
+                log::error!("layout: no configuration directory");
             }
         });
     })
@@ -232,17 +267,10 @@ pub fn set_columns(path: &Path, cols: crate::settings::ColumnPrefs, cx: &mut App
             if s.dirty_gen != gen_ {
                 return;
             }
-            let Ok(text) = serde_json::to_string(&s.map) else { return };
             if let Some(f) = columns_file() {
-                std::thread::spawn(move || {
-                    if let Some(d) = f.parent() {
-                        let _ = std::fs::create_dir_all(d);
-                    }
-                    let tmp = f.with_extension("json.tmp");
-                    if std::fs::write(&tmp, text).is_ok() {
-                        let _ = std::fs::rename(&tmp, &f);
-                    }
-                });
+                write_later(WriteJob::Columns(f, s.map.clone()));
+            } else {
+                log::error!("layout: no configuration directory");
             }
         });
     })
@@ -257,10 +285,29 @@ mod tests {
     use serde::Deserialize;
 
     // (not `use super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
-    use super::{FolderLayout, default_grid, default_row};
+    use super::{FolderLayout, WriteJob, default_grid, default_row, write_job, write_jobs};
 
     fn layout(sort: SortKey) -> FolderLayout {
         FolderLayout { view: 0, sort, desc: true, dirs_first: true, files_first: false, row_size: 1, grid_size: 2, group: 0, then: rf_core::SortThen::NONE }
+    }
+
+    #[test]
+    fn layout_writer_keeps_the_last_queued_snapshot() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rustyfiles-layout-writer-{}-{stamp}", std::process::id()));
+        let file = dir.join("layouts.json");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || write_jobs(rx));
+        for sort in [SortKey::Name, SortKey::Modified, SortKey::Size] {
+            tx.send(WriteJob::Layouts(file.clone(), HashMap::from([("c:\\a".into(), layout(sort))]))).unwrap();
+        }
+        drop(tx);
+        worker.join().unwrap();
+        let saved: HashMap<String, FolderLayout> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved["c:\\a"].sort, SortKey::Size);
+        assert!(write_job(WriteJob::Layouts(file.join("invalid.json"), HashMap::new())).is_err());
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     /// What an older build's layout looked like: five sort keys, no `sort_x`, unknown fields ignored.

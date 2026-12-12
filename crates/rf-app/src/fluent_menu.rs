@@ -954,6 +954,14 @@ fn level_height(items: &[Item], quick: bool, m: &Metrics) -> f32 {
     m.pad_y * 2. + if quick { quick_h() } else { 0. } + items.iter().map(|i| i.height(m)).sum::<f32>()
 }
 
+/// Where the first level of a menu of height `h` stands inside `ay..=bottom` when it is opened at `py`: below the pointer when it
+/// fits there, above it when it does not, and never off the area. A click within `EDGE` of the top edge used to fall in the "does
+/// not fit below" branch and land on the *bottom* edge, a screen away from the pointer (issue 1795).
+fn menu_y(ay: f32, bottom: f32, py: f32, h: f32) -> f32 {
+    let y = if py + h > bottom - EDGE { py - h } else { py };
+    y.clamp(ay + EDGE, (bottom - EDGE - h).max(ay + EDGE))
+}
+
 fn keep_open_before_inlined(open: &[usize], inlined_at: Option<usize>) -> bool {
     match (open.first(), inlined_at) {
         (Some(&open_ix), Some(at)) => open_ix < at,
@@ -1622,9 +1630,13 @@ fn row_content(
         .into_any_element()
 }
 
-/// A tooltip in a menu: with compact menus its text is the menu's 12 px, not the tooltips' usual 14.
+/// A tooltip in a menu: with compact menus its text is the menu's 12 px, not the tooltips' usual 14. It folds inside the panel: a menu's
+/// window is the menu and nothing more, so a tip wider than the menu was cut off at the window's edge (issue 1878).
 fn menu_tooltip(tip: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> AnyView {
-    let tooltip = gpui_kit::component::tooltip::Tooltip::new(tip.into());
+    let tip = tip.into();
+    // (the panel's width less the tip's own margin and padding, and a little slack)
+    let room = px(menu_w() - 48.);
+    let tooltip = gpui_kit::component::tooltip::Tooltip::element(move |_, _| div().max_w(room).child(tip.clone()));
     if crate::settings::compact_menus() { tooltip.text_size(px(12.)).build(window, cx) } else { tooltip.build(window, cx) }
 }
 
@@ -1672,10 +1684,7 @@ impl MenuView {
                     let (px_, py_) = (f32::from(anchor.x), f32::from(anchor.y));
                     let mut x = if px_ + self.width() > right - EDGE { px_ - self.width() } else { px_ };
                     x = x.clamp(ax + EDGE, (right - EDGE - self.width()).max(ax + EDGE));
-                    let mut y = if py_ + h > bottom - EDGE { py_ - h } else { py_ };
-                    if y < ay + EDGE {
-                        y = (bottom - EDGE - h).max(ay + EDGE);
-                    }
+                    let y = menu_y(ay, bottom, py_, h);
                     (x, y)
                 }
                 Some(prev) => {
@@ -2026,5 +2035,31 @@ mod tests {
         assert!(!keep_open_before_inlined(&[6], Some(5)));
         assert!(!keep_open_before_inlined(&[], Some(5)));
         assert!(!keep_open_before_inlined(&[1], None));
+    }
+
+    /// Issue 1795: a right click in the top `EDGE` pixels of the screen (the very top of a maximized window) put the menu on the
+    /// screen's bottom edge instead of under the pointer.
+    #[test]
+    fn a_menu_opened_at_the_top_edge_stays_at_the_top() {
+        use super::menu_y;
+        let (ay, bottom, h) = (0., 1080., 600.);
+        for py in [0., 2., 7., 8.] {
+            assert_eq!(menu_y(ay, bottom, py, h), 8., "a click {py} px from the top: the menu hangs from the top edge");
+        }
+        assert_eq!(menu_y(ay, bottom, 100., h), 100., "past the margin the menu is under the pointer");
+    }
+
+    /// The rest of the placement: under the pointer when it fits, above it when it does not, never off the area.
+    #[test]
+    fn a_menu_stays_inside_the_area_around_the_pointer() {
+        use super::menu_y;
+        let (ay, bottom) = (0., 1080.);
+        assert_eq!(menu_y(ay, bottom, 1000., 600.), 400., "near the bottom it opens upwards");
+        assert_eq!(menu_y(ay, bottom, 500., 1064.), 8., "taller than the area: from the top edge, scrolling");
+        assert_eq!(menu_y(ay, bottom, 20., 300.), 20., "room below: under the pointer");
+        assert_eq!(menu_y(ay, bottom, -40., 600.), 8., "the pointer above the area: the top edge, not the bottom");
+        assert_eq!(menu_y(ay, bottom, 1200., 300.), 772., "the pointer below the area: the bottom edge, above it");
+        // a menu at a display that does not start at the screen's top (a monitor above the main one)
+        assert_eq!(menu_y(-1200., -120., -1190., 600.), -1190., "the pointer's own display is the area");
     }
 }

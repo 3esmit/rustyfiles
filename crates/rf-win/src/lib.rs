@@ -55,7 +55,8 @@ pub mod syncroots;
 pub mod git;
 pub mod git_program;
 pub mod wt_profiles;
-pub mod glass;
+/// The glass backdrop lives in its own crate (rf-glass) so the HyperTask add-on can use it without the rest of rf-win.
+pub use rf_glass as glass;
 pub mod hotkey;
 pub mod hash;
 pub mod indexer;
@@ -90,6 +91,7 @@ pub mod pe;
 pub mod security;
 pub mod signature;
 pub mod shell_switch;
+pub mod desktop_colour;
 pub mod statepipe;
 pub mod compat;
 pub mod folder_custom;
@@ -159,8 +161,8 @@ pub mod ui_watch;
 pub mod wide;
 pub mod workfit;
 
-/// Held by tests that measure short times and by tests that load every core (the glass tests draw with the software renderer, which
-/// uses them all), so the two kinds never run at the same moment: with both in one parallel run the keyboard hook's "under one
+/// Held by tests that measure short times and by tests that load every core (the glass tests, now in rf-glass's own test binary,
+/// drew with the software renderer, which uses them all), so the two kinds never run at the same moment: with both in one parallel run the keyboard hook's "under one
 /// millisecond" test failed in half of the runs.
 #[cfg(test)]
 pub(crate) static TEST_QUIET: std::sync::Mutex<()> = std::sync::Mutex::new(());

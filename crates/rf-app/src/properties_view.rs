@@ -718,7 +718,12 @@ impl PropsView {
         if is_dir {
             self.folder = Some(None);
             let task = cx.background_spawn(async move {
-                crate::preview::size_cache().get_or_compute(&path, &|| cancel.load(Ordering::Relaxed), &mut |_| {}).ok()
+                let cancelled = || cancel.load(Ordering::Relaxed);
+                if let Some((archive, inner)) = crate::archive_view::split_inside(&path) {
+                    crate::archive_view::folder_size(&archive, &inner, &cancelled)
+                } else {
+                    crate::preview::size_cache().get_or_compute(&path, &cancelled, &mut |_| {}).ok()
+                }
             });
             cx.spawn(async move |this, cx| {
                 let r = task.await;

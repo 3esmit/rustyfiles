@@ -524,13 +524,15 @@ pub struct Request {
     /// them (`fit_to`). `None` leaves the picture as Windows gave it, which is what every asker that gives its size in the
     /// interface's own pixels counts on (on a scaled display the bigger picture is what keeps it sharp there).
     pub fit: Option<u32>,
+    /// A per-file icon (a shortcut's, a program's, a `.url`'s) that may be kept in our thumbnail files (`make_or_read`).
+    pub keep_icon: bool,
     /// When it was handed to the pool (for `Response::waited`).
     queued: std::time::Instant,
 }
 
 impl Request {
     pub fn new(key: u64, path: PathBuf, size: u32, kind: Kind) -> Self {
-        Self { key, path, size, kind, urgent: false, fit: None, queued: std::time::Instant::now() }
+        Self { key, path, size, kind, urgent: false, fit: None, keep_icon: false, queued: std::time::Instant::now() }
     }
 }
 
@@ -576,25 +578,73 @@ fn urgent_image(path: &Path, size: u32, kind: Kind) -> Option<Bgra> {
 /// The picture of a worker's request: from our own thumbnail files when they have it (`thumb_disk`), else made as always and,
 /// when that cost something, written there for next time. Only thumbnails (not plain icons) and only what the disk cache
 /// accepts (a file, not too big); anything wrong with the cache ends in making the picture the old way.
+///
+/// A per-file icon (`keep_icon`) is kept too. WHY (the user's PC, 2026-12-11, rustyfiles as the shell): at every sign-in the desktop
+/// asked the shell for all of its 124 shortcuts' icons again, while everything else was starting, and 109 of them still had none
+/// 1.5 s after the shell host had started. Read back from a file, an icon costs well under a millisecond. A shortcut's icon can
+/// change while the shortcut file does not (its program was updated), so an icon served from the file is made again once the
+/// workers have nothing else to do (`REFRESH`), and the file then holds the new one: a changed icon is late by one start at most.
 fn make_or_read(req: &Request) -> Option<Bgra> {
     let make = || get_image(&req.path, req.size, req.kind).ok().map(|b| fit_to(b, kept_px(req.size, req.fit)));
     let kind = match req.kind {
         Kind::Thumbnail => 1,
         Kind::ThumbnailOnly => 2,
+        // (4, not 3: pull request 1828 takes 3 for a folder's own picture)
+        Kind::Icon if req.keep_icon => 4,
         Kind::Icon => return make(),
     };
     let Some((store, key)) = crate::thumb_disk::key_for(&req.path, req.size, req.fit.unwrap_or(0), kind) else { return make() };
     if let Some(b) = crate::thumb_disk::get_safe(&store, &key) {
+        if kind == 4 {
+            let mut r = REFRESH.lock();
+            if r.len() < 1024 {
+                r.push(Request::new(0, req.path.clone(), req.size, req.kind));
+                if let Some(last) = r.last_mut() {
+                    last.fit = req.fit;
+                    last.keep_icon = true;
+                }
+            }
+        }
         return Some(b);
     }
     let started = std::time::Instant::now();
     let made = make();
+    // (a kept icon is written however fast it was made now: it is a cold sign-in, not this moment, that it is kept for)
     if let Some(b) = &made
-        && started.elapsed() >= crate::thumb_disk::MIN_COST
+        && (started.elapsed() >= crate::thumb_disk::MIN_COST || kind == 4)
     {
         crate::thumb_disk::put_safe(&store, &key, b);
     }
     made
+}
+
+/// Per-file icons served from our files, to be made again when the workers are idle (see `make_or_read`).
+static REFRESH: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+
+/// Makes the icons of `REFRESH` again and writes them over the kept ones, one at a time, while `stack` has no request waiting.
+/// Always in background mode, also on a worker that is not (the desktop's): right after a sign-in it must not compete with it.
+fn refresh_kept_icons(stack: &Mutex<Vec<Request>>, foreground: bool) {
+    if REFRESH.lock().is_empty() {
+        return;
+    }
+    if foreground {
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        }
+    }
+    while stack.lock().is_empty() {
+        let Some(req) = REFRESH.lock().pop() else { break };
+        let Ok(b) = get_image(&req.path, req.size, req.kind) else { continue };
+        let b = fit_to(b, kept_px(req.size, req.fit));
+        if let Some((store, key)) = crate::thumb_disk::key_for(&req.path, req.size, req.fit.unwrap_or(0), 4) {
+            crate::thumb_disk::put_safe(&store, &key, &b);
+        }
+    }
+    if foreground {
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+        }
+    }
 }
 
 /// The lane for the picture the user is looking at (see `ThumbPool`): its own queue and a thread or two.
@@ -646,6 +696,13 @@ pub struct ThumbPool {
 
 impl ThumbPool {
     pub fn new(workers: usize, on_done: impl Fn(Response) + Send + Sync + 'static) -> Self {
+        Self::with_priority(workers, false, on_done)
+    }
+
+    /// `new` with workers at normal priority when `foreground`. For the desktop of rustyfiles as the shell: at sign-in everything
+    /// starts at once, and workers in background mode (lowest CPU and I/O priority) left the desktop, which is all the user looks at
+    /// then, without its icons for seconds (the user's PC, 2026-12-11).
+    pub fn with_priority(workers: usize, foreground: bool, on_done: impl Fn(Response) + Send + Sync + 'static) -> Self {
         let stack: Arc<Mutex<Vec<Request>>> = Arc::new(Mutex::new(Vec::new()));
         let (wake, rx): (Sender<()>, Receiver<()>) = crossbeam_channel::unbounded();
         let on_done: Arc<dyn Fn(Response) + Send + Sync> = Arc::new(on_done);
@@ -660,31 +717,51 @@ impl ThumbPool {
                 .name(format!("rf-thumb-{i}"))
                 .spawn(move || {
                     // Background mode lowers CPU *and* I/O priority: never compete with the user's work. Except for the
-                    // first tiles of a folder the user has just opened, which are the ones they are looking at (`Burst`).
-                    let mut normal = false;
+                    // first tiles of a folder the user has just opened, which are the ones they are looking at (`Burst`):
+                    // a tile made while the burst lasts is decoded here, which is the point of it (issue 1342).
+                    // A pool made for the foreground (`with_priority`, the desktop at sign-in) stays at normal priority
+                    // throughout, burst or not, and never decodes in-process — these are shell icons, not a folder's
+                    // tiles: `want` below holds such a worker at normal priority and off the burst.
+                    let mut normal = foreground;
                     let mut set = |want: bool| unsafe {
                         let _ = SetThreadPriority(GetCurrentThread(), if want { THREAD_MODE_BACKGROUND_END } else { THREAD_MODE_BACKGROUND_BEGIN });
                         let _ = SetThreadPriority(GetCurrentThread(), if want { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL });
                     };
-                    set(false);
+                    set(foreground);
                     ensure_com();
                     while rx.recv().is_ok() {
                         loop {
                             let req = stack.lock().pop();
                             let Some(req) = req else {
                                 burst.quiet();
+                                // Going idle ends this worker's part in the burst, whatever is left in the folder: its
+                                // next request is a new frame or a new folder, and `arm`/`start` decide then whether
+                                // that one is a burst. Without this the thread-local would stay set and the worker
+                                // would decode in-process at background priority — the case the burst exists to avoid.
+                                // A foreground worker instead returns to the priority it was made with.
+                                BURST_TILE.with(|c| c.set(false));
+                                if foreground {
+                                    set(true);
+                                    normal = true;
+                                } else {
+                                    set(false);
+                                    normal = false;
+                                }
                                 break;
                             };
-                            let want = burst.wanted();
+                            let want = foreground || burst.wanted();
                             if want != normal {
                                 set(want);
                                 normal = want;
-                                BURST_TILE.with(|c| c.set(want));
+                                // In-process decoding is the burst's, not the foreground pool's: the desktop's workers
+                                // are at normal priority already and make shell icons, so the flag stays off for them.
+                                BURST_TILE.with(|c| c.set(!foreground && want));
                             }
                             let started = std::time::Instant::now();
                             let image = make_or_read(&req).map(Arc::new);
                             on_done(Response { key: req.key, image, dropped: false, waited: started - req.queued, took: started.elapsed(), urgent: false });
                         }
+                        refresh_kept_icons(&stack, foreground);
                     }
                 })
                 .ok();

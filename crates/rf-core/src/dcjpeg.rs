@@ -3,10 +3,12 @@
 //! when the file has them, are decoded on several threads, and those holding no row the thumbnail needs are not decoded at all;
 //! a file without restart intervals is cut into pieces that threads decode from a guessed start (see `spec`).
 //!
-//! WHY (measured 2026-12-01 with `thumb_probe`, 256 px): 20-28 ms for a large JPEG where Windows' decode took 166-244 ms, and
-//! a folder of 40 big JPEGs in 0.57 s against 6.3 s. Everything else (progressive, arithmetic, CMYK, an RGB-coded file, 12-bit,
-//! odd sampling) answers `None` here and is left to the old path. The picture comes out at 1/8 of its size (the DC values), so
-//! it only serves a thumbnail that is at most that big (`decode` answers `None` for a bigger one).
+//! Progressive files (SOF2) are served from their first scan, which carries the DC coefficients of every component: the AC
+//! scans that make up the rest of the file are never read, which is where a progressive decode spends its time (measured
+//! 2026-12-08: 20-30 ms here against 130-230 ms for a full decode of the same 6 MP file). Everything else (arithmetic, CMYK, an
+//! RGB-coded file, 12-bit, odd sampling, a first scan that does not hold the DC of every component) answers `None` here and is
+//! left to the old path. The picture comes out at 1/8 of its size (the DC values), so it only serves a thumbnail that is at most
+//! that big (`decode` answers `None` for a bigger one).
 
 pub struct DcJpeg {
     /// RGB at one pixel per 8x8 block of the largest sampling (the picture at 1/8 of its size, or 1/16 with 2x2 sampling)
@@ -215,6 +217,9 @@ pub fn decode(bytes: &[u8], size: u32, threads: usize, skip_rows: bool, prep: &(
     let mut comps: Vec<(u8, Comp)> = Vec::new();
     let (mut w, mut h) = (0usize, 0usize);
     let mut dri = 0usize;
+    // a progressive file: its first scan's parameters (Ss, Se, Ah, Al), and whether the frame was one
+    let mut progressive = false;
+    let mut scan = [0u8; 4];
     let mut i = 2;
     let data_start;
     loop {
@@ -266,10 +271,11 @@ pub fn decode(bytes: &[u8], size: u32, threads: usize, skip_rows: bool, prep: &(
                     return None;
                 }
             }
-            0xC0 | 0xC1 => {
+            0xC0..=0xC2 => {
                 if seg.len() < 6 || seg[0] != 8 || !comps.is_empty() {
                     return None; // 12-bit samples, or a second frame header
                 }
+                progressive = m == 0xC2;
                 h = u16::from_be_bytes([seg[1], seg[2]]) as usize;
                 w = u16::from_be_bytes([seg[3], seg[4]]) as usize;
                 let n = seg[5] as usize;
@@ -281,7 +287,7 @@ pub fn decode(bytes: &[u8], size: u32, threads: usize, skip_rows: bool, prep: &(
                     comps.push((b[0], Comp { h: (b[1] >> 4) as usize, v: (b[1] & 15) as usize, q: b[2] as i32, dc: 0, ac: 0 }));
                 }
             }
-            0xC2 | 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return None, // progressive, lossless, arithmetic
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return None, // lossless, arithmetic
             0xDD => dri = u16::from_be_bytes([*seg.first()?, *seg.get(1)?]) as usize,
             0xDA => {
                 let n = *seg.first()? as usize;
@@ -294,6 +300,8 @@ pub fn decode(bytes: &[u8], size: u32, threads: usize, skip_rows: bool, prep: &(
                     comp.1.dc = (t >> 4) as usize & 3;
                     comp.1.ac = (t & 15) as usize & 3;
                 }
+                let tail = seg.get(1 + n * 2..1 + n * 2 + 3)?;
+                scan = [tail[0], tail[1], tail[2] >> 4, tail[2] & 15];
                 data_start = i + 2 + len;
                 break;
             }
@@ -337,7 +345,26 @@ pub fn decode(bytes: &[u8], size: u32, threads: usize, skip_rows: bool, prep: &(
     }
     for c in &comps {
         dc_tables[c.dc].as_ref()?;
-        ac_tables[c.ac].as_ref()?;
+        // a progressive file's AC tables come with the AC scans, which are never reached here
+        if !progressive {
+            ac_tables[c.ac].as_ref()?;
+        }
+    }
+
+    // the block grid of the largest sampling, and the thumbnail inside it
+    let (bw0, bh0) = (mcux * hmax, mcuy * vmax);
+    let long = bw0.max(bh0);
+    let (ow, oh) = ((bw0 * size as usize / long).clamp(1, bw0), (bh0 * size as usize / long).clamp(1, bh0));
+
+    if progressive {
+        // the first scan has to be the DC of every component, at its full strength (no successive approximation from below)
+        if scan[0] != 0 || scan[1] != 0 || scan[2] != 0 || scan[3] > 4 {
+            return None;
+        }
+        let out = prog::dc_scan(&bytes[data_start..], &comps, &dc_tables, mcux, mcuy, per_mcu, dri, scan[3])?;
+        let all = vec![true; mcuy];
+        let (rgb, bw, bh) = planes_to_rgb(&comps, &out, mcux, mcuy, hmax, vmax, &all);
+        return Some(DcJpeg { rgb, bw, bh, ow, oh, segments_total: 1, segments_decoded: 1 });
     }
 
     // the restart intervals: where each begins in the entropy-coded data
@@ -364,9 +391,6 @@ pub fn decode(bytes: &[u8], size: u32, threads: usize, skip_rows: bool, prep: &(
     }
 
     // which intervals hold a row the thumbnail needs (one block row per output row)
-    let (bw0, bh0) = (mcux * hmax, mcuy * vmax);
-    let long = bw0.max(bh0);
-    let (ow, oh) = ((bw0 * size as usize / long).clamp(1, bw0), (bh0 * size as usize / long).clamp(1, bh0));
     let out_rows = oh;
     let mut need = vec![!skip_rows; nseg];
     // block rows wanted: `out_rows` of them, spread evenly; an MCU row holds `vmax` block rows
@@ -468,11 +492,21 @@ pub fn decode(bytes: &[u8], size: u32, threads: usize, skip_rows: bool, prep: &(
     }
 
     // blocks to an RGB picture at block resolution of the largest sampling
+    let (rgb, bw, bh) = planes_to_rgb(&comps, &out, mcux, mcuy, hmax, vmax, &wanted_mcu_rows);
+    Some(DcJpeg { rgb, bw, bh, ow, oh, segments_total: nseg, segments_decoded: decoded })
+}
+
+/// The blocks to an RGB picture at the block resolution of the largest sampling: a pixel a block, the chroma of a block taken
+/// from the block of its own sampling that covers it. MCU rows not marked in `wanted` are left black; the thumbnail never reads
+/// them (see `sample_row`).
+#[allow(clippy::too_many_arguments)]
+fn planes_to_rgb(comps: &[Comp], out: &[i16], mcux: usize, mcuy: usize, hmax: usize, vmax: usize, wanted: &[bool]) -> (Vec<u8>, usize, usize) {
     let (bw, bh) = (mcux * hmax, mcuy * vmax);
+    let per_mcu: usize = comps.iter().map(|c| c.h * c.v).sum();
     let mut rgb = vec![0u8; bw * bh * 3];
     let avg = |v: i32, q: i32| (v * q) as f32 / 8.0 + 128.0;
     for my in 0..mcuy {
-        if !wanted_mcu_rows[my] {
+        if !wanted.get(my).copied().unwrap_or(false) {
             continue;
         }
         for mx in 0..mcux {
@@ -506,7 +540,63 @@ pub fn decode(bytes: &[u8], size: u32, threads: usize, skip_rows: bool, prep: &(
             }
         }
     }
-    Some(DcJpeg { rgb, bw, bh, ow, oh, segments_total: nseg, segments_decoded: decoded })
+    (rgb, bw, bh)
+}
+
+/// A progressive file's DC coefficients, from its first scan alone.
+///
+/// A progressive file spreads its coefficients over ten or so scans: the first one carries the DC of every component, the
+/// rest refine the AC coefficients of one component at a time. A block average needs the DC only, so the scan is decoded and
+/// the file is left there — the bytes after it are never read.
+mod prog {
+    use super::{Bits, Comp, Huff};
+
+    /// The DC values of the first scan, laid out as the baseline decoder lays its blocks out (MCU by MCU, component by
+    /// component inside one); `al` is how many low bits the scan leaves out (its successive approximation).
+    pub fn dc_scan(data: &[u8], comps: &[Comp], dc: &[Option<Huff>], mcux: usize, mcuy: usize, per_mcu: usize, dri: usize, al: u8) -> Option<Vec<i16>> {
+        let total = mcux * mcuy;
+        let mut out = vec![0i16; total * per_mcu];
+        let mut offs = [0usize; 4];
+        for (ci, c) in comps.iter().enumerate() {
+            offs[ci + 1] = offs[ci] + c.h * c.v;
+        }
+        // restart intervals cut the scan's data into pieces, each with the predictors back at zero
+        let mut starts = vec![0usize];
+        if dri > 0 {
+            let mut j = 0;
+            while let Some(k) = memchr::memchr(0xFF, &data[j..]) {
+                let at = j + k;
+                match data.get(at + 1) {
+                    Some(&(0xD0..=0xD7)) => {
+                        starts.push(at + 2);
+                        j = at + 2;
+                    }
+                    Some(&0) | Some(&0xFF) => j = at + 1,
+                    _ => break,
+                }
+            }
+        }
+        let tables: Vec<&Huff> = comps.iter().map(|c| dc[c.dc].as_ref()).collect::<Option<_>>()?;
+        let mut m = 0usize;
+        for (s, &from) in starts.iter().enumerate() {
+            let end = starts.get(s + 1).copied().unwrap_or(data.len());
+            let mut b = Bits { d: data.get(from..end)?, pos: 0, buf: 0, n: 0 };
+            let mut pred = [0i32; 4];
+            let here = if dri > 0 { dri.min(total - m) } else { total };
+            for _ in 0..here {
+                let base = m * per_mcu;
+                for (ci, c) in comps.iter().enumerate() {
+                    for k in 0..c.h * c.v {
+                        let sz = b.decode(tables[ci]) as u32 & 15;
+                        pred[ci] = pred[ci].wrapping_add(b.receive_extend(sz));
+                        out[base + offs[ci] + k] = (pred[ci] << al) as i16;
+                    }
+                }
+                m += 1;
+            }
+        }
+        (m == total).then_some(out)
+    }
 }
 
 /// Decoding one restart-less scan on several threads at once.

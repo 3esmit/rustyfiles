@@ -87,6 +87,9 @@ struct Shared<'a> {
     current: Mutex<String>,
     /// The first error a writer hit (its own: disk full, cancelled, …).
     error: Mutex<Option<anyhow::Error>>,
+    /// Folders whose name a link held in `dest`, and the free name each is made under (see `crate::unlinked`); one lock for all the
+    /// writers, so two of them never pick different names for one folder.
+    relinked: Mutex<std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>>,
 }
 
 /// One extraction thread's output: writes its members straight to their final files.
@@ -193,6 +196,16 @@ impl rarchive::Sink for DiskSink<'_> {
             self.sh.stats.lock().unwrap().skipped += 1;
             return Ok(false);
         }
+        let rel = {
+            let mut relinked = self.sh.relinked.lock().unwrap_or_else(|p| p.into_inner());
+            match crate::unlinked(self.sh.dest, &rel, e.is_dir, &mut relinked) {
+                Ok(r) => r,
+                Err(x) => {
+                    drop(relinked);
+                    return Err(self.fail(x));
+                }
+            }
+        };
         let wanted = self.sh.dest.join(&rel);
         if e.is_dir {
             std::fs::create_dir_all(&wanted)
@@ -303,6 +316,7 @@ pub(crate) fn extract(
         stats: Mutex::new(ExtractStats::default()),
         current: Mutex::new(String::new()),
         error: Mutex::new(None),
+        relinked: Mutex::new(std::collections::HashMap::new()),
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
         let current = sh.current.lock().unwrap().clone();

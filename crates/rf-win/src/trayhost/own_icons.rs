@@ -44,6 +44,24 @@ pub struct OwnButtons {
     pub power: bool,
 }
 
+/// Windows Security's notification icon is put up by this program of Windows (`System32`), which shows nothing else.
+pub const SECURITY_PROGRAM: &str = "SecurityHealthSystray.exe";
+
+/// Whether the owner is Windows Security's tray program: by its full path below the Windows directory, or by the file name when only
+/// that is known.
+///
+/// WHY (the user, 2026-12-11, rustyfiles as the shell): the right island has a Windows Security button of its own, and Windows
+/// Security's own icon was in the tray strip beside it. Unlike volume and network that icon is not Explorer's: it is added by its own
+/// program, with no GUID of the indicator family, so it is told by that program and nothing else (never its tip or its picture).
+pub fn is_security_program(owner: Owner<'_>, windows_dir: &str) -> bool {
+    let named = |s: &str| s.replace('/', "\\").rsplit('\\').next().is_some_and(|f| f.trim().eq_ignore_ascii_case(SECURITY_PROGRAM));
+    match owner {
+        Owner::Path(p) => below_dir(p, windows_dir) && named(p),
+        Owner::Name(n) => named(n),
+        Owner::Unknown => false,
+    }
+}
+
 impl OwnButtons {
     /// Whether the dock has a button for `icon`.
     pub fn shows(self, icon: SystemIcon) -> bool {
@@ -141,6 +159,17 @@ mod tests {
         assert_eq!(system_icon_of(&WireGuid::default()), None);
         // the family's neighbours (hardware, health, update ...) are not indicators of the dock
         assert_eq!(system_icon_of(&WireGuid::from_parts(0x7820_AE78, 0x23E3, 0x4229, [0x82, 0xC1, 0xE4, 0x1C, 0xB6, 0x7D, 0x5B, 0x9C])), None);
+    }
+
+    #[test]
+    fn windows_security_is_told_by_its_own_program_below_the_windows_directory() {
+        assert!(is_security_program(Owner::Path("C:\\Windows\\System32\\SecurityHealthSystray.exe"), WIN));
+        assert!(is_security_program(Owner::Path("c:/windows/system32/securityhealthsystray.exe"), WIN));
+        assert!(is_security_program(Owner::Name("SecurityHealthSystray.exe"), WIN));
+        assert!(!is_security_program(Owner::Path("C:\\Tools\\SecurityHealthSystray.exe"), WIN), "a copy elsewhere is not Windows'");
+        assert!(!is_security_program(Owner::Path("C:\\Windows\\explorer.exe"), WIN));
+        assert!(!is_security_program(Owner::Name("SecurityHealthService.exe"), WIN));
+        assert!(!is_security_program(Owner::Unknown, WIN));
     }
 
     #[test]

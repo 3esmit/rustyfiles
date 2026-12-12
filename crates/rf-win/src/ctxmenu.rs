@@ -710,15 +710,24 @@ fn target_items(target: &ShellTarget) -> Vec<PathBuf> {
     }
 }
 
+/// Where "Open file location" goes for the file at `path`: a shortcut's target when it is a file or folder that exists (that is what
+/// Windows' own command shows), and `path` itself otherwise. Reads the .lnk, so it is COM: call it on the shell thread.
+pub fn open_location(path: &Path) -> PathBuf {
+    if !is_shortcut(path) {
+        return path.to_path_buf();
+    }
+    match crate::shortcut::resolve(path) {
+        Ok(info) if !info.target.as_os_str().is_empty() && info.target.exists() => info.target,
+        _ => path.to_path_buf(),
+    }
+}
+
 /// Where "Open file location" goes for `items`: the target of a single shortcut, when it is a file or folder that exists. Anything
 /// else (several items, a shortcut to a Control Panel item, a target that is gone) is left to Windows' own command.
 fn shortcut_location(items: &[PathBuf]) -> Option<PathBuf> {
     let [one] = items else { return None };
-    if !is_shortcut(one) {
-        return None;
-    }
-    let target = crate::shortcut::resolve(one).ok()?.target;
-    (!target.as_os_str().is_empty() && target.exists()).then_some(target)
+    let target = open_location(one);
+    (target != *one).then_some(target)
 }
 
 fn is_shortcut(path: &Path) -> bool {
@@ -1182,6 +1191,14 @@ mod tests {
         assert!(super::shortcut_location(&[]).is_none());
         assert!(super::shortcut_location(&["a.lnk".into(), "b.lnk".into()]).is_none(), "several items: Windows' own command");
         assert!(super::shortcut_location(&["C:/no/such/folder/gone.lnk".into()]).is_none(), "an unreadable shortcut: Windows' own");
+    }
+
+    #[test]
+    fn open_file_location_goes_to_a_file_that_is_not_a_shortcut_itself() {
+        // (the shortcut's half reads the .lnk, which is COM: the shell thread's)
+        let p = std::path::Path::new("C:/Users/a/Desktop/notes.txt");
+        assert_eq!(super::open_location(p), p);
+        assert_eq!(super::open_location(std::path::Path::new("C:/Users/a/Desktop/Builds")), std::path::PathBuf::from("C:/Users/a/Desktop/Builds"));
     }
 
     use super::{ExtraItem, extras_not_in, plain_label};

@@ -55,10 +55,13 @@ final class BrowserTab {
     static let settingsURL = URL(string: "rustyfiles:settings")!
     /// The Home page (Location::Home on Windows): quick access, drives, recent items.
     static let homeURL = URL(string: "rustyfiles:home")!
+    /// HyperDownload's page (Location::Downloads on Windows): what is downloading and what was.
+    static let downloadsURL = URL(string: "rustyfiles:downloads")!
     var isSettings: Bool { url == Self.settingsURL }
     var isHome: Bool { url == Self.homeURL }
+    var isDownloads: Bool { url == Self.downloadsURL }
     /// A page of the app's own rather than a folder.
-    var isPage: Bool { isSettings || isHome || diskRoot != nil }
+    var isPage: Bool { isSettings || isHome || isDownloads || diskRoot != nil }
     /// A tag's results (rustyfiles:tag/<name>): the files that have it, from anywhere.
     var tagName: String? { TagStore.name(of: url) }
     /// A Finder smart folder shown here (rustyfiles:smart/<file>).
@@ -100,6 +103,7 @@ final class BrowserTab {
     var info: TabInfo {
         if isSettings { return TabInfo(title: String(localized: "Settings"), icon: "settings") }
         if isHome { return TabInfo(title: String(localized: "Home"), icon: "house") }
+        if isDownloads { return TabInfo(title: "HyperDownload", icon: "download") }
         if let tag = tagName { return TabInfo(title: tag, icon: "tag") }
         if let s = smartFolder { return TabInfo(title: s.deletingPathExtension().lastPathComponent, icon: "folder-search") }
         if let s = searchSpec { return TabInfo(title: "“\(s.query)”", icon: "search") }
@@ -537,7 +541,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     /// One pane's list: what it asks for is done in its pane, which first takes the keyboard.
     private func wireList(_ l: FileListController, right: Bool) {
-        func pane(_ f: @escaping (BrowserWindowController) -> Void) -> () -> Void {
+        // A closure holding only a weak window, not a nested func: a nested func that names
+        // self keeps the window alive in every closure that calls it, so a closed window and
+        // all its views stayed in memory (issue 1791).
+        let pane: (@escaping (BrowserWindowController) -> Void) -> () -> Void = { [weak self] f in
             { [weak self] in
                 guard let self else { return }
                 self.focusPane(right: right)
@@ -563,8 +570,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             self.navBar.omnibar.begin(filterWith: text)
         }
         l.onColumnsBack = pane { $0.goUp(nil, alwaysSelecting: true) }
-        l.shelfPane.onTransfer = { [weak self] kind, urls in
-            guard let self, let dest = l.url, dest.isFileURL, !urls.isEmpty else { return }
+        l.shelfPane.onTransfer = { [weak self, weak l] kind, urls in
+            guard let self, let dest = l?.url, dest.isFileURL, !urls.isEmpty else { return }
             Transfer(kind, urls, into: dest).start(window: self.window) { _ in
                 // moved items have left their places: the shelf is done with them
                 if kind == .move { ShelfStore.clear() }
@@ -579,8 +586,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             guard let self, let t = right ? self.tabs[self.active].right : self.tabs[self.active] else { return false }
             return back ? !t.back.isEmpty : !t.forward.isEmpty
         }
-        l.onChange = { [weak self] in
-            guard let self, self.list === l else { return }
+        l.onChange = { [weak self, weak l] in
+            guard let self, let l, self.list === l else { return }
             self.updateChrome()
         }
         l.onError = { [weak self] text in self?.showError(text) }
@@ -684,6 +691,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             l.showSettings()
         } else if t.isHome {
             l.showHome()
+        } else if t.isDownloads {
+            l.showDownloads()
         } else if let root = t.diskRoot {
             t.disk = l.showDiskUsage(root, scan: t.disk) { [weak t] scan in t?.disk = scan }
         } else if let folder = t.folder {
@@ -768,7 +777,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     /// This window for `RustyFiles --state` (StateAPI): its tabs, each one's folder and selection.
     func scriptState() -> [String: Any] {
         func pane(_ t: BrowserTab) -> (path: Any, kind: String, selection: [String]) {
-            let kind = t.isHome ? "home" : t.isSettings ? "settings" : t.diskRoot != nil ? "disk_usage" : t.searchSpec != nil ? "search"
+            let kind = t.isHome ? "home" : t.isSettings ? "settings" : t.isDownloads ? "downloads" : t.diskRoot != nil ? "disk_usage" : t.searchSpec != nil ? "search"
                 : t.tagName != nil ? "tag" : t.smartFolder != nil ? "smart_folder" : "folder"
             let path: Any = t.searchSpec.map { $0.root.path } ?? (kind == "folder" && t.url.isFileURL ? t.url.path as Any : NSNull())
             var sel: [String] = []
@@ -1040,8 +1049,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         guard url != tab.url else { return }
         // Settings always gets a single pane: asked for from a split tab, it opens in a tab of
         // its own, as on Windows (a pane showing Settings could not be left again, issue 969)
-        if url == BrowserTab.settingsURL, dual {
-            if let i = tabs.firstIndex(where: { $0.isSettings && $0.right == nil }) { return activate(i) }
+        if url == BrowserTab.settingsURL || url == BrowserTab.downloadsURL, dual {
+            if let i = tabs.firstIndex(where: { $0.url == url && $0.right == nil }) { return activate(i) }
             return openTab(url, activate: true)
         }
         saveTabState()
@@ -1411,11 +1420,13 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         if dual && AppSettings.dualPanePaths { root.needsLayout = true }
         navBar.back.isEnabled = !tab.back.isEmpty
         navBar.forward.isEnabled = !tab.forward.isEmpty
-        navBar.up.isEnabled = !tab.isHome && (tab.isSettings || tab.tagName != nil || tab.smartFolder != nil || tab.searchSpec != nil || tab.diskRoot != nil || tab.url.path != "/")
+        navBar.up.isEnabled = !tab.isHome && (tab.isSettings || tab.isDownloads || tab.tagName != nil || tab.smartFolder != nil || tab.searchSpec != nil || tab.diskRoot != nil || tab.url.path != "/")
         if tab.isSettings {
             navBar.omnibar.breadcrumb.segments = [BreadcrumbView.Segment(title: String(localized: "Settings"), url: BrowserTab.settingsURL)]
         } else if tab.isHome {
             navBar.omnibar.breadcrumb.segments = [BreadcrumbView.Segment(title: String(localized: "Home"), url: BrowserTab.homeURL)]
+        } else if tab.isDownloads {
+            navBar.omnibar.breadcrumb.segments = [BreadcrumbView.Segment(title: "HyperDownload", url: BrowserTab.downloadsURL)]
         } else if let tag = tab.tagName {
             navBar.omnibar.breadcrumb.segments = [BreadcrumbView.Segment(title: String(localized: "Tags"), url: BrowserTab.homeURL), BreadcrumbView.Segment(title: tag, url: tab.url)]
         } else if let s = tab.smartFolder {
@@ -1496,7 +1507,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     func goUp(_ sender: Any?, alwaysSelecting: Bool) {
         // Settings goes up to Home, as on Windows
-        if tab.isSettings { return goHome(sender) }
+        if tab.isSettings || tab.isDownloads { return goHome(sender) }
         if tab.isHome { return }
         if tab.tagName != nil { return goHome(sender) }
         if let s = tab.smartFolder { return navigate(to: s.deletingLastPathComponent(), selecting: s.lastPathComponent) }

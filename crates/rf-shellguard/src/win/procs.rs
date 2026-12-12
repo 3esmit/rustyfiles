@@ -14,7 +14,7 @@ use windows::Win32::System::Threading::{
     CreateEventW, INFINITE, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
     WaitForMultipleObjects, WaitForSingleObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetShellWindow, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetShellWindow, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, SW_HIDE, ShowWindowAsync};
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use super::wide;
@@ -164,6 +164,51 @@ pub fn start_shell_app_runtime() -> Result<bool, String> {
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(true)
+}
+
+/// The colour of the session's bare desktop, for this session only: the wallpaper's colour the shell kept (`desktop-colour.txt` in
+/// `dir`, see rf-win's `desktop_colour`), else black. True when Windows took it.
+///
+/// WHY (the user's PC, 2026-12-11): at sign-in the screen flashed pink twice before rustyfiles' desktop came up. Whatever shows
+/// before it is painted with Control Panel's solid "Background" colour: Windows' bare desktop, and ShellAppRuntime's desktop window
+/// in the moment before it is hidden. That colour was 195 0 82 on that PC, a value Explorer covers with the wallpaper at once, so
+/// the user had never seen it. `SetSysColors` changes the colour for the running session only and writes nothing to the registry
+/// (Windows reads the user's own value again at the next sign-in). Called before anything else starts.
+pub fn darken_desktop_colour(dir: &Path) -> bool {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{COLOR_BACKGROUND, SetSysColors};
+    let kept = std::fs::read_to_string(dir.join("desktop-colour.txt")).ok().and_then(|s| {
+        let v: Vec<u32> = s.split_whitespace().filter_map(|p| p.parse::<u8>().ok().map(u32::from)).collect();
+        (v.len() == 3).then(|| v[0] | v[1] << 8 | v[2] << 16)
+    });
+    let index = [COLOR_BACKGROUND.0];
+    let colour = [COLORREF(kept.unwrap_or(0))];
+    // SAFETY: one element in each array, as the count says.
+    unsafe { SetSysColors(1, index.as_ptr(), colour.as_ptr()) }.is_ok()
+}
+
+/// Hides the desktop window (`Progman`) of the `ShellAppRuntime.exe` that owns the shell window, if it is shown. True when it hid it.
+///
+/// WHY (the user's PC, 2026-12-11): that window covers every monitor and draws no wallpaper, only Control Panel's solid "Background"
+/// colour (195 0 82 there): the screen was that pink from the sign-in until the host's desktop windows were up, and the pixel row the
+/// desktop windows leave out stayed pink along every bottom edge. Hidden, the bare background is under them (dark grey). Store apps
+/// still finish starting (tried live: Calculator opened anew and Settings came up with the window hidden); the window keeps being the
+/// shell window, so nothing that asks `GetShellWindow()` changes. Only a VISIBLE window of ShellAppRuntime's is touched, never
+/// Explorer's; `ShowWindowAsync` so a busy ShellAppRuntime cannot hold the guard.
+pub fn hide_shell_app_runtime_desktop() -> bool {
+    // SAFETY: plain queries, and an asynchronous hide of that one window.
+    unsafe {
+        let hwnd = GetShellWindow();
+        if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || !image_name(pid).is_some_and(|n| n.eq_ignore_ascii_case("ShellAppRuntime.exe")) {
+            return false;
+        }
+        ShowWindowAsync(hwnd, SW_HIDE).as_bool()
+    }
 }
 
 /// Ends the `ShellAppRuntime.exe` that owns the shell window, if one does. Explorer does not take the desktop over while it runs:

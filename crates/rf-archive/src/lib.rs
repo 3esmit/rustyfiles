@@ -319,7 +319,31 @@ fn file_name_lower(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
+// A browser can add a copy number before the final extension (issue 1973).
+fn numbered_tar_kind(name: &str) -> Option<Kind> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    let (tar, number) = stem.strip_suffix(')')?.rsplit_once(" (")?;
+    if tar.strip_suffix(".tar")?.is_empty() || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match ext {
+        "gz" => Some(Kind::TarGz),
+        "zst" => Some(Kind::TarZst),
+        "xz" => Some(Kind::TarXz),
+        "bz2" => Some(Kind::TarBz2),
+        _ => None,
+    }
+}
+
+/// Whether a lowercase filename is a compressed tar archive with a download copy number.
+pub fn is_numbered_tar_name(name: &str) -> bool {
+    numbered_tar_kind(name).is_some()
+}
+
 fn kind_of_name(n: &str) -> Option<Kind> {
+    if let Some(kind) = numbered_tar_kind(n) {
+        return Some(kind);
+    }
     if let Some(k) = SUFFIXES.iter().find(|(s, _)| n.len() > s.len() && n.ends_with(s)).map(|(_, k)| *k) {
         return Some(k);
     }
@@ -412,6 +436,43 @@ fn unique_path(p: &Path, keep_ext: bool) -> PathBuf {
         }
     }
     p.to_path_buf()
+}
+
+/// `rel` with every folder of it that a link already holds in `dest` made under a free name instead (`sub (2)`), the same name for
+/// every member below it (`relinked` remembers them for one extraction). `last` says whether `rel`'s own last part is a folder to look at too (a folder member);
+/// a file's last part is left to `create_new`, which never opens through a link.
+///
+/// WHY (a private security report): the member names are checked (no `..`, nothing absolute, no link
+/// members), but the folders between `dest` and a member were not. An archive member `sub/x.txt` extracted into a folder that
+/// holds a link `sub -> <somewhere else>` was written there: `create_dir_all` and `open` follow a link at any of them. "Extract
+/// here" reached it, since an archive with one top folder is extracted straight into the current folder. Only a real link counts
+/// (a symbolic link; on Windows a junction too): a OneDrive folder is a reparse point as well and must still be merged into.
+/// `dest` itself is not looked at: the user chose it, and it may well be reached through a link.
+pub(crate) fn unlinked(dest: &Path, rel: &Path, last: bool, relinked: &mut std::collections::HashMap<PathBuf, PathBuf>) -> Result<PathBuf> {
+    let parts: Vec<_> = rel.components().collect();
+    let checked = if last { parts.len() } else { parts.len().saturating_sub(1) };
+    let mut out = PathBuf::new();
+    for (i, part) in parts.iter().enumerate() {
+        out.push(part);
+        if i >= checked {
+            continue;
+        }
+        if let Some(moved) = relinked.get(&out) {
+            out = moved.clone();
+            continue;
+        }
+        let full = dest.join(&out);
+        if fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink()) {
+            let free = unique_path(&full, false);
+            let moved = free.strip_prefix(dest).map(Path::to_path_buf).unwrap_or_default();
+            if free == full || moved.as_os_str().is_empty() {
+                bail!(crate::tr::tr("Güvensiz arşiv girdisi (bağlantı): {name}").replace("{name}", &rel.display().to_string()));
+            }
+            relinked.insert(out.clone(), moved.clone());
+            out = moved;
+        }
+    }
+    Ok(out)
 }
 
 /// Files' "Extract to <name>\" target: a folder next to the archive, named after it without the
@@ -819,6 +880,9 @@ struct Extractor<'a> {
     /// [`Options::max_bytes`], and what the finished members wrote.
     max: u64,
     written_all: u64,
+    /// A folder of the archive whose name was taken in the destination by a link, and the free name it is made under instead (both
+    /// relative to `dest`): see [`Extractor::unlinked`].
+    relinked: std::collections::HashMap<PathBuf, PathBuf>,
 }
 
 impl<'a> Extractor<'a> {
@@ -843,7 +907,13 @@ impl<'a> Extractor<'a> {
             only: Only::default(),
             max: MAX_BYTES.with(|m| m.get()),
             written_all: 0,
+            relinked: std::collections::HashMap::new(),
         }
+    }
+
+    /// `rel` with every folder that a link already holds in the destination made under a free name instead: see [`unlinked`].
+    fn unlinked(&mut self, rel: &Path, last: bool) -> Result<PathBuf> {
+        unlinked(self.dest, rel, last, &mut self.relinked)
     }
 
     fn only(mut self, only: Only) -> Self {
@@ -868,7 +938,7 @@ impl<'a> Extractor<'a> {
         if !self.only.wants(rel) {
             return Ok(());
         }
-        let target = self.dest.join(rel);
+        let target = self.dest.join(self.unlinked(rel, true)?);
         fs::create_dir_all(&target).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &target.display().to_string()))?;
         self.stats.dirs += 1;
         self.emit(display, false);
@@ -882,7 +952,7 @@ impl<'a> Extractor<'a> {
             io::copy(r, &mut io::sink()).with_context(|| crate::tr::tr("Arşiv girdisi okunamadı: {display}").replace("{display}", &display.to_string()))?;
             return Ok(());
         }
-        let wanted = self.dest.join(rel);
+        let wanted = self.dest.join(self.unlinked(rel, false)?);
         if let Some(parent) = wanted.parent() {
             fs::create_dir_all(parent).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &parent.display().to_string()))?;
         }
@@ -1208,7 +1278,7 @@ fn extract_tar(
                     }
                     pooled += data.len() as u64;
                     ex.emit(&name, false);
-                    pw.submit(dest.join(&rel), data, mt)?;
+                    pw.submit(dest.join(ex.unlinked(&rel, false)?), data, mt)?;
                 } else {
                     ex.file(&rel, &name, &mut e, mt)?;
                 }
@@ -1845,6 +1915,16 @@ fn write_tar_gz(items: &[Item], part: &Path, level: u32, ctx: &mut CompressCtx) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn numbered_tar_downloads_keep_the_compressed_tar_format() {
+        assert_eq!(kind_of_name("project.tar (1).gz"), Some(Kind::TarGz));
+        assert_eq!(kind_of_name("project.tar (12).xz"), Some(Kind::TarXz));
+        assert_eq!(kind_of_name("project.tar (2).zst"), Some(Kind::TarZst));
+        assert_eq!(kind_of_name("project.tar (3).bz2"), Some(Kind::TarBz2));
+        assert_eq!(kind_of_name("notes (1).gz"), Some(Kind::Gz));
+        assert_eq!(kind_of_name("project.tar (draft).gz"), Some(Kind::Gz));
+    }
+
     /// A private security report: a link someone put at the `.part` name is never written through, and a name that is taken when the file is
     /// made fails instead of being opened (what closes the window between the removal and the open).
     #[test]
@@ -2158,6 +2238,61 @@ mod tests {
         let free = out.join("free");
         extract_with(&arch, &free, &Options::default(), &mut |_| {}, &|| false).unwrap();
         assert_eq!(fs::metadata(free.join("big.bin")).unwrap().len(), 4 << 20);
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// A private security report: a folder of the archive whose name a link already holds in the destination is
+    /// made under a free name instead; nothing is written through the link. A junction on Windows (no Developer Mode needed), a
+    /// symbolic link elsewhere.
+    #[test]
+    fn extraction_never_writes_through_a_link_already_in_the_destination() {
+        let out = tmp("link-in-dest");
+        let outside = out.join("outside");
+        let dest = out.join("work");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dest.join("sub"))
+            .arg(&outside)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, dest.join("sub")).is_ok();
+        assert!(linked, "the link could be made");
+        let arch = out.join("a.zip");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            zw.add_directory("sub/", o).unwrap();
+            zw.start_file("sub/x.txt", o).unwrap();
+            zw.write_all(b"data").unwrap();
+            zw.start_file("sub/deep/y.txt", o).unwrap();
+            zw.write_all(b"data2").unwrap();
+            zw.finish().unwrap();
+        }
+        extract(&arch, &dest, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "nothing was written through the link");
+        assert_eq!(fs::read(dest.join("sub (2)").join("x.txt")).unwrap(), b"data");
+        assert_eq!(fs::read(dest.join("sub (2)").join("deep").join("y.txt")).unwrap(), b"data2");
+        // a tar.gz goes another way (its small members are written by a pool, `parwrite`)
+        let tgz = out.join("a.tar.gz");
+        {
+            let enc = flate2::write::GzEncoder::new(File::create(&tgz).unwrap(), flate2::Compression::default());
+            let mut tb = tar::Builder::new(enc);
+            for (name, data) in [("sub/t.txt", &b"tar1"[..]), ("sub/deep/u.txt", &b"tar2"[..])] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                tb.append_data(&mut h, name, data).unwrap();
+            }
+            tb.into_inner().unwrap().finish().unwrap();
+        }
+        extract(&tgz, &dest, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "nothing was written through the link (tar)");
+        assert!(dest.join("sub (3)").join("t.txt").is_file() || dest.join("sub (2)").join("t.txt").is_file(), "the tar's members are inside the destination");
+        let _ = fs::remove_dir(dest.join("sub"));
         let _ = fs::remove_dir_all(&out);
     }
 

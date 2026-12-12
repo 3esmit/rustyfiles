@@ -1,8 +1,8 @@
 //! The right island: a network and a volume symbol (they show the real state and open our own control centre, `control_centre.rs`;
 //! with "rustyfiles denetim merkezini kullan" off they open Windows' quick settings as before), a thin separator, the time and the date in two
 //! lines (they open our own calendar panel, `cal_view.rs`; Windows' notification centre and calendar with "rustyfiles takvimini kullan"
-//! off) and a bell (our own notification panel, `notif_view.rs`, with a small dot while there are notifications; Windows' notification
-//! centre with "rustyfiles bildirim panelini kullan" off). All of it is the user's
+//! off) and a bell (our own notification panel, `notif_view.rs`, with a badge carrying the count of notifications while there are
+//! any; Windows' notification centre with "rustyfiles bildirim panelini kullan" off). All of it is the user's
 //! own click on that element; nothing here ever presses a key by itself.
 //!
 //! THE SYMBOLS follow the system: the volume symbol is the level in steps, muted, or no sound device; the network symbol is Ethernet,
@@ -83,9 +83,16 @@ struct StatusPress {
 /// The right island's symbols (network, volume, the bell…), dock units: sized to sit within the 20-unit separator
 /// height and balance with the 16-unit tray icons, language label, and two-line clock inside the 32-unit button.
 const STATUS_GLYPH: f32 = 18.0;
-const BELL_DOT_TOP: f32 = 7.0;
-const BELL_DOT_RIGHT: f32 = 8.0;
-const BELL_DOT_SIZE: f32 = 8.0;
+/// The bell's badge, dock units (issue 1953: the 8-unit dot was easy to miss): macOS' dock badge, an accent pill over the glyph's
+/// top-right corner with the count of notifications in it. As tall as a digit needs, never narrower than it is tall, and as wide as
+/// its digits are.
+const BELL_BADGE_H: f32 = 14.0;
+const BELL_BADGE_PAD: f32 = 3.5;
+const BELL_BADGE_TEXT: f32 = 10.0;
+const BELL_BADGE_TOP: f32 = 0.0;
+const BELL_BADGE_RIGHT: f32 = 0.0;
+/// From this many notifications the badge reads "99+": a fourth digit would not fit inside the button.
+const BELL_BADGE_MAX: usize = 99;
 
 /// How often the pointer is looked at while one of the island's own buttons is held (the tray strip's rate).
 const STATUS_POLL: Duration = Duration::from_millis(16);
@@ -265,10 +272,13 @@ impl RightIsland {
             return Vec::new();
         }
         let (removable, languages, mode) = (!super::eject_view::drives(cx).is_empty(), self.lang.languages(), !self.lang.ime.is_empty() || self.ime_off());
-        match cx.try_global::<crate::settings::Settings>() {
+        let list = match cx.try_global::<crate::settings::Settings>() {
             Some(s) => status_order::drawn(&s.dock_status_order, &s.dock_status_hidden, removable, languages, mode, super::sysstate::has_battery(cx)),
             None => status_order::drawn(&[], &[], removable, languages, mode, super::sysstate::has_battery(cx)),
-        }
+        };
+        // the tray strip leaves Windows Security's own icon out while this button is drawn (tray_feed: no second shield)
+        super::tray_feed::SECURITY_BUTTON_SHOWN.store(list.contains(&Status::Security), std::sync::atomic::Ordering::Relaxed);
+        list
     }
 
     /// Nothing can be typed in while an IME is in use (the desktop in front): the IME's mode is a cross, as on Windows' taskbar.
@@ -866,9 +876,13 @@ impl OwnTip {
     }
 }
 
-/// The bell, wearing a small dot in the system accent colour while there are notifications.
-fn bell_button(pal: Palette, dot: Option<Hsla>, k: f32, on_click: impl Fn(&mut App) + 'static) -> impl IntoElement {
+/// The bell, wearing its badge while there are notifications: the count on an accent pill at the glyph's top-right corner, in the
+/// colour that goes on the accent, as macOS' dock badge (issue 1953, where it was an 8-unit dot and easy to miss).
+fn bell_button(pal: Palette, badge: Option<usize>, k: f32, on_click: impl Fn(&mut App) + 'static) -> impl IntoElement {
     let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
+    // the accent the app wears (Settings > Appearance moves it, and the Windows accent is the default) with the colour that goes on
+    // it, as the dock's panels take their pair: `Look`'s two colours.
+    let look = super::panel_parts::Look::of(pal);
     div()
         .id("dock-bell")
         .relative()
@@ -881,8 +895,34 @@ fn bell_button(pal: Palette, dot: Option<Hsla>, k: f32, on_click: impl Fn(&mut A
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(pressed))
         .child(Icon::new(L::Bell).size(px(STATUS_GLYPH * k)).text_color(pal.text().hsla()))
-        .when_some(dot, |d, color| d.child(div().absolute().top(px(BELL_DOT_TOP * k)).right(px(BELL_DOT_RIGHT * k)).size(px(BELL_DOT_SIZE * k)).rounded_full().bg(color)))
+        .when_some(badge, |d, count| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(BELL_BADGE_TOP * k))
+                    .right(px(BELL_BADGE_RIGHT * k))
+                    .h(px(BELL_BADGE_H * k))
+                    .min_w(px(BELL_BADGE_H * k))
+                    .px(px(BELL_BADGE_PAD * k))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(look.accent)
+                    .text_color(look.on_accent)
+                    .text_size(px(BELL_BADGE_TEXT * k))
+                    .line_height(px(BELL_BADGE_TEXT * 1.2 * k))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(badge_text(count)),
+            )
+        })
         .on_click(move |_, _, cx| on_click(cx))
+}
+
+/// What the bell's badge says for `count` notifications: the number, and "99+" from [`BELL_BADGE_MAX`] on (as macOS caps a dock badge
+/// it cannot fit).
+fn badge_text(count: usize) -> String {
+    if count > BELL_BADGE_MAX { format!("{BELL_BADGE_MAX}+") } else { count.to_string() }
 }
 
 impl RightIsland {
@@ -976,7 +1016,8 @@ impl Render for RightIsland {
         let (mon, home) = (self.mon, self.mon.is_home());
         let vertical = super::host::vertical(cx);
 
-        let dot: Option<Hsla> = super::notif_state::dot_visible(cx).then(|| gpui_kit::rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into());
+        // the bell's badge: the count of notifications, while there are any (issue 1953)
+        let badge = super::notif_state::badge(cx);
         let (network_icon, volume_icon) = (super::sysstate::network_icon(cx), super::sysstate::volume_icon(cx));
 
         // the island's own buttons, in the user's order (none on a secondary monitor's island, and none when the user hid them all)
@@ -1058,7 +1099,10 @@ impl Render for RightIsland {
 
         // (keys are listened to, and focus tracked, only while a strip is drawn)
         let focus = tray.is_some().then(|| self.focus.get_or_insert_with(|| cx.focus_handle()).clone());
+        // the New Year's snow on the island's glass (seasonal.rs; the box is exactly the glass), none while the merged bar has it
+        let snow = (crate::seasonal::on(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx)).then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
         super::host::island_box(pal, fallback, k)
+            .children(snow)
             // a right click: the island's menu for what is under the pointer (`island_menu`; Shift+Right-click always opens the full
             // glass menu; the controls are told from the glass by their boxes, `empty.rs::right_controls`, which mirror the row below
             // in its order and distances: tray strip, the island's own buttons, separator, clock, bell; change one, change both)
@@ -1091,7 +1135,7 @@ impl Render for RightIsland {
                             .when(!vertical, |d| d.ml(px(plan::RIGHT_GAP * k))).when(vertical, |d| d.mt(px(plan::RIGHT_GAP * k)))
                             .on_hover(cx.listener(|me, on: &bool, _, cx| me.own_hover(OwnTip::Bell, *on, cx)))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
-                            .child(bell_button(pal, dot, k, move |cx| open_notifications(mon, cx))),
+                            .child(bell_button(pal, badge, k, move |cx| open_notifications(mon, cx))),
                     )
                 })
                 .when(home && show_desktop_on(cx), |d| {
@@ -1154,19 +1198,31 @@ mod tests {
 
     #[test]
     fn status_glyphs_fit_within_buttons_and_separator_height() {
-        use super::{BELL_DOT_RIGHT, BELL_DOT_SIZE, BELL_DOT_TOP, STATUS_GLYPH, plan};
+        use super::{BELL_BADGE_H, BELL_BADGE_RIGHT, BELL_BADGE_TEXT, BELL_BADGE_TOP, STATUS_GLYPH, plan};
         use rf_win::dock::tray_strip as ts;
 
         assert!(STATUS_GLYPH >= ts::ICON);
         assert!(STATUS_GLYPH <= plan::RIGHT_SEP_HEIGHT, "status icons should not exceed the separator height");
         assert!(STATUS_GLYPH <= plan::BUTTON - 8.0, "status icons keep breathing room inside the 32-unit button");
 
-        // The bell badge stays anchored to the upper-right corner of the centered glyph across dock scales.
+        // The bell's badge stays inside the button and sits over the glyph's top-right corner, as macOS' dock badge does (issue 1953).
         let glyph_left = (plan::BUTTON - STATUS_GLYPH) / 2.0;
-        let glyph_right = glyph_left + STATUS_GLYPH;
-        let dot_right = plan::BUTTON - BELL_DOT_RIGHT;
-        let dot_left = dot_right - BELL_DOT_SIZE;
-        assert!(dot_left >= glyph_left && dot_right <= glyph_right + 1.0);
-        assert!(BELL_DOT_TOP >= glyph_left - 1.0 && BELL_DOT_TOP + BELL_DOT_SIZE <= glyph_right);
+        let badge_right = plan::BUTTON - BELL_BADGE_RIGHT;
+        assert!(badge_right <= plan::BUTTON, "the badge stays inside the button");
+        assert!(BELL_BADGE_TOP >= 0.0 && BELL_BADGE_TOP + BELL_BADGE_H <= plan::BUTTON, "the badge stays inside the button");
+        assert!(BELL_BADGE_TOP + BELL_BADGE_H > glyph_left, "the badge reaches the bell's own corner");
+        assert!(badge_right > glyph_left + STATUS_GLYPH / 2.0, "the badge sits over the glyph's right half, not beside it");
+        assert!(BELL_BADGE_H > 8.0, "taller than the dot it replaces");
+        assert!(BELL_BADGE_TEXT + 2.0 <= BELL_BADGE_H, "the digits have room inside the pill");
+    }
+
+    #[test]
+    fn the_bell_badge_shows_the_count_and_99_plus_beyond_it() {
+        assert_eq!(super::badge_text(0), "0");
+        assert_eq!(super::badge_text(1), "1");
+        assert_eq!(super::badge_text(42), "42");
+        assert_eq!(super::badge_text(99), "99");
+        assert_eq!(super::badge_text(100), "99+");
+        assert_eq!(super::badge_text(4000), "99+");
     }
 }

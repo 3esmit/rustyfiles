@@ -7,7 +7,13 @@ import UniformTypeIdentifiers
 @MainActor
 final class ItemDisplay {
     private var iconByExt: [String: NSImage] = [:]
-    private var packageIcons: [String: NSImage] = [:]
+    /// Per path, so it is bounded: a window browsing many apps and bundles kept every icon it
+    /// had ever drawn (issue 1791).
+    private let packageIcons: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 500
+        return c
+    }()
     private lazy var folderIcon = NSWorkspace.shared.icon(for: .folder)
 
     /// Extension from the name (the core leaves it empty for folders, but a package's matters).
@@ -52,9 +58,9 @@ final class ItemDisplay {
 
     func icon(_ item: FileItem, path: String) -> NSImage {
         if isPackage(item) {
-            if let cached = packageIcons[path] { return cached }
+            if let cached = packageIcons.object(forKey: path as NSString) { return cached }
             let image = NSWorkspace.shared.icon(forFile: path)
-            packageIcons[path] = image
+            packageIcons.setObject(image, forKey: path as NSString)
             return image
         }
         if item.isDir { return folderIcon }

@@ -7,6 +7,8 @@
 //! * `ping`    - "are you there?" (the answer is only that the pipe could be written to)
 //! * `reload`  - the settings file changed: read it again
 //! * `stop`    - undo everything and exit
+//! * `restart` - stop as for `stop`, and start again at once (`rustyfiles --shell-restart`): as the Windows shell the guard starts
+//!   it again (exit code 77, which the guard does not count as a crash); beside Explorer it starts a new dock itself
 //! * `size <stamp> <permille> <0|1>` - the Dock page's slider moved (1: it was let go): follow it now, without waiting for the file
 //!   (`rf_win::dock::size_live`)
 //!
@@ -25,6 +27,8 @@ pub const APP: &str = "rustyfiles-dock";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Stop,
+    /// Stop and start again (`rustyfiles --shell-restart`).
+    Restart,
     Reload,
     /// The size slider moved or was let go.
     Size(rf_win::dock::size_live::Msg),
@@ -40,6 +44,7 @@ pub enum Command {
 pub fn parse_command(line: &str) -> Command {
     match line.trim() {
         "stop" => Command::Stop,
+        "restart" => Command::Restart,
         "reload" => Command::Reload,
         "notifications" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleNotifications,
         "calendar" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleCalendar,
@@ -141,6 +146,8 @@ pub struct Keys {
     pub status: [Vec<String>; 2],
     /// The side islands are as tall as the middle one: the running dock lays its islands out again.
     pub side_tall: bool,
+    /// The New Year's decorations (snow on the islands): the islands are drawn again.
+    pub seasonal: bool,
     pub side_same: bool,
     pub side_size: u8,
     /// The compact tray: the running dock lays its tray strip out again.
@@ -155,6 +162,8 @@ pub struct Keys {
     pub battery_level: bool,
     pub labels: bool,
     pub pins_left: bool,
+    /// The bottom dock's apps beside Start and search (issue 2004): the islands are laid out again.
+    pub apps_left: bool,
     /// The previews and the menu of the middle island's icons: read from the file when they are asked for.
     pub hover_previews: bool,
     pub app_menu: bool,
@@ -179,7 +188,7 @@ pub struct Keys {
     pub all_monitors: bool,
     pub apps_where: crate::settings::DockAppsWhere,
     /// The middle island's places, ignored apps and line between pinned and running apps: the island is built again when they change.
-    pub middle_shape: (bool, bool, String),
+    pub middle_shape: (bool, bool, bool, String),
     /// Which of the dock's five parts run (`parts::run_flags`), in this order: desktop cover, hiding Windows' taskbar, the Windows key,
     /// Alt+Tab, the tray host. The dock starts or stops each of them when it reads the file, so the reload must not wait for its 5 s
     /// look at the file's date. These are the RESULT of the one switch and each part's own value, so the one switch moves all five.
@@ -208,6 +217,7 @@ impl Keys {
             own_notifications: s.dock_own_notifications,
             status: [s.dock_status_order.clone(), s.dock_status_hidden.clone()],
             side_tall: s.dock_side_tall,
+            seasonal: s.seasonal_decor,
             side_same: s.dock_side_same,
             side_size: s.dock_side_size,
             tray_compact: s.dock_tray_compact,
@@ -217,6 +227,7 @@ impl Keys {
             battery_level: s.dock_battery_level,
             labels: s.dock_labels,
             pins_left: s.dock_pins_left,
+            apps_left: s.dock_apps_left,
             hover_previews: s.dock_hover_previews,
             app_menu: s.dock_app_menu,
             gap_menu: s.dock_gap_menu,
@@ -229,7 +240,7 @@ impl Keys {
             size: s.dock_size,
             all_monitors: s.dock_all_monitors,
             apps_where: s.dock_apps_where,
-            middle_shape: (s.dock_hide_places, s.dock_running_divider, s.dock_ignored_apps.clone()),
+            middle_shape: (s.dock_hide_recycle_bin, s.dock_hide_downloads, s.dock_running_divider, s.dock_ignored_apps.clone()),
             shell: super::parts::run_flags(s),
             corner_radius: s.dock_corner_radius,
             preview_size: s.dock_preview_size,
@@ -286,6 +297,11 @@ pub fn sync_process(s: &Settings) {
         }
     }
     match plan(s.dock_enabled, running) {
+        // rustyfiles is this session's shell: its guard's host runs the dock. A dock started here would be met by that host, which
+        // leaves to it, and the guard would count that as a crash (2026-12-11, after an update had ended the guard).
+        Step::Start if shell_owns_the_dock(shell_switch_on(), rf_win::shell_switch::explorer_is_shell()) => {
+            log::info!("dock: rustyfiles is this session's shell: its guard starts the dock, not this process");
+        }
         Step::Start => match start_process() {
             Ok(()) => {
                 log::info!("dock: started");
@@ -473,7 +489,7 @@ mod tests {
     }
 
     fn keys(reserve: bool, city: &str) -> Keys {
-        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, tray_compact: false, tray_two_rows: false, show_desktop: false, clock_seconds: false, battery_level: false, labels: false, pins_left: false, hover_previews: true, app_menu: true, gap_menu: false, thin_when_maximized: true, compact_when_thin: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, start_recommended: true, start_grow: true, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, String::new()), shell: [false; 5], corner_radius: 24, preview_size: 100, desktop_live_wallpaper: false }
+        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, tray_compact: false, tray_two_rows: false, show_desktop: false, clock_seconds: false, battery_level: false, labels: false, pins_left: false, apps_left: false, seasonal: true, hover_previews: true, app_menu: true, gap_menu: false, thin_when_maximized: true, compact_when_thin: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, start_recommended: true, start_grow: true, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new()), shell: [false; 5], corner_radius: 24, preview_size: 100, desktop_live_wallpaper: false }
     }
 
     #[test]
@@ -527,6 +543,8 @@ mod tests {
             Settings { dock_side_same: false, ..base.clone() },
             Settings { dock_side_size: 125, ..base.clone() },
             Settings { dock_position: crate::settings::DockPosition::Right, ..base.clone() },
+            Settings { dock_hide_recycle_bin: true, ..base.clone() },
+            Settings { dock_hide_downloads: true, ..base.clone() },
             Settings { desktop_live_wallpaper: true, ..base.clone() },
         ] {
             let mut told = Some(k.clone());

@@ -33,7 +33,7 @@ pub mod thumbs;
 pub mod watch;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::dock::model::{IconSource, looks_packaged};
@@ -67,13 +67,21 @@ impl SwitchItem {
         self.minimized || self.suspended || self.other_desktop
     }
 
-    /// Everything the icon can come from, best first (the dock's chain: the app's own, then what its window set). A packaged app's
-    /// program lies under `WindowsApps`, which the shell cannot read an icon from, so its package comes first and its program is not tried.
+    /// Everything the icon can come from, best first (the dock's chain: the icon the program's Start menu shortcut was given, the
+    /// app's own, then what its window set; issue 1434). A packaged app's program lies under `WindowsApps`, which the shell cannot read
+    /// an icon from, so its package comes first and its program is not tried.
     pub fn icon_chain(&self) -> Vec<IconSource> {
+        self.icon_chain_with(crate::dock::linkicon::start_menu_icon)
+    }
+
+    fn icon_chain_with(&self, start_menu_icon: impl Fn(&Path) -> Option<IconSource>) -> Vec<IconSource> {
         let mut chain = Vec::new();
         match (&self.app_id, &self.exe) {
             (Some(id), _) if looks_packaged(id) => chain.push(IconSource::Packaged(id.clone())),
-            (_, Some(exe)) => chain.push(IconSource::File(exe.clone())),
+            (_, Some(exe)) => {
+                chain.extend(start_menu_icon(exe));
+                chain.push(IconSource::File(exe.clone()));
+            }
             _ => {}
         }
         chain.push(IconSource::Window(self.hwnd));
@@ -182,15 +190,25 @@ mod tests {
     #[test]
     fn the_icon_chain_is_the_apps_own_then_its_window() {
         let plain = item(None, Some(r"C:\x\a.exe"));
-        assert_eq!(plain.icon_chain(), vec![IconSource::File(PathBuf::from(r"C:\x\a.exe")), IconSource::Window(9)]);
+        assert_eq!(plain.icon_chain_with(|_| None), vec![IconSource::File(PathBuf::from(r"C:\x\a.exe")), IconSource::Window(9)]);
         let none = item(None, None);
-        assert_eq!(none.icon_chain(), vec![IconSource::Window(9)]);
+        assert_eq!(none.icon_chain_with(|_| None), vec![IconSource::Window(9)]);
+    }
+
+    #[test]
+    fn the_icon_a_start_menu_shortcut_was_given_comes_before_the_programs_own() {
+        let chosen = IconSource::File(PathBuf::from(r"C:\Users\u\AppData\Roaming\ytm-rs\data\icons\official.ico"));
+        let app = item(None, Some(r"C:\x\ytm-rs.exe"));
+        let chain = app.icon_chain_with(|p| (p == Path::new(r"C:\x\ytm-rs.exe")).then(|| chosen.clone()));
+        assert_eq!(chain, vec![chosen.clone(), IconSource::File(PathBuf::from(r"C:\x\ytm-rs.exe")), IconSource::Window(9)]);
+        let pk = item(Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), Some(r"C:\Program Files\WindowsApps\x\calc.exe"));
+        assert_eq!(pk.icon_chain_with(|_| Some(chosen.clone()))[0], IconSource::Packaged("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into()), "a package keeps its own");
     }
 
     #[test]
     fn a_packaged_app_asks_for_its_package_not_for_its_program_under_windowsapps() {
         let pk = item(Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), Some(r"C:\Program Files\WindowsApps\x\calc.exe"));
-        assert_eq!(pk.icon_chain(), vec![IconSource::Packaged("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into()), IconSource::Window(9)]);
+        assert_eq!(pk.icon_chain_with(|_| None), vec![IconSource::Packaged("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into()), IconSource::Window(9)]);
     }
 
     #[test]

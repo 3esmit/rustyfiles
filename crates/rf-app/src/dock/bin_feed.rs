@@ -95,3 +95,12 @@ pub(super) fn stop(cx: &mut App) {
         drop(cx.remove_global::<BinState>());
     }
 }
+
+/// Runs the Recycle Bin watch only while the bin is shown on the middle island.
+pub(super) fn on_settings(cx: &mut App) {
+    if cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_hide_recycle_bin) {
+        stop(cx);
+    } else {
+        start(cx);
+    }
+}

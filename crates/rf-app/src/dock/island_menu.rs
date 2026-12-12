@@ -63,6 +63,8 @@ pub enum Spot {
     Bell,
     /// The Recycle Bin's icon on the middle island (discussion 1439: empty it from the Dock).
     RecycleBin,
+    /// The Downloads folder's icon on the middle island.
+    Downloads,
 }
 
 /// A page of Windows' Settings (or Windows Security) a row opens.
@@ -116,6 +118,10 @@ pub enum Row {
     OpenBin,
     RestoreLastDeleted,
     EmptyBin,
+    /// The Downloads folder's row: open it.
+    OpenDownloads,
+    /// Hide the Recycle Bin or Downloads independently from the middle island.
+    HidePlace(rf_win::dock::Place),
     /// The IME mode button's rows with a Japanese IME: put the window's IME in a mode (the one it is in is ticked), and open the
     /// settings of one of the user's IMEs (the index into [`ImeMenu::tools`]).
     ImeMode(rf_win::inputlang::ImeMode),
@@ -185,6 +191,13 @@ pub fn items(spot: Spot, right: bool, home: bool, offered: &[Status], tray: bool
             v.push(Item::Separator);
             v.push(Item::Row(Row::RestoreLastDeleted));
             v.push(Item::Row(Row::EmptyBin));
+            v.push(Item::Separator);
+            v.push(Item::Row(Row::HidePlace(rf_win::dock::Place::RecycleBin)));
+        }
+        Spot::Downloads => {
+            v.push(Item::Row(Row::OpenDownloads));
+            v.push(Item::Separator);
+            v.push(Item::Row(Row::HidePlace(rf_win::dock::Place::Downloads)));
         }
         Spot::Glass => {
             v.push(Item::Row(Row::TaskManager));
@@ -665,6 +678,19 @@ impl MenuView {
                 rf_win::look::win::allow_any_foreground();
                 super::actions::empty_bin();
             }
+            Row::OpenDownloads => {
+                rf_win::look::win::allow_any_foreground();
+                super::actions::open_place(rf_win::dock::Place::Downloads);
+            }
+            Row::HidePlace(p) => {
+                crate::settings::update(cx, move |st| match p {
+                    rf_win::dock::Place::RecycleBin => st.dock_hide_recycle_bin = true,
+                    rf_win::dock::Place::Downloads => st.dock_hide_downloads = true,
+                });
+                if p == rf_win::dock::Place::RecycleBin {
+                    super::bin_feed::on_settings(cx);
+                }
+            }
             Row::ImeMode(m) => {
                 if let Some((target, _)) = self.ime.as_ref().and_then(|i| i.target) {
                     // (the IME is asked with a short time limit: on a worker)
@@ -795,6 +821,8 @@ fn label(row: Row) -> (Option<L>, String, Option<&'static str>) {
         Row::OpenBin => (Some(L::SquareArrowOutUpRight), t!("Aç").to_string(), None),
         Row::RestoreLastDeleted => (Some(L::Undo2), t!("Son silineni geri yükle").to_string(), None),
         Row::EmptyBin => (Some(L::Trash), t!("Geri Dönüşüm Kutusunu boşalt").to_string(), None),
+        Row::OpenDownloads => (Some(L::SquareArrowOutUpRight), t!("Aç").to_string(), None),
+        Row::HidePlace(_) => (Some(L::EyeOff), t!("Bu simgeyi gizle").to_string(), None),
         Row::ImeMode(m) => (None, mode_name(m).to_string(), None),
         // (the IME's name goes in at drawing: `MenuView::ime`)
         Row::ImeSettings(_) => (Some(L::Settings), t!("{ime} ayarları").to_string(), None),
@@ -986,8 +1014,9 @@ mod tests {
         assert_eq!(rows(&items(Spot::Status(Status::Eject), true, true, &[], true)), [Row::Hide(Status::Eject), Row::DockSettings], "safe removal has no page");
         assert_eq!(rows(&items(Spot::Clock, true, false, &[], false)), [Row::Page(Page::DateTime), Row::DockSettings]);
         assert_eq!(rows(&items(Spot::Bell, true, false, &[], false)), [Row::Page(Page::Notifications), Row::DockSettings]);
-        // discussion 1439: the Recycle Bin's icon can empty it
-        assert_eq!(rows(&items(Spot::RecycleBin, false, true, &[], false)), [Row::OpenBin, Row::RestoreLastDeleted, Row::EmptyBin, Row::DockSettings]);
+        // discussion 1439: the Recycle Bin's icon can empty it, and either place can be hidden on its own
+        assert_eq!(rows(&items(Spot::RecycleBin, false, true, &[], false)), [Row::OpenBin, Row::RestoreLastDeleted, Row::EmptyBin, Row::HidePlace(rf_win::dock::Place::RecycleBin), Row::DockSettings]);
+        assert_eq!(rows(&items(Spot::Downloads, false, true, &[], false)), [Row::OpenDownloads, Row::HidePlace(rf_win::dock::Place::Downloads), Row::DockSettings]);
     }
 
     #[test]

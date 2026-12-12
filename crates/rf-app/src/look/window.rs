@@ -310,7 +310,8 @@ impl LookWindow {
         // a size the user chose stays exactly as it is (re-applying it would lose the few pixels
         // between the window's reported size and its frame)
         let keep_user_size = self.user_size.is_some() && prepared.resizable;
-        if resize && !window.is_fullscreen() && !keep_user_size {
+        // Fitting the next file would resize the maximized window itself (issue 2002).
+        if resize && !window.is_fullscreen() && !window.is_maximized() && !keep_user_size {
             let b = window.bounds();
             let cur = (f32::from(b.size.width), f32::from(b.size.height));
             // (a size the user dragged to is recorded by the bounds observer, see `new`)

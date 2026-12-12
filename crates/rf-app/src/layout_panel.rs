@@ -81,12 +81,13 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
 
     // ---- size slider (Details row height / grid tile size)
     let enabled = size.is_some();
-    let stops = FolderView::size_stops(mode, style) as f32;
-    let cur = size.unwrap_or(1) as usize;
-    let frac = cur as f32 / (stops - 1.) as f32;
+    let stops_count = FolderView::size_stops(mode, style).max(2);
+    let max_stop = stops_count - 1;
+    let cur = size.unwrap_or(1).min(max_stop as u8) as usize;
+    let frac = cur as f32 / max_stop as f32;
     let track_color = if enabled { p.accent } else { p.text_tertiary };
     let mut stop_row = h_flex().absolute().inset_0();
-    for i in 0..stops as usize {
+    for i in 0..stops_count {
         let w = weak.clone();
         stop_row = stop_row.child(
             div()
@@ -108,8 +109,8 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
             // track, filled up to the knob
             div()
                 .absolute()
-                .left(px(9.))
-                .right(px(9.))
+                .left(px(KNOB_R))
+                .right(px(KNOB_R))
                 .top(px(10.))
                 .h(px(4.))
                 .rounded_full()
@@ -120,8 +121,8 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
             div()
                 .absolute()
                 .top(px(3.))
-                .left(relative(frac * 0.94))
-                .size(px(18.))
+                .left(px(knob_left(frac)))
+                .size(px(KNOB_D))
                 .rounded_full()
                 .bg(p.card_bg)
                 .border_1()
@@ -129,11 +130,22 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                 .child(div().m(px(4.)).size(px(8.)).rounded_full().bg(track_color)),
         )
         .child(stop_row);
-    let size_icons = h_flex().mx_4().mt_1().justify_between().text_color(if enabled { p.text_secondary } else { p.text_tertiary }).children(
-        [12., 14., 16., 18., 20.]
-            .into_iter()
-            .map(|s| Icon::new(if mode == ViewMode::Details { L::Rows3 } else { L::Image }).size(px(s))),
-    );
+    let size_icons = div()
+        .relative()
+        .mx_4()
+        .mt_1()
+        .h(px(MAX_ICON_SIZE))
+        .text_color(if enabled { p.text_secondary } else { p.text_tertiary })
+        .children(size_stop_specs(stops_count).into_iter().map(|(center_x, icon_size)| {
+            div()
+                .absolute()
+                .left(px(center_x - icon_size / 2.))
+                .top(px((MAX_ICON_SIZE - icon_size) / 2.))
+                .child(
+                    Icon::new(if mode == ViewMode::Details { L::Rows3 } else { L::Image })
+                        .size(px(icon_size)),
+                )
+        }));
 
     // ---- switches
     let row = |label: &str, control: AnyElement| {
@@ -227,4 +239,64 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
             }),
         ))
         .into_any_element()
+}
+
+const SLIDER_TRACK_W: f32 = WIDTH - 32.;
+const KNOB_D: f32 = 18.;
+const KNOB_R: f32 = KNOB_D / 2.;
+const MIN_ICON_SIZE: f32 = 12.;
+const MAX_ICON_SIZE: f32 = 20.;
+
+fn knob_left(frac: f32) -> f32 {
+    frac.clamp(0., 1.) * (SLIDER_TRACK_W - KNOB_D)
+}
+
+/// Returns `(center_x, icon_size)` for each slider stop so every icon sits
+/// centered directly under its corresponding slider knob stop.
+fn size_stop_specs(stops: usize) -> Vec<(f32, f32)> {
+    let stops = stops.max(2);
+    let max_stop = (stops - 1) as f32;
+    (0..stops)
+        .map(|i| {
+            let frac = i as f32 / max_stop;
+            let center_x = knob_left(frac) + KNOB_R;
+            let icon_size = MIN_ICON_SIZE + (MAX_ICON_SIZE - MIN_ICON_SIZE) * frac;
+            (center_x, icon_size)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports: `use super::*` pulls in `gpui`'s own `test` macro and shadows `#[test]`.
+    use super::{KNOB_R, MAX_ICON_SIZE, MIN_ICON_SIZE, knob_left, size_stop_specs};
+
+    #[test]
+    fn stop_icons_match_stop_count_and_align_with_knob_centers() {
+        for stops in [5usize, 8usize] {
+            let specs = size_stop_specs(stops);
+            assert_eq!(specs.len(), stops);
+            assert!((specs[0].1 - MIN_ICON_SIZE).abs() < 1e-4);
+            assert!((specs[stops - 1].1 - MAX_ICON_SIZE).abs() < 1e-4);
+
+            for (i, &(center_x, icon_size)) in specs.iter().enumerate() {
+                let frac = i as f32 / (stops - 1) as f32;
+                let knob_center = knob_left(frac) + KNOB_R;
+                assert!(
+                    (center_x - knob_center).abs() < 1e-4,
+                    "stop {i}/{stops} icon center {center_x} != knob center {knob_center}"
+                );
+                if i > 0 {
+                    assert!(icon_size > specs[i - 1].1);
+                    assert!(center_x > specs[i - 1].0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn details_five_stop_sizes_preserve_existing_scale() {
+        let sizes: Vec<f32> = size_stop_specs(5).into_iter().map(|(_, s)| s).collect();
+        assert_eq!(sizes, vec![12., 14., 16., 18., 20.]);
+    }
 }

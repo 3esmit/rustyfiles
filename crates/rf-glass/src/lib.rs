@@ -1,5 +1,8 @@
 //! Glass: a window background that bends and frosts the live screen behind the window (the experimental "Glass" backdrop).
 //!
+//! ITS OWN CRATE (2026-12-12): it uses nothing of rf-win, and HyperTask, the task manager add-on, draws the same glass through a git
+//! dependency on this crate alone instead of all of rf-win. rf-win re-exports it, so `rf_win::glass::...` still works everywhere.
+//!
 //! HOW IT WORKS. The screen is captured, the window itself is kept out of that capture (otherwise the glass would bend its own picture),
 //! and one pixel shader (`glass.hlsl`) draws the glass over a cropped, mip-blurred copy of the screen into a swap chain that
 //! DirectComposition shows BEHIND the window's own scene. GPUI is not changed: it makes its composition target with `topmost = true`,
@@ -84,6 +87,11 @@ mod shape_tests;
 mod tests;
 mod watch;
 mod wgc;
+
+/// Held by the tests that draw with the software renderer, which loads every core (it was rf-win's lock, shared with rf-win's timing
+/// tests; a test binary of its own now keeps the two apart, and this keeps the drawing tests from piling up on each other).
+#[cfg(test)]
+pub(crate) static TEST_QUIET: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -461,7 +469,7 @@ pub fn present_seq(hwnd: isize) -> u64 {
 }
 
 /// Engine side: records that a glass frame was just presented on `hwnd`.
-pub(super) fn bump_present_seq(hwnd: isize) {
+pub(crate) fn bump_present_seq(hwnd: isize) {
     let mut seqs = present_seqs();
     let seq = seqs.entry(hwnd).or_insert(0);
     *seq = seq.wrapping_add(1);

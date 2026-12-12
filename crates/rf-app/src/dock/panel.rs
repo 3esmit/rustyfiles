@@ -763,6 +763,9 @@ struct MenuHold {
     /// The window that has the foreground is, or was, a menu the program draws in a window of its own (`geo::is_menu_like`): when
     /// the hold ends for it, that menu is gone, and the panel goes with it as after a classic menu.
     own_menu: bool,
+    /// Asked for by a LEFT click (`hold_for_left_click`): only a menu is held for. A window of any other kind that takes the foreground
+    /// ends the hold at once, and the panel goes as for any lost foreground.
+    menus_only: bool,
 }
 
 /// A program's own menu was asked for from the open panel (a right click on one of the hidden tray icons): the panel does not put
@@ -771,7 +774,25 @@ pub fn hold_for_menu(cx: &mut App) {
     if let Some(p) = cx.try_global::<PanelHost>()
         && p.open.is_some()
     {
-        cx.global_mut::<PanelHost>().menu_hold = Some(MenuHold { since: Instant::now(), held: 0, seen_menu: false, own_menu: false });
+        cx.global_mut::<PanelHost>().menu_hold = Some(MenuHold { since: Instant::now(), held: 0, seen_menu: false, own_menu: false, menus_only: false });
+    }
+}
+
+/// How long after a left click a program that took the foreground has to show a menu before the panel counts it as a window instead.
+/// Steam takes the foreground with a hidden window of its own first and shows its menu after it (the user's PC, 2026-12-11).
+const LEFT_MENU_WAIT_MS: u64 = 700;
+
+/// A single left click on one of the hidden tray icons: the panel stays up for the second half of a double click, and when the
+/// program answers the click with a menu (Steam does, under Explorer too) the panel stays while that menu is up and goes with it, as
+/// for a right click. A program that answers with a window of its own instead closes the panel as any lost foreground does.
+///
+/// WHY (the user's PC, 2026-12-11): Steam's menu, opened by a left click in the panel, took the foreground and the panel went under
+/// it, so the second press of a double click (which opens Steam's window) found nothing.
+pub fn hold_for_left_click(cx: &mut App) {
+    if let Some(p) = cx.try_global::<PanelHost>()
+        && p.open.is_some()
+    {
+        cx.global_mut::<PanelHost>().menu_hold = Some(MenuHold { since: Instant::now(), held: 0, seen_menu: false, own_menu: false, menus_only: true });
     }
 }
 
@@ -790,6 +811,15 @@ fn watch_once(serial: u64, cx: &mut App) -> bool {
     let fg = rf_win::dock::foreground_root();
     let front = fg == hwnd;
     let down = geo::any_button_down();
+    // A program that minimizes the panel's window (an assistant that puts every window away first) does not put the panel away:
+    // the window is asked to come back (`stayup.rs`, like the islands and the desktop cover) and the watch goes on. When the
+    // comeback budget is spent the window stays down, and the loss counts as any other (issue 1020).
+    if geo::is_minimized(hwnd) && rf_win::stayup::bring_back(hwnd) {
+        let p = cx.global_mut::<PanelHost>();
+        p.been_front |= front;
+        p.mouse_was_down = down;
+        return true;
+    }
     // Keep the panel up while its own text-box right-click menu (text_menu.rs) has the foreground.
     if crate::fluent_menu::is_open_for(slot_window, cx) {
         let p = cx.global_mut::<PanelHost>();
@@ -822,9 +852,24 @@ fn watch_once(serial: u64, cx: &mut App) -> bool {
         let moved_to_menu = h.held != 0 && fg != 0 && fg != hwnd && fg != h.held && geo::is_menu_like(fg);
         match geo::menu_hold(hwnd, fg, h.held, h.since.elapsed().as_millis() as u64, h.seen_menu, in_menu, moved_to_menu) {
             geo::HoldStep::Waiting => return true,
+            // (a left click's hold is for a menu only: a program that took the foreground and showed no menu by `LEFT_MENU_WAIT_MS`
+            // opened a window instead, and the foreground rule below puts the panel away)
+            geo::HoldStep::Held(w)
+                if h.menus_only
+                    && !(h.seen_menu || in_menu || h.own_menu || geo::is_left_click_menu(w))
+                    && h.since.elapsed() >= Duration::from_millis(LEFT_MENU_WAIT_MS) =>
+            {
+                log::warn!("tray panel: a left click's program took the foreground ({w:#x}) and showed no menu in {LEFT_MENU_WAIT_MS} ms");
+                cx.global_mut::<PanelHost>().menu_hold = None;
+            }
             geo::HoldStep::Held(w) => {
-                let own_menu = h.own_menu || geo::is_menu_like(w);
-                cx.global_mut::<PanelHost>().menu_hold = Some(MenuHold { since: h.since, held: w, seen_menu: h.seen_menu || in_menu, own_menu });
+                // (a left click's menu may be a window with no title that the style test does not take for one: Steam's)
+                let menu_window = if h.menus_only { geo::is_left_click_menu(w) } else { geo::is_menu_like(w) };
+                let own_menu = h.own_menu || menu_window;
+                if h.menus_only && w != h.held {
+                    log::warn!("tray panel: a left click's hold follows {w:#x} (menu window {menu_window}, classic menu {in_menu})");
+                }
+                cx.global_mut::<PanelHost>().menu_hold = Some(MenuHold { since: h.since, held: w, seen_menu: h.seen_menu || in_menu, own_menu, menus_only: h.menus_only });
                 return true;
             }
             geo::HoldStep::MenuDone => {

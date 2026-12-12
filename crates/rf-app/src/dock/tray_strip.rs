@@ -976,10 +976,13 @@ fn finish_click(ps: &PressState, cursor: (i32, i32), cx: &mut App) {
     let kind = ts::pointer_click(ps.press.button, ps.press.count);
     deliver(icon, kind, cursor, cx);
     // What was chosen in the panel puts the panel away. A right click is not a choice yet: it asks the program for its menu, and the
-    // panel stays up while that menu is.
+    // panel stays up while that menu is. A single left click leaves it up too, for the second half of a double click (`keeps_panel_open`).
     if matches!(ps.source, Source::Overflow(_)) {
         if ts::asks_for_menu(kind) {
             super::panel::hold_for_menu(cx);
+        } else if ts::keeps_panel_open(kind) {
+            // (and a menu the program answers it with holds the panel as a right click's does)
+            super::panel::hold_for_left_click(cx);
         } else {
             super::panel::close(CloseCause::Chosen, cx);
         }

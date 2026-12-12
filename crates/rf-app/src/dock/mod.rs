@@ -13,8 +13,8 @@
 //!   (`hover_preview.rs`: live pictures, never activated).
 //! * RIGHT: network and volume symbols that show the real state and open our own control centre (`control_centre.rs`; Win+A when
 //!   "rustyfiles denetim merkezini kullan" is off), the time and date (our own calendar panel, `cal_view.rs`; Win+N when
-//!   "rustyfiles takvimi kullan" is off), a bell (our own notification panel, `notif_view.rs`, with a dot while there are notifications;
-//!   Win+N when "rustyfiles bildirim panelini kullan" is off). `right.rs`
+//!   "rustyfiles takvimi kullan" is off), a bell (our own notification panel, `notif_view.rs`, with a badge carrying the count of
+//!   notifications while there are any; Win+N when "rustyfiles bildirim panelini kullan" is off). `right.rs`
 //!
 //! A DOCK ON EVERY MONITOR (setting "Dock'u her ekranda göster", on by default; see docs/design/dock.md): `host.rs` keeps a list of docks,
 //! the home dock (the primary monitor's, the one above) and one for each other monitor, found by the monitor's device name
@@ -41,6 +41,7 @@ pub mod actions;
 mod app_menu;
 mod backdrop;
 mod band_backdrop;
+mod snow_strip;
 mod bin_feed;
 mod cal_feed;
 mod cal_view;
@@ -107,6 +108,11 @@ use gpui_kit::App;
 
 /// The command-line argument that makes this process the dock.
 pub const ARG: &str = "--dock";
+
+/// Whether the dock's host ended for a `restart` message (`rustyfiles --shell-restart`): `lib.rs` starts it again.
+pub fn restart_requested() -> bool {
+    host::restart_requested()
+}
 
 /// Takes the dock's single-instance place. `None`: a dock is already running (it has been greeted) and this process should end.
 /// The guard must be kept for the life of the process; the receiver carries the messages other processes send (`stop`, `reload`).

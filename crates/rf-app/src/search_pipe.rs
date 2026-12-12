@@ -25,8 +25,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const REQUEST: &str = "\u{1}qs-files";
 const REPLY: &str = "\u{1}qs-files-reply";
 
-/// A longest path worth sending: the whole message must stay well below the pipe reader's 64 KB.
+/// Skip very long paths individually so shorter hits can still be sent.
 const MAX_PATH_CHARS: usize = 4_000;
+/// The pipe reader accepts 64 KiB and the writer adds a newline.
+const MAX_REPLY_BYTES: usize = 64 * 1024 - 1;
 
 /// "Find files for this query."
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,12 +116,24 @@ pub fn encode_reply(r: &Reply) -> String {
         Index::Building => "building",
         Index::Off => "off",
     };
-    let hits: Vec<&Hit> = r.hits.iter().filter(|h| h.path.to_string_lossy().chars().count() <= MAX_PATH_CHARS).collect();
-    let mut s = format!("{REPLY}\t{}\t{state}\t{}", r.id, hits.len());
-    for h in hits {
-        s.push_str(&format!("\t{}\t{}\t{}", h.score, if h.dir { 'd' } else { 'f' }, escape(&h.path.to_string_lossy())));
+    let header = format!("{REPLY}\t{}\t{state}\t", r.id);
+    let budget = MAX_REPLY_BYTES - header.len() - r.hits.len().to_string().len();
+    let mut hits = String::new();
+    let mut count = 0;
+    for h in &r.hits {
+        let path = h.path.to_string_lossy();
+        if path.chars().count() > MAX_PATH_CHARS {
+            continue;
+        }
+        let entry = format!("\t{}\t{}\t{}", h.score, if h.dir { 'd' } else { 'f' }, escape(&path));
+        if hits.len() + entry.len() > budget {
+            // Keep the highest-ranked hits that fit in one reply.
+            break;
+        }
+        hits.push_str(&entry);
+        count += 1;
     }
-    s
+    format!("{header}{count}{hits}")
 }
 
 /// Whether a message on the dock's pipe is a reply.
@@ -400,6 +414,24 @@ mod tests {
         // seven full-size hits stay far below the 64 KB the pipe reader takes
         let seven = Reply { id: 1, index: Index::Ready, hits: (0..7).map(|i| Hit { score: i, dir: false, path: format!("C:\\{}", "ç".repeat(MAX_PATH_CHARS - 10)).into() }).collect() };
         assert!(encode_reply(&seven).len() < 64 * 1024);
+    }
+
+    #[test]
+    fn a_full_reply_keeps_the_ranked_hits_that_fit_the_pipe() {
+        let mut reply = Reply {
+            id: u64::MAX,
+            index: Index::Building,
+            hits: (0..60).rev().map(|score| Hit { score, dir: false, path: format!("C:\\files\\item-{score}").into() }).collect(),
+        };
+        assert_eq!(decode_reply(&encode_reply(&reply)), Some(reply.clone()));
+
+        let long_parent = "資料\\".repeat(1_000);
+        for hit in &mut reply.hits {
+            hit.path = format!("C:\\{long_parent}item-{}", hit.score).into();
+        }
+        let encoded = encode_reply(&reply);
+        assert!(encoded.len() < 64 * 1024, "Dock reply exceeded the pipe limit");
+        assert_eq!(decode_reply(&encoded).unwrap().hits, reply.hits[..8]);
     }
 
     #[test]

@@ -299,7 +299,7 @@ pub fn picture_size(wanted: f32, own_px: u32, scale: f32) -> f32 {
 
 #[cfg(test)]
 mod picture_size_tests {
-    use super::{ClickKind, PointerButton, asks_for_menu, picture_size, pointer_click};
+    use super::{ClickKind, PointerButton, asks_for_menu, keeps_panel_open, picture_size, pointer_click};
 
     /// The compact tray: 18 px a cell instead of 24, the picture (16) still inside it. (The switch itself is one value for the whole
     /// process and is not flipped here: other tests of this file lay strips out at the same time.)
@@ -319,6 +319,17 @@ mod picture_size_tests {
             assert!(!asks_for_menu(kind), "{kind:?} puts the panel away");
         }
         assert!(asks_for_menu(pointer_click(PointerButton::Right, 1)) && asks_for_menu(pointer_click(PointerButton::Right, 2)));
+    }
+
+    /// Issue 1964: a single left click leaves the panel up for the second half of a double click; the double click and every other
+    /// choice put it away.
+    #[test]
+    fn only_a_single_left_click_keeps_the_panel_up() {
+        assert!(keeps_panel_open(pointer_click(PointerButton::Left, 1)));
+        assert!(!keeps_panel_open(pointer_click(PointerButton::Left, 2)), "the double click is the choice");
+        for kind in [ClickKind::LeftDouble, ClickKind::Middle, ClickKind::KeySelect, ClickKind::KeyContext, ClickKind::Right] {
+            assert!(!keeps_panel_open(kind), "{kind:?}");
+        }
     }
 
     #[test]
@@ -626,6 +637,14 @@ pub fn pointer_click(button: PointerButton, click_count: usize) -> ClickKind {
 /// such a click while the menu is up (`dock::panel::menu_hold`); every other click is a choice and puts the panel away.
 pub fn asks_for_menu(kind: ClickKind) -> bool {
     kind == ClickKind::Right
+}
+
+/// Whether the panel of hidden icons stays up after this click. A single left click does: it may be the first half of a double
+/// click, and a panel that put itself away at once took the second press from the icon, so a program that opens its window on a
+/// double click (Steam, the user's PC, 2026-12-11; issue 1964) could not be opened from the panel. The panel still goes when the
+/// program comes to the front or the user clicks elsewhere, as for any lost foreground.
+pub fn keeps_panel_open(kind: ClickKind) -> bool {
+    kind == ClickKind::Left
 }
 
 /// How far (logical px) the pointer must go with the button held before a press on an icon is a drag and not a click.

@@ -283,7 +283,7 @@ fn compile() {
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     use windows::core::PCSTR;
     println!("== D3DCompile of glass.hlsl, the four entry points the engine compiles at start (VS, PSCrop, PSDown, PSGlass), OPT3");
-    let src = include_str!("../src/glass/glass.hlsl");
+    let src = include_str!("../../rf-glass/src/glass.hlsl");
     let before = ws_mb();
     let mut total = 0usize;
     for round in 0..3 {

@@ -41,6 +41,8 @@ pub struct ItemCtx {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemCmd {
     Open,
+    /// The folder that holds the one selected item, with it selected ("Open file location"): a shortcut's target's folder.
+    OpenLocation,
     /// The shell's "Open with" dialog: one file.
     OpenWith,
     /// A shortcut (.lnk) to each selected file or folder, made on the user's Desktop.
@@ -86,6 +88,10 @@ pub fn item_menu(sel: &[Kind], ctx: ItemCtx) -> Vec<Row<ItemCmd>> {
         _ => None,
     };
     let mut open = vec![Row::Cmd(Open, true)];
+    // (Windows' menu has it right under Open: one item, so that there is one folder to show; a system icon has none)
+    if single && files {
+        open.push(Row::Cmd(OpenLocation, true));
+    }
     if single && matches!(sel[0], Kind::File { dir: false, .. }) {
         open.push(Row::Cmd(OpenWith, true));
     }
@@ -309,6 +315,7 @@ mod tests {
             m,
             [
                 Row::Cmd(Open, true),
+                Row::Cmd(OpenLocation, true),
                 Row::Cmd(OpenWith, true),
                 Row::Cmd(CreateShortcut, true),
                 Row::Sep,
@@ -318,6 +325,19 @@ mod tests {
                 Row::More
             ]
         );
+    }
+
+    #[test]
+    fn open_file_location_is_the_one_selected_items_and_none_of_a_system_icon() {
+        // right under Open, in the group where Windows' own menu has it
+        assert_eq!(cmds(&item_menu(&[dir()], RW))[1], (OpenLocation, true));
+        assert!(cmds(&item_menu(&[public()], RW)).contains(&(OpenLocation, true)), "a Public Desktop item is somewhere too");
+        // (the protected preview looks at a folder without changing anything)
+        assert!(cmds(&item_menu(&[file()], ItemCtx { read_only: true, bin_full: false, bin_locked: false })).contains(&(OpenLocation, true)));
+        // two items can be in two folders: no one folder holds the selection
+        assert!(!cmds(&item_menu(&[file(), dir()], RW)).iter().any(|(c, _)| *c == OpenLocation));
+        assert!(!cmds(&item_menu(&[file(), v(VirtualKind::ThisPc)], RW)).iter().any(|(c, _)| *c == OpenLocation));
+        assert!(!cmds(&item_menu(&[v(VirtualKind::RecycleBin)], RW)).iter().any(|(c, _)| *c == OpenLocation));
     }
 
     #[test]
@@ -365,7 +385,7 @@ mod tests {
     fn no_other_icon_offers_to_empty_the_bin_or_make_shortcuts_to_itself() {
         for k in [VirtualKind::ThisPc, VirtualKind::UserFiles, VirtualKind::Network, VirtualKind::ControlPanel] {
             let m = cmds(&item_menu(&[v(k)], RW));
-            for bad in [EmptyBin, OpenWith, CreateShortcut, CopyPath] {
+            for bad in [EmptyBin, OpenWith, CreateShortcut, CopyPath, OpenLocation] {
                 assert!(!m.iter().any(|(c, _)| *c == bad), "{k:?} offers {bad:?}");
             }
             assert!(m.contains(&(Open, true)));

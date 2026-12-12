@@ -252,8 +252,9 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
         return;
     };
     // (measured in the tip window's own font, which is the one it is drawn in)
-    let size = handle.update(cx, |_, window, _| measure(&anchor.text, window)).unwrap_or((rules::MAX_TEXT_W, rules::MAX_LINES));
-    let size = rules::size(size.0, size.1);
+    let (width, lines) = handle.update(cx, |_, window, _| measure(&anchor.text, window)).ok().flatten()
+        .unwrap_or_else(|| (rules::MAX_TEXT_W, anchor.text.lines().count().max(4)));
+    let size = rules::size(width, lines);
     let rect = if host::vertical(cx) && let Some(glass) = host::current_glass_rect_on(host::MonId::HOME, host::Kind::Right, cx).filter(|g| g.covers(&anchor.rect)) {
         rf_win::dock::preview::beside_icon((anchor.rect.top + anchor.rect.bottom) / 2, glass.left, size, scale, host::side_size_on(host::MonId::HOME, cx), work)
     } else {
@@ -292,17 +293,17 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
 
 /// The tip's text as the tip window draws it (its font at 12 px): the widest line's width, logical px, and how many lines it takes when
 /// a line wider than [`rules::MAX_TEXT_W`] wraps there (`rules::size` makes the window's size from them).
-fn measure(text: &str, window: &Window) -> (f32, usize) {
+fn measure(text: &str, window: &Window) -> Option<(f32, usize)> {
     let text: SharedString = text.to_string().into();
     let run = window.text_style().to_run(text.len());
     match window.text_system().shape_text(text, px(TEXT_PX), &[run], Some(px(rules::MAX_TEXT_W)), None) {
-        Ok(lines) => (
+        Ok(lines) => Some((
             lines.iter().map(|l| f32::from(l.width())).fold(0.0, f32::max),
             lines.iter().map(|l| l.wrap_boundaries().len() + 1).sum(),
-        ),
+        )),
         Err(e) => {
             log::warn!("tray: the tip's text could not be measured: {e:#}");
-            (rules::MAX_TEXT_W, rules::MAX_LINES)
+            None
         }
     }
 }
@@ -408,6 +409,7 @@ impl Render for TipView {
         let (pal, _) = host::frame_palette(&self.island, window);
         let dark = pal.mix < 0.5;
         let fill = glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
+        let lines = rules::lines_in_height(f32::from(window.viewport_size().height));
         div()
             .size_full()
             .bg(fill)
@@ -415,7 +417,7 @@ impl Render for TipView {
             .text_size(px(TEXT_PX))
             .px(px(rules::PAD_X))
             .py(px(rules::PAD_Y))
-            .child(div().w_full().line_height(px(rules::LINE_H)).line_clamp(rules::MAX_LINES).text_ellipsis().child(self.text.clone()))
+            .child(div().w_full().line_height(px(rules::LINE_H)).line_clamp(lines).text_ellipsis().child(self.text.clone()))
             .into_any_element()
     }
 }

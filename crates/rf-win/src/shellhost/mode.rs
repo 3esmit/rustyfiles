@@ -118,6 +118,25 @@ pub fn owner_of(hwnd: isize) -> Owner {
     Owner { class, program, path, pid, own_process: pid != 0 && pid == unsafe { GetCurrentProcessId() } }
 }
 
+/// Hides ShellAppRuntime's desktop window when it owns the shell window and shows it: a `Progman` over every monitor that draws no
+/// wallpaper, only Control Panel's solid "Background" colour, which showed as a pink line along each bottom edge and, at sign-in, as a
+/// pink screen until our desktop was up (the user's PC, 2026-12-11). rf-shellguard hides it right after starting ShellAppRuntime; the
+/// host hides it again whenever the shell window changes (ShellAppRuntime may show it again, after a display change for one). It stays
+/// the shell window: nothing that asks `GetShellWindow()` sees a difference. Never touches any other program's window. True when it hid it.
+pub fn hide_app_runtime_desktop() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, IsWindowVisible, SW_HIDE, ShowWindowAsync};
+    let h = unsafe { GetShellWindow() };
+    if h.0.is_null() || !unsafe { IsWindowVisible(h) }.as_bool() {
+        return false;
+    }
+    let o = owner_of(h.0 as isize);
+    if o.own_process || !o.program.eq_ignore_ascii_case("ShellAppRuntime.exe") {
+        return false;
+    }
+    // (asynchronously: a busy ShellAppRuntime cannot hold the UI thread that asks)
+    unsafe { ShowWindowAsync(h, SW_HIDE) }.as_bool()
+}
+
 /// The mode this host runs in, by looking.
 pub fn detect() -> ShellMode {
     decide(shell_window_owner().as_ref(), &crate::startup::system::windows_dir())

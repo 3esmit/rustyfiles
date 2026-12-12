@@ -192,6 +192,11 @@ struct PathEntry {
 /// this is the one place to change (a test reads `right.rs` and fails when the two disagree).
 pub const OWN_BUTTONS: OwnButtons = OwnButtons { volume: true, network: true, power: true };
 
+/// Whether the right island draws its Windows Security button now: the user can hide it (Settings > Dock > "Durum simgeleri"), and
+/// then Windows Security's own tray icon is the only one and stays. Set by `right.rs` each time it works out its buttons; on (the
+/// default order shows the button) until then.
+pub static SECURITY_BUTTON_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// The Windows directory (`C:\Windows`), where the programs of Windows itself live.
 fn windows_dir() -> String {
     std::env::var("SystemRoot").or_else(|_| std::env::var("windir")).unwrap_or_else(|_| "C:\\Windows".to_string())
@@ -300,6 +305,18 @@ impl Converter {
     /// Whether the dock already shows this icon as a button of its own (a Windows indicator whose button is there): see
     /// `rf_win::trayhost::own_icons`. Only the three indicator GUIDs ever cost a process lookup.
     fn duplicates_own_button(&mut self, ic: &rf_win::trayhost::TrayIcon) -> bool {
+        // Windows Security's icon is told by its program (no GUID of the indicator family): only that program's icons are looked up
+        if ic.owner_exe.trim().eq_ignore_ascii_case(own_icons::SECURITY_PROGRAM) {
+            if !SECURITY_BUTTON_SHOWN.load(std::sync::atomic::Ordering::Relaxed) {
+                return false;
+            }
+            let path = self.owner_path(ic);
+            let owner = match path.as_deref() {
+                Some(p) => Owner::Path(p),
+                None => Owner::Name(&ic.owner_exe),
+            };
+            return own_icons::is_security_program(owner, &self.windows_dir);
+        }
         let WireKey::Guid(guid) = ic.key else { return false };
         if !own_icons::needs_owner_check(Some(&guid)) {
             return false;

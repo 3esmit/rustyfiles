@@ -5,7 +5,8 @@
 //! 13 KB read back costs 0.18 ms (measured with `thumb_probe`, 256 px, JPEG q85; storing it 0.7 ms).
 //!
 //! WHAT IS KEPT: the finished picture of a thumbnail request (after it was made to fit), a JPEG (q85) when it has no
-//! transparency and a QOI file when it has. Plain file-type icons are not kept (they cost nothing to make), nor a folder's
+//! transparency and a QOI file when it has, and a file's own icon (a shortcut's, a program's: see rf-win's `make_or_read`, which
+//! makes such an icon again once it was served from here). Plain file-type icons are not kept (they cost nothing to make), nor a folder's
 //! preview (it changes when something inside the folder changes, which the folder's own time does not say), nor a picture
 //! that was made in under `MIN_COST`.
 //!

@@ -185,7 +185,9 @@ mod tests {
     }
 
     /// What the block averages cannot serve is `None`, so that the shell gets the file: a picture whose 1/8 size is smaller than
-    /// the thumbnail, a progressive file, bytes that are no JPEG, a file cut short or damaged (and none of them may panic).
+    /// the thumbnail, a file marked progressive whose first scan is the AC of the whole picture (the DC coefficients never
+    /// arrive for such a scan, so there is nothing to average), bytes that are no JPEG, a file cut short or damaged (and none of
+    /// them may panic).
     #[test]
     fn what_it_cannot_serve_is_left_to_the_shell() {
         // 1200 px is 150 blocks: too few for a 256 px thumbnail
@@ -211,6 +213,25 @@ mod tests {
         }
     }
 
+    /// A progressive file is served from its first scan, which holds the DC coefficients of every component: its block averages
+    /// match the image crate's full decode as a baseline file's do, and the AC scans that make up the rest of the file are never
+    /// read (damaging them leaves the thumbnail as it was).
+    #[test]
+    fn a_progressive_file_is_served_from_its_first_scan() {
+        let bytes = include_bytes!("../tests/data/progressive.jpg");
+        let want = reference(bytes, 256, None);
+        let got = from_bytes(bytes, 256, 4).expect("a thumbnail of a progressive file");
+        assert!(mean_diff(&got, &want) < 6.0);
+        // every scan after the first is an AC scan: flipping its bytes may not change the picture
+        let first = bytes.windows(2).position(|w| w == [0xFF, 0xDA]).expect("a scan");
+        let rest = first + 2 + bytes[first + 2..].windows(2).position(|w| w == [0xFF, 0xDA]).expect("a second scan");
+        let mut damaged = bytes.to_vec();
+        for b in &mut damaged[rest..] {
+            *b ^= 0xA5;
+        }
+        assert_eq!(from_bytes(&damaged, 256, 4).expect("the same thumbnail").data, got.data);
+    }
+
     /// The release build aborts on a panic (`panic = "abort"`), so the `catch_unwind` above holds nothing there: the decoder itself
     /// must not panic on any bytes. Random damage to the head and to the scan, with and without a restart interval, decoded
     /// directly (a panic fails this test) on one thread and on several.
@@ -220,6 +241,8 @@ mod tests {
         let mut with_dri = base[..2].to_vec();
         with_dri.extend_from_slice(&[0xFF, 0xDD, 0, 4, 0, 16]);
         with_dri.extend_from_slice(&base[2..]);
+        // the progressive file's DC scan is the newer code: damage there too
+        let progressive = include_bytes!("../tests/data/progressive.jpg").to_vec();
         let mut seed = 0x2545_F491_4F6C_DD1Du64;
         let mut next = move || {
             seed ^= seed << 13;
@@ -228,7 +251,7 @@ mod tests {
             seed
         };
         let nothing = || {};
-        for file in [&base, &with_dri] {
+        for file in [&base, &with_dri, &progressive] {
             for round in 0..1500 {
                 let mut bad = file.clone();
                 // damage the first 700 bytes (markers, tables, headers) as often as the scan

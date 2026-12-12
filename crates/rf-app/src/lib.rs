@@ -60,6 +60,7 @@ mod icons;
 mod icon_theme;
 mod keymap_editor;
 mod last_window;
+mod launch_prefetch;
 mod logfile;
 mod layouts;
 pub mod look;
@@ -83,6 +84,7 @@ mod snip;
 mod sftp_ask;
 mod shell_view;
 mod select_box;
+mod seasonal;
 mod settings_nav;
 mod settings_related;
 mod spring_load;
@@ -702,6 +704,7 @@ pub(crate) fn start_mark(step: &str) {
 
 pub fn main() {
     start_mark("main");
+    shell::timing::mark("main");
     wait_for_the_old_one();
     // Not in the installation folder: the updater renames it, and Windows refuses while it is a working directory of this process
     // or of anything this process starts (`rf_win::ownfolder`). Before everything else, so that every child inherits the way out.
@@ -760,12 +763,20 @@ pub fn main() {
     // before any shell icon/thumbnail work: see keep_gdiplus_alive (loader-lock deadlock)
     rf_win::thumbs::keep_gdiplus_alive();
     // Logs go to stderr and to rustyfiles.log in the settings folder; override the level with
-    // RUST_LOG. The hybrid renderer (gpui_windows) logs its GPU/CPU switches at info level.
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,gpui_windows=info,rustyfiles::start=info"))
+    // RUST_LOG, or with log-filter.txt in the settings folder (`logfile::filter_override`: the shell host the guard starts gets no
+    // RUST_LOG of ours). The hybrid renderer (gpui_windows) logs its GPU/CPU switches at info level.
+    let filter = std::env::var("RUST_LOG").ok().filter(|f| !f.trim().is_empty()).or_else(logfile::filter_override).unwrap_or_else(|| "warn,gpui_windows=info,rustyfiles::start=info".to_string());
+    env_logger::Builder::new()
+        .parse_filters(&filter)
         .target(env_logger::Target::Pipe(Box::new(logfile::Tee::new())))
         .format_timestamp_millis()
         .init();
     start_mark("logging");
+    // `rustyfiles --shell-restart [--log=<filter>|--log=off]`: the running shell host (or dock) ends and starts again, the guard does not
+    // count it as a crash; with `--log` the new one logs with that filter (kept in log-filter.txt until `--log=off`)
+    if std::env::args().nth(1).as_deref() == Some("--shell-restart") {
+        std::process::exit(shell_restart_cli(std::env::args().skip(2).collect()));
+    }
     // a copy of this exe showing the update window while the installed one is replaced
     if std::env::args().nth(1).as_deref() == Some(update_splash::ARG) {
         update_splash::run();
@@ -785,6 +796,13 @@ pub fn main() {
             if started { "started" } else { "not started here (off, running already, or a side process)" },
             rf_win::process_age_ms()
         );
+    }
+
+    // rustyfiles is this session's shell but its guard is gone (an update ends it): started again first (see `shell::lost_guard`).
+    // Only a start the user means (Velopack starts the app with no argument): never the background start, which a guard (or
+    // Explorer) makes, and never a test copy.
+    if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && !std::env::args().nth(1).is_some_and(|a| a.starts_with("--")) {
+        std::thread::spawn(shell::lost_guard::restart_if_lost);
     }
 
     // As default file manager we also receive shell namespaces (Control Panel = "::{…}") and
@@ -1060,7 +1078,7 @@ pub fn main() {
     } else {
         // rustyfiles runs as administrator and this launch does not: the two cannot talk, and this one ran on as a second instance
         // with its own DirectLook, left behind on every such launch (issue 1732). It says so when a window was asked for, and ends.
-        if rf_win::single_instance::runs_elevated_elsewhere(&rf_win::single_instance::instance_name()) {
+        let leave_to_elevated = || {
             log::warn!("main: rustyfiles already runs as administrator and cannot be reached from this process; this one ends");
             if !background_start && !no_window {
                 crate::i18n::set(settings::Settings::load().language);
@@ -1069,6 +1087,9 @@ pub fn main() {
                     t!("rustyfiles zaten yönetici olarak çalışıyor ve normal açılan bir rustyfiles ona ulaşamıyor. O pencereyi kullanın ya da onu kapatıp rustyfiles'ı yeniden açın."),
                 );
             }
+        };
+        if rf_win::single_instance::runs_elevated_elsewhere(&rf_win::single_instance::instance_name()) {
+            leave_to_elevated();
             return;
         }
         // (the hand-over waits for the running instance's answer, and shows the folder here when that one is leaving: see rf_win::handover)
@@ -1081,6 +1102,12 @@ pub fn main() {
                 for folder in &more_folders {
                     rf_win::handover::send_followup(folder);
                 }
+                return;
+            }
+            // the hand-over found nobody to talk to: an elevated copy that the mutex did not give away is looked for among the
+            // processes (only here, so a launch that hands over pays nothing for it; issue 1732)
+            rf_win::single_instance::Role::Primary(_) if rf_win::single_instance::elevated_copy_runs() => {
+                leave_to_elevated();
                 return;
             }
             rf_win::single_instance::Role::Primary(guard) => Some(guard),
@@ -1309,6 +1336,10 @@ pub fn main() {
             organizer::init(cx);
             // Ferry (off until the user turns it on): only the main process listens
             ferry::init(cx);
+            // the season's decorations say once that they are on, and where they are turned off
+            seasonal::notice_once(cx);
+            // an update that turned running in the background on (a settings file from before 1.2.0) says so once
+            background::notice_once(cx);
         }
         // GPUI would quit by itself when the last window closes (QuitMode::Default on Windows):
         // that cut running copies in half and makes background mode impossible. We decide.
@@ -1323,4 +1354,41 @@ pub fn main() {
     rf_win::handover::trace("main: event loop ended");
     // (the host's process says why it ended when no earlier line did)
     shell::exits::after_run();
+    if dock::restart_requested() {
+        restart_host_after_run();
+    }
+}
+
+/// The host's exit code that asks the guard to start it again without counting a crash (`rf_shellguard::machine::EXIT_RESTART`).
+const EXIT_RESTART: i32 = 77;
+
+/// A host that ended for a `restart` message starts again. Started by the guard (the Windows shell): exit code [`EXIT_RESTART`], and
+/// the guard starts the installed host again. WHY NOT a new process of our own there: the guard starts one too, and two hosts of one
+/// group meet, the second leaves at once, and the guard counts that as a crash (2026-12-11, the shell went back to Explorer). Beside
+/// Explorer nobody else starts it: a new `--shell` that waits for this process to end.
+fn restart_host_after_run() {
+    if std::env::var_os(rf_win::shellhost::ready::VAR).is_some() {
+        log::warn!("shell host: ending with code {EXIT_RESTART} so that the guard starts it again");
+        std::process::exit(EXIT_RESTART);
+    }
+    let Ok(me) = std::env::current_exe() else { return };
+    let pid = std::process::id().to_string();
+    match std::process::Command::new(&me).arg("--shell").env(AFTER_EXIT_ENV, &pid).current_dir(std::env::temp_dir()).spawn() {
+        Ok(_) => log::warn!("shell host: a new host was started to follow this one"),
+        Err(e) => log::warn!("shell host: the new host did not start: {e}"),
+    }
+}
+
+/// `--shell-restart [--log=<filter>|--log=off]`: writes or removes log-filter.txt, then tells the running host to restart. 0 when a
+/// host took the message, 1 when none answered, 2 when the filter could not be written.
+fn shell_restart_cli(rest: Vec<String>) -> i32 {
+    for a in &rest {
+        if let Some(filter) = a.strip_prefix("--log=") {
+            if let Err(e) = logfile::set_filter_override(filter) {
+                eprintln!("log-filter.txt: {e}");
+                return 2;
+            }
+        }
+    }
+    if rf_win::single_instance::send_to(dock::control::APP, "restart") { 0 } else { 1 }
 }

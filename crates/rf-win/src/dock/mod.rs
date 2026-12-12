@@ -135,7 +135,7 @@ pub mod winops;
 pub mod zoomwatch;
 
 pub use layout::{Islands, Rect, Widths};
-pub use model::{ClickAction, DockApp, DockItem, IconSource, Launch, PinnedApp, Place};
+pub use model::{ClickAction, DockApp, DockItem, HiddenPlaces, IconSource, Launch, PinnedApp, Place};
 pub use system::{DockSystem, MonitorInfo, SystemEvent, primary_monitor};
 
 /// The window in front for the click decision: its root owner (a dialog of an app counts as that app being in front), 0 when none.

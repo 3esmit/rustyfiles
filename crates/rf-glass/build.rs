@@ -1,9 +1,9 @@
-//! Compiles the glass shaders (`src/glass/glass.hlsl`) at build time, so the program does not have to at every start.
+//! Compiles the glass shaders (`src/glass.hlsl`) at build time, so the program does not have to at every start.
 //!
 //! WHY. `D3DCompile` of the four entry points took about 160 ms of CPU on the engine thread (the pixel shader of the glass alone about
 //! 150 ms) and added about 2 to 5 MB of working set, in every process that attaches glass: the app, and the dock as a process of its own,
 //! and again whenever the engine went idle and came back. The bytecode is only about 36 KB and does not depend on the graphics driver
-//! (shader model 5.0), so it can be made once, here, and embedded (`glass/gpu.rs` includes the files written below).
+//! (shader model 5.0), so it can be made once, here, and embedded (`gpu.rs` includes the files written below).
 //!
 //! HOW. `d3dcompiler_47.dll` from System32 is loaded and `D3DCompile` called through a hand-written declaration (no build dependency:
 //! the `windows` crate would be built a second time for the host just for this). The flags are those `gpu.rs::compile` uses for the
@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// What gets compiled: output file, entry point, target profile, extra flags. Keep in step with `Renderer::new` in `glass/gpu.rs`.
+/// What gets compiled: output file, entry point, target profile, extra flags. Keep in step with `Renderer::new` in `gpu.rs`.
 const SHADERS: [(&str, &str, &str, u32); 5] = [
     ("vs_main.dxbc", "VSMain", "vs_5_0", 0),
     ("ps_crop.dxbc", "PSCrop", "ps_5_0", 0),
@@ -28,9 +28,9 @@ const D3DCOMPILE_IEEE_STRICTNESS: u32 = 1 << 13;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=src/glass/glass.hlsl");
+    println!("cargo:rerun-if-changed=src/glass.hlsl");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let src = std::fs::read("src/glass/glass.hlsl").expect("src/glass/glass.hlsl");
+    let src = std::fs::read("src/glass.hlsl").expect("src/glass.hlsl");
     for (file, entry, target, flags) in SHADERS {
         let bytes = match compile(&src, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3 | flags) {
             Ok(b) => b,

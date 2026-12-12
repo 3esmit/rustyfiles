@@ -81,6 +81,68 @@ pub fn explorer_is_shell() -> bool {
     }
 }
 
+/// The event a guard watching this session's shell keeps open for its whole life (its escape chord's, see rf-shellguard's `main`).
+pub const GUARD_EVENT: &str = "Local\\rustyfiles-shellguard-escape";
+
+/// Whether a guard may be watching this session's shell: its event can be opened, or any `rustyfiles-shellguard.exe` runs in this
+/// session. The process counts too because a guard Winlogon has just started makes its event only after it has started the app in
+/// the background (the sign-in of 2026-12-11: that app saw no event, started a second guard, the two shell hosts met, and the first
+/// guard fell back to Explorer with the Shell value deleted). After an update none runs at all: Velopack ends them all.
+pub fn guard_running() -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows::Win32::System::Threading::{GetCurrentProcessId, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
+    let name: Vec<u16> = GUARD_EVENT.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `name` is NUL-terminated; every handle opened is closed here.
+    unsafe {
+        if let Ok(h) = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, windows::core::PCWSTR(name.as_ptr())) {
+            let _ = CloseHandle(h);
+            return true;
+        }
+        let mut mine = 0u32;
+        let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut mine);
+        // a list that cannot be read counts as "a guard runs": starting a second one is the harm to avoid
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return true };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = false;
+        let mut more = Process32FirstW(snap, &mut e).is_ok();
+        while more {
+            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case(GUARD_FILE) {
+                let mut session = u32::MAX;
+                if ProcessIdToSessionId(e.th32ProcessID, &mut session).is_err() || session == mine {
+                    found = true;
+                    break;
+                }
+            }
+            more = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+/// Starts `guard` as this session's shell, the way Winlogon starts it at sign-in: its own process, no console, its working folder
+/// the user's profile (one inside the install folder would keep the next update from replacing it), and without the shell host's
+/// ready event in its environment (the guard makes its own).
+pub fn start_guard(guard: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let mut cmd = std::process::Command::new(guard);
+    if let Some(home) = std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()) {
+        cmd.current_dir(home);
+    }
+    cmd.env_remove(crate::shellhost::ready::VAR)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .map(|_| ())
+}
+
 /// At uninstall: Windows gets Explorer back. Returns whether the switch was on.
 ///
 /// WHY (issue 1086: "Uninstall leaves HKCU\...\Winlogon\Shell pointing to deleted rustyfiles-shellguard.exe"). The uninstall took

@@ -1,4 +1,4 @@
-//! Windows of ours that must not stay minimized: the dock's islands and the desktop cover.
+//! Windows of ours that must not stay minimized: the dock's islands, the desktop cover and the dock's panel pop-ups.
 //!
 //! While another program worked on the screen (an assistant that drives the computer and puts every window away
 //! first) the dock and the desktop were gone, and nothing brought them back: the islands and the covers had been MINIMIZED like

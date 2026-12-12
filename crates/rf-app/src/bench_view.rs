@@ -161,7 +161,7 @@ fn machine_line(m: &Machine) -> String {
 fn speedup(r: &Results, test: OpenTest, other: AppKind) -> Option<(f64, f64)> {
     let o = r.open.iter().find(|o| o.test == test)?;
     let theirs = o.apps.iter().find(|a| a.app == other)?.median()?;
-    let ours = ours_like(o, theirs.shared)?;
+    let ours = ours_like(o, theirs.shared || other == AppKind::Explorer)?;
     Some((ours, theirs.settled_ms))
 }
 
@@ -548,6 +548,11 @@ fn card_svg(r: &Results) -> String {
     let mut rows: Vec<(AppKind, f64, bool)> = row.map(|o| o.apps.iter().filter_map(|a| a.median().map(|m| (a.app, m.settled_ms, m.shared))).collect()).unwrap_or_default();
     let version = |k: AppKind| row.and_then(|o| o.apps.iter().find(|a| a.app == k)).and_then(|a| a.version.clone());
     rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // rustyfiles as it runs for everyone with the default setting, in the background, as Arke and Files are measured; its start
+    // from scratch only when the background run was not measured (the user, 2026-12-11: "hepsi öyle çünkü")
+    if rows.iter().any(|x| x.0 == AppKind::Rustyfiles && x.2) {
+        rows.retain(|x| x.0 != AppKind::Rustyfiles || x.2);
+    }
     // at most four bars: rustyfiles and File Explorer always, then the fastest of the others (one very slow app would shrink the
     // others to dots)
     let mut keep: Vec<(AppKind, f64, bool)> = rows.iter().filter(|x| matches!(x.0, AppKind::Rustyfiles | AppKind::Explorer)).cloned().collect();
@@ -562,7 +567,8 @@ fn card_svg(r: &Results) -> String {
     keep.sort_by(|a, b| a.1.total_cmp(&b.1));
     let explorer_row = rows.iter().find(|x| x.0 == AppKind::Explorer);
     let explorer = explorer_row.map(|x| x.1);
-    let ours = row.and_then(|o| ours_like(o, explorer_row.is_some_and(|x| x.2)));
+    // (File Explorer's process is the shell, always running: it is set beside rustyfiles in the background too)
+    let ours = row.and_then(|o| ours_like(o, true));
 
     // the background, the wordmark, who measured it where
     let mut s = format!(
@@ -1285,6 +1291,35 @@ mod tests {
         assert!(std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().map(|o| !String::from_utf8_lossy(&o.stdout).contains("rustyfiles")).unwrap(), "the background copy was ended");
         let pic = rf_win::bench::render_card(&super::card_svg(&r), 1.0, crate::brand::FONTS).unwrap();
         std::fs::write(std::env::temp_dir().join("rf-bench-card-background.png"), &pic.png).unwrap();
+    }
+
+    /// A short look against the others: the 100 000-file folder only, rustyfiles from scratch and in the background, File Explorer
+    /// and Arke when installed; the card goes to %TEMP%\rf-bench-card-quick.png. Put the RELEASE rustyfiles.exe beside the test
+    /// runner first (`rustyfiles_app` starts the one beside it). Opens windows and needs the mouse left alone for a minute or two:
+    /// run by hand (`cargo test -p rf-app --lib quick_versus -- --ignored --nocapture`). The last results of Settings › Speed test
+    /// are kept and put back.
+    #[test]
+    #[ignore]
+    fn quick_versus() {
+        use rf_win::bench::AppKind;
+        let last = crate::bench::bench_dir().join("results.json");
+        let kept = std::fs::read(&last).ok();
+        let mut apps = vec![crate::bench::rustyfiles_app(), crate::bench::rustyfiles_warm_app()];
+        apps.extend(rf_win::bench::detect().into_iter().filter(|a| matches!(a.kind, AppKind::Explorer | AppKind::Arke)));
+        let plan = crate::bench::Plan { apps, open: vec![crate::bench::OpenTest::Files100k], copy: false, engines: false };
+        let r = crate::bench::run(&plan, &|_| {}, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        match kept {
+            Some(b) => std::fs::write(&last, b).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&last);
+            }
+        }
+        for a in &r.open[0].apps {
+            let runs: Vec<String> = a.runs.iter().map(|x| format!("{:.0}{}", x.settled_ms, if x.shared { "*" } else { "" })).collect();
+            eprintln!("{:?} {:?}: median {:?} ms, memory {:?} MB, runs [{}] {:?}", a.app, a.version, a.median().map(|m| m.settled_ms.round()), a.median().map(|m| m.private_ws >> 20), runs.join(", "), a.error);
+        }
+        let pic = rf_win::bench::render_card(&super::card_svg(&r), 1.0, crate::brand::FONTS).unwrap();
+        std::fs::write(std::env::temp_dir().join("rf-bench-card-quick.png"), &pic.png).unwrap();
     }
 
     /// Draws the card from the last results on this machine (when there are any) to %TEMP%.

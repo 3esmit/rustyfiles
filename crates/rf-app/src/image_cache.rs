@@ -249,11 +249,20 @@ pub(crate) fn to_render_image(b: &Bgra) -> Option<Arc<RenderImage>> {
 
 impl ImageCache {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        Self::make(false, cx)
+    }
+
+    /// The cache of the desktop of rustyfiles as the shell: its workers at normal priority (see `ThumbPool::with_priority`).
+    pub fn new_foreground(cx: &mut Context<Self>) -> Self {
+        Self::make(true, cx)
+    }
+
+    fn make(foreground: bool, cx: &mut Context<Self>) -> Self {
         let (tx, mut rx) = mpsc::unbounded::<Response>();
         let workers = std::thread::available_parallelism().map(|n| (n.get() / 4).clamp(2, 4)).unwrap_or(2);
         // video thumbnails from our own engine (rf-win does not know it; see video_thumb.rs)
         crate::video_thumb::register();
-        let pool = ThumbPool::new(workers, move |r| {
+        let pool = ThumbPool::with_priority(workers, foreground, move |r| {
             let _ = tx.unbounded_send(r);
         });
         let task = cx.spawn(async move |this, cx| {
@@ -889,6 +898,8 @@ impl ImageCache {
                 let mut req = Request::new(key, path, size, kind);
                 req.urgent = urgent && wants_thumb;
                 req.fit = fit;
+                // a shortcut's, a program's own icon: kept in our thumbnail files (see rf-win's `make_or_read`)
+                req.keep_icon = own && !wants_thumb && !e.is_dir();
                 req
             },
             per_file,

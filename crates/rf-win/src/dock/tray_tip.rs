@@ -155,8 +155,6 @@ pub const MIN_W: f32 = 48.0;
 pub const PAD_X: f32 = 10.0;
 pub const PAD_Y: f32 = 6.0;
 pub const LINE_H: f32 = 16.0;
-/// The most lines shown; the rest is cut.
-pub const MAX_LINES: usize = 4;
 /// The gap between the icon's top edge and the window's bottom edge, logical px.
 pub const GAP: f32 = 8.0;
 
@@ -190,7 +188,7 @@ pub const MAX_TEXT_W: f32 = MAX_W - 2.0 * PAD_X;
 
 /// The window's size, logical px, for a text whose widest line is `text_w` logical px wide and that takes `lines` lines at
 /// [`MAX_TEXT_W`], both as the text was measured in the tip's own font (`rf-app/src/dock/tray_tip.rs`): as wide as the text up to
-/// [`MAX_W`], at least [`MIN_W`], and as tall as its lines up to [`MAX_LINES`].
+/// [`MAX_W`], at least [`MIN_W`], and as tall as its measured lines. Placement caps the window to the monitor's work area.
 ///
 /// WHY MEASURED and not a width per character: one width for every character was too wide for Latin letters (a short English tip
 /// had a wide empty end) and too narrow for Japanese, Chinese or Korean ones, which are about twice as wide: the tip was cut
@@ -198,7 +196,13 @@ pub const MAX_TEXT_W: f32 = MAX_W - 2.0 * PAD_X;
 pub fn size(text_w: f32, lines: usize) -> (f32, f32) {
     // (one pixel more than measured: a width rounded down to the device's pixels would cut the last letter off)
     let w = (text_w.ceil() + 1.0 + 2.0 * PAD_X).clamp(MIN_W, MAX_W);
-    (w, 2.0 * PAD_Y + lines.clamp(1, MAX_LINES) as f32 * LINE_H)
+    (w, 2.0 * PAD_Y + lines.max(1) as f32 * LINE_H)
+}
+
+/// How many complete lines the placed tooltip can display, including the effect of its padding.
+pub fn lines_in_height(height: f32) -> usize {
+    // The requested size is rounded to device pixels, so it can lose half a logical pixel.
+    ((height + 0.5 - 2.0 * PAD_Y) / LINE_H).floor().max(1.0) as usize
 }
 
 /// The window's rectangle (device px, screen coordinates) for a tip of `size` logical px that sits above an icon whose top edge is
@@ -341,9 +345,19 @@ mod tests {
         let (w, h) = size(MAX_TEXT_W, 3);
         assert_eq!(w, MAX_W);
         assert_eq!(h, 12.0 + 16.0 * 3.0);
-        // never more than four lines, never fewer than one, never narrower than the least
-        assert_eq!(size(10.0, 20).1, 12.0 + 16.0 * MAX_LINES as f32);
+        // Longer tips need room for their whole measured text (issue 1999).
+        assert_eq!(size(10.0, 6).1, 12.0 + 16.0 * 6.0);
         assert_eq!(size(0.0, 0), (MIN_W, 12.0 + 16.0));
+    }
+
+    #[test]
+    fn the_tip_uses_the_lines_that_fit_after_placement() {
+        let size = size(70.0, 6);
+        assert_eq!(lines_in_height(size.1 - 0.4), 6);
+        let work = Rect::new(0, 0, 800, 112);
+        let placed = rect(400, 90, 108, size, 1.5, work);
+        assert_eq!(placed.height(), work.height());
+        assert_eq!(lines_in_height(placed.height() as f32 / 1.5), 3);
     }
 
     #[test]

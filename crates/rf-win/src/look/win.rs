@@ -4,8 +4,8 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetCursorPos, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WINDOW_STYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    CreateWindowExW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetCursorPos, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WINDOW_STYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::PCWSTR;
 
@@ -68,9 +68,13 @@ pub fn raise_without_focus(hwnd: isize) {
 
 /// Pencereyi mantıksal dikdörtgene taşır (`scale`: pencerenin DPI ölçeği).
 pub fn set_rect(hwnd: isize, rect: [f32; 4], scale: f32) {
+    let hwnd = h(hwnd);
     let p = |v: f32| (v * scale).round() as i32;
     unsafe {
-        let _ = SetWindowPos(h(hwnd), None, p(rect[0]), p(rect[1]), p(rect[2]), p(rect[3]), SWP_NOZORDER | SWP_NOACTIVATE);
+        // A queued fit can reach the window after it has been maximized (issue 2002).
+        if !IsZoomed(hwnd).as_bool() {
+            let _ = SetWindowPos(hwnd, None, p(rect[0]), p(rect[1]), p(rect[2]), p(rect[3]), SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
 }
 
@@ -171,6 +175,37 @@ pub fn pointer_in_top_strip(hwnd: isize, strip: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_maximized_preview_keeps_its_bounds_when_a_fit_runs() {
+        use super::{CreateWindowExW, IsZoomed, PCWSTR, set_rect};
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetWindowRect, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW};
+
+        // A hidden window can have the maximize style without taking focus from the desktop.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW | WS_MAXIMIZE,
+                32, 32, 320, 240,
+                None, None, None, None,
+            )
+        }.expect("create a maximized preview window");
+        let (mut before, mut after) = (RECT::default(), RECT::default());
+        unsafe {
+            let maximized = IsZoomed(hwnd).as_bool();
+            let before_result = GetWindowRect(hwnd, &mut before);
+            set_rect(hwnd.0 as isize, [52.0, 52.0, 400.0, 300.0], 1.0);
+            let after_result = GetWindowRect(hwnd, &mut after);
+            let _ = DestroyWindow(hwnd);
+            assert!(maximized);
+            before_result.unwrap();
+            after_result.unwrap();
+        }
+        assert_eq!((before.left, before.top, before.right, before.bottom), (after.left, after.top, after.right, after.bottom));
+    }
+
     #[test]
     fn the_top_strip_is_the_first_rows_of_the_client_area_and_nothing_outside_it() {
         use super::in_top_strip;

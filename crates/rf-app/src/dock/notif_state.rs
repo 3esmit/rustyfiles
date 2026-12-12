@@ -1,14 +1,14 @@
-//! What the dock keeps of the notification list while the bell's panel is CLOSED: a count, nothing else (for the bell's dot).
+//! What the dock keeps of the notification list while the bell's panel is CLOSED: a count, nothing else (for the bell's badge).
 //!
 //! It is read once when the dock starts, again when the panel closes (the panel tells what it last saw) and, when the notification
 //! folder of Windows changes, once per burst of changes (`rf_win::toasts::hint`: a plain directory-change wait, no polling). So the
-//! dot is as fresh as the last signal; if the folder cannot be watched it is as fresh as the last time the panel was open. The
+//! badge is as fresh as the last signal; if the folder cannot be watched it is as fresh as the last time the panel was open. The
 //! texts of the notifications are never kept here: they are read for the count and dropped.
 //!
 //! While the panel is open the folder's changes are not read at all ([`panel_open`]): the panel polls the list itself.
 //!
 //! Everything starts only with the setting "rustyfiles bildirim panelini kullan" (`dock_own_notifications`, on by default); switched
-//! off, the worker and the folder watch end and the bell shows no dot (it opens Windows' own centre as before).
+//! off, the worker and the folder watch end and the bell shows no badge (it opens Windows' own centre as before).
 
 use futures::StreamExt;
 use gpui_kit::*;
@@ -60,7 +60,7 @@ fn apply(c: DotCount, cx: &mut App) {
     redraw_bells(right, cx);
 }
 
-/// Every dock's bell draws again (the dot is read from here by the right island of each monitor's dock, not only by the home one's).
+/// Every dock's bell draws again (the badge is read from here by the right island of each monitor's dock, not only by the home one's).
 fn redraw_bells(home: Entity<RightIsland>, cx: &mut App) {
     let id = home.entity_id();
     home.update(cx, |_, cx| cx.notify());
@@ -86,7 +86,7 @@ pub fn sync(cx: &mut App) {
         let dot = toasts::hint::start(move |c| {
             let _ = tx.unbounded_send(c);
         });
-        log::debug!("notifications: the dot is followed (the folder is watched: {})", dot.hinted());
+        log::debug!("notifications: the badge's count is followed (the folder is watched: {})", dot.hinted());
         let s = cx.global_mut::<NotifState>();
         // (switched on while the panel is open: the worker starts paused)
         dot.pause(s.panel_open);
@@ -115,12 +115,12 @@ pub fn panel_open(open: bool, cx: &mut App) {
     }
 }
 
-/// The bell wears its dot: access is there and the list is not empty.
-pub fn dot_visible(cx: &App) -> bool {
-    cx.try_global::<NotifState>().is_some_and(|s| s.dot.is_some() && toasts::dot_visible(s.access, s.count))
+/// The number on the bell's badge (issue 1953): the count of notifications, while the badge is worn.
+pub fn badge(cx: &App) -> Option<usize> {
+    cx.try_global::<NotifState>().filter(|s| s.dot.is_some() && toasts::dot_visible(s.access, s.count)).map(|s| s.count)
 }
 
-/// The open panel found this: the dot follows at once, and the worker takes it as the count.
+/// The open panel found this: the badge follows at once, and the worker takes it as the count.
 pub fn told_by_panel(access: Access, count: usize, cx: &mut App) {
     if !cx.has_global::<NotifState>() {
         return;

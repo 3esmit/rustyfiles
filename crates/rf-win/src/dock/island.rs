@@ -9,8 +9,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GCL_STYLE, GWL_EXSTYLE, GWLP_WNDPROC, GetClassLongPtrW, GetWindowLongPtrW, HWND_TOPMOST, IsWindowVisible, MINMAXINFO, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
-    WM_WINDOWPOSCHANGING, WNDPROC, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_DPICHANGED, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_WINDOWPOSCHANGING, WNDPROC, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 use super::layout::Rect;
@@ -54,6 +55,35 @@ fn is_frameless(hwnd: isize) -> bool {
     FRAMELESS.lock().unwrap_or_else(|p| p.into_inner()).contains(&hwnd)
 }
 
+/// The rectangle each dock window's CLIENT area was last placed at (device px, screen coordinates, `right` and `bottom` exclusive):
+/// what the dock worked out, and what a window keeps when the display it is on changes its scale (see `island_proc`).
+static PLACED: std::sync::Mutex<Vec<(isize, Rect)>> = std::sync::Mutex::new(Vec::new());
+
+fn placed() -> std::sync::MutexGuard<'static, Vec<(isize, Rect)>> {
+    PLACED.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Remembers `client` as where `hwnd`'s client area goes. Everything that places a dock window says so first ([`place`], and the
+/// panels' `show_at`), so that a window that lands on a display with another scale keeps that rectangle instead of the one the system
+/// suggests for the move.
+pub fn remember(hwnd: isize, client: Rect) {
+    let mut list = placed();
+    match list.iter_mut().find(|(h, _)| *h == hwnd) {
+        Some(slot) => slot.1 = client,
+        None => list.push((hwnd, client)),
+    }
+}
+
+/// Where the dock last placed `hwnd`'s client area, `None` for a window it never placed.
+pub fn remembered(hwnd: isize) -> Option<Rect> {
+    placed().iter().find(|(h, _)| *h == hwnd).map(|(_, r)| *r)
+}
+
+/// The window is going: a handle may be reused by another window later.
+fn forget(hwnd: isize) {
+    placed().retain(|(h, _)| *h != hwnd);
+}
+
 /// The reply of a window with no frame to "how big is your client area" (`WM_NCCALCSIZE`): 0 with the rectangle left as it came, which
 /// is "all of the window". GPUI's own answer takes the system's resize frame off on three sides (8 px at 100 %).
 pub fn frameless_reply(msg: u32, frameless: bool) -> Option<isize> {
@@ -94,7 +124,20 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     if msg == WM_NCDESTROY {
         PREVIOUS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(h, _)| *h != hwnd.0 as isize);
         FRAMELESS.lock().unwrap_or_else(|p| p.into_inner()).retain(|h| *h != hwnd.0 as isize);
+        forget(hwnd.0 as isize);
         crate::stayup::forget(hwnd.0 as isize);
+    }
+    // A display that a window is moved onto may have another scale, and the rectangle Windows suggests for the move is the old one
+    // scaled by the ratio of the two DPIs. That is not a rectangle the dock asked for: a calendar of 340 x 584 design px opened on a
+    // 100 % display after the 125 % one came out 272 x 467 and cut off its last day column and its agenda (issue 1842). The window
+    // keeps where the dock placed it, told again once the new scale is taken (so its size is read again in this display's pixels).
+    if msg == WM_DPICHANGED {
+        // SAFETY: `prev` is the procedure `SetWindowLongPtrW(GWLP_WNDPROC)` returned for this very window
+        let told = unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(prev), hwnd, msg, wp, lp) };
+        if let Some(client) = remembered(hwnd.0 as isize) {
+            place(hwnd.0 as isize, client);
+        }
+        return told;
     }
     // SAFETY: `prev` is the procedure `SetWindowLongPtrW(GWLP_WNDPROC)` returned for this very window
     unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(prev), hwnd, msg, wp, lp) }
@@ -195,6 +238,7 @@ pub fn make_popup(hwnd: isize) -> anyhow::Result<()> {
 /// glass, laid out for the full size, lost its right end and its bottom edge (measured on a running dock: a 278 x 50 glass in a
 /// 268 x 48 client area).
 pub fn place(hwnd: isize, r: Rect) -> bool {
+    remember(hwnd, r);
     let o = super::panel::outer_for_client(r, super::panel::frame_insets(hwnd));
     unsafe { SetWindowPos(hwnd_of(hwnd), Some(HWND_TOPMOST), o.left, o.top, o.width().max(1), o.height().max(1), SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING).is_ok() }
 }
@@ -341,6 +385,48 @@ mod tests {
         unsafe { SetWindowPos(h, None, want.left, want.top, want.width(), want.height(), SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) }.expect("resized");
         assert_eq!(rect(key), Some(want), "WM_WINDOWPOSCHANGING must not re-clamp height to SM_CYMIN");
         unsafe { DestroyWindow(h) }.expect("destroyed");
+    }
+
+    /// A REAL WINDOW, never shown, whose toolkit procedure takes the rectangle Windows suggests when a window lands on a display at
+    /// another scale (the old rectangle scaled by the ratio of the two DPIs, as the toolkit's own does): what the dock placed stays
+    /// where it placed it, and the size the app draws in follows the new display's pixels. A calendar of 340 x 584 design px opened on a
+    /// 100 % display after the 125 % one came out 272 x 467 and lost its last day column and its agenda (issue 1842).
+    #[test]
+    fn a_change_of_display_keeps_the_rectangle_the_dock_placed() {
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_WNDPROC, SendMessageW, SetWindowLongPtrW, WINDOW_EX_STYLE, WS_CAPTION, WS_CLIPCHILDREN,
+        };
+        use windows::core::w;
+
+        /// What a window's own procedure does with `WM_DPICHANGED`: take the suggested rectangle.
+        unsafe extern "system" fn takes_the_suggestion(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == WM_DPICHANGED {
+                let suggested = unsafe { *(lp.0 as *const RECT) };
+                unsafe { SetWindowPos(hwnd, None, suggested.left, suggested.top, suggested.right - suggested.left, suggested.bottom - suggested.top, SWP_NOZORDER | SWP_NOACTIVATE) }
+                    .expect("taken");
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        let h = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_CAPTION | WS_CLIPCHILDREN, 300, 200, 220, 174, None, None, None, None) }.expect("a hidden window");
+        let key = h.0 as isize;
+        let before = unsafe { SetWindowLongPtrW(h, GWLP_WNDPROC, takes_the_suggestion as *const () as isize) };
+        assert_ne!(before, 0, "the window had a procedure of its own to ask");
+        make_popup(key).expect("the window exists");
+        // the calendar's size on a 100 % display, placed there from a 125 % one: the dock asked for 340 x 584 and got the window it placed
+        let want = Rect::from_xywh(1200, 300, 340, 584);
+        assert!(place(key, want));
+        assert_eq!(rect(key), Some(want));
+        // the same move again, this time with the system's suggestion for it in hand
+        let mut suggested = RECT { left: 1200, top: 300, right: 1200 + 272, bottom: 300 + 467 };
+        let dpi = 96 | 96 << 16;
+        unsafe { SendMessageW(h, WM_DPICHANGED, Some(WPARAM(dpi)), Some(LPARAM(&mut suggested as *mut RECT as isize))) };
+        assert_eq!(rect(key), Some(want), "the calendar keeps the rectangle its columns were laid out for");
+        assert_eq!(remembered(key), Some(want));
+        unsafe { DestroyWindow(h) }.expect("destroyed");
+        assert_eq!(remembered(key), None, "forgotten with the window");
     }
 
     #[test]

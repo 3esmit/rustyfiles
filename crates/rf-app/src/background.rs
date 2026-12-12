@@ -192,3 +192,60 @@ pub fn op_finished(ops: &Entity<Ops>, id: u64, cx: &mut App) {
     };
     rf_win::tray::notify(head, &body);
 }
+
+/// Says once that an update turned running in the background on (`Settings::migrate`, for a file from before 1.2.0), with a button
+/// that turns it off again and one that opens its page. A notification that could not be shown is tried again at the next start.
+pub fn notice_once(cx: &mut App) {
+    use futures::StreamExt;
+    if !cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.background_notice_due) {
+        return;
+    }
+    // the notification needs the Start menu's shortcut (its app id); a portable copy has none
+    if !dirs::data_dir().is_some_and(|d| d.join(r"Microsoft\Windows\Start Menu\Programs\rustyfiles.lnk").exists()) {
+        return;
+    }
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
+    let lines = [t!("Pencereyi kapatınca bildirim alanında hazır bekler, klasörler birkaç kat hızlı açılır. İstemezsen buradan kapatabilirsin.")];
+    let buttons = [
+        rf_win::toast_post::Button { label: t!("Arka planı kapat").to_string(), argument: "background:off".into() },
+        rf_win::toast_post::Button { label: t!("Ayarlar").to_string(), argument: "background:settings".into() },
+    ];
+    let toast = rf_win::toast_post::Toast {
+        tag: "background",
+        title: t!("rustyfiles artık arka planda hazır bekliyor"),
+        lines: &lines,
+        launch: "background:settings",
+        buttons: &buttons,
+        stays: false,
+    };
+    match rf_win::toast_post::show(crate::installer::APP_ID, &toast, move |arg| {
+        let _ = tx.unbounded_send(arg);
+    }) {
+        Ok(()) => {
+            crate::settings::update(cx, |s| s.background_notice_due = false);
+            cx.spawn(async move |cx| {
+                while let Some(arg) = rx.next().await {
+                    cx.update(|cx| on_notice(&arg, cx));
+                }
+            })
+            .detach();
+        }
+        Err(e) => log::info!("background: no notification ({e}); it is tried again at the next start"),
+    }
+}
+
+/// A button of the notice, or a click on it. Turning it off counts as the answer of the tip that offers it, so the tip does not ask.
+fn on_notice(arg: &str, cx: &mut App) {
+    match arg {
+        "background:off" => crate::settings::update(cx, |s| {
+            s.run_in_background = false;
+            if !s.tips_done.iter().any(|t| t == "background") {
+                s.tips_done.push("background".into());
+            }
+        }),
+        "background:settings" => {
+            crate::settings_view::open_place(crate::settings_nav::Place::sub(crate::settings_nav::Sub::GeneralStartup), cx)
+        }
+        _ => {}
+    }
+}

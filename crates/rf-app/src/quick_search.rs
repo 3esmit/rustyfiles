@@ -38,7 +38,9 @@ const FILE_NAME_MATCH: i32 = 60;
 const RUN_COMMAND: i32 = 990;
 /// Results per kind.
 const MAX_APPS: usize = 4;
-const MAX_FILES: usize = 7;
+pub(crate) const DEFAULT_FILE_RESULT_LIMIT: usize = 7;
+/// The most file candidates the index returns per drive (issue 1847).
+pub(crate) const MAX_FILE_RESULT_LIMIT: usize = 60;
 const MAX_BOOKMARKS: usize = 3;
 /// Minimum pointer travel (logical px) before a held press becomes a file drag.
 const DRAG_THRESHOLD_PX: f32 = 8.0;
@@ -886,11 +888,16 @@ pub(crate) struct FilesFound {
 /// shortcut of SendTo (`%APPDATA%\Microsoft\Windows\SendTo`) that Everything finds.
 static INCLUDE_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub(crate) fn set_include_hidden(on: bool) {
-    INCLUDE_HIDDEN.store(on, std::sync::atomic::Ordering::Relaxed);
+// Both the HyperSearch popup and the Dock search for files off the UI thread.
+static FILE_RESULT_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(DEFAULT_FILE_RESULT_LIMIT);
+
+pub(crate) fn set_file_search_options(include_hidden: bool, result_limit: usize) {
+    INCLUDE_HIDDEN.store(include_hidden, std::sync::atomic::Ordering::Relaxed);
+    FILE_RESULT_LIMIT.store(result_limit, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
+    let limit = FILE_RESULT_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
     let q = fold(query.trim());
     let (used, lift) = lifts(query);
     let mut index_building = false;
@@ -928,7 +935,7 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
         // tens of thousands of files)
         let rank = |name: &str| if glob { Some(500) } else { score(name, &q) };
         let hidden = INCLUDE_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
-        if let Some(found) = rf_win::indexer::search_ranked(query.trim(), &root, hidden, 60, &rank) {
+        if let Some(found) = rf_win::indexer::search_ranked(query.trim(), &root, hidden, MAX_FILE_RESULT_LIMIT, &rank) {
             for (_, p) in found {
                 add(p, &mut hits);
             }
@@ -952,7 +959,7 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
         })
         .collect();
     f.sort_by_key(|i| std::cmp::Reverse(i.score));
-    f.truncate(MAX_FILES);
+    f.truncate(limit);
     for i in &mut f {
         if let Target::Path { path, dir } = &mut i.target {
             *dir = std::fs::metadata(&*path).is_ok_and(|m| m.is_dir());
@@ -1709,6 +1716,9 @@ impl Render for QuickSearch {
                                 .px_4()
                                 .gap_3()
                                 .items_center()
+                                .relative()
+                                // the New Year's frost (seasonal.rs)
+                                .when(crate::seasonal::on(cx), |d| d.child(crate::seasonal::frost(12., p.dark)))
                                 .child(Icon::new(L::Search).size(px(20.)).text_color(p.text_secondary))
                                 .child(div().flex_1().text_lg().child(crate::text_menu::input(&self.input).appearance(false))),
                         )

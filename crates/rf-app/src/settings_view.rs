@@ -366,7 +366,7 @@ pub(crate) fn note_as(sub: Sub) {
 /// The old pages that give rows to sub-pages, and to which (in the order a sub-page shows rows from several pages). A page not in
 /// the list gives all its rows to its own sub-page (`nav::from_old`).
 const SOURCES: &[(Page, &[Sub])] = &[
-    (Page::General, &[Sub::GeneralLanguage, Sub::GeneralStartup, Sub::Tabs, Sub::ContextMenu, Sub::TwinPane, Sub::Scrolling, Sub::Shortcuts]),
+    (Page::General, &[Sub::GeneralLanguage, Sub::GeneralStartup, Sub::Tabs, Sub::ContextMenu, Sub::TwinPane, Sub::Scrolling, Sub::Shortcuts, Sub::GeneralSeasonal]),
     (Page::Files, &[Sub::FilesView, Sub::FilesBehaviour, Sub::FilesDelete, Sub::FilesArchives, Sub::FilesCopy, Sub::FileSearch, Sub::GeneralLanguage, Sub::FilesSizes, Sub::AppearanceSidebar, Sub::Aliases]),
     (Page::Appearance, &[Sub::AppearanceTheme, Sub::AppearanceWindow, Sub::Tabs, Sub::AppearanceBars, Sub::AppearanceSidebar, Sub::FilesView, Sub::FilesPreview, Sub::AppearanceHome]),
     (Page::Advanced, &[Sub::FilesArchives, Sub::GeneralBackup, Sub::GeneralStartup, Sub::GeneralOps, Sub::FilesCopy, Sub::FilesDelete, Sub::Performance, Sub::Integration, Sub::Admin, Sub::ContextMenu, Sub::Diagnostics, Sub::Developer]),
@@ -1416,6 +1416,13 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
         _ => t!("Değiştirmek için tıklayıp yeni tuşlara basın"),
     };
     let warn = s.quick_search && crate::quick_search::problem().is_some();
+    let file_limit = s.quick_search_file_limit();
+    let mut file_limits = vec![crate::quick_search::DEFAULT_FILE_RESULT_LIMIT, 15, 30, crate::quick_search::MAX_FILE_RESULT_LIMIT];
+    // Show a value chosen in settings.toml even when it is not one of the presets.
+    if !file_limits.contains(&file_limit) {
+        file_limits.push(file_limit);
+        file_limits.sort_unstable();
+    }
     let pill = div()
         .id("qs-keys")
         .px_3()
@@ -1447,6 +1454,19 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
             sw("quick-search", p, s.quick_search, |s, v| s.quick_search = v),
         ),
         card(p, L::Keyboard, t!("Kısayol"), Some(keys_desc), pill),
+        card(
+            p,
+            L::FolderSearch,
+            t!("Dosya ve klasör sonuç sınırı"),
+            None,
+            dropdown(
+                "qs-file-limit",
+                p,
+                file_limit,
+                file_limits.into_iter().map(|n| (n, n.to_string())).collect(),
+                |s, v| s.quick_search_file_limit = v,
+            ),
+        ),
         card(
             p,
             L::Globe,
@@ -1903,6 +1923,19 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v.push(card(p, L::ChevronsUpDown, t!("Akıcı kaydırma"), None, sw("smooth", p, s.smooth_scroll, |s, v| s.smooth_scroll = v)));
     part_at(v.len(), Sub::Shortcuts);
     v.extend(crate::snip::settings_cards(p, s));
+    // the season's decorations (seasonal.rs): the switch is always here; what it says follows the season an update turned on
+    part_at(v.len(), Sub::GeneralSeasonal);
+    v.push(card(
+        p,
+        L::Snowflake,
+        t!("Yılbaşı süsleri"),
+        Some(if crate::seasonal::season_now().is_some() {
+            t!("10 Aralık ile 7 Ocak arasında Dock'un adalarının üstünde kar, arama kutularında buz olur. Hareket etmez, ek bir yük getirmez.")
+        } else {
+            t!("Şu an süslerin dönemi değil; bir sonraki dönem bir güncellemeyle gelir.")
+        }),
+        sw("seasonal-decor", p, s.seasonal_decor, |s, v| s.seasonal_decor = v),
+    ));
     v
 }
 
@@ -5307,6 +5340,10 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 if on {
                     if let Err(e) = rf_win::shell_switch::set(&guard, false) {
                         log::warn!("shell switch off: {e}");
+                    }
+                    // the user's own bare-desktop colour back in the registry (see rf-win's `desktop_colour`)
+                    if let Some(dir) = crate::settings::app_dir() {
+                        std::thread::spawn(move || rf_win::desktop_colour::give_back(&dir));
                     }
                     window.refresh();
                     return;

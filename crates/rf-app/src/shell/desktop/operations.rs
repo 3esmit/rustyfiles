@@ -168,6 +168,24 @@ impl DesktopView {
         }
     }
 
+    /// "Open file location" (issue 1940): the folder that holds the one selected item, with the item selected, in a rustyfiles
+    /// window — a shortcut's target's folder, as Windows' own command opens it. The .lnk is read for its target on the shell thread
+    /// (COM), and the window is started from there, so neither the interface thread nor this one waits for a disk.
+    pub(super) fn open_file_location(&mut self) {
+        let ids = self.selection_ids();
+        let [id] = ids.as_slice() else { return };
+        let Some(path) = self.path_of(id) else { return };
+        std::thread::spawn(move || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            rf_win::sta::run(move |_| {
+                let _ = tx.send(rf_win::ctxmenu::open_location(&path));
+            });
+            if let Ok(target) = rx.recv() {
+                crate::dock::actions::run_rustyfiles(crate::dock::actions::show_in_folder_args(&target));
+            }
+        });
+    }
+
     /// Alt+Enter. The window can rename and change attributes, so it opens LOCKED (everything shown, nothing applied) whenever
     /// changing these files is not allowed: in the read-only preview, and for Public Desktop items.
     pub(super) fn properties(&mut self, cx: &mut Context<Self>) {

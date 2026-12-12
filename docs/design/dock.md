@@ -1511,7 +1511,7 @@ The dock process is told to read the settings file again when any of these chang
   setting on Auto the dock is kept on the graphics card (`settings::renderer_mode`), so a busy card cannot make it build a software
   device; a user who chose the software renderer keeps it. The glass shaders are compiled when rustyfiles is built (`rf-win/build.rs`),
   not at the dock's start.
-* What the glass engine costs (`crates/rf-win/src/glass`, shared with the main window and the popups; measured windowless with
+* What the glass engine costs (`crates/rf-glass` (once `crates/rf-win/src/glass`), shared with the main window and the popups; measured windowless with
   `examples/glass_session_cost.rs`, `glass_cover_probe.rs`, `glass_capture_check.rs`):
   * Every D3D11 device of a process has a thread of the graphics driver (`nvwgf2umx.dll` here) that wakes about 100 times a second
     from the moment the device exists, with no capture and no frame: the engine's device and GPUI's device each have one. It is the

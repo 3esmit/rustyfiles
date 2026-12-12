@@ -30,7 +30,16 @@ pub fn window_app_id() -> &'static str {
 /// no argument, a folder or file to open, or a Settings page. Everything that begins with `--` otherwise is a side process (and
 /// the updater's own hooks, which never apply anything). The update is not lost: the next such start applies it, and so does the
 /// button in Settings and in the status bar.
-pub fn applies_update_at_start(first_arg: Option<&str>) -> bool {
+///
+/// WHY NOT A `packaged` ONE (the update of issue 1711): started by a program inside an MSIX package, we can run inside that package too
+/// (an Open/Save dialog there starts us with `--pick`, and with no rustyfiles running yet that process stays as the main app). Windows
+/// can send what it writes under %LOCALAPPDATA% to the package's private folder while what it deletes there is really deleted: the
+/// update from 1.1.5 to 1.1.6 removed the installed `current` and put the new one where only that package sees it, and rustyfiles was
+/// gone after the next restart.
+pub fn applies_update_at_start(first_arg: Option<&str>, packaged: bool) -> bool {
+    if packaged {
+        return false;
+    }
     match first_arg {
         None => true,
         Some(a) if a.starts_with("--settings=") => true,
@@ -42,7 +51,7 @@ pub fn applies_update_at_start(first_arg: Option<&str>) -> bool {
 pub fn startup() {
     let first = std::env::args().nth(1);
     VelopackApp::build()
-        .set_auto_apply_on_startup(applies_update_at_start(first.as_deref()))
+        .set_auto_apply_on_startup(applies_update_at_start(first.as_deref(), rf_win::package::is_packaged()))
         .on_after_install_fast_callback(|_| {
             after_install_or_update();
             dialogs_on_by_default();
@@ -518,6 +527,11 @@ pub async fn redraw_while_busy(cx: &mut gpui_kit::AsyncApp) {
 
 /// Restarts into the downloaded update. DirectLook is asked to quit first (its exe is replaced).
 pub fn restart_to_update() {
+    // (inside a package the new version would land in the package's private folder: see `applies_update_at_start`)
+    if let Some(package) = rf_win::package::full_name() {
+        log::warn!("update: not applied, this process runs inside the package {package}");
+        return;
+    }
     let Some(um) = manager() else { return };
     let pending = PENDING.lock().unwrap().clone();
     rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
@@ -780,10 +794,11 @@ mod start_apply_tests {
     #[test]
     fn only_a_start_the_user_means_applies_a_waiting_update() {
         for open in [None, Some(r"C:\Users\x\Documents"), Some("D:\\"), Some("report.pdf"), Some("--settings=dock"), Some("--settings=speed")] {
-            assert!(applies_update_at_start(open), "{open:?}");
+            assert!(applies_update_at_start(open, false), "{open:?}");
+            assert!(!applies_update_at_start(open, true), "{open:?} inside a package: the new version would land in its private folder");
         }
         for side in ["--pick", "--dock", "--shell", "--quick-search", "--no-window", "--update-splash", "--bar-preview", "--shell-probe", "--veloapp-updated", "--veloapp-obsolete", "--open-with-folder"] {
-            assert!(!applies_update_at_start(Some(side)), "{side}");
+            assert!(!applies_update_at_start(Some(side), false), "{side}");
         }
     }
 }

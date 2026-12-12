@@ -424,6 +424,10 @@ fn ensure_live_watch(cx: &mut App) {
 pub fn shell_changed(cx: &mut App) {
     let Some(_) = cx.try_global::<CoverHost>() else { return };
     let live = cx.try_global::<Settings>().is_some_and(|s| s.desktop_live_wallpaper);
+    // ShellAppRuntime's desktop window (a solid colour over every monitor) is kept hidden while it owns the shell window
+    if rf_win::shellhost::mode::hide_app_runtime_desktop() {
+        log::info!("shell: ShellAppRuntime's desktop window was shown, hidden again");
+    }
     // Start our shell-mode wallpaper host when Explorer leaves, or stop it immediately when Explorer returns.
     let host_changed = rf_win::desktop::wallhost::sync(live);
     cx.global::<CoverHost>()._follower.poke(rf_win::desktop::wallwatch::Cause::Manual);
@@ -558,6 +562,11 @@ fn start(cx: &mut App) {
     };
     let live_wallpaper = cx.try_global::<Settings>().is_some_and(|s| s.desktop_live_wallpaper);
     rf_win::desktop::wallhost::sync(live_wallpaper);
+    super::timing::mark("desktop: cover mode starts (its windows are made next)");
+    // (rf-shellguard hid ShellAppRuntime's solid-colour desktop at sign-in; a host started later, or a guard that could not, hides it here)
+    if rf_win::shellhost::mode::hide_app_runtime_desktop() {
+        log::info!("shell: ShellAppRuntime's desktop window hidden");
+    }
     rf_win::desktop::bare::begin();
     cx.set_global(CoverHost {
         generation,
@@ -710,8 +719,12 @@ fn reconcile(cx: &mut App) {
 /// radius is the setting's logical px at each monitor's own scale, as the view draws it.
 fn sync_corner_patches(cx: &mut App) {
     let radius = cx.try_global::<Settings>().map_or(0, |s| i32::from(s.desktop_corner_radius));
-    // with no Explorer's desktop under the covers the left-out row shows Windows' bare dark grey: the whole row is patched then
-    let bare = rf_win::desktop::bare::state_now() == rf_core::desktop::cover::bare::State::Bare;
+    // with no Explorer's desktop under the covers the left-out row shows Windows' bare dark grey: the whole row is patched then.
+    // The same when the shell window is not Explorer's: with rustyfiles as the shell, ShellAppRuntime (which rf-shellguard starts for
+    // the Store apps, issue 771) owns a `Progman` that draws no wallpaper, only the solid "Background" colour of Control Panel, and the
+    // row was a pink line along every monitor's bottom edge (the user's PC, 2026-12-11: 195 0 82).
+    let bare = rf_win::desktop::bare::state_now() == rf_core::desktop::cover::bare::State::Bare
+        || rf_win::shellhost::mode::detect() == rf_win::shellhost::ShellMode::Shell;
     let Some(host) = cx.try_global::<CoverHost>() else { return };
     for w in &host.windows {
         let rects = if w.live_active {

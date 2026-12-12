@@ -222,6 +222,30 @@ pub fn is_menu_like(hwnd: isize) -> bool {
     unsafe { IsWindowVisible(h).as_bool() && menu_like_styles(GetWindowLongPtrW(h, GWL_STYLE) as u32, GetWindowLongPtrW(h, GWL_EXSTYLE) as u32) }
 }
 
+/// Whether `hwnd` may be a menu a program opened for a LEFT click on its tray icon: a window with a menu's styles
+/// ([`menu_like_styles`]), or one with no title text that asks for no taskbar button, VISIBLE OR NOT YET.
+///
+/// WHY (the user's PC, 2026-12-11, the panel's log): Steam's tray menu is a window of steamwebhelper's with the class `SDL_app`, no
+/// title and the caption bits in its style, so the style test alone took it for a program's window (a program's main window has a
+/// title; Steam's is "Steam"). And a menu takes the foreground BEFORE it is shown: Steam's and another program's (a JUCE popup with
+/// a menu's very styles) were both still hidden when the panel looked, so a test that asked for a visible window saw no menu.
+pub fn is_left_click_menu(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowTextLengthW, IsWindow};
+    const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+    if hwnd == 0 {
+        return false;
+    }
+    let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+    // SAFETY: plain reads of a window's state; a handle that is gone is no window.
+    unsafe {
+        if !IsWindow(Some(h)).as_bool() {
+            return false;
+        }
+        let (style, ex) = (GetWindowLongPtrW(h, GWL_STYLE) as u32, GetWindowLongPtrW(h, GWL_EXSTYLE) as u32);
+        menu_like_styles(style, ex) || (GetWindowTextLengthW(h) == 0 && ex & WS_EX_APPWINDOW == 0)
+    }
+}
+
 /// Whether the thread that owns `hwnd` is showing a classic menu now (what most tray icons open on a right click).
 pub fn in_menu_mode(hwnd: isize) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GUI_INMENUMODE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId};
@@ -243,6 +267,14 @@ pub fn in_menu_mode(hwnd: isize) -> bool {
 /// `keep` (the panel's own island: its button toggles the panel itself, closing it here as well would reopen it at once).
 pub fn outside_click(was_down: bool, down: bool, cursor: (i32, i32), panel: Rect, keep: Rect) -> bool {
     down && !was_down && !panel.contains(cursor.0, cursor.1) && !keep.contains(cursor.0, cursor.1)
+}
+
+/// Whether the panel's window has been minimized (only another program can do it: the panel's own is not minimizable, and the
+/// user has no button for it).
+pub fn is_minimized(panel: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    unsafe { IsIconic(HWND(panel as *mut _)) }.as_bool()
 }
 
 /// The window that gets the foreground back when a panel closes: the one that had it when the panel opened, if it is still there
@@ -377,6 +409,7 @@ pub fn client_origin_in_window(hwnd: isize) -> (i32, i32) {
 /// goes, which is what `place` worked out and what is seen: a window rectangle that is `r` itself would put the visible panel
 /// inside the invisible frame, 8 px in on three sides, if the window has one.
 pub fn show_at(hwnd: isize, r: Rect) -> bool {
+    super::island::remember(hwnd, r);
     let outer = outer_for_client(r, frame_insets(hwnd));
     unsafe {
         SetWindowPos(HWND(hwnd as *mut _), Some(HWND_TOPMOST), outer.left, outer.top, outer.width().max(1), outer.height().max(1), SWP_NOACTIVATE | SWP_SHOWWINDOW).is_ok()
