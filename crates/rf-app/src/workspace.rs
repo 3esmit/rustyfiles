@@ -8178,6 +8178,11 @@ impl Workspace {
         let writable_sel = has_sel;
         // Ferry sends files from the disk: not a phone's items, nor an archive's (by the name alone: nothing is asked of the disk here)
         let ferry_sel = has_sel && in_folder && !in_shell && !tab.location().path().is_some_and(crate::archive_view::is_browsable_path_by_name);
+        // the two turning buttons, as Explorer has them beside Share: for a selection whose every item turns in place (the right-click
+        // menu's own rule, and only for a selection a glance can take in)
+        let rotatable_sel = has_sel
+            && sel <= 200
+            && tab.selection_paths().iter().all(|p| rf_win::rotate::can_rotate(p) && crate::archive_view::split(p).is_none());
         let preview_open = self.preview_open && !self.preview_no_room;
         let windows_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let command_width = if windows_theme && self.viewport_w >= 1200. { toolbar::WIDE_COMMAND_WIDTH } else { toolbar::COMMAND_WIDTH };
@@ -8365,6 +8370,13 @@ impl Workspace {
                 }),
                 // (Windows' share sheet: Linux has none, and the button did nothing there)
                 "share" => (on("share") && !cfg!(target_os = "linux")).then(|| cmd("cb-share", L::Share2, "Paylaş", writable_sel, look("share"), cx, |this, w, cx| this.with_tab(cx, |v, cx| v.share(w, cx))).into_any_element()),
+                // the two turning buttons, off unless asked for (a new switch is off by default)
+                "rotateleft" => extra("rotateleft").then(|| {
+                    cmd("cb-rotateleft", L::RotateCcwSquare, "Sola döndür", rotatable_sel, look("rotateleft"), cx, |this, w, cx| this.with_tab(cx, |v, cx| v.rotate_selection(false, w, cx))).into_any_element()
+                }),
+                "rotateright" => extra("rotateright").then(|| {
+                    cmd("cb-rotateright", L::RotateCwSquare, "Sağa döndür", rotatable_sel, look("rotateright"), cx, |this, w, cx| this.with_tab(cx, |v, cx| v.rotate_selection(true, w, cx))).into_any_element()
+                }),
                 // the devices nearby in one click, as the right-click menu's "Ferry ile gönder" (off unless asked for)
                 "ferry" => extra("ferry").then(|| drop("cb-ferry", L::Send, None, "Ferry ile gönder", ferry_sel, look("ferry"), cx, |_, _| crate::ctx_menu::BarMenu::Ferry).into_any_element()),
                 "delete" => on("delete").then(|| {
