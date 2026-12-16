@@ -49,6 +49,8 @@ struct Shared {
     room: Condvar,
     /// Folders already created.
     made: Mutex<HashSet<PathBuf>>,
+    /// Files are written past the file cache.
+    direct: bool,
 }
 
 pub(crate) struct ParWriter {
@@ -59,7 +61,8 @@ pub(crate) struct ParWriter {
 
 /// Creates `wanted` (or a free variant of its name: never overwrites) with `data`.
 /// Returns whether the name had to change.
-pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, made: &Mutex<HashSet<PathBuf>>) -> Result<bool> {
+/// Past the file cache when `direct` (see [`crate::direct`]).
+pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, direct: bool, made: &Mutex<HashSet<PathBuf>>) -> Result<bool> {
     // each folder once (asking the file system again per file costs two calls through the
     // antivirus filter)
     if let Some(parent) = wanted.parent() {
@@ -71,7 +74,7 @@ pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, m
     // the plain name first; only a clash looks for a free one
     let mut target = wanted.to_path_buf();
     let mut file = loop {
-        match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+        match crate::direct::Out::create_new(&target, data.len() as u64, direct, data.len().clamp(1, 1 << 20)) {
             Ok(f) => break f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let next = unique_path(wanted, true);
@@ -84,13 +87,14 @@ pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, m
             Err(e) => return Err(e).with_context(|| crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string())),
         }
     };
-    let res = file.write_all(data).with_context(|| crate::tr::tr("Yazılamadı: {path}").replace("{path}", &target.display().to_string()));
-    if res.is_ok() {
+    // (a file past the cache gets its last sector in `finish`)
+    let res = file.write_all(data).and_then(|()| file.finish());
+    let res = res.map(|f| {
         if let Some(t) = mtime {
-            let _ = file.set_modified(t);
+            let _ = f.set_modified(t);
         }
-    }
-    drop(file);
+    });
+    let res = res.with_context(|| crate::tr::tr("Yazılamadı: {path}").replace("{path}", &target.display().to_string()));
     if let Err(e) = res {
         let _ = fs::remove_file(&target); // partial file
         return Err(e);
@@ -99,8 +103,9 @@ pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, m
 }
 
 impl ParWriter {
-    pub(crate) fn new(threads: usize) -> Self {
-        let sh = Arc::new(Shared::default());
+    /// `direct`: write past the file cache (see [`crate::direct::wanted`]).
+    pub(crate) fn new(threads: usize, direct: bool) -> Self {
+        let sh = Arc::new(Shared { direct, ..Shared::default() });
         let (tx, rx) = sync_channel::<Job>(1024);
         let rx = Arc::new(Mutex::new(rx));
         let threads = (0..threads.max(1))
@@ -177,7 +182,7 @@ fn worker(rx: &Mutex<Receiver<Job>>, sh: &Shared) {
         };
         let n = job.data.len() as u64;
         if !sh.stop.load(Ordering::Relaxed) && !sh.failed.load(Ordering::Relaxed) {
-            match write_new(&job.wanted, &job.data, job.mtime, &sh.made) {
+            match write_new(&job.wanted, &job.data, job.mtime, sh.direct, &sh.made) {
                 Ok(renamed) => {
                     sh.files.fetch_add(1, Ordering::Relaxed);
                     sh.bytes.fetch_add(n, Ordering::Relaxed);
@@ -214,7 +219,7 @@ mod tests {
     #[test]
     fn writes_everything_and_renames_clashes() {
         let d = tmp("ok");
-        let pw = ParWriter::new(8);
+        let pw = ParWriter::new(8, false);
         for i in 0..500u32 {
             pw.submit(d.join(format!("a/b{}/f{i}.txt", i % 7)), format!("içerik {i}").into_bytes(), None).unwrap();
         }
@@ -236,7 +241,7 @@ mod tests {
     fn an_error_reaches_the_reader() {
         let d = tmp("err");
         fs::write(d.join("dosya"), b"x").unwrap();
-        let pw = ParWriter::new(4);
+        let pw = ParWriter::new(4, false);
         // a folder can't be made where a file is
         pw.submit(d.join("dosya/içinde.txt"), b"y".to_vec(), None).unwrap();
         let err = pw.finish().unwrap_err();
@@ -247,7 +252,7 @@ mod tests {
     #[test]
     fn abandon_and_drop_do_not_hang() {
         let d = tmp("drop");
-        let pw = ParWriter::new(2);
+        let pw = ParWriter::new(2, false);
         for i in 0..200u32 {
             pw.submit(d.join(format!("f{i}")), vec![0; 1000], None).unwrap();
         }

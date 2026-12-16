@@ -1,4 +1,4 @@
-//! Big extracted files are written past the Windows file cache.
+//! Extracted files are written past the Windows file cache.
 //!
 //! Written through the cache, an extraction is reported done while Windows still has gigabytes
 //! of it to write back, and an archive bigger than the free memory fills the cache: from then on
@@ -6,18 +6,15 @@
 //! other programs had in it. Written past the cache (FILE_FLAG_NO_BUFFERING), the bytes go to
 //! the disk as they are decoded. Measured figures are in the pull request.
 //!
-//! Only members of at least [`MIN`] bytes on a local fixed drive; small files, network and
-//! removable drives, and every other platform are written as before.
+//! Small files too: an archive of many small files otherwise leaves the most write-back of all
+//! (Windows writes small files back slowly, one after another). Only on a local fixed drive;
+//! network and removable drives, and every other platform, are written as before.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-/// Smaller members go through the cache: their write-back is short, and a cached file opens and
-/// closes faster.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) const MIN: u64 = 8 << 20;
-/// Bytes collected before one write to the disk.
+/// Bytes collected before one write to the disk (a smaller file gets a buffer of its own size).
 const CHUNK: usize = 4 << 20;
 /// Writes past the cache must start on a sector and cover whole sectors; 4 KB is a whole number
 /// of 512-byte and 4 KB sectors (a disk with bigger sectors is written through the cache).
@@ -33,15 +30,15 @@ pub(crate) enum Out {
 
 impl Out {
     /// Creates `path` (never over an existing file: an existing name fails with `AlreadyExists`)
-    /// for a member of `size` bytes; past the cache when `direct` allows it and the member is big.
+    /// for a member of `size` bytes (`u64::MAX` when unknown); past the cache when `direct` allows it.
     pub(crate) fn create_new(path: &Path, size: u64, direct: bool, buffer: usize) -> io::Result<Out> {
         #[cfg(windows)]
-        if direct && size >= MIN {
+        if direct {
             use std::os::windows::fs::OpenOptionsExt;
             const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
             let file = OpenOptions::new().write(true).create_new(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(path)?;
             if sector_size(&file).is_some_and(|s| s <= SECTOR as u32) {
-                return Ok(Out::Direct(Direct::new(file)));
+                return Ok(Out::Direct(Direct::new(file, size)));
             }
             // sectors over 4 KB, or unknown: the file we just made, opened again through the cache
             let cached = OpenOptions::new().write(true).open(path)?;
@@ -93,16 +90,21 @@ pub(crate) struct Direct {
     buf: Vec<u8>,
     /// Where in `buf` the aligned chunk starts.
     at: usize,
+    /// Bytes written at a time: whole sectors, at most [`CHUNK`].
+    cap: usize,
     len: usize,
     total: u64,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl Direct {
-    fn new(file: File) -> Direct {
-        let buf = vec![0u8; CHUNK + SECTOR];
+    fn new(file: File, size: u64) -> Direct {
+        // a small file needs no 4 MB buffer (a member bigger than it said still comes out whole:
+        // it is written a buffer at a time)
+        let cap = usize::try_from(size).unwrap_or(CHUNK).clamp(1, CHUNK).next_multiple_of(SECTOR);
+        let buf = vec![0u8; cap + SECTOR];
         let at = buf.as_ptr().align_offset(SECTOR);
-        Direct { file, buf, at, len: 0, total: 0 }
+        Direct { file, buf, at, cap, len: 0, total: 0 }
     }
 
     fn finish(mut self) -> io::Result<File> {
@@ -120,13 +122,13 @@ impl Direct {
 
 impl Write for Direct {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        let n = b.len().min(CHUNK - self.len);
+        let n = b.len().min(self.cap - self.len);
         let at = self.at + self.len;
         self.buf[at..at + n].copy_from_slice(&b[..n]);
         self.len += n;
         self.total += n as u64;
-        if self.len == CHUNK {
-            self.file.write_all(&self.buf[self.at..self.at + CHUNK])?;
+        if self.len == self.cap {
+            self.file.write_all(&self.buf[self.at..self.at + self.cap])?;
             self.len = 0;
         }
         Ok(n)
@@ -151,7 +153,7 @@ fn sector_size(f: &File) -> Option<u32> {
     Some(info.LogicalBytesPerSector.max(info.PhysicalBytesPerSectorForPerformance))
 }
 
-/// Whether big files extracted into `dir` are written past the cache: on a local fixed drive.
+/// Whether files extracted into `dir` are written past the cache: on a local fixed drive.
 /// Network shares and removable drives keep the cache (their own write caching differs).
 #[cfg(windows)]
 pub(crate) fn wanted(dir: &Path) -> bool {
@@ -183,22 +185,24 @@ mod tests {
         d
     }
 
-    /// Sizes around the chunk and sector edges come out byte for byte, past the cache or not.
+    /// Sizes around the chunk and sector edges come out byte for byte, past the cache or not,
+    /// whether the archive stated the size right, too small or not at all.
     #[test]
     fn every_size_comes_out_whole() {
         let d = tmp("sizes");
         let data: Vec<u8> = (0..CHUNK * 2 + 3 * SECTOR + 17).map(|i| (i * 7 + i / 4093) as u8).collect();
         for (k, len) in [0, 1, SECTOR - 1, SECTOR, SECTOR + 1, CHUNK - 1, CHUNK, CHUNK + 1, data.len()].into_iter().enumerate() {
-            for direct in [false, true] {
-                let p = d.join(format!("f{k}-{direct}"));
-                // MIN is bypassed with a declared size at the limit: the bytes written are what counts
-                let mut o = Out::create_new(&p, MIN, direct, 64 << 10).unwrap();
-                // in odd pieces, as decoders hand them out
-                for piece in data[..len].chunks(65_537) {
-                    o.write_all(piece).unwrap();
+            for (s, said) in [len as u64, 1, u64::MAX].into_iter().enumerate() {
+                for direct in [false, true] {
+                    let p = d.join(format!("f{k}-{s}-{direct}"));
+                    let mut o = Out::create_new(&p, said, direct, 64 << 10).unwrap();
+                    // in odd pieces, as decoders hand them out
+                    for piece in data[..len].chunks(65_537) {
+                        o.write_all(piece).unwrap();
+                    }
+                    drop(o.finish().unwrap());
+                    assert_eq!(std::fs::read(&p).unwrap(), data[..len], "{len} bytes, said {said}, direct {direct}");
                 }
-                drop(o.finish().unwrap());
-                assert_eq!(std::fs::read(&p).unwrap(), data[..len], "{len} bytes, direct {direct}");
             }
         }
         let _ = std::fs::remove_dir_all(&d);
@@ -210,7 +214,7 @@ mod tests {
         let p = d.join("a.bin");
         std::fs::write(&p, b"old").unwrap();
         for direct in [false, true] {
-            assert_eq!(Out::create_new(&p, MIN, direct, 1024).err().map(|e| e.kind()), Some(io::ErrorKind::AlreadyExists));
+            assert_eq!(Out::create_new(&p, 3, direct, 1024).err().map(|e| e.kind()), Some(io::ErrorKind::AlreadyExists));
         }
         assert_eq!(std::fs::read(&p).unwrap(), b"old");
         let _ = std::fs::remove_dir_all(&d);

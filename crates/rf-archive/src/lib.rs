@@ -1704,7 +1704,7 @@ fn extract_tar(
     let mut ex = Extractor::new(dest, total, Some(counter.clone()), progress, cancelled).only(Only::new(opts));
     let mut ar = tar::Archive::new(open_stream(kind, archive, counter)?);
     // small files are written by a pool while the stream keeps decoding (see parwrite)
-    let pw = parwrite::ParWriter::new(parwrite::threads());
+    let pw = parwrite::ParWriter::new(parwrite::threads(), direct::wanted(dest));
     // bytes of the small members already handed to the pool (those writers never see `Options`)
     let mut pooled = 0u64;
     let res = (|| -> Result<()> {
