@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Storage::FileSystem::{
-    COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_RESTARTABLE, COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_MESSAGE,
+    COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_NO_BUFFERING, COPY_FILE_RESTARTABLE, COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_MESSAGE,
     COPYFILE2_MESSAGE_ACTION, COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE, CopyFile2, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MoveFileExW, SetFileAttributesW,
 };
@@ -503,6 +503,8 @@ struct Run<'a> {
     tag: String,
     /// Journaled: big copies between local paths can be restarted mid-file.
     restartable: bool,
+    /// Copies are written past the file cache ([`writes_past_cache`]).
+    past_cache: bool,
     total: u64,
     done: AtomicU64,
     /// Turned non-zero to stop CopyFile2 (it removes the partial file).
@@ -611,10 +613,11 @@ fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> win
     // under a millisecond has no time to be deleted halfway (issue 608 was about big files).
     let _held = (size >= HOLD_MIN).then(|| hold_source(src)).flatten();
     let (s, d) = (long_path(src), long_path(dst));
-    // Buffered, like Explorer: unbuffered writes of big files measured twice as slow
-    // (1 GB: 755 ms against Windows' 348 ms; buffered 285 against 265).
     let mut flags = if restart { 0 } else { COPY_FILE_FAIL_IF_EXISTS.0 };
-    if copies_restartably(run.restartable, size, src, dst) {
+    if run.past_cache {
+        flags |= COPY_FILE_NO_BUFFERING.0;
+    }
+    if copies_restartably(run.restartable, size, src, dst) && !run.past_cache {
         flags |= COPY_FILE_RESTARTABLE.0;
     }
     let ctx = FileCtx { run, name: src, sent: Cell::new(0) };
@@ -629,6 +632,24 @@ fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> win
     // whatever the callback didn't count (an empty file reports no chunk)
     run.add(size.max(1).saturating_sub(ctx.sent.get()), None);
     r
+}
+
+/// Whether copies skip the file cache (`COPY_FILE_NO_BUFFERING`): from a local SSD to a local SSD.
+///
+/// Through the cache a copy is reported done long before it is on the disk: Windows writes the cache back for up to a minute
+/// afterwards, while the disk stays busy and the cache has pushed out what other programs had in it. Measured, NVMe to NVMe, until
+/// the system's modified cache pages are back at their level before the copy: one 8 GB file 2.3 s done / 66.9 s on disk through the
+/// cache, 2.3 s / 3.3 s past it; 20,000 files of 1–200 KB 2.0 s / 29.8 s, against 3.1 s / 4.1 s. (An earlier measurement found
+/// unbuffered writes twice as slow, 1 GB in 755 ms against 348 ms; that counted until the copy returned, while the buffered copy
+/// was still on its way to the disk.) Spinning disks, USB sticks, network shares and unknown disks keep the cache.
+///
+/// Such a copy is not restartable mid-file (`COPY_FILE_RESTARTABLE` writes through the cache again: one 8 GB file 3.5 s done /
+/// 68 s on disk restartable, 5.4 s / 71 s restartable and unbuffered). Between two SSDs that costs little: a file cut off by a
+/// crash is copied again from its start (8 GB in about 3 s), and the journal still skips every file that was finished.
+fn writes_past_cache(src: &Path, dst: &Path) -> bool {
+    use crate::drives::DiskKind::*;
+    let ssd = |p: &Path| matches!(kind_for(p), SataSsd | NvmeSsd | DramlessSsd) && !crate::drives::is_network_path(p);
+    ssd(src) && ssd(dst)
 }
 
 /// Moves `from` over `to` (replacing it when asked), clearing a read-only flag in the way.
@@ -829,6 +850,7 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
         tracker,
         tag,
         restartable: journal.is_some(),
+        past_cache: jobs.first().is_some_and(|j| writes_past_cache(&j.src, &j.dst)),
         total: jobs.iter().map(|j| j.size.max(1)).sum::<u64>().max(1),
         done: AtomicU64::new(0),
         cancel: AtomicI32::new(0),
@@ -1697,7 +1719,7 @@ mod tests {
         }
         // the "crash": a third of the files done (most recorded), one partial, one torn temp
         let tag = jr.path.file_stem().unwrap().to_string_lossy().into_owned();
-        let run = Run { tracker: &t, tag: tag.clone(), restartable: true, total: 1, done: AtomicU64::new(0), cancel: AtomicI32::new(0), clock: Mutex::new((Instant::now(), 0)), last_report: Mutex::new(Instant::now()) };
+        let run = Run { tracker: &t, tag: tag.clone(), restartable: true, past_cache: false, total: 1, done: AtomicU64::new(0), cancel: AtomicI32::new(0), clock: Mutex::new((Instant::now(), 0)), last_report: Mutex::new(Instant::now()) };
         let n = p.jobs.len();
         for (i, j) in p.jobs.iter().enumerate().take(n / 3) {
             run_job(j, &run).unwrap();
