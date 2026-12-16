@@ -173,7 +173,7 @@ fn extract_fs<F: FileSystem>(
             continue;
         }
         fs.open(n.id, OpenMode::Read).map_err(|e| anyhow!(crate::tr::tr("ISO dosyası açılamadı: {error}").replace("{error}", &e.to_string())))?;
-        let res = ex.file(&rel, &n.path, &mut NodeReader { fs: &mut *fs, node: n.id, off: 0, size: n.size }, n.mtime);
+        let res = ex.file(&rel, &n.path, &mut NodeReader { fs: &mut *fs, node: n.id, off: 0, size: n.size }, n.size, n.mtime);
         let _ = fs.close(n.id);
         res?;
     }

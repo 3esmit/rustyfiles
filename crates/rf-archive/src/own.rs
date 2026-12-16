@@ -3,8 +3,7 @@
 //! reports progress and relays cancellation.
 
 use std::borrow::Cow;
-use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -90,6 +89,8 @@ struct Shared<'a> {
     /// Folders whose name a link held in `dest`, and the free name each is made under (see `crate::unlinked`); one lock for all the
     /// writers, so two of them never pick different names for one folder.
     relinked: Mutex<std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>>,
+    /// Big files go past the file cache (see `crate::direct`).
+    direct: bool,
 }
 
 /// One extraction thread's output: writes its members straight to their final files.
@@ -108,7 +109,7 @@ struct SmallFile {
 }
 
 struct OpenFile {
-    w: BufWriter<File>,
+    w: crate::direct::Out,
     target: PathBuf,
     /// The file it takes the place of once it is whole (`crate::Taken::Replace`).
     over: Option<PathBuf>,
@@ -238,7 +239,7 @@ impl rarchive::Sink for DiskSink<'_> {
         // threads may be creating files in the same folder).
         let mut target = super::unique_path(&wanted, true);
         let file = loop {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            match crate::direct::Out::create_new(&target, e.size, self.sh.direct, 1 << 20) {
                 Ok(f) => break f,
                 // (every free name taken: the same one again would loop for ever, a private security report)
                 Err(x) if x.kind() == io::ErrorKind::AlreadyExists && super::unique_path(&wanted, true) != target => {
@@ -254,7 +255,7 @@ impl rarchive::Sink for DiskSink<'_> {
         }
         *self.sh.current.lock().unwrap() = name;
         let over = (over && target != wanted).then_some(wanted);
-        self.open = Some(OpenFile { w: BufWriter::with_capacity(1 << 20, file), target, over, mtime: mtime(e), written: 0 });
+        self.open = Some(OpenFile { w: file, target, over, mtime: mtime(e), written: 0 });
         Ok(true)
     }
 
@@ -284,11 +285,11 @@ impl rarchive::Sink for DiskSink<'_> {
         // flush + close (+ the antivirus scan) at normal priority; `file` drops before this
         let _io = IoPriority::raise();
         let target = o.target.clone();
-        let file = match o.w.into_inner() {
+        let file = match o.w.finish() {
             Ok(f) => f,
             Err(x) => {
                 let _ = std::fs::remove_file(&target);
-                return Err(self.fail(anyhow::Error::new(x.into_error()).context(crate::tr::tr("Yazılamadı: {path}").replace("{path}", &target.display().to_string()))));
+                return Err(self.fail(anyhow::Error::new(x).context(crate::tr::tr("Yazılamadı: {path}").replace("{path}", &target.display().to_string()))));
             }
         };
         if let Some(t) = o.mtime {
@@ -401,6 +402,7 @@ pub(crate) fn extract(
         current: Mutex::new(String::new()),
         error: Mutex::new(None),
         relinked: Mutex::new(std::collections::HashMap::new()),
+        direct: crate::direct::wanted(dest),
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
         let current = sh.current.lock().unwrap().clone();

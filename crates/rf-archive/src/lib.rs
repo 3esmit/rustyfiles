@@ -50,6 +50,7 @@
 mod names;
 mod timeconv;
 mod convert;
+mod direct;
 mod edit;
 mod iso;
 mod own;
@@ -991,6 +992,8 @@ struct Extractor<'a> {
     /// A folder of the archive whose name was taken in the destination by a link, and the free name it is made under instead (both
     /// relative to `dest`): see [`Extractor::unlinked`].
     relinked: std::collections::HashMap<PathBuf, PathBuf>,
+    /// Big files go past the file cache (see `direct`).
+    direct: bool,
 }
 
 impl<'a> Extractor<'a> {
@@ -1016,6 +1019,7 @@ impl<'a> Extractor<'a> {
             max: MAX_BYTES.with(|m| m.get()),
             written_all: 0,
             relinked: std::collections::HashMap::new(),
+            direct: direct::wanted(dest),
         }
     }
 
@@ -1053,7 +1057,8 @@ impl<'a> Extractor<'a> {
         Ok(())
     }
 
-    fn file(&mut self, rel: &Path, display: &str, r: &mut dyn Read, mtime: Option<SystemTime>) -> Result<()> {
+    /// `size`: the member's size as the archive states it (`u64::MAX` when unknown).
+    fn file(&mut self, rel: &Path, display: &str, r: &mut dyn Read, size: u64, mtime: Option<SystemTime>) -> Result<()> {
         self.check_cancel()?;
         if !self.only.wants(rel) {
             // Read past it in chunks. Some readers expect each member to be consumed.
@@ -1076,8 +1081,8 @@ impl<'a> Extractor<'a> {
         }
         // Never overwrite: pick a free name; create_new closes the race window.
         let mut target = unique_path(&wanted, true);
-        let mut file = loop {
-            match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+        let mut out = loop {
+            match direct::Out::create_new(&target, size, self.direct, CHUNK) {
                 Ok(f) => break f,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     // (every free name taken: the same one again would loop for ever, a private security report)
@@ -1096,7 +1101,7 @@ impl<'a> Extractor<'a> {
         }
         self.emit(display, true);
         let res = (|| -> Result<u64> {
-            let mut w = BufWriter::with_capacity(CHUNK, &mut file);
+            let w = &mut out;
             let mut n = 0u64;
             loop {
                 self.check_cancel()?;
@@ -1118,14 +1123,12 @@ impl<'a> Extractor<'a> {
                 }
                 self.emit(display, false);
             }
-            w.flush()?;
-            drop(w);
+            let file = out.finish().with_context(|| crate::tr::tr("Yazılamadı: {path}").replace("{path}", &target.display().to_string()))?;
             if let Some(t) = mtime {
                 let _ = file.set_modified(t);
             }
             Ok(n)
         })();
-        drop(file);
         match res.and_then(|n| if over { put_over(&target, &wanted).map(|_| n) } else { Ok(n) }) {
             Ok(n) => {
                 self.written_all = self.written_all.saturating_add(n);
@@ -1567,7 +1570,8 @@ fn extract_zip(
             ex.dir(&rel, &name)
         } else {
             let mt = zip_mtime(f.last_modified());
-            ex.file(&rel, &name, &mut f, mt)
+            let size = f.size();
+            ex.file(&rel, &name, &mut f, size, mt)
         };
         if let Err(e) = r {
             // ZipCrypto's check byte lets 1 in 256 wrong passwords through: the CRC then fails.
@@ -1667,7 +1671,7 @@ fn extract_7z(
             } else if e.is_directory {
                 ex.dir(&rel, &e.name)?;
             } else {
-                ex.file(&rel, &e.name, r, nt_mtime(e))?;
+                ex.file(&rel, &e.name, r, e.size, nt_mtime(e))?;
             }
             Ok(())
         };
@@ -1738,7 +1742,7 @@ fn extract_tar(
                     ex.emit(&name, false);
                     pw.submit(dest.join(ex.unlinked(&rel, false)?), data, mt)?;
                 } else {
-                    ex.file(&rel, &name, &mut e, mt)?;
+                    ex.file(&rel, &name, &mut e, size, mt)?;
                 }
             } else if t.is_symlink() || t.is_hard_link() {
                 sanitize(&name)?;
@@ -1774,7 +1778,7 @@ fn extract_single(
     let mut s = open_stream(kind, archive, counter)?;
     let name = single_name(archive);
     let rel = sanitize(&name)?.context(crate::tr::tr("Geçersiz dosya adı"))?;
-    ex.file(&rel, &name, &mut s, meta.modified().ok())?;
+    ex.file(&rel, &name, &mut s, u64::MAX, meta.modified().ok())?;
     ex.emit("", true);
     Ok(ex.stats)
 }
