@@ -1311,7 +1311,11 @@ mod com {
     /// * reaper.exe: REAPER closed with no crash log on Ctrl+S in a new project while the dialog was on (1.3.0-beta.1, Windows 11 24H2
     ///   26100.9711, Discord "Reaper crash when this setting is on", 2026-12-16), and saved normally with the dialog off. REAPER is not
     ///   here to find where it fails, so until then it keeps the Windows dialog.
-    const UNTOUCHED: [&str; 5] = ["PickerHost.exe", "SLDWORKS.exe", "WindowsTerminal.exe", "dia.exe", "reaper.exe"];
+    /// * firefox.exe: with the wrapper in between, Firefox's file picker fails before it asks: the upload button and Save Image As
+    ///   show Firefox's own "The Windows file dialog could not be opened" bar and the rustyfiles picker never appears (issues 2724
+    ///   and 2809, rustyfiles 1.2.2; dragging the file from rustyfiles works). Firefox picked fine on a PC here, and no dialog.log
+    ///   from a failing one has said which step stops yet. Until it does, Firefox keeps the Windows dialog.
+    const UNTOUCHED: [&str; 6] = ["PickerHost.exe", "SLDWORKS.exe", "WindowsTerminal.exe", "dia.exe", "reaper.exe", "firefox.exe"];
 
     /// Modules other programs put into every app that hook Windows' dialog object: where one is loaded, the app gets Windows' own
     /// class straight from comdlg32.dll (not even our factory), so the object it hooks is the one it expects.
