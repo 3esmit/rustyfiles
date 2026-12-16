@@ -153,12 +153,16 @@ fn sector_size(f: &File) -> Option<u32> {
     Some(info.LogicalBytesPerSector.max(info.PhysicalBytesPerSectorForPerformance))
 }
 
-/// Whether files extracted into `dir` are written past the cache: on a local fixed drive.
-/// Network shares and removable drives keep the cache (their own write caching differs).
+/// Whether files extracted into `dir` are written past the cache: on a local fixed drive that is
+/// an SSD. Network shares and removable drives keep the cache (their own write caching differs),
+/// and so does every disk with a seek penalty, or one that does not say: on a spinning disk the
+/// cache is what orders and batches the writes of thousands of small files, and past it each one
+/// is a write of its own. `GetDriveTypeW` also calls most USB hard disks and virtual disks "fixed",
+/// so the disk itself is asked.
 #[cfg(windows)]
 pub(crate) fn wanted(dir: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
-    use std::path::Component;
+    use std::path::{Component, Prefix};
     use windows::Win32::Storage::FileSystem::GetDriveTypeW;
     use windows::core::PCWSTR;
     const DRIVE_FIXED: u32 = 3;
@@ -166,7 +170,45 @@ pub(crate) fn wanted(dir: &Path) -> bool {
     let Some(Component::Prefix(p)) = full.components().next() else { return false };
     let root: Vec<u16> = p.as_os_str().encode_wide().chain("\\".encode_utf16()).chain([0]).collect();
     // SAFETY: a NUL-terminated wide string
-    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
+    if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != DRIVE_FIXED {
+        return false;
+    }
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = p.kind() else { return false };
+    seek_penalty(letter) == Some(false)
+}
+
+/// Whether the disk under drive `letter` reports a seek penalty (a spinning disk); `None` when it
+/// does not say. A property query needs no access rights.
+#[cfg(windows)]
+fn seek_penalty(letter: u8) -> Option<bool> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+    use windows::core::PCWSTR;
+    let dev: Vec<u16> = format!(r"\\.\{}:", letter as char).encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated wide string, buffers of the sizes passed, the handle closed once
+    unsafe {
+        let h = CreateFileW(PCWSTR(dev.as_ptr()), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None).ok()?;
+        let q = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceSeekPenaltyProperty, QueryType: PropertyStandardQuery, AdditionalParameters: [0] };
+        let mut d = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+        let mut got = 0u32;
+        let ok = DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some((&raw const q).cast()),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some((&raw mut d).cast()),
+            std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+            Some(&mut got),
+            None,
+        );
+        let _ = CloseHandle(h);
+        ok.ok()?;
+        (got as usize >= std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()).then_some(d.IncursSeekPenalty)
+    }
 }
 
 #[cfg(not(windows))]
@@ -183,6 +225,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// A network share is never written past the cache (nor is anything that is not a drive letter).
+    #[cfg(windows)]
+    #[test]
+    fn a_share_keeps_the_cache() {
+        assert!(!wanted(Path::new(r"\\localhost\c$\rf-direct-test")));
     }
 
     /// Sizes around the chunk and sector edges come out byte for byte, past the cache or not,
