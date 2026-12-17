@@ -1221,6 +1221,10 @@ pub struct Settings {
     /// Programs (lower-case names, "myapp.exe") whose Open / Save windows stay Windows' own (issue 371). Added with the dialog's
     /// own button, removed in Settings › Advanced; mirrored to the file the dialog DLL reads (`rf_dialog::proto::windows_apps_path`).
     pub dialog_windows_apps: Vec<String>,
+    /// Built-in programs turned off again (lower-case names, issue 3325): the ones in `rf_dialog::proto::BUILT_IN_WINDOWS_APPS`
+    /// (Firefox first) that keep Windows' dialog by default, but that this user asked to get the rustyfiles picker back anyway.
+    /// `migrate` seeds it from the default on a file that does not name it, so an old file keeps the built-ins' dialog untouched.
+    pub dialog_windows_off: Vec<String>,
     /// Last window placement: [x, y, width, height, maximized (0/1)].
     pub window: Option<[f32; 5]>,
     /// Display UUID and the normal window's origin relative to that display.
@@ -2197,6 +2201,7 @@ impl Default for Settings {
             dialog_folders: Default::default(),
             dialog_last_folders: Default::default(),
             dialog_windows_apps: Vec::new(),
+            dialog_windows_off: rustyfiles_dialog::proto::BUILT_IN_WINDOWS_APPS.iter().map(|a| a.to_lowercase()).collect(),
             window: None,
             window_display: None,
             date_format: DatePref::Application,
@@ -2884,6 +2889,9 @@ impl Settings {
         // Taken before the migration, so a migrated value counts as this process's change and is written.
         *BASELINE.lock() = toml::Table::try_from(&s).ok();
         s.migrate();
+        // a migrated `dialog_windows_off` (issue 3325) changes what the file the DLL reads must hold: rewrite it now, or a
+        // built-in stays on Windows' dialog until the next time either list changes.
+        crate::picker::mirror_windows_apps(s.dialog_windows_apps.clone(), s.dialog_windows_off.clone());
         s.apply_side_effects();
         s
     }
@@ -2937,6 +2945,13 @@ impl Settings {
 
     /// Brings settings written by older versions up to date.
     fn migrate(&mut self) {
+        // A file from before the user could switch a built-in off (issue 3325): it does not name `dialog_windows_off`, so it
+        // holds none of the built-ins off. Seed it from the default (every built-in on, nothing off) once, so the file that
+        // names it later is the user's choice, and an install that only ever took defaults keeps every built-in off the
+        // rustyfiles picker, exactly as the factory's list had it. The mirrored file the DLL reads is (re)written in `load`.
+        if self.dialog_windows_off.is_empty() {
+            self.dialog_windows_off = <Self as Default>::default().dialog_windows_off;
+        }
         // older files: "restore_session = false" means "start with a new tab"
         if !self.restore_session && self.startup == StartupPref::Continue {
             self.startup = StartupPref::NewTab;
@@ -3318,9 +3333,9 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let directlook_reload = s.windows_file_explorer_theme != explorer_theme_before
         || s.run_in_background != old.run_in_background
         || s.hide_tray_icon != old.hide_tray_icon;
-    // the dialog DLL reads its per-app list from a file of its own (issue 371)
-    if s.dialog_windows_apps != old.dialog_windows_apps {
-        crate::picker::mirror_windows_apps(s.dialog_windows_apps.clone());
+    // the dialog DLL reads its per-app list from a file of its own (issue 371; the built-in switch-offs of issue 3325 ride along)
+    if s.dialog_windows_apps != old.dialog_windows_apps || s.dialog_windows_off != old.dialog_windows_off {
+        crate::picker::mirror_windows_apps(s.dialog_windows_apps.clone(), s.dialog_windows_off.clone());
     }
     if s.state_api != old.state_api {
         crate::state_api::apply(s.state_api, cx);
@@ -3531,6 +3546,30 @@ mod tests {
         let mut s = super::Settings::parse_lenient("first_start_ms = 1795000000000\n").unwrap();
         s.migrate();
         assert!(s.run_in_background && !s.background_notice_due);
+    }
+
+    #[test]
+    fn a_file_from_before_the_built_in_switch_keeps_every_built_in_on_windows_dialog_once() {
+        // a file that never named the switch-off list: every built-in is seeded as off the rustyfiles picker (issue 3325)
+        let mut s = super::Settings::parse_lenient("theme = \"dark\"
+").unwrap();
+        s.migrate();
+        for b in rustyfiles_dialog::proto::BUILT_IN_WINDOWS_APPS {
+            let key = b.to_lowercase();
+            assert!(s.dialog_windows_off.iter().any(|o| o.eq_ignore_ascii_case(&key)), "{key} must start switched off (on Windows' dialog)");
+        }
+        // a choice made afterwards stays: dia.exe alone in the list, the seed does not re-add the rest
+        let mut s = super::Settings::parse_lenient("dialog_windows_off = [\"dia.exe\"]
+").unwrap();
+        s.migrate();
+        assert_eq!(s.dialog_windows_off, vec!["dia.exe".to_string()]);
+        // and a file that names the whole list explicitly keeps it as written
+        let all: Vec<String> = rustyfiles_dialog::proto::BUILT_IN_WINDOWS_APPS.iter().map(|a| a.to_lowercase()).collect();
+        let text = format!("dialog_windows_off = [{}]
+", all.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(", "));
+        let mut s = super::Settings::parse_lenient(&text).unwrap();
+        s.migrate();
+        assert_eq!(s.dialog_windows_off, all);
     }
 
     #[test]

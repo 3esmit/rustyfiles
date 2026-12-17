@@ -90,6 +90,14 @@ pub fn windows_apps_path() -> Option<std::path::PathBuf> {
 
 pub const WINDOWS_APPS_FILE: &str = "dialog-windows-apps.txt";
 
+/// Programs that get Windows' own dialog object untouched, from the factory's side (issue 3325): beside PickerHost.exe, which drives
+/// the dialog through a private interface, these are apps whose picker failed with the wrapper in between and kept Windows' dialog
+/// until why is found (SolidWorks, Terminal, Dia, REAPER, Firefox). The names are the exe names the factory compares, as they were
+/// written beside each report; the comparison ignores case. Being built-in only sets the default: rustyfiles writes the effective
+/// list (these without the ones the user turned off, plus the ones from Settings) to the file below, so the user can give any of
+/// them the rustyfiles picker back.
+pub const BUILT_IN_WINDOWS_APPS: [&str; 6] = ["PickerHost.exe", "SLDWORKS.exe", "WindowsTerminal.exe", "dia.exe", "reaper.exe", "firefox.exe"];
+
 /// Whether the list file's text names `exe` (any case; blank lines and lines starting with '#' are not names). Pure.
 pub fn windows_app_listed(text: &str, exe: &str) -> bool {
     let exe = exe.trim();
@@ -217,6 +225,21 @@ mod tests {
         assert!(!super::windows_app_listed(&text, "notepad.exe"));
         assert!(!super::windows_app_listed(&text, ""), "an app that did not say its name is never listed");
         assert!(!super::windows_app_listed("# myapp.exe\n", "myapp.exe"), "a comment is not a name");
+    }
+
+    /// Issue 3325: the built-in list moved here so rustyfiles can write it (with the user's switch-offs removed) to the file the
+    /// factory now only reads. These are the names the factory compared before, in the spelling they were written with then.
+    #[test]
+    fn the_built_in_windows_apps_are_the_ones_the_factory_used_to_hold() {
+        assert_eq!(
+            super::BUILT_IN_WINDOWS_APPS,
+            ["PickerHost.exe", "SLDWORKS.exe", "WindowsTerminal.exe", "dia.exe", "reaper.exe", "firefox.exe"]
+        );
+        // and the file rustyfiles writes from them lists each one (any case, as the factory read it)
+        let text = super::windows_apps_text(&super::BUILT_IN_WINDOWS_APPS.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        for a in super::BUILT_IN_WINDOWS_APPS {
+            assert!(super::windows_app_listed(&text, a), "{a} must be listed");
+        }
     }
 
     use super::*;

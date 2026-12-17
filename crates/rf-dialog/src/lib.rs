@@ -1315,7 +1315,8 @@ mod com {
     ///   show Firefox's own "The Windows file dialog could not be opened" bar and the rustyfiles picker never appears (issues 2724
     ///   and 2809, rustyfiles 1.2.2; dragging the file from rustyfiles works). Firefox picked fine on a PC here, and no dialog.log
     ///   from a failing one has said which step stops yet. Until it does, Firefox keeps the Windows dialog.
-    const UNTOUCHED: [&str; 6] = ["PickerHost.exe", "SLDWORKS.exe", "WindowsTerminal.exe", "dia.exe", "reaper.exe", "firefox.exe"];
+    // (The list itself is proto::BUILT_IN_WINDOWS_APPS now, written into the file below by rustyfiles: from issue 3325 the user can
+    // switch a built-in entry off again. The factory only reads that file, as it always read the user's own entries.)
 
     /// Modules other programs put into every app that hook Windows' dialog object: where one is loaded, the app gets Windows' own
     /// class straight from comdlg32.dll (not even our factory), so the object it hooks is the one it expects.
@@ -1365,17 +1366,14 @@ mod com {
             if outer.is_some() {
                 return Err(CLASS_E_NOAGGREGATION.into());
             }
-            // some apps need Windows' own dialog object (see UNTOUCHED), and the user may have chosen it for others (issue 371)
+            // some apps need Windows' own dialog object (see BUILT_IN_WINDOWS_APPS), and the user may have chosen it for others (issue 371)
             let exe = exe_name();
             let listed = || {
                 crate::proto::windows_apps_path().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|t| crate::proto::windows_app_listed(&t, &exe))
             };
             let env_bypass = || crate::env_bypass_enabled(std::env::var("RUSTYFILES_WINDOWS_DIALOG").ok().as_deref());
-            if let Some(app) = UNTOUCHED
-                .iter()
-                .copied()
-                .find(|a| exe.eq_ignore_ascii_case(a))
-                .or_else(|| env_bypass().then_some("RUSTYFILES_WINDOWS_DIALOG"))
+            if let Some(app) = env_bypass()
+                .then_some("RUSTYFILES_WINDOWS_DIALOG")
                 .or_else(|| listed().then_some("listed by the user"))
             {
                 crate::log(&format!("create: {app}, Windows' dialog"));
