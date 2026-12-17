@@ -12,7 +12,26 @@ pub const DIALOGS_KEY: &str = "open_save_dialogs";
 /// Settings that name a program rustyfiles starts, or a file or folder it loads from wherever the value points: a settings file from
 /// someone else must not change them without the user saying so (a private security report: an imported file set the Git program,
 /// which runs as soon as a Git folder is browsed). [`changed_programs`] finds them in a file; the import asks first.
-pub const PROGRAM_KEYS: &[&str] = &["git_path", "ide_path", "terminal_path", "text_editor_path", "quicklook_path", "open_rules", "toolbar_commands", "app_icon", "theme_folder"];
+///
+/// The picture behind the window and the Dock's Start icon are files read from wherever their value points (a path on another
+/// computer makes Windows sign in there), and Ferry's switches open a listener on the network and say whose files are taken without
+/// asking: the same kind of setting, added after the list was made (a second private report, 2026-12-15).
+pub const PROGRAM_KEYS: &[&str] = &[
+    "git_path",
+    "ide_path",
+    "terminal_path",
+    "text_editor_path",
+    "quicklook_path",
+    "open_rules",
+    "toolbar_commands",
+    "app_icon",
+    "theme_folder",
+    "background_image",
+    "dock_start_icon",
+    "ferry_enabled",
+    "ferry_visibility",
+    "ferry_auto_accept_trusted",
+];
 
 /// What this PC keeps to itself: the history of searches and of the folders open, the sessions, the folders apps' dialogs start in,
 /// the weather city, and Ferry's name and inbox. Left out of an export (a private security report: an exported file shared with others
@@ -30,6 +49,8 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "dock_calendar_url",
     "ferry_name",
     "ferry_inbox",
+    // (where the HyperDownload add-on saves what browsers hand it: a file must not send later downloads somewhere else)
+    "hd_downloads",
     "recent_cleared_ms",
     "recent_hidden",
     "recent_removed",
@@ -146,6 +167,7 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 s.dock_calendar_url = old.dock_calendar_url.clone();
                 s.ferry_name = old.ferry_name.clone();
                 s.ferry_inbox = old.ferry_inbox.clone();
+                s.hd_downloads = old.hd_downloads.clone();
                 s.recent_cleared_ms = old.recent_cleared_ms;
                 s.recent_removed = old.recent_removed.clone();
 s.recent_hidden = old.recent_hidden.clone();
@@ -161,6 +183,11 @@ s.recent_hidden = old.recent_hidden.clone();
                     s.toolbar_commands = old.toolbar_commands.clone();
                     s.app_icon = old.app_icon.clone();
                     s.theme_folder = old.theme_folder.clone();
+                    s.background_image = old.background_image.clone();
+                    s.dock_start_icon = old.dock_start_icon.clone();
+                    s.ferry_enabled = old.ferry_enabled;
+                    s.ferry_visibility = old.ferry_visibility;
+                    s.ferry_auto_accept_trusted = old.ferry_auto_accept_trusted;
                 }
             });
             true
@@ -197,6 +224,38 @@ mod tests {
             let kept = [format!("s.{k} = old.{k}.clone();"), format!("s.{k} = old.{k};")];
             assert!(kept.iter().any(|l| src.contains(l.as_str())), "{k} is not kept from this PC on import");
         }
+    }
+
+    /// The second private report (2026-12-15): settings of the kind the question is for were added and not listed, so the file set
+    /// them even after "Keep mine". Every listed key has to be kept when the programs are not taken.
+    #[test]
+    fn every_program_setting_is_kept_from_this_pc_when_the_programs_are_not_taken() {
+        let src = include_str!("settings_transfer.rs");
+        for k in PROGRAM_KEYS {
+            let kept = [format!("s.{k} = old.{k}.clone();"), format!("s.{k} = old.{k};")];
+            assert!(kept.iter().any(|l| src.contains(l.as_str())), "{k} is not kept from this PC when the programs are not taken");
+        }
+        for k in ["background_image", "dock_start_icon", "ferry_enabled", "ferry_visibility", "ferry_auto_accept_trusted"] {
+            assert!(PROGRAM_KEYS.contains(&k), "{k}");
+        }
+        assert!(PRIVATE_KEYS.contains(&"hd_downloads"));
+        // and the question is asked for them
+        let current: toml::Table = toml::from_str("ferry_enabled = false").unwrap();
+        let imported: toml::Table = toml::from_str(
+            r"ferry_enabled = true
+background_image = '\\host\share\a.png'
+show_hidden = true",
+        )
+        .unwrap();
+        assert_eq!(changed_programs(&imported, &current), ["background_image", "ferry_enabled"]);
+        // the download folder neither leaves nor arrives
+        let (back, _) = import_text(
+            r"hd_downloads = 'C:\Users\Me\AppData\Startup'
+show_hidden = true",
+            r"C:\Users\Me",
+        )
+        .unwrap();
+        assert!(!back.contains("Startup"));
     }
 
     #[test]

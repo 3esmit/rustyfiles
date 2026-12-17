@@ -2056,7 +2056,7 @@ impl StartView {
         let fit_w = |labels: &[&str], at_least: f32| -> f32 {
             let widest = labels
                 .iter()
-                .map(|l| f32::from(window.text_system().layout_line(l, row_px, &[row_style.to_run(l.len())], None).width))
+                .map(|l| f32::from(window.text_system().layout_line(*l, row_px, &[row_style.to_run(l.len())], None).width))
                 .fold(0.0f32, f32::max);
             // the column's padding, the row's padding, the icon and the gap beside it
             (widest + 2.0 * 6.0 + 2.0 * 10.0 + 16.0 + 12.0 + 2.0).max(at_least).min((view_w - 16.0).max(at_least))

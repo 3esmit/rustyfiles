@@ -484,7 +484,7 @@ impl MenuView {
         let row_px = px(13.);
         let widest = labels
             .iter()
-            .map(|l| f32::from(window.text_system().layout_line(l, row_px, &[style.to_run(l.len())], None).width))
+            .map(|l| f32::from(window.text_system().layout_line(*l, row_px, &[style.to_run(l.len())], None).width))
             .fold(0.0f32, f32::max);
         // column padding + row padding + icon + gap + slack
         (widest + 2.0 * PAD + 2.0 * 10.0 + 18.0 + 10.0 + 4.0).max(at_least).min(max_w.max(at_least))

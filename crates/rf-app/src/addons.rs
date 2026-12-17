@@ -53,6 +53,19 @@ pub struct AddonInfo {
     /// connection; without it (or before it has come) the card shows a symbol of the app's own.
     #[serde(default)]
     pub icon: Option<String>,
+    /// What it is, in one line (English): the store's row shows it for an add-on rustyfiles has no words of its own for.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// What it does, at length (English): shown when the add-on's row is opened.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// How it is used once installed (English): shown under the description.
+    #[serde(default)]
+    pub usage: Option<String>,
+    /// Pictures of it (PNG, JPEG or WebP on the web, `https` only): shown in the opened row, read when it is first opened and kept
+    /// on disk for when there is no connection.
+    #[serde(default)]
+    pub screenshots: Vec<String>,
 }
 
 /// Who made an add-on or a theme, for the badge on its card.
@@ -1028,7 +1041,7 @@ mod tests {
         let zip = tmp.join("demo.zip");
         rf_archive::compress(&[src.join("demo.exe")], &zip, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
         let sha: String = Sha256::digest(std::fs::read(&zip).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
-        let mut info = AddonInfo { id: "demo".into(), name: "Demo".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None };
+        let mut info = AddonInfo { id: "demo".into(), name: "Demo".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, screenshots: Vec::new() };
         info.files.insert(arch().into(), FileRef { url: zip.display().to_string(), sha256: "00".into(), size: 0 });
         let err = install(&info, &|_, _| {}, &|| false).unwrap_err();
         assert!(err.contains("SHA-256"), "{err}");
@@ -1046,5 +1059,18 @@ mod tests {
         assert!(installed("demo").is_none());
         unsafe { std::env::remove_var("RUSTYFILES_CONFIG_DIR") };
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+    /// The store's opened row: a list may say what an add-on is, how it is used and show pictures of it; an older list says none.
+    #[test]
+    fn the_list_can_describe_an_add_on_and_an_older_list_still_reads() {
+        let new: Manifest = serde_json::from_str(
+            r#"{"addons":[{"id":"x","name":"X","version":"1.0.0","license":"MIT","source":"","summary":"one line","description":"long","usage":"how","screenshots":["https://example.org/a.png","http://example.org/b.png"]}]}"#,
+        )
+        .unwrap();
+        let a = &new.addons[0];
+        assert_eq!((a.summary.as_deref(), a.description.as_deref(), a.usage.as_deref()), (Some("one line"), Some("long"), Some("how")));
+        assert_eq!(a.screenshots.len(), 2);
+        let old: Manifest = serde_json::from_str(r#"{"addons":[{"id":"x","name":"X","version":"1.0.0","license":"MIT","source":""}]}"#).unwrap();
+        assert!(old.addons[0].summary.is_none() && old.addons[0].screenshots.is_empty());
     }
 }

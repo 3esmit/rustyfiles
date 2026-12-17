@@ -1186,6 +1186,7 @@ impl Render for SidebarTree {
                     ScrollDelta::Pixels(d) => f32::from(d.x),
                     // (a line of the wheel is one level: a notch, three lines here, moved the tree 144 px at 48 a line, most of its way)
                     ScrollDelta::Lines(l) => l.x * INDENT,
+                    // (a wheel set to one screen at a time: a page is one notch, three levels)
                 };
                 // (taken here, or the sidebar would scroll up or down by it as well: seen in a test copy)
                 if dx.abs() > 0.01 && this.slide_by(-dx, cx) {

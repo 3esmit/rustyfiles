@@ -841,6 +841,7 @@ impl MiddleIsland {
         let lines = match ev.delta {
             ScrollDelta::Lines(p) => if p.y != 0.0 { p.y } else { p.x },
             ScrollDelta::Pixels(p) => f32::from(p.y) / WHEEL_PX_PER_LINE,
+            // (a wheel set to one screen at a time: a page is one notch)
         };
         if self.vol_rest.0 != a.key {
             self.vol_rest = (a.key.clone(), 0.0);

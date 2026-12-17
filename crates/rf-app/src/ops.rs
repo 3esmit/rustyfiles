@@ -2006,7 +2006,7 @@ mod tests {
     /// Issue 862: the keys whose cursor says "link" make shortcuts; Ctrl alone still copies and Shift alone moves.
     #[test]
     fn alt_or_ctrl_shift_at_the_drop_makes_shortcuts_when_the_source_allows_links() {
-        use gpui_windows::dnd_hint::{COPY, LINK, MOVE};
+        use gpui_platform_windows::dnd_hint::{COPY, LINK, MOVE};
         let all = COPY | MOVE | LINK;
         assert!(super::drop_makes_links(false, false, true, all), "Alt");
         assert!(super::drop_makes_links(true, true, false, all), "Ctrl+Shift");
@@ -2205,9 +2205,9 @@ pub(crate) fn make_shortcuts(paths: &[std::path::PathBuf], dir: &std::path::Path
 }
 
 /// Whether a drop makes shortcuts instead of moving or copying (issue 862): Alt, or Ctrl+Shift, held at the drop, as in Explorer and as
-/// the drag's cursor already says (`gpui_windows::dnd_hint`), when the drag's source allows links (`allowed`, `dnd_hint` bits).
+/// the drag's cursor already says (`gpui_platform_windows::dnd_hint`), when the drag's source allows links (`allowed`, `dnd_hint` bits).
 pub(crate) fn drop_makes_links(ctrl: bool, shift: bool, alt: bool, allowed: u32) -> bool {
-    (alt || (ctrl && shift)) && allowed & gpui_windows::dnd_hint::LINK != 0
+    (alt || (ctrl && shift)) && allowed & gpui_platform_windows::dnd_hint::LINK != 0
 }
 
 /// Copy or move for files dropped from another program (or another of our processes): [`rf_win::dnd::default_transfer`], but a
@@ -2215,7 +2215,7 @@ pub(crate) fn drop_makes_links(ctrl: bool, shift: bool, alt: bool, allowed: u32)
 /// Moving them anyway took the source's own files away, and Windows refused the drop outright before the GPUI fork chose an effect
 /// the source allows: a file dragged from an archive onto the desktop did nothing (2026-11-18).
 pub(crate) fn drop_transfer(sources: &[std::path::PathBuf], dest: &std::path::Path, ctrl: bool, shift: bool) -> rf_win::fileops::Transfer {
-    use gpui_windows::dnd_hint;
+    use gpui_platform_windows::dnd_hint;
     let kind = rf_win::dnd::default_transfer(sources, dest, ctrl, shift);
     if kind == rf_win::fileops::Transfer::Move && dnd_hint::allowed() & dnd_hint::MOVE == 0 { rf_win::fileops::Transfer::Copy } else { kind }
 }
@@ -2240,7 +2240,7 @@ pub(crate) fn drop_on_program(program: PathBuf, files: Vec<PathBuf>, window: &mu
     let (ctrl, shift) = {
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
         (
-            unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 } || gpui_windows::dnd_hint::allowed() & gpui_windows::dnd_hint::MOVE == 0,
+            unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 } || gpui_platform_windows::dnd_hint::allowed() & gpui_platform_windows::dnd_hint::MOVE == 0,
             unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 },
         )
     };

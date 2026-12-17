@@ -160,7 +160,7 @@ impl LookManager {
         #[cfg(target_os = "linux")]
         let options = WindowOptions { app_id: Some("com.rustyfiles.directlook".into()), ..options };
         let show_in_taskbar = s.look_show_in_taskbar;
-        match cx.open_window(options, move |window, cx| {
+        match cx.open_window_sync(options, move |window, cx| {
             let hwnd = window::hwnd_of(window);
             rf_win::look::win::set_show_in_taskbar(hwnd, show_in_taskbar);
             if topmost {

@@ -911,8 +911,8 @@ pub enum WebSearch {
 /// setting is Auto: under Auto a card that another program keeps busy (a video render) makes the renderer build a software device and
 /// move the islands to it, which costs seconds of CPU for windows that are a few hundred pixels wide. A user who chose the software
 /// renderer on purpose keeps it.
-pub(crate) fn renderer_mode(pref: RendererPref, dock: bool) -> gpui_windows::hybrid::RendererMode {
-    use gpui_windows::hybrid::RendererMode;
+pub(crate) fn renderer_mode(pref: RendererPref, dock: bool) -> gpui_platform_windows::hybrid::RendererMode {
+    use gpui_platform_windows::hybrid::RendererMode;
     match pref {
         RendererPref::Auto if dock => RendererMode::Gpu,
         RendererPref::Auto => RendererMode::Auto,
@@ -921,6 +921,7 @@ pub(crate) fn renderer_mode(pref: RendererPref, dock: bool) -> gpui_windows::hyb
     }
 }
 
+/// How the interface is drawn: Auto moves to the CPU while the graphics card is busy and back, Gpu and Cpu stay where they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum RendererPref {
@@ -928,6 +929,32 @@ pub enum RendererPref {
     Auto,
     Gpu,
     Cpu,
+}
+
+/// What `RUSTYFILES_RENDERER` (`auto`, `gpu`, `cpu`: a try or a debugging run) says, if it is set to one of them.
+fn env_renderer_pref() -> Option<RendererPref> {
+    match std::env::var("RUSTYFILES_RENDERER").ok()?.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(RendererPref::Auto),
+        "gpu" => Some(RendererPref::Gpu),
+        "cpu" => Some(RendererPref::Cpu),
+        _ => None,
+    }
+}
+
+/// What the settings file text says about the renderer (`renderer = "cpu"`), Auto where it says nothing or something else.
+fn text_renderer_pref(text: &str) -> RendererPref {
+    match toml::from_str::<toml::Table>(text).ok().and_then(|t| t.get("renderer").and_then(|v| v.as_str()).map(str::to_owned)).as_deref() {
+        Some("gpu") => RendererPref::Gpu,
+        Some("cpu") => RendererPref::Cpu,
+        _ => RendererPref::Auto,
+    }
+}
+
+/// The mode to start in: `RUSTYFILES_RENDERER`, else the setting. Asked before the platform starts (the first window's device is
+/// made by it), so it reads the file itself, and only for that one key.
+pub fn start_renderer_mode(dock: bool) -> gpui_platform_windows::hybrid::RendererMode {
+    let pref = env_renderer_pref().unwrap_or_else(|| path().and_then(|p| std::fs::read_to_string(p).ok()).map_or(RendererPref::Auto, |t| text_renderer_pref(&t)));
+    renderer_mode(pref, dock)
 }
 
 fn is_true(b: &bool) -> bool {
@@ -2155,7 +2182,6 @@ impl Default for Settings {
             preview_width: 300.,
             preview_position: rf_core::previewpane::PreviewPos::Right,
             preview_height: rf_core::previewpane::BOTTOM_DEFAULT_H,
-            renderer: RendererPref::Auto,
             restore_session: true,
             session_tabs: Vec::new(),
             session_panes: Vec::new(),
@@ -2335,6 +2361,7 @@ impl Default for Settings {
             preview_details: true,
             preview_autoplay_video: false,
             preview_narrow_mode: NarrowPreviewMode::Hide,
+            renderer: RendererPref::Auto,
             type_to_filter: false,
             filter_arrow_navigation: false,
             type_to_search: false,
@@ -3170,7 +3197,7 @@ impl Settings {
             rf_win::glass::set_tint_opacity_override(self.dock_opacity.map(|v| f32::from(v.min(100)) / 100.0));
         }
         rf_win::glass::set_freeze_when_behind(self.hg_freeze_behind);
-        gpui_windows::SMOOTH_SCROLL.store(self.smooth_scroll, Ordering::Relaxed);
+        gpui_platform_windows::SMOOTH_SCROLL.store(self.smooth_scroll, Ordering::Relaxed);
         WINDOWS_FILE_EXPLORER_THEME.store(self.windows_file_explorer_theme, Ordering::Relaxed);
         COMPACT_WINDOW.store(self.compact_window, Ordering::Relaxed);
         COMPACT_ITEMS.store(self.compact_items, Ordering::Relaxed);
@@ -3192,7 +3219,7 @@ impl Settings {
         rf_win::menu_theme::set_wanted(wanted_dark);
         // every GPUI window's frame and material from its first frame: a light app on a dark Windows opened its menus black and kept
         // them dark-tinted
-        gpui_windows::set_frame_dark(wanted_dark);
+        gpui_platform_windows::set_frame_dark(wanted_dark);
         THEME.store(
             match self.theme {
                 ThemePref::System => 0,
@@ -3208,9 +3235,11 @@ impl Settings {
             IconThemePref::Windows | IconThemePref::Legacy => 0,
         }, Ordering::Relaxed);
         *ICON_PACK.get_or_init(|| parking_lot::RwLock::new(String::new())).write() = self.icon_theme_pack.clone();
-        // An explicit RUSTYFILES_RENDERER env var wins (debugging).
+        // the card's busy-then-CPU move of Auto is the window layer's policy, and it is off until asked; a chosen Gpu or Cpu is applied now
+        // (the interface moves within half a second), an explicit RUSTYFILES_RENDERER wins (debugging)
+        gpui_platform_windows::hybrid::set_auto_policy(true);
         if std::env::var_os("RUSTYFILES_RENDERER").is_none() {
-            gpui_windows::hybrid::set_mode(renderer_mode(self.renderer, crate::background::DOCK_PROCESS.load(Ordering::Relaxed)));
+            gpui_platform_windows::hybrid::set_mode(renderer_mode(self.renderer, crate::background::DOCK_PROCESS.load(Ordering::Relaxed)));
         }
     }
 
@@ -3485,9 +3514,19 @@ mod tests {
     }
 
     #[test]
+    fn the_start_reads_the_renderer_from_the_settings_text() {
+        use super::{RendererPref as P, text_renderer_pref};
+        assert_eq!(text_renderer_pref("renderer = \"cpu\"\nlanguage = \"tr\"\n"), P::Cpu);
+        assert_eq!(text_renderer_pref("renderer = \"gpu\"\n"), P::Gpu);
+        assert_eq!(text_renderer_pref("renderer = \"auto\"\n"), P::Auto);
+        assert_eq!(text_renderer_pref("language = \"tr\"\n"), P::Auto);
+        assert_eq!(text_renderer_pref("not toml {{{"), P::Auto);
+    }
+
+    #[test]
     fn the_dock_stays_on_the_graphics_card_unless_the_user_chose_the_software_renderer() {
         use super::{RendererPref as P, renderer_mode};
-        use gpui_windows::hybrid::RendererMode as M;
+        use gpui_platform_windows::hybrid::RendererMode as M;
         assert_eq!(renderer_mode(P::Auto, false), M::Auto, "the file manager keeps the automatic switch");
         assert_eq!(renderer_mode(P::Auto, true), M::Gpu, "the dock never builds a software device on its own");
         assert_eq!(renderer_mode(P::Cpu, true), M::Cpu, "a choice made on purpose is kept");

@@ -36,7 +36,7 @@ pub fn open_hidden<V: Render + 'static>(
         inactive_frame_interval: None,
         ..Default::default()
     };
-    match cx.open_window(opts, move |window, cx| cx.new(|cx| build(window, cx))) {
+    match cx.open_window_sync(opts, move |window, cx| cx.new(|cx| build(window, cx))) {
         Ok(h) => {
             let _ = h.update(cx, |_, window, cx| {
                 window.on_window_should_close(cx, move |_, cx| {

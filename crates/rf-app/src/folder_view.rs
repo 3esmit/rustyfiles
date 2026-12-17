@@ -8118,7 +8118,7 @@ impl FolderView {
                         ring.hot_since = Instant::now();
                     }
                     // a format: a copy is made; the middle: nothing happens
-                    gpui_windows::dnd_hint::set(if h.is_some() { gpui_windows::dnd_hint::COPY } else { gpui_windows::dnd_hint::NONE });
+                    gpui_platform_windows::dnd_hint::set(if h.is_some() { gpui_platform_windows::dnd_hint::COPY } else { gpui_platform_windows::dnd_hint::NONE });
                     return (true, changed, None);
                 }
             }
@@ -8158,7 +8158,7 @@ impl FolderView {
         let center = cr::fit_center(center + self.content_origin, self.viewport, targets.len()) - self.content_origin;
         let r = &mut self.ring;
         r.show(cr::Ring::new(center, targets, serial, cr::Mode::Drag));
-        gpui_windows::dnd_hint::set(gpui_windows::dnd_hint::NONE);
+        gpui_platform_windows::dnd_hint::set(gpui_platform_windows::dnd_hint::NONE);
         cx.notify();
         // (Esc, or the drag left the window: no drop comes, the drag events stop)
         cx.spawn(async move |this, cx| {
@@ -9086,7 +9086,7 @@ impl FolderView {
         let widest = names
             .iter()
             .take(400)
-            .map(|n| f32::from(window.text_system().layout_line(n, size, &[style.to_run(n.len())], None).width))
+            .map(|n| f32::from(window.text_system().layout_line(*n, size, &[style.to_run(n.len())], None).width))
             .fold(0., f32::max);
         let checkbox = if cx.global::<crate::settings::Settings>().show_checkboxes { 24. } else { 0. };
         // icon 16 + gap 8 + the cell's padding 16, and a little air
@@ -10057,6 +10057,7 @@ impl FolderView {
                                     let (x, y) = match ev.delta {
                                         ScrollDelta::Lines(p) => (p.x * 40., p.y * 40.),
                                         ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+                                        // (a wheel set to one screen at a time: a page is the width and the height of the list)
                                     };
                                     let dx = if x != 0. { x } else if ev.modifiers.shift { y } else { 0. };
                                     if dx == 0. {
@@ -10093,6 +10094,7 @@ impl FolderView {
                                             rf_win::appvolume::notches_of_lines(if p.y != 0. { p.y } else { p.x }, rf_win::appvolume::wheel_lines()) * ZOOM_STEP
                                         }
                                         ScrollDelta::Pixels(p) => f32::from(if p.y != px(0.) { p.y } else { p.x }),
+                                        // (a wheel set to one screen at a time: a page is one notch, one step of zoom)
                                     };
                                     let shift = ev.modifiers.shift;
                                     let _ = me.update(cx, |v, cx| {
@@ -13596,7 +13598,7 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
             if is_dir {
                 show_drop_effect(ev.drag(cx).paths(), &target);
             } else {
-                gpui_windows::dnd_hint::set(gpui_windows::dnd_hint::COPY);
+                gpui_platform_windows::dnd_hint::set(gpui_platform_windows::dnd_hint::COPY);
             }
         }
     })
@@ -13650,9 +13652,9 @@ pub(crate) fn show_drop_effect(paths: &[PathBuf], dir: &std::path::Path) {
     }
     let t = rf_win::dnd::default_transfer(paths, dir, false, false);
     log::debug!("drag over {}: {t:?} ({} item(s), the first {:?})", dir.display(), paths.len(), paths.first());
-    gpui_windows::dnd_hint::set(match t {
-        rf_win::fileops::Transfer::Move => gpui_windows::dnd_hint::MOVE,
-        rf_win::fileops::Transfer::Copy => gpui_windows::dnd_hint::COPY,
+    gpui_platform_windows::dnd_hint::set(match t {
+        rf_win::fileops::Transfer::Move => gpui_platform_windows::dnd_hint::MOVE,
+        rf_win::fileops::Transfer::Copy => gpui_platform_windows::dnd_hint::COPY,
     });
 }
 

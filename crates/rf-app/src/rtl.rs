@@ -237,14 +237,6 @@ pub struct RtlSelection<M: InputModeKind> {
     child: AnyElement,
 }
 
-impl<M: InputModeKind> IntoElement for RtlSelection<M> {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl<M: InputModeKind> Element for RtlSelection<M> {
     type RequestLayoutState = ();
     type PrepaintState = ();

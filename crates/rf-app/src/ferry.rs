@@ -665,14 +665,31 @@ fn open_window(cx: &mut App) {
         Some((liquid, _, _)) => liquid,
         None => glassy(cx),
     };
-    match cx.open_window(opts, move |window, cx| {
+    // (the window opens through a task, a tick later: a second ask in between must not make a second window)
+    static OPENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if OPENING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let opened = cx.open_window(opts, move |window, cx| {
         let hwnd = crate::look::window::hwnd_of(window);
         rf_win::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
         cx.new(|cx| QuestionView::new(glass, window, cx))
-    }) {
-        Ok(w) => cx.global_mut::<Ferry>().window = Some(w),
-        Err(e) => log::warn!("ferry: question window: {e:#}"),
-    }
+    });
+    cx.spawn(async move |cx| {
+        let result = opened.await;
+        OPENING.store(false, std::sync::atomic::Ordering::Release);
+        match result {
+            Ok(w) => {
+                // (the questions may all have been answered meanwhile: the window is then closed again by the usual check)
+                let _ = cx.update(|cx| {
+                    cx.global_mut::<Ferry>().window = Some(w);
+                    sync_window(cx);
+                });
+            }
+            Err(e) => log::warn!("ferry: question window: {e:#}"),
+        }
+    })
+    .detach();
 }
 
 /// HyperGlass is the app's backdrop (and this Windows supports HyperGlass).

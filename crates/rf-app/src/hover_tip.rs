@@ -435,7 +435,7 @@ fn ensure_window(data: &ItemTipData, cx: &mut App) -> Option<(WindowHandle<Hover
         window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
-    let handle = cx.open_window(opts, move |_, cx| cx.new(|_| HoverTipView::new())).ok()?;
+    let handle = cx.open_window_sync(opts, move |_, cx| cx.new(|_| HoverTipView::new())).ok()?;
     let hwnd = handle
         .update(cx, |_, window, _| crate::look::window::hwnd_of(window))
         .ok()

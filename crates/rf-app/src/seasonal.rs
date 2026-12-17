@@ -234,13 +234,13 @@ fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn fill(points: &[Point<Pixels>]) -> Option<Path<Pixels>> {
+fn fill(points: &[Point<Pixels>]) -> Option<Path> {
     let mut b = PathBuilder::fill();
     b.add_polygon(points, true);
     b.build().ok()
 }
 
-fn stroke(points: &[Point<Pixels>], width: f32) -> Option<Path<Pixels>> {
+fn stroke(points: &[Point<Pixels>], width: f32) -> Option<Path> {
     if points.len() < 2 {
         return None;
     }

@@ -516,7 +516,7 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
     let pipe = RefCell::new(Some(pipe));
     let shown_hwnd = Rc::new(Cell::new(0isize));
     let sh = shown_hwnd.clone();
-    let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+    let opened = crate::look::window::open_root_window_now(options, cx, move |window, cx| {
         window.set_window_title(&title);
         let hwnd = crate::look::window::hwnd_of(window);
         sh.set(hwnd);

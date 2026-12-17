@@ -132,7 +132,8 @@ fn collect(dir: &Path, depth: usize, found: &mut Vec<StartMenuShortcut>) {
         found.push(StartMenuShortcut {
             target: facts.target.clone(),
             name: path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            icon: custom_icon_of(&facts.target, &facts.icon_file, facts.icon_index, |p| p.is_file()),
+            // (a shortcut's icon on another computer is not looked for: `folder_custom::icon_on_another_computer`)
+            icon: custom_icon_of(&facts.target, &facts.icon_file, facts.icon_index, |p| !crate::folder_custom::icon_on_another_computer(p, None) && p.is_file()),
             has_arguments: !facts.args.trim().is_empty(),
         });
     }

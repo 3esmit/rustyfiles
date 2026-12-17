@@ -263,7 +263,7 @@ fn begin(captured: Captured, cx: &mut App) {
         let (x, y, w, h) = crate::shell::cover::logical_bounds(m.rect, m.scale);
         let opts = hidden_popup(x, y, w, h, display_of(m, &infos, cx), WindowBackgroundAppearance::Opaque);
         let (st, image) = (state.clone(), sources[i].image.clone());
-        match cx.open_window(opts, move |_, cx| cx.new(|cx| OverlayView::new(i, st, image, cx))) {
+        match cx.open_window_sync(opts, move |_, cx| cx.new(|cx| OverlayView::new(i, st, image, cx))) {
             Ok(h) => {
                 if let Ok(hwnd) = h.update(cx, |_, window, _| crate::look::window::hwnd_of(window)) {
                     placed.push((hwnd, m.rect));
@@ -284,7 +284,7 @@ fn begin(captured: Captured, cx: &mut App) {
     let toolbar_hwnd_and_handle = {
         let opts = hidden_popup(bx, by, bw, bh, display_of(&monitors[on], &infos, cx), WindowBackgroundAppearance::Transparent);
         let st = state.clone();
-        match cx.open_window(opts, move |window, cx| cx.new(|cx| ToolbarView::new(st, window, cx))) {
+        match cx.open_window_sync(opts, move |window, cx| cx.new(|cx| ToolbarView::new(st, window, cx))) {
             Ok(h) => h.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).ok().map(|hwnd| (hwnd, h)),
             Err(e) => {
                 log::warn!("snip: the toolbar could not be made: {e:#}");
@@ -457,7 +457,7 @@ fn open_notice(made: finish::Made, on: usize, monitors: &[Monitor], cx: &mut App
     let rect = plan::notice_rect(m, &work);
     let (x, y, w, h) = crate::shell::cover::logical_bounds(rect, m.scale);
     let opts = hidden_popup(x, y, w, h, display_of(m, &infos, cx), WindowBackgroundAppearance::Transparent);
-    let handle = match cx.open_window(opts, move |window, cx| cx.new(|cx| NoticeView::new(made, window, cx))) {
+    let handle = match cx.open_window_sync(opts, move |window, cx| cx.new(|cx| NoticeView::new(made, window, cx))) {
         Ok(h) => h,
         Err(e) => {
             log::warn!("snip: the notice could not be made: {e:#}");

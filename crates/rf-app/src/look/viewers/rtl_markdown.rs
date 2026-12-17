@@ -908,13 +908,6 @@ impl RtlText {
     }
 }
 
-impl IntoElement for RtlText {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 /// A paragraph cut into rows for `width` (unwrapped without one) and laid out row by row.
 fn lay_out(rich: &Rich, base: &TextRun, colors: Colors, font_size: Pixels, line_height: Pixels, width: Option<Pixels>, (embed, right): (bool, bool), window: &Window) -> Laid {
     let text_system = window.text_system().clone();

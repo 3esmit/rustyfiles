@@ -144,7 +144,7 @@ pub fn open_preview(args: PreviewArgs, cx: &mut App) {
         window_min_size: Some(size(px(480.), px(320.))),
         ..Default::default()
     };
-    match gpui_kit::open_window(opts, cx, move |window, cx| cx.new(|cx| DesktopView::new(args, window, cx))) {
+    match crate::look::window::open_root_window_now(opts, cx, move |window, cx| cx.new(|cx| DesktopView::new(args, window, cx))) {
         Ok((handle, _)) => cx.set_global(PreviewWindow(handle)),
         Err(e) => log::error!("desktop preview: {e:#}"),
     }

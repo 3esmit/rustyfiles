@@ -1305,7 +1305,7 @@ pub fn toggle(cx: &mut App) {
         window_background: theme::window_material(search_background(backdrop, glassy, opaque)),
         ..Default::default()
     };
-    match cx.open_window(opts, move |window, cx| {
+    match cx.open_window_sync(opts, move |window, cx| {
         let hwnd = crate::look::window::hwnd_of(window);
         rf_win::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
         if opaque {

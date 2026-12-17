@@ -535,6 +535,23 @@ struct Win {
 
 static WINDOWS: Mutex<Vec<Win>> = Mutex::new(Vec::new());
 
+/// The monitors whose glass bar was refused a moment after it was made, for as long as this process runs.
+///
+/// WHY (issue 3324). The glass refuses a monitor that hangs on another graphics card than the one it draws with (a laptop's own
+/// screen beside an external one), and says so only after the window exists. `create` fell back to the plain bar only when the glass
+/// failed at once, so here the bar was destroyed and made as glass again at every look, every two seconds, and never showed:
+/// three islands with nothing between them on that screen, and a new log line each time. A monitor in this list gets the plain bar.
+static GLASS_REFUSED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The surface a monitor's bar is drawn on: the style's own, or the plain one where the glass was refused before. Pure.
+fn kind_for(style: Style, use_glass: bool, refused: bool) -> SurfaceKind {
+    if refused { SurfaceKind::Layered } else { style.surface_kind(use_glass) }
+}
+
+fn glass_refused(mon: u32) -> bool {
+    GLASS_REFUSED.lock().is_ok_and(|r| r.contains(&mon))
+}
+
 fn list() -> MutexGuard<'static, Vec<Win>> {
     WINDOWS.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -589,8 +606,14 @@ pub fn sync(want: &[Spec]) {
     let mut keep = Vec::new();
     for w in have {
         let still = want.iter().find(|s| s.mon == w.mon);
-        let same_kind = still.is_some_and(|s| s.style.surface_kind(s.use_glass) == w.kind);
         let glass_failed = w.kind == SurfaceKind::Glass && matches!(crate::glass::state(w.hwnd), GlassState::Failed(_));
+        if glass_failed && !glass_refused(w.mon) {
+            log::warn!("dock: the glass bar was refused on monitor {}; a plain bar is drawn there until the Dock starts again", w.mon);
+            if let Ok(mut r) = GLASS_REFUSED.lock() {
+                r.push(w.mon);
+            }
+        }
+        let same_kind = still.is_some_and(|s| kind_for(s.style, s.use_glass, glass_refused(s.mon)) == w.kind);
         if same_kind && !glass_failed && crate::window::exists(w.hwnd) {
             keep.push(w);
         } else {
@@ -681,7 +704,7 @@ fn update_existing(existing: Win, spec: Spec) {
 }
 
 fn create(spec: Spec) -> Option<Win> {
-    match spec.style.surface_kind(spec.use_glass) {
+    match kind_for(spec.style, spec.use_glass, glass_refused(spec.mon)) {
         SurfaceKind::Glass => create_glass(spec).or_else(|| create_layered(spec)),
         SurfaceKind::Layered => create_layered(spec),
     }
@@ -885,6 +908,17 @@ mod tests {
     use super::*;
 
     const MON: Rect = Rect::new(0, 0, 2560, 1440);
+
+    /// Issue 3324: where the glass was refused the bar is the plain one, whatever the style asks for; elsewhere nothing changes.
+    #[test]
+    fn a_monitor_whose_glass_was_refused_gets_the_plain_bar() {
+        assert_eq!(kind_for(Style::MergeBar, true, false), SurfaceKind::Glass);
+        assert_eq!(kind_for(Style::Blur, true, false), SurfaceKind::Glass);
+        assert_eq!(kind_for(Style::MergeBar, true, true), SurfaceKind::Layered);
+        assert_eq!(kind_for(Style::Blur, true, true), SurfaceKind::Layered);
+        assert_eq!(kind_for(Style::Solid, true, false), SurfaceKind::Layered);
+        assert_eq!(kind_for(Style::MergeBar, false, false), SurfaceKind::Layered);
+    }
 
     #[test]
     fn wanted_requires_reserve_visible_and_maximized() {

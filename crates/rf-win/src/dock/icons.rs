@@ -32,6 +32,10 @@ pub(super) fn raw_icon(src: &IconSource, px: u32) -> anyhow::Result<Bgra> {
         IconSource::File(p) => shell(p)?,
         IconSource::Shell(name) => shell(Path::new(name))?,
         IconSource::Packaged(id) => shell(Path::new(&crate::apps::parsing_of(id)))?,
+        // (an icon file on another computer is not opened, by this call or by the shell after it)
+        IconSource::Resource { file, .. } if crate::folder_custom::icon_on_another_computer(file, None) => {
+            anyhow::bail!("the icon file is on another computer")
+        }
         IconSource::Resource { file, index } => match extract_resource(file, *index, px) {
             Some(b) => b,
             // a damaged or moved icon file: what the shell shows for the file itself

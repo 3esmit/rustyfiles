@@ -594,11 +594,16 @@ pub fn dock_away_on(mon: MonId, cx: &App) -> bool {
 
 /// A side island's glass as it is DRAWN NOW on this monitor's dock (device px, screen coordinates): [`visible_glass_rect_on`] with its
 /// top where a thin dock's tall side island has it at the moment. For what is placed on the island's own content (the tray strip's
-/// cells, which are centred in the glass); a panel is placed by the glass at rest, because an open panel makes the dock full.
+/// cells, which are centred in the glass) and for the panels above it: an open panel leaves a thin dock thin (`thin::open_anything`).
 pub fn current_glass_rect_on(mon: MonId, kind: Kind, cx: &App) -> Option<Rect> {
     let dock = cx.try_global::<Host>()?.dock(mon)?;
     let glass = dock.geo?.glass(kind);
     Some(if kind == Kind::Middle { glass } else { layout::edge_axes(lowered_rect(layout::edge_axes(glass, dock_edge(cx)), dock.side_drop), dock_edge(cx)) })
+}
+
+/// [`current_glass_rect_on`] for the dock in use.
+pub fn current_glass_rect(kind: Kind, cx: &App) -> Option<Rect> {
+    current_glass_rect_on(active(cx), kind, cx)
 }
 
 /// The glass of this monitor's dock that is FULL height, as one rectangle: what a window docked to the band's edge is measured against
@@ -1020,6 +1025,8 @@ pub fn set_side_squeeze(mon: MonId, sq: &Squeeze, cx: &mut App) {
     .detach();
     // (the gaps beside a side island are as high as its glass)
     super::gaps::refresh(cx);
+    // (and an open panel stands on its glass: it follows the top edge)
+    super::panel::side_glass_moved(mon, cx);
 }
 
 /// Places the windows of every dock by the current work area, scale and widths. The rectangles are worked out now, the windows are moved
@@ -1972,6 +1979,17 @@ fn slide_offset(edge: DockEdge, screen: Rect, wins: &[(isize, Rect)], p: f32) ->
     if edge == DockEdge::Right { (d, 0) } else { (0, d) }
 }
 
+/// Whether sliding all the way would put an island on another monitor (`others`): past this dock's edge there is no void to
+/// slide into where monitors are stacked (or side by side) — the islands would travel across the neighbour's screen, and
+/// coming up they would start out standing on it. Then the dock goes at once instead (see `slide_tuck`).
+fn slide_enters_other(edge: DockEdge, screen: Rect, wins: &[(isize, Rect)], others: &[Rect]) -> bool {
+    let (dx, dy) = slide_offset(edge, screen, wins, 1.0);
+    wins.iter().any(|(_, r)| {
+        let moved = Rect::new(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy);
+        others.iter().any(|o| moved.left < o.right && moved.right > o.left && moved.top < o.bottom && moved.bottom > o.top)
+    })
+}
+
 /// Where a slide is after `t` of its time (0..=1), 0 being up: going down it starts slowly and leaves fast; coming up it arrives
 /// slowly.
 fn slide_progress(down: bool, t: f32) -> f32 {
@@ -1992,7 +2010,8 @@ fn slide_time_at(down: bool, p: f32) -> f32 {
 
 /// Auto-hide puts `mon`'s dock away or brings it up by sliding its islands over the screen's edge (Pa.One1 on Discord, 2026-12-05:
 /// a fast slide instead of the islands vanishing). Only with `Settings::dock_autohide_slide`, and only while no full-screen program
-/// hides the dock anyway; otherwise, and when there is no layout yet, the islands go at once as before. `tucked` is already set.
+/// hides the dock anyway; otherwise, and when there is no layout yet, the islands go at once as before — and on a monitor
+/// with another past its edge, where the slide would cross the neighbour's screen (`slide_enters_other`). `tucked` is already set.
 /// The windows are moved from the message loop, frame by frame; a later slide, or any show or hide at once ([`apply_visibility`]),
 /// stops this one.
 fn slide_tuck(mon: MonId, cx: &mut App) {
@@ -2001,9 +2020,13 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
     let Some(host) = host_mut(cx) else { return };
     let edge = host.prefs.position;
     let screen = host.dock(mon).map(|d| host.area_of(d).map_or(d.monitor.rect, |(m, _)| m.rect));
+    let wins = host.dock(mon).map(island_windows).unwrap_or_default();
+    // Past this monitor's edge may be another monitor's screen: there the islands would stand on the neighbour for the
+    // slide's length, so the dock goes at once, as without the slide.
+    let others: Vec<Rect> = if on { monitors::displays().iter().map(|d| d.info.rect).filter(|r| Some(*r) != screen).collect() } else { Vec::new() };
+    let blocked = on && screen.is_some_and(|s| slide_enters_other(edge, s, &wins, &others));
     let Some(dock) = host.dock_mut(mon) else { return };
-    let wins = island_windows(dock);
-    let (Some(screen), true, false, false) = (screen, on, wins.is_empty(), dock.fullscreen) else {
+    let (Some(screen), true, false, false, false) = (screen, on, wins.is_empty(), dock.fullscreen, blocked) else {
         apply_visibility(mon, cx);
         return;
     };
@@ -2506,10 +2529,13 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         apply_opaque(cx);
     }
     if ch.magnify {
-        // The middle islands draw the new strength at once. Without this the last magnified frame stays on show while the
+        // The middle and left islands draw the new strength at once. Without this the last magnified frame stays on show while the
         // pointer moves with magnification off and no new frame is asked for (issue 2431).
         for (_, middle) in middle_islands(cx) {
             middle.update(cx, |_, cx| cx.notify());
+        }
+        for island in left_islands(cx) {
+            island.update(cx, |_, cx| cx.notify());
         }
     }
     if ch.opacity {
@@ -2756,7 +2782,7 @@ fn open_island<V: Render + 'static>(
     // the view the caller asked for; for a framed island it is the frame's child, not the window's root
     let inner: Rc<RefCell<Option<Entity<V>>>> = Rc::new(RefCell::new(None));
     let slot = inner.clone();
-    let handle = match cx.open_window(opts, move |window, cx| {
+    let handle = match cx.open_window_sync(opts, move |window, cx| {
         let view = cx.new(|cx| build(window, cx));
         *slot.borrow_mut() = Some(view.clone());
         cx.new(|_| Frame { inner: view, mon, kind, inset: framed })
@@ -3100,7 +3126,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Changes, Geo, Kind, MonId, Prefs, Settings, changes, file_changed, lowered, lowered_rect, panel_is_hit, region_differs, side_drop, slide_offset, slide_progress, slide_time_at, switch_stops};
+    use super::{Changes, Geo, Kind, MonId, Prefs, Settings, changes, file_changed, lowered, lowered_rect, panel_is_hit, region_differs, side_drop, slide_enters_other, slide_offset, slide_progress, slide_time_at, switch_stops};
     use super::DockEdge;
 
     /// A dock hides for a full-screen program, except in the moment after it was brought up over one for the Start panel.
@@ -3171,6 +3197,26 @@ mod tests {
             }
         }
         assert!(slide_progress(true, 0.5) < 0.5 && slide_progress(false, 0.5) < 0.5);
+    }
+
+    #[test]
+    fn auto_hide_slide_does_not_cross_into_a_stacked_monitor() {
+        // the upper of two stacked monitors and its islands (device px, as placed)
+        let upper = Rect::new(0, -1440, 3440, 0);
+        let wins = [(1, Rect::new(1, -80, 661, 8)), (2, Rect::new(1408, -110, 2034, 8)), (3, Rect::new(3287, -80, 3441, 8))];
+        let below = Rect::new(0, 0, 3440, 1440);
+        // slid all the way down, the islands stand on the monitor below: no slide there
+        assert!(slide_enters_other(DockEdge::Bottom, upper, &wins, &[below]));
+        // nothing below: the slide into the void stands, as does one with a monitor only above
+        assert!(!slide_enters_other(DockEdge::Bottom, upper, &wins, &[]));
+        assert!(!slide_enters_other(DockEdge::Bottom, upper, &wins, &[Rect::new(0, -2880, 3440, -1440)]));
+        // a monitor below that the islands never reach does not block either
+        assert!(!slide_enters_other(DockEdge::Bottom, upper, &wins, &[Rect::new(5000, 0, 8000, 1440)]));
+        // the same at the right edge: a monitor to the right blocks, one below does not
+        let left = Rect::new(0, 0, 2560, 1440);
+        let side = [(1, Rect::new(2470, 10, 2552, 300))];
+        assert!(slide_enters_other(DockEdge::Right, left, &side, &[Rect::new(2560, 0, 5120, 1440)]));
+        assert!(!slide_enters_other(DockEdge::Right, left, &side, &[Rect::new(0, 1440, 2560, 2880)]));
     }
 
     #[test]
@@ -3323,6 +3369,30 @@ mod tests {
             assert_eq!(last, 0);
             for g in [0.0, 0.3, 1.0] {
                 assert_eq!(side_drop(false, thin_px, unit, &Squeeze::at(g)), 0, "the usual side islands stay where they are");
+            }
+        }
+    }
+
+    /// A panel above a tall side island stands on the glass as it is drawn: the line over the island's row is the glass's own top edge
+    /// at every size of the dock and of its side islands, thin, full and between, with no empty strip under it.
+    #[test]
+    fn a_panel_stands_on_the_glass_of_a_thin_dock_as_it_is_drawn() {
+        use rf_win::dock::panel::{self, Side};
+        use rf_win::dock::{grow, thin::Squeeze};
+        let work = Rect::new(0, 0, 2560, 1392);
+        for unit in [0.75f32, 0.85, 1.0, 1.25, 1.5, 2.0] {
+            for side_unit in [unit, unit * 1.25] {
+                let full = layout::px(layout::MIDDLE_HEIGHT, unit);
+                let rest = Rect::new(2200, 1386 - full, 2548, 1386);
+                for step in 0..=20 {
+                    let drop = super::side_drop_for(true, full, unit, side_unit, &Squeeze::at(step as f32 / 20.0));
+                    let glass = lowered_rect(rest, drop);
+                    let at = panel::place(glass, (232.0, 80.0), 1.0, Side::Right, work);
+                    let grown = grow::grown_rect(glass, at);
+                    assert_eq!(glass.top - at.bottom, layout::px(panel::GAP, 1.0), "only the usual gap, unit {unit} side {side_unit} step {step}");
+                    assert_eq!(grown.bottom, rest.bottom, "the bottom edge stays");
+                    assert_eq!(grown.bottom - glass.top, full - drop, "the row under the line is the glass's height");
+                }
             }
         }
     }

@@ -883,7 +883,7 @@ fn create(infos: &[MonitorInfo], index: usize, cx: &mut App) {
         window_background: cover_background(live_active),
         ..Default::default()
     };
-    let handle = match cx.open_window(opts, move |_, cx| {
+    let handle = match cx.open_window_sync(opts, move |_, cx| {
         cx.new(|cx| {
             let mut v = DesktopView::hosted(hosted, cx);
             v.set_live_active(live_active, cx);

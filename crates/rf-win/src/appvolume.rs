@@ -83,6 +83,13 @@ pub fn take_notches(rest: &mut f32, turned: f32) -> i32 {
     whole.clamp(-20.0, 20.0) as i32
 }
 
+/// The lines a wheel set to "one screen at a time" reports as pages, as the same number of notches: a page is one notch, so that a
+/// page-at-a-time wheel moves volume, zoom and the like by one step per detent like any other (the toolkit gives such a wheel
+/// pages, not lines).
+pub fn notch_lines_of_pages(pages: f32) -> f32 {
+    pages * 3.0
+}
+
 /// The notches in a wheel event the toolkit reports in lines (it multiplies each notch by the system's "lines per notch").
 pub fn notches_of_lines(lines: f32, lines_per_notch: u32) -> f32 {
     // (0 lines and "a page at a time", which Windows writes as the largest number, are no divisor: three, the usual value)
@@ -511,6 +518,14 @@ pub fn set_device_level(device: &str, volume: f32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_page_at_a_time_wheel_is_one_notch_per_detent() {
+        // (Windows writes "one screen at a time" as the largest number of lines per notch: three, the usual value, is taken)
+        assert_eq!(super::notches_of_lines(super::notch_lines_of_pages(1.0), u32::MAX), 1.0);
+        assert_eq!(super::notches_of_lines(super::notch_lines_of_pages(-2.0), u32::MAX), -2.0);
+        assert_eq!(super::notches_of_lines(super::notch_lines_of_pages(0.25), 3), 0.25);
+    }
+
     use super::*;
 
     #[test]

@@ -119,7 +119,7 @@ fn open(w: &Want, cx: &mut App) -> Option<Strip> {
         window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
-    let handle = match cx.open_window(opts, move |_, cx| cx.new(|_| StripView { dark })) {
+    let handle = match cx.open_window_sync(opts, move |_, cx| cx.new(|_| StripView { dark })) {
         Ok(h) => h,
         Err(e) => {
             log::warn!("dock: the bar's snow could not be opened: {e:#}");

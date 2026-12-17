@@ -1058,6 +1058,10 @@ fn folder_icon_is_real(info: &rf_win::folder_custom::FolderIcon, folder: &Path) 
         return false;
     }
     let raw = PathBuf::from(&expanded);
+    // (an icon on another computer is not looked for, let alone drawn: `folder_custom::icon_on_another_computer`)
+    if rf_win::folder_custom::icon_on_another_computer(&raw, Some(folder)) {
+        return false;
+    }
     let file_name = raw.file_name().and_then(|n| n.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
     if file_name == "onedrive.exe" {
         return false;

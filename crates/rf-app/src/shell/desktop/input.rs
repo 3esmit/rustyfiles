@@ -482,10 +482,10 @@ impl DesktopView {
                 DropAction::HandTo { target, accepts: Accepts::Folder } => self.drop_target_folder(target, &paths, false, false).and_then(|(_, verdict)| verdict.ok()),
                 _ => None,
             };
-            gpui_windows::dnd_hint::set(match drop::effect_of(&action, take_in, into_folder) {
-                Effect::Refused => gpui_windows::dnd_hint::NONE,
-                Effect::Copy => gpui_windows::dnd_hint::COPY,
-                Effect::Move => gpui_windows::dnd_hint::MOVE,
+            gpui_platform_windows::dnd_hint::set(match drop::effect_of(&action, take_in, into_folder) {
+                Effect::Refused => gpui_platform_windows::dnd_hint::NONE,
+                Effect::Copy => gpui_platform_windows::dnd_hint::COPY,
+                Effect::Move => gpui_platform_windows::dnd_hint::MOVE,
             });
         }
         cx.notify();

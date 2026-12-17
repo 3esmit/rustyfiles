@@ -592,7 +592,8 @@ fn open_panel(id: PanelId, cx: &mut App) {
     // the tone is the glass of the island of the active monitor (the panel's own slot remembers the home dock's)
     let island = host::island_glass(kind, cx).unwrap_or_else(|| slot.island.clone());
     let other = p.open.filter(|o| *o != id);
-    let Some(glass) = host::visible_glass_rect(kind, cx) else { return };
+    // (as it is drawn now: a thin dock stays thin under an open panel, and the glass at rest left an empty strip above its row, issue 3327)
+    let Some(glass) = host::current_glass_rect(kind, cx) else { return };
     let dark = dark_now(&island);
     // A panel that grows out of its island (with the setting on) has a window as big as the grown glass; see grow_host.rs.
     let size = hooks.size(cx);
@@ -730,6 +731,16 @@ pub fn layout_applied(cx: &mut App) {
     cx.defer(move |cx| refit(id, None, cx));
 }
 
+/// The side islands' glass on this monitor is drawn at another height (a dock going thin or growing back): the open panel above one of
+/// them, grown or not, is placed again on the new top edge. Deferred like [`layout_applied`]: this comes from the middle island's frame.
+pub fn side_glass_moved(mon: MonId, cx: &mut App) {
+    if host::active(cx) != mon {
+        return;
+    }
+    let Some(id) = panel(cx).and_then(|p| p.open) else { return };
+    cx.defer(move |cx| refit(id, None, cx));
+}
+
 /// The open panel's window is placed again with the size it has (its glass has finished going to a new size: `grow_host::end_resize`).
 pub fn place_again(id: PanelId, cx: &mut App) {
     refit(id, None, cx);
@@ -746,7 +757,7 @@ fn refit(id: PanelId, size: Option<(f32, f32)>, cx: &mut App) {
     let (kind, side, hwnd, hooks) = (slot.kind, slot.side, slot.hwnd, slot.hooks.clone());
     let island = host::island_glass(kind, cx).unwrap_or_else(|| slot.island.clone());
     let Some((scale, work)) = host::monitor_work(cx) else { return };
-    let Some(glass) = host::visible_glass_rect(kind, cx) else { return };
+    let Some(glass) = host::current_glass_rect(kind, cx) else { return };
     let size = size.unwrap_or_else(|| hooks.size(cx));
     let grow_cfg = grow_host::cfg_of(id, cx);
     // The islands may have moved since the panel opened (a pinned or launched app widens the middle island): the grown glass is checked
