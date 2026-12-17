@@ -3502,5 +3502,14 @@ pub const EN: &[(&str, &str)] = &[
     // Restart and shut down without asking first (issue 3196)
     ("Yeniden başlat ve kapat sormadan çalışsın", "Restart and shut down without asking first"),
     ("Başlat panelinin ya da Dock menüsünün güç menüsünde Yeniden başlat ya da Kapat seçilince onay adımı atlanır", "Skip the confirmation step when choosing Restart or Shut down in the power menu of the Start panel or Dock menu"),
+    // The space between the Dock's icons (issue 3197)
+    ("Simgeler arasındaki boşluk", "Space between icons"),
+    (
+        "Dock'un ortasındaki uygulama simgelerinin arasındaki boşluk. Dock'un boyutu simgeleri ve boşlukları birlikte büyütür.",
+        "The space between the app icons in the middle of the Dock. The Dock's size scales the icons and the spaces together.",
+    ),
+    ("Dar", "Narrow"),
+    ("Geniş", "Wide"),
+    ("Çok geniş", "Extra wide"),
 ];
 
