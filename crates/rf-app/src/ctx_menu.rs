@@ -1361,6 +1361,14 @@ impl FolderView {
                 if !cx.global::<crate::settings::Settings>().sync_layout && matches!(self.location(), Location::Path(_) | Location::Shell { .. }) {
                     v.push(Item::Separator);
                     v.push(Item::action(t!("Tüm klasörler için varsayılan yap"), icon(L::CopyCheck), act(&me, |v, _, cx| v.make_layout_default(cx))));
+                    // this folder's layout and columns as the default its subfolders open with
+                    // (issue 3590); the remove is offered only while one covers this folder
+                    v.push(Item::action(t!("Alt klasörler için varsayılan yap"), icon(L::FolderTree), act(&me, |v, _, cx| v.make_folder_default(cx))));
+                    if let Some(p) = self.location().path() {
+                        if crate::layouts::has_covering_default(p, cx) {
+                            v.push(Item::action(t!("Klasör varsayılanını kaldır"), icon(L::FolderX), act(&me, |v, _, cx| v.remove_folder_default(cx))));
+                        }
+                    }
                 }
                 v
             }

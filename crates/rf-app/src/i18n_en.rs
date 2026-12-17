@@ -1478,6 +1478,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Önce dosyaları sırala", "Sort files first"),
     ("Dosyaları ve klasörleri birlikte sırala", "Sort files and folders together"),
     ("Tüm klasörler için varsayılan yap", "Make default for all folders"),
+    ("Alt klasörler için varsayılan yap", "Make default for subfolders"),
+    ("Klasör varsayılanını kaldır", "Remove folder default"),
     ("Dosya uzantıları", "File extensions"),
     ("Uyarlanabilir düzen", "Adaptive layout"),
     ("Tema klasörü", "Theme folder"),
