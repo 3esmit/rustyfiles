@@ -10,6 +10,8 @@
 //! (`glass_watch::PopupGlass`, a plain fill until it runs), rows are 34 high, a ticked row has its tick at the leading edge and the
 //! highlight is one capsule that glides from row to row.
 
+#[cfg(target_os = "linux")]
+use crate::gpui_platform_windows;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;

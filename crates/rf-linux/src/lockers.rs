@@ -39,6 +39,10 @@ pub fn who_holds(paths: &[PathBuf]) -> anyhow::Result<Vec<Locker>> {
     Ok(out)
 }
 
+pub fn who_holds_within(paths: &[PathBuf], _limit: std::time::Duration) -> Vec<Locker> {
+    who_holds(paths).unwrap_or_default()
+}
+
 fn holding_files(paths: &[PathBuf]) -> Vec<Locker> {
     // `/proc/<pid>/fd` links name the real path of the open file, so the files asked about are
     // compared by theirs: a path through a linked folder still matches.

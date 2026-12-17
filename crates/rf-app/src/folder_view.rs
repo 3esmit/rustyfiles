@@ -3,6 +3,8 @@
 //! Listing runs on a dedicated thread and streams batches back; the UI thread only
 //! merges batches and paints. Navigating away cancels the in-flight listing.
 
+#[cfg(target_os = "linux")]
+use crate::gpui_platform_windows;
 use crate::t;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -12933,13 +12935,21 @@ impl Render for FolderView {
             }))
             .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| this.on_key_up(ev, cx)))
             .on_mouse_down(MouseButton::Middle, cx.listener(|this, ev: &MouseDownEvent, window, cx| this.begin_autoscroll(ev.position, window, cx)))
+            // The window hears these too (issue 3588). The press stops here so one press steps once and a split pane
+            // keeps stepping its own history.
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
-                cx.listener(|this, _: &MouseDownEvent, _, cx| this.back(cx)),
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.back(cx);
+                    cx.stop_propagation();
+                }),
             )
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Forward),
-                cx.listener(|this, _: &MouseDownEvent, _, cx| this.forward(cx)),
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.forward(cx);
+                    cx.stop_propagation();
+                }),
             )
             .relative()
             .child(content)

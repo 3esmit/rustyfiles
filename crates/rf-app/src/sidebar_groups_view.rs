@@ -4,6 +4,8 @@
 //!
 //! This is a child module of `workspace` (see the `#[path]` line there), as `sidebar_tree.rs` is, so the window file stays small.
 
+#[cfg(target_os = "linux")]
+use crate::gpui_platform_windows;
 use super::*;
 use crate::settings::SidebarGroup;
 use crate::sidebar_groups as groups;

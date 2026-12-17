@@ -345,11 +345,23 @@ pub mod default_fm {
     pub fn note_forward(_arg: &str) {}
     pub fn other_folder_handler(_classes: &str) -> Option<OtherHandler> { None }
     pub fn take_over_folders(exe: &str, classes: &str) -> anyhow::Result<()> { enable(exe, classes) }
+    pub fn is_shell_place(_arg: &str) -> bool { false }
+    pub fn open_place_in_explorer(_arg: &str) -> bool { false }
 }
 
 pub mod desktop {
     pub mod cover {
         pub fn is_cover(_hwnd: isize) -> bool { false }
+        pub fn activate(_hwnd: isize) {}
+    }
+    pub mod binwatch {
+        use std::path::PathBuf;
+        pub fn existing_bin_dirs() -> Vec<PathBuf> { Vec::new() }
+    }
+    pub mod explorer_icons {
+        use std::path::Path;
+        pub fn show_back_now() -> bool { false }
+        pub fn recover(_record: &Path) {}
     }
     pub mod regnotify {
         use std::sync::Arc;
@@ -402,6 +414,13 @@ pub mod dnd {
     pub fn our_drag_running() -> bool { false }
     pub fn drag_out(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
     pub fn drag_out_copy_only(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
+    pub fn drag_out_deferred(
+        _owner: isize,
+        _ui_thread: u32,
+        _ready: std::thread::JoinHandle<anyhow::Result<Vec<PathBuf>>>,
+    ) -> anyhow::Result<DropEffect> {
+        Ok(DropEffect(0))
+    }
     pub fn is_invalid_drop(sources: &[PathBuf], dest: &Path) -> bool {
         if sources.is_empty() {
             return true;
@@ -443,12 +462,16 @@ pub mod dock {
     }
 
     pub mod layout {
+        pub const LEFT_CENTRE_SPACE: f32 = 34.0;
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
         #[serde(rename_all = "lowercase")]
         pub enum DockEdge { #[default] Bottom, Top, Left, Right }
         #[derive(Debug, Clone, Copy, Default)]
         pub struct Rect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
         impl Rect {
+            pub fn from_xywh(x: i32, y: i32, w: i32, h: i32) -> Self {
+                Self { left: x, top: y, right: x + w, bottom: y + h }
+            }
             pub fn contains(&self, x: i32, y: i32) -> bool {
                 x >= self.left && x < self.right && y >= self.top && y < self.bottom
             }
@@ -494,6 +517,52 @@ pub mod dock {
     pub mod status_order {
         pub const DEFAULT: &[&str] = &[];
     }
+    pub mod fullscreen {
+        pub fn set_ignored_apps(_list: &str) {}
+        pub fn is_capture_overlay(_hwnd: isize) -> bool { false }
+        pub fn is_capture_window(_hwnd: isize) -> bool { false }
+    }
+    pub mod startapps {
+        use std::path::{Path, PathBuf};
+        pub fn launch(_app: &crate::apps::App) -> anyhow::Result<()> {
+            anyhow::bail!("not supported on Linux")
+        }
+        pub fn location(_app: &crate::apps::App) -> Option<PathBuf> { None }
+        pub fn launch_as_admin(_app: &crate::apps::App) -> anyhow::Result<()> {
+            anyhow::bail!("not supported on Linux")
+        }
+        pub fn launch_file_as_admin(_path: &Path) -> anyhow::Result<()> {
+            anyhow::bail!("not supported on Linux")
+        }
+        pub fn is_cancelled(_e: &anyhow::Error) -> bool { false }
+    }
+    pub mod dragkeys {
+        pub fn escape_down() -> bool { false }
+    }
+    pub mod thin {
+        pub const INTENT_SLACK: f32 = 5.0;
+        pub const INTENT_MS: u64 = 50;
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct Intent {
+            rest: Option<(i32, i32, u64)>,
+        }
+        impl Intent {
+            pub fn inside(&mut self, now: u64, x: i32, y: i32, slack: i32) -> bool {
+                match self.rest {
+                    Some((rx, ry, since)) if (x - rx).abs() <= slack && (y - ry).abs() <= slack => {
+                        now.saturating_sub(since) >= INTENT_MS
+                    }
+                    _ => {
+                        self.rest = Some((x, y, now));
+                        false
+                    }
+                }
+            }
+            pub fn outside(&mut self) {
+                self.rest = None;
+            }
+        }
+    }
 }
 
 pub mod engine_guard {
@@ -509,6 +578,7 @@ pub mod everything {
     pub fn available() -> bool { false }
     pub fn folder_sizes(_dirs: &[PathBuf]) -> HashMap<PathBuf, u64> { HashMap::new() }
     pub fn forget(_parent: &Path) {}
+    pub fn search(_pattern: &str, _dirs_only: bool, _max: usize) -> Vec<(PathBuf, bool)> { Vec::new() }
 }
 
 pub mod explorer_catch {
@@ -540,6 +610,7 @@ pub mod folder_custom {
     pub fn folder_icon_info(_dir: &Path) -> Option<FolderIcon> { None }
     pub fn pick_icon(_owner: isize, _file: &str, _index: i32) -> Option<(String, i32)> { None }
     pub fn set_folder_icon(_dir: &Path, _icon: Option<(&str, i32)>) -> anyhow::Result<()> { Ok(()) }
+    pub fn icon_on_another_computer(_icon: &Path, _from: Option<&Path>) -> bool { false }
 }
 
 pub mod ftp {
@@ -588,6 +659,7 @@ pub mod glass {
     pub fn set_freezable(_hwnd: isize, _on: bool) {}
     pub fn set_freeze_when_behind(_on: bool) {}
     pub fn set_flat_maximized(_on: bool) {}
+    pub fn set_tint_opacity_override(_opacity: Option<f32>) {}
     pub fn pointer_over(_hwnd: isize) {}
 }
 
@@ -605,6 +677,8 @@ pub mod hotkey {
     impl std::error::Error for HotkeyError {}
     pub fn set_handler(_f: impl Fn() + Send + 'static) {}
     pub fn set(_keys: Option<&str>) -> Result<(), HotkeyError> { Ok(()) }
+    pub fn set_second_handler(_f: impl Fn() + Send + 'static) {}
+    pub fn set_second(_keys: Option<&str>) -> Result<(), HotkeyError> { Ok(()) }
 }
 
 pub mod indexer {
@@ -620,6 +694,17 @@ pub mod indexer {
     pub fn running() -> bool { false }
     pub fn search(_query: &str, _under: &Path, _include_hidden: bool, _max: usize) -> Option<Vec<PathBuf>> { None }
     pub fn search_ranked(_query: &str, _under: &Path, _include_hidden: bool, _max: usize, _rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Option<Vec<(i32, PathBuf)>> { None }
+    pub fn search_ranked_entries(
+        _pattern: &str,
+        _under: &Path,
+        _include_hidden: bool,
+        _dirs_only: bool,
+        _max: usize,
+        _rank: &(dyn Fn(&str) -> Option<i32> + Sync),
+    ) -> Option<Vec<(i32, PathBuf, bool)>> {
+        None
+    }
+    pub fn entries_so_far() -> Vec<(PathBuf, usize)> { Vec::new() }
     pub fn release_drive(_letter: char) -> usize { 0 }
 }
 
@@ -764,6 +849,15 @@ pub mod network {
     pub fn network_shortcuts() -> Vec<(String, PathBuf)> { Vec::new() }
     pub fn map_drive_dialog(_owner: isize) {}
     pub fn disconnect_drive_dialog(_owner: isize) {}
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum SignInPlace {
+        Drive(char),
+        Share(String),
+    }
+    pub fn sign_in_place(_path: &std::path::Path) -> Option<SignInPlace> { None }
+    pub fn sign_in_error(_text: &str) -> bool { false }
+    pub fn sign_in_wanted(_path: &std::path::Path, _text: &str) -> bool { false }
+    pub fn sign_in(_place: &SignInPlace) -> bool { false }
 }
 
 pub mod overlays {
@@ -837,6 +931,7 @@ pub mod preview_host {
     pub fn media_seek(_fraction: f64) {}
     pub fn media_reposition(_rect: [i32; 4]) {}
     pub fn media_state() -> Option<MediaState> { None }
+    pub fn media_set_sound(_volume: f32, _muted: bool) {}
 }
 
 pub mod propcols {
@@ -845,6 +940,8 @@ pub mod propcols {
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
     use rf_core::propcols::{PropCell, PropKind};
+
+    pub const COMMENT: &str = "System.Comment";
 
     #[derive(Debug, Clone)]
     pub struct PropInfo {
@@ -1097,6 +1194,7 @@ pub mod shell_switch {
     pub fn is_on(_guard: &Path) -> bool { false }
     pub fn set(_guard: &Path, _on: bool) -> anyhow::Result<()> { Ok(()) }
     pub fn guard_next_to(_exe: &Path) -> Option<PathBuf> { None }
+    pub fn has_shell_app_runtime() -> bool { false }
 }
 
 pub mod shell_window {
@@ -1250,8 +1348,14 @@ pub mod syncroots {
         pub name: String,
         pub path: PathBuf,
     }
+    impl SyncRoot {
+        pub fn shell_item(&self) -> Option<String> { None }
+    }
     pub fn list() -> Vec<SyncRoot> { Vec::new() }
     pub fn pinned_folders() -> Vec<SyncRoot> { Vec::new() }
+    pub fn without_root_items(pinned: Vec<SyncRoot>, roots: &[SyncRoot]) -> Vec<SyncRoot> {
+        pinned.into_iter().filter(|p| !roots.iter().any(|r| r.path == p.path)).collect()
+    }
 }
 
 pub mod sysparams {
@@ -1261,7 +1365,9 @@ pub mod sysparams {
 }
 
 pub mod sysstatus {}
-pub mod taskbar_autohide {}
+pub mod taskbar_autohide {
+    pub const NOTE_FILE: &str = "taskbar-autohide-before";
+}
 pub mod taskbar_hide {}
 
 pub mod taskbar_progress {
@@ -1366,6 +1472,7 @@ pub mod package {
     pub fn store_update_available() -> anyhow::Result<bool> { Ok(false) }
     pub fn launch_path(exe: &Path) -> PathBuf { exe.to_path_buf() }
     pub fn is_packaged() -> bool { false }
+    pub fn sync_uninstall_check(_needed: bool) {}
 }
 
 pub mod folder_procs {
@@ -1565,6 +1672,26 @@ pub mod convert {
                 break;
             }
             let result = picture(source, format, options);
+            let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            progress(i as u32 + 1, total, &name);
+            out.push(Outcome { source: source.clone(), result });
+        }
+        out
+    }
+
+    pub fn pictures_with(
+        sources: &[PathBuf],
+        cancel: &AtomicBool,
+        progress: &(dyn Fn(u32, u32, &str) + Sync),
+        convert: &(dyn Fn(&Path) -> anyhow::Result<PathBuf> + Sync + std::panic::RefUnwindSafe),
+    ) -> Vec<Outcome> {
+        let total = sources.len() as u32;
+        let mut out = Vec::with_capacity(sources.len());
+        for (i, source) in sources.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let result = convert(source);
             let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             progress(i as u32 + 1, total, &name);
             out.push(Outcome { source: source.clone(), result });
@@ -1839,9 +1966,94 @@ pub mod sftp {
         pub fn decode(_error: &str) -> Option<Question> { None }
     }
 
+    #[derive(Debug, Clone)]
+    pub struct Fetched {
+        pub path: std::path::PathBuf,
+        pub left_out: Vec<String>,
+    }
+
     pub fn set_password(_target: &str, _password: String) {}
     pub fn trust(_target: &str, _fingerprint: &str) -> std::io::Result<()> { Ok(()) }
+    pub fn local_name_ok(name: &str) -> bool {
+        !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+    }
+    pub fn move_into(_urls: &[String], _dir_url: &str) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "SFTP is not implemented on Linux yet"))
+    }
     pub fn list(_url: &str) -> std::io::Result<Vec<rf_core::Entry>> {
         Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "SFTP is not implemented on Linux yet"))
     }
+}
+
+pub mod cursor_blur {
+    pub const ARG: &str = "--cursor-blur";
+    pub const MIN_LENGTH: u8 = 10;
+    pub const MAX_LENGTH: u8 = 150;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Params {
+        pub opacity: u8,
+        pub length: u8,
+        pub min_speed: u8,
+        pub hide: bool,
+        pub hide_speed: u8,
+        pub blur: bool,
+        pub shake: bool,
+    }
+
+    impl Default for Params {
+        fn default() -> Self {
+            Self {
+                opacity: 50,
+                length: 25,
+                min_speed: 29,
+                hide: true,
+                hide_speed: 30,
+                blur: true,
+                shake: false,
+            }
+        }
+    }
+}
+
+pub mod fp_guard {
+    pub fn install() {}
+    pub fn taken_away() -> u32 { 0 }
+}
+
+pub mod openwith {
+    use std::path::PathBuf;
+    use crate::ctxmenu::ShellIcon;
+
+    #[derive(Clone)]
+    pub struct App {
+        pub name: String,
+        pub icon_location: String,
+        pub icon_index: i32,
+        pub icon: Option<ShellIcon>,
+    }
+
+    pub fn handlers(_ext: &str) -> Vec<App> { Vec::new() }
+    pub fn ext_for_items(_items: &[PathBuf]) -> Option<String> { None }
+    pub fn invoke(_ext: &str, _name: &str, _items: &[PathBuf]) -> anyhow::Result<()> {
+        anyhow::bail!("Open With is not implemented on Linux yet")
+    }
+}
+
+pub mod remote {
+    use std::path::{Path, PathBuf};
+
+    fn unsupported() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::Unsupported, "remote operations are not implemented on Linux yet")
+    }
+
+    pub fn delete(_url: &str, _is_dir: bool) -> std::io::Result<()> { Err(unsupported()) }
+    pub fn rename(_url: &str, _new_name: &str) -> std::io::Result<()> { Err(unsupported()) }
+    pub fn make_dir(_dir_url: &str, _name: &str) -> std::io::Result<()> { Err(unsupported()) }
+    pub fn new_file(_dir_url: &str, _name: &str) -> std::io::Result<()> { Err(unsupported()) }
+    pub fn download(_url: &str, _dest: &Path) -> std::io::Result<()> { Err(unsupported()) }
+    pub fn download_into(_url: &str, _is_dir: bool, _dest_dir: &Path) -> std::io::Result<PathBuf> { Err(unsupported()) }
+    pub fn download_checked(_url: &str, _is_dir: bool, _dest_dir: &Path) -> std::io::Result<crate::sftp::Fetched> { Err(unsupported()) }
+    pub fn upload(_local: &Path, _dir_url: &str) -> std::io::Result<()> { Err(unsupported()) }
+    pub fn upload_tree(_local: &Path, _dir_url: &str) -> std::io::Result<()> { Err(unsupported()) }
 }

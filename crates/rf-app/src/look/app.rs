@@ -2,6 +2,8 @@
 //! rustyfiles'tan iletiler (`ipc::Msg`) ve isteğe bağlı sistem geneli klavye kancasıyla çalışır.
 //! rustyfiles'ın `settings.toml`'undan yalnız dil ve temayı okur, hiç yazmaz.
 
+#[cfg(target_os = "linux")]
+use crate::gpui_platform_windows;
 use gpui_kit::*;
 
 use super::config::LookSettings;

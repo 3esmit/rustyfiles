@@ -255,7 +255,7 @@ pub mod apppkg {
 pub mod apps {
     use std::path::{Path, PathBuf};
 
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct App {
         pub name: String,
         pub id: String,
@@ -980,6 +980,18 @@ pub mod drives {
             _ => DiskKind::Unknown,
         }
     }
+    pub fn space_of(root: &Path) -> Option<(u64, u64)> {
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let c = std::ffi::CString::new(root.as_os_str().as_encoded_bytes()).ok()?;
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        let unit = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+        Some((st.f_bavail as u64 * unit, st.f_blocks as u64 * unit))
+    }
+    pub fn label_and_fs_of(_root: &Path) -> Option<(String, String)> {
+        None
+    }
 }
 
 pub mod editors {
@@ -1353,6 +1365,8 @@ pub mod fileactions {
             assert!(wallpaper_commands(p, &["unknown-desktop".into()], &tools(&[])).is_empty());
         }
     }
+
+    pub fn is_inf(_p: &Path) -> bool { false }
 }
 
 pub mod fileinfo {
@@ -1398,6 +1412,8 @@ pub mod fileinfo {
     pub fn set_encrypted(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn volume_caps(_path: &Path) -> (bool, bool) { (false, false) }
     pub fn share_of(_dir: &Path) -> Option<String> { None }
+    pub fn keeping_access_time<T>(_path: &Path, read: impl FnOnce() -> T) -> T { read() }
+    pub fn info_for_totals(path: &Path) -> std::io::Result<Info> { info(path) }
 }
 
 pub mod fileops {
@@ -3571,6 +3587,7 @@ pub mod look {
         pub fn classify(_class: &str, _title: &str, _has_shell_view: bool, _has_dui_view: bool) -> TargetKind {
             TargetKind::None
         }
+        pub fn open_explorer_folders() -> Vec<PathBuf> { Vec::new() }
         pub fn foreground_target() -> (TargetKind, isize) { (TargetKind::None, 0) }
         pub fn is_typing(_hwnd: isize) -> bool { false }
         pub fn selected_path(_kind: TargetKind, _hwnd: isize) -> Option<PathBuf> { None }
@@ -3701,7 +3718,7 @@ pub mod openrules {
     pub fn set_open_alone(_on: bool) {}
     pub fn rules() -> Arc<Vec<OpenRule>> { store().read().clone() }
     pub fn programs_for(_path: &Path) -> Vec<String> { Vec::new() }
-    pub fn open_many(files: Vec<std::path::PathBuf>) {
+    pub fn open_many(files: Vec<std::path::PathBuf>, _sort: rf_core::SortSpec) {
         for f in files {
             let _ = open(&f);
         }
@@ -3927,6 +3944,9 @@ pub mod recycle {
     }
 
     pub struct ShellBin;
+    impl ShellBin {
+        pub fn new(_keys: &[String]) -> Self { Self }
+    }
     impl crate::organize::Recycler for ShellBin {
         fn can_recycle(&self, _path: &Path) -> bool { false }
         fn recycle(&self, _paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
@@ -4212,6 +4232,42 @@ pub mod recycle {
             assert_eq!((r.done, r.gone, r.taken.len()), (0, 1, 0));
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct Listing {
+        pub skipped: usize,
+        pub errors: usize,
+    }
+
+    pub fn items_by_keys(keys: &[String]) -> anyhow::Result<Vec<RecycleItem>> {
+        let items = list()?;
+        Ok(items.into_iter().filter(|i| keys.iter().any(|k| k == &i.parsing_path)).collect())
+    }
+
+    pub fn latest_item() -> anyhow::Result<Option<RecycleItem>> {
+        let items = list()?;
+        Ok(items.into_iter().max_by_key(|i| i.deleted_ms))
+    }
+
+    pub fn is_full() -> Option<bool> {
+        list().ok().map(|v| !v.is_empty())
+    }
+
+    pub fn load_records(
+        batch: usize,
+        cancel: &dyn Fn() -> bool,
+        on_batch: &mut dyn FnMut(Vec<RecycleItem>),
+    ) -> anyhow::Result<Listing> {
+        let items = list()?;
+        let step = batch.max(1);
+        for chunk in items.chunks(step) {
+            if cancel() {
+                break;
+            }
+            on_batch(chunk.to_vec());
+        }
+        Ok(Listing::default())
     }
 }
 
@@ -4632,6 +4688,9 @@ pub mod shell {
             let _ = std::fs::remove_dir_all(&d);
         }
     }
+
+    pub fn is_inalterm(_program: &str) -> bool { false }
+    pub fn is_inalterm_selected() -> bool { false }
 }
 
 pub mod single_instance {
@@ -4699,12 +4758,16 @@ pub mod single_instance {
             crate::handover::unbind(&app);
         }
     }
+
+    pub fn wait_for_process(_pid: u32) -> bool { false }
 }
 
 pub mod sta {
     pub fn run(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
     pub fn run_drag(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
     pub fn run_preview(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
+    pub fn run_clipboard(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
+    pub fn run_menu(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
     pub fn call<R: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(f()); });
@@ -5065,4 +5128,9 @@ pub mod window {
     pub fn set_cloaked(_hwnd: isize, _cloaked: bool) {}
     pub fn set_click_through(_hwnd: isize) {}
     pub fn rect_of(_hwnd: isize) -> Option<[i32; 4]> { None }
+    pub fn look_active(_hwnd: isize) {}
+    pub fn reveal_workspace(_hwnd: isize) {}
+    pub fn scale_at_screen(_x: i32, _y: i32) -> f32 { 1.0 }
+    pub fn raise_no_activate(_hwnd: isize) {}
+    pub fn root_window_at_screen_excluding(_x: i32, _y: i32, _skip: isize) -> isize { 0 }
 }

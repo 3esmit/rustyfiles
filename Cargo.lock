@@ -7638,6 +7638,7 @@ dependencies = [
  "rf-core",
  "rf-dialog",
  "rf-elevate",
+ "rf-linux",
  "rf-nearby",
  "rf-player",
  "rf-win",
