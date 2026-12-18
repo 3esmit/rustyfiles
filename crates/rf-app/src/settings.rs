@@ -1837,6 +1837,8 @@ pub struct Settings {
     /// when this is on and Windows gives it, else the city above, else no weather (see `rf_win::weather_location`). The position is
     /// never stored here or anywhere else.
     pub dock_weather_location: bool,
+    /// Show the dock's weather temperature in Fahrenheit instead of Celsius (off by default, issue 3632).
+    pub dock_weather_fahrenheit: bool,
     /// The dock's logo opens our own Start panel and its search field our own search (on). Off: the old behaviour, the logo sends the
     /// Windows key and the field opens the quick search window.
     pub dock_own_start: bool,
@@ -2537,6 +2539,7 @@ impl Default for Settings {
             dock_position: DockPosition::Bottom,
             dock_weather_city: String::new(),
             dock_weather_location: false,
+            dock_weather_fahrenheit: false,
             dock_own_start: true,
             dock_start_icon: String::new(),
             dock_own_control_centre: true,
@@ -4443,6 +4446,10 @@ dock_own_notifications = 3
         let text = toml::to_string_pretty(&on).unwrap();
         assert!(Settings::parse_lenient(&text).unwrap().dock_weather_location);
         assert!(!Settings::parse_lenient("dock_weather_location = \"yes\"\n").unwrap().dock_weather_location, "a wrong value falls back to off");
+        assert!(!Settings::default().dock_weather_fahrenheit);
+        assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_weather_fahrenheit);
+        let f_on = Settings { dock_weather_fahrenheit: true, ..Default::default() };
+        assert!(Settings::parse_lenient(&toml::to_string_pretty(&f_on).unwrap()).unwrap().dock_weather_fahrenheit);
         // and no coordinates are ever part of the settings file
         assert!(!text.to_lowercase().contains("latitude") && !text.to_lowercase().contains("longitude"));
     }
