@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use gpui_kit::*;
 use rf_win::dock::hyperisland::{self as rules, Activity, Form, Island};
-use rf_win::dock::layout::Rect;
+use rf_win::dock::layout::{DockEdge, Rect};
 use rf_win::dock::panel as geo;
 
 use super::backdrop;
@@ -62,6 +62,7 @@ struct Hyper {
     scale: f32,
     /// The monitor it stands on (another monitor: it rises anew there).
     mon: Option<host::MonId>,
+    edge: DockEdge,
 }
 
 impl Global for Hyper {}
@@ -113,6 +114,7 @@ fn start(cx: &mut App) {
         motion: Motion::instant(none, none),
         scale,
         mon: None,
+        edge: DockEdge::Bottom,
     });
     let started = sources::start(cx);
     if let Some(h) = hyper_mut(cx) {
@@ -173,11 +175,16 @@ pub fn apply(event: Event, cx: &mut App) {
     refresh(cx);
 }
 
-/// The small pill on the island's top edge (or the monitor's bottom) the capsule grows out of and shrinks back into.
-fn seed_of(target: Rect, scale: f32) -> Rect {
+/// Start and finish the motion inside the window facing the Dock (issues 3035 and 3238).
+fn seed_of(target: Rect, scale: f32, edge: DockEdge) -> Rect {
     let w = (44.0 * scale).round() as i32;
     let cx = (target.left + target.right) / 2;
-    Rect::new(cx - w / 2, target.bottom, cx - w / 2 + w, target.bottom)
+    let y = match edge {
+        DockEdge::Top => target.top,
+        DockEdge::Bottom => target.bottom,
+        DockEdge::Left | DockEdge::Right => target.top + target.height() / 2,
+    };
+    Rect::new(cx - w / 2, y, cx - w / 2 + w, y)
 }
 
 /// Shows what the model says: rises, changes size, or shrinks back.
@@ -210,7 +217,8 @@ fn refresh(cx: &mut App) {
         schedule(cx);
         return;
     }
-    let Some((scale, _)) = host::monitor_work(cx) else { return };
+    let Some((scale, work)) = host::monitor_work(cx) else { return };
+    let edge = if full_screen { DockEdge::Bottom } else { host::dock_edge(cx) };
     let anchor = if full_screen {
         docks.iter().find(|(m, _)| *m == mon).map_or(target_mon, |(_, r)| *r)
     } else {
@@ -218,16 +226,22 @@ fn refresh(cx: &mut App) {
         glass
     };
     let target = rules::rect_sized(form, a.kind(), rules::content_width(&a), anchor, scale, full_screen);
-    // the window: centred on the capsule's place, as large as the largest capsule, standing on the same bottom edge
+    // Keep the same window while the alert expands inward (issues 3035 and 3238).
     let (fw, fh) = frame_size();
     let (fw, fh) = ((fw * scale).round() as i32, (fh * scale).round() as i32);
-    let mid = (target.left + target.right) / 2;
-    let frame = Rect::new(mid - fw / 2, target.bottom - fh, mid - fw / 2 + fw, target.bottom);
+    let (target, frame) = if full_screen {
+        let mid = (target.left + target.right) / 2;
+        (target, Rect::from_xywh(mid - fw / 2, target.bottom - fh, fw, fh))
+    } else {
+        let place = |size| rules::beside_dock(anchor, work, edge, scale, size);
+        (place((target.width(), target.height())), place((fw, fh)))
+    };
     let animate = crate::settings::animations();
     let Some(h) = hyper_mut(cx) else { return };
-    let moved = h.mon.is_some_and(|m| m != mon);
+    let moved = h.mon.is_some_and(|m| m != mon) || h.edge != edge;
+    h.edge = edge;
     let rising = !shown || moved || closing;
-    let from = if rising && !(closing && !moved) { seed_of(target, scale) } else { h.motion.at(now) };
+    let from = if rising && !(closing && !moved) { seed_of(target, scale, edge) } else { h.motion.at(now) };
     h.motion = if animate { Motion::new(from, target, now) } else { Motion::instant(from, target) };
     let place = h.frame != frame || !shown || moved;
     h.frame = frame;
@@ -264,7 +278,7 @@ fn close(cx: &mut App) {
     let animate = crate::settings::animations();
     let Some(h) = hyper_mut(cx) else { return };
     let from = h.motion.at(now);
-    let seed = seed_of(from, h.scale);
+    let seed = seed_of(from, h.scale, h.edge);
     h.motion = if animate { Motion::new(from, seed, now) } else { Motion::instant(from, seed) };
     h.closing = true;
     h.timer = None;
@@ -370,7 +384,15 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::Motion;
-    use rf_win::dock::layout::Rect;
+    use rf_win::dock::layout::{DockEdge, Rect};
+
+    #[test]
+    fn the_alert_starts_and_ends_inside_its_window_on_each_edge() {
+        let target = Rect::new(34, -300, 254, -264);
+        for (edge, y) in [(DockEdge::Top, -300), (DockEdge::Bottom, -264), (DockEdge::Left, -282), (DockEdge::Right, -282)] {
+            assert_eq!(super::seed_of(target, 1.0, edge), Rect::new(122, y, 166, y));
+        }
+    }
 
     #[test]
     fn the_full_screen_form_moves_on_the_spring_and_lands_exactly() {
