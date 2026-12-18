@@ -198,7 +198,7 @@ impl Island {
 
 // ---------------------------------------------------------------- sizes
 
-use super::layout::Rect;
+use super::layout::{DockEdge, Rect};
 
 /// The compact island's height, logical px (times the Dock's unit).
 pub const COMPACT_H: f32 = 36.0;
@@ -273,6 +273,23 @@ pub fn rect_sized(form: Form, kind: Kind, compact_w: f32, anchor: Rect, unit: f3
     let centre = (anchor.left + anchor.right) / 2;
     let left = centre - w / 2;
     Rect::new(left, bottom - h, left + w, bottom)
+}
+
+/// Both the capsule and its fixed-size animation window open into the display
+/// from the same edge. Centring above a side or top Dock clips alerts (3035, 3238).
+pub fn beside_dock(anchor: Rect, work: Rect, edge: DockEdge, unit: f32, size: (i32, i32)) -> Rect {
+    let gap = (GAP * unit).round() as i32;
+    let (w, h) = (size.0.min(work.width().max(0)), size.1.min(work.height().max(0)));
+    let x = anchor.left + (anchor.width() - w) / 2;
+    let y = anchor.top + (anchor.height() - h) / 2;
+    let (left, top) = match edge {
+        DockEdge::Bottom => (x, anchor.top - gap - h),
+        DockEdge::Top => (x, anchor.bottom + gap),
+        DockEdge::Left => (anchor.right + gap, y),
+        DockEdge::Right => (anchor.left - gap - w, y),
+    };
+    Rect::from_xywh(left.clamp(work.left, (work.right - w).max(work.left)),
+        top.clamp(work.top, (work.bottom - h).max(work.top)), w, h)
 }
 
 /// The monitor HyperIsland shows on: the one that holds the centre of the window in front (the user is looking there), else the
@@ -405,6 +422,31 @@ mod tests {
         assert_eq!((r.left + r.right) / 2, (mid.left + mid.right) / 2);
         assert_eq!(r.width(), 220);
         assert_eq!(r.height(), 36);
+    }
+
+    #[test]
+    fn alerts_and_their_animation_window_fit_on_the_docks_monitor() {
+        for work in [Rect::new(0, 0, 1920, 1080), Rect::new(-1080, -700, 0, 1220)] {
+            for edge in [DockEdge::Top, DockEdge::Bottom, DockEdge::Left, DockEdge::Right] {
+                let glass = super::super::layout::edge_band(work, 76, edge);
+                for scale in [1.0, 1.5] {
+                    let frame = beside_dock(glass, work, edge, scale, (648, 480));
+                    assert!(work.covers(&frame));
+                    for form in [Form::Compact, Form::Expanded, Form::CompactAndMinimal] {
+                        let size = rect_sized(form, Kind::Volume, 220.0, glass, scale, false);
+                        let r = beside_dock(glass, work, edge, scale, (size.width(), size.height()));
+                        assert!(frame.covers(&r));
+                        let gap = match edge {
+                            DockEdge::Top => r.top - glass.bottom,
+                            DockEdge::Bottom => glass.top - r.bottom,
+                            DockEdge::Left => r.left - glass.right,
+                            DockEdge::Right => glass.left - r.right,
+                        };
+                        assert_eq!(gap, (8.0 * scale) as i32);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
