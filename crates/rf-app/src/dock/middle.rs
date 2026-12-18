@@ -58,6 +58,30 @@ use crate::t;
 const BASELINE: f32 = (rf_win::dock::layout::MIDDLE_HEIGHT - ICON_REST) / 2.0;
 /// The room an app's name takes under its icon when the names are on (`Settings::dock_labels`): the icons stand this much higher.
 const LABEL_H: f32 = 13.0;
+
+// On a side Dock the next icon is below the label (issue 3035). Use the gap first,
+// then shorten the square inside its slot. Keep tiny icons usable on crowded displays.
+fn fit_column_labels(pic: &mut plan::DockPicture, slots: &[Slot], baseline: f32) -> bool {
+    let end = pic.glass[0] + pic.glass[2];
+    let space = LABEL_H + 3.0;
+    for (i, &(x, _)) in pic.items.iter().enumerate() {
+        let next = pic.items.get(i + 1).map_or(end, |p| p.0);
+        if slots[i] == Slot::Icon && next - x < space + 12.0 { return false; }
+    }
+    let bottom = pic.glass[1] + pic.glass[3] - baseline;
+    pic.out_of_glass.clear();
+    let mut next = end;
+    for (slot, (x, w)) in slots.iter().zip(&mut pic.items).rev() {
+        if *slot == Slot::Icon {
+            *w = w.min(next - *x - space);
+            if bottom - *w < pic.glass[1] {
+                pic.out_of_glass.push([*x, bottom - *w, *w, *w]);
+            }
+        }
+        next = *x;
+    }
+    true
+}
 /// The running mark's distance below the icons.
 const DOT_DROP: f32 = 7.0;
 /// A pointer move of less than this many logical px while the bell is settled does not draw a frame.
@@ -1729,8 +1753,9 @@ impl Render for MiddleIsland {
         let title_size = f32::from(
             cx.try_global::<crate::settings::Settings>().map_or(crate::settings::DOCK_WINDOW_TITLE_SIZE, |s| s.dock_window_title_size).clamp(10, 16),
         );
-        let baseline = BASELINE + if labels { LABEL_H } else { 0.0 };
-        let pic = if titles {
+        let label_lift = if labels && !vertical { LABEL_H } else { 0.0 };
+        let baseline = BASELINE + label_lift;
+        let mut pic = if titles {
             // (the thin glass, as `thin::picture` lays it at the thin end, with the buttons where the layout put them)
             plan::DockPicture {
                 glass: [ml, inset.margins[1] + MIDDLE_HEIGHT - rf_win::dock::thin::THIN_HEIGHT, rest_width, rf_win::dock::thin::THIN_HEIGHT],
@@ -1742,6 +1767,7 @@ impl Render for MiddleIsland {
         } else {
             super::thin::picture(&frame, &self.slots, inset.margins, baseline, &sq)
         };
+        let labels = labels && (!vertical || fit_column_labels(&mut pic, &self.slots, baseline));
         if self.rest_items != rest {
             self.min_told = None;
         }
@@ -1757,7 +1783,7 @@ impl Render for MiddleIsland {
         if titles {
             self.last_icons.extend(super::empty::task_icon_boxes(&self.slots, &pic));
         } else {
-            self.last_icons.extend(super::empty::middle_icon_boxes(&self.slots, &pic, inset.margins[1], baseline, DOT_DROP + if labels { LABEL_H } else { 0.0 }));
+            self.last_icons.extend(super::empty::middle_icon_boxes(&self.slots, &pic, inset.margins[1], baseline, DOT_DROP + label_lift));
         }
 
         // Where every item is drawn in this frame and how its picture is posed (the press, the answer to a click, being in the hand, the
@@ -2149,13 +2175,17 @@ impl Render for MiddleIsland {
                         // the app's name under it, at the icon's resting size (the name does not grow with the icon)
                         .when(labels && !held, |d| {
                             // (as wide as an icon and a little of the gap: two names never touch)
-                            let lw = if compact { rest[ix].1 * sq.icon + 2.0 } else { ICON_REST + 2.0 };
+                            let lw = if vertical { (ICON_REST + 2.0).min(pic.glass[3] - 2.0) } else if compact { rest[ix].1 * sq.icon + 2.0 } else { ICON_REST + 2.0 };
+                            let label_x = if vertical {
+                                let inset = (pic.glass[3] - lw) / 2.0;
+                                if on_left { inset - baseline } else { baseline + w - lw - inset }
+                            } else { (w - lw) / 2.0 };
                             d.child(
                                 div()
                                     .absolute()
                                     .when(on_top, |d| d.bottom(u(w + 1.0)))
                                     .when(!on_top, |d| d.top(u(w + 1.0)))
-                                    .left(u((w - lw) / 2.0))
+                                    .left(u(label_x))
                                     .w(u(lw))
                                     .h(u(LABEL_H))
                                     .flex()
@@ -2185,7 +2215,7 @@ impl Render for MiddleIsland {
                             let (dw, dh) = (dw * size, dh * size);
                             // the mark stays under its icon: it is the icon's child, and the icons stand on one baseline
                             d.child(div().absolute().when(!vertical, |d| d.when(on_top, |d| d.top(u(-DOT_DROP - if labels { LABEL_H } else { 0.0 }))).when(!on_top, |d| d.bottom(u(-DOT_DROP - if labels { LABEL_H } else { 0.0 }))).left(u((w - dw) / 2.0)).w(u(dw)).h(u(dh))).when(vertical, |d| {
-                                let offset = u(-DOT_DROP - if labels { LABEL_H } else { 0.0 });
+                                let offset = u(-DOT_DROP);
                                 d.top(u((w - dw) / 2.0)).w(u(dh)).h(u(dw)).when(on_left, |d| d.left(offset)).when(!on_left, |d| d.right(offset))
                             }).rounded_full().bg(color))
                         })
@@ -2662,6 +2692,29 @@ mod tests {
         assert_eq!(wheel_target(Some(&s(false, false)), true), WheelTarget::None, "both off: nothing turns");
         assert_eq!(wheel_target(Some(&s(false, false)), false), WheelTarget::None);
         assert_eq!(Settings::default().dock_scroll_volume_overall, false, "the new switch is off until asked for");
+    }
+
+    #[test]
+    fn column_labels_fit_before_the_next_icon_and_the_end_of_the_glass() {
+        let slots = [Slot::Icon, Slot::Icon, Slot::Separator, Slot::Icon];
+        for gap in [2.0, 10.0] {
+            let mut pic = plan::DockPicture {
+                glass: [0.0, 0.0, 150.0 + gap * 3.0, 72.0],
+                items: vec![(0.0, 76.0), (76.0 + gap, 26.0), (102.0 + gap * 2.0, 2.0), (104.0 + gap * 3.0, 44.0)],
+                out_of_glass: vec![],
+            };
+            assert!(super::fit_column_labels(&mut pic, &slots, BASELINE));
+            for (ix, &(x, w)) in pic.items.iter().enumerate() {
+                if slots[ix] == Slot::Separator { assert_eq!(w, 2.0); continue; }
+                let end = pic.items.get(ix + 1).map_or(pic.glass[2], |p| p.0);
+                assert!(w >= 12.0 && x + w + 1.0 + super::LABEL_H < end);
+            }
+            assert_eq!(pic.out_of_glass[0][2], pic.items[0].1);
+            pic.items[1].0 = 15.0;
+            let before = pic.clone();
+            assert!(!super::fit_column_labels(&mut pic, &slots, BASELINE));
+            assert_eq!(pic, before);
+        }
     }
 
     #[test]

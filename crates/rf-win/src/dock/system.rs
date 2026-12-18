@@ -869,6 +869,16 @@ struct RealBar {
 }
 
 impl RealBar {
+    // Windows must query and reserve the same edge (issues 3035 and 3238).
+    fn appbar_edge(&self) -> u32 {
+        match self.edge {
+            DockEdge::Top => windows::Win32::UI::Shell::ABE_TOP,
+            DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
+            DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
+            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
+        }
+    }
+
     fn home(hwnd: windows::Win32::Foundation::HWND, edge: DockEdge) -> RealBar {
         RealBar { hwnd, edge, other: false }
     }
@@ -899,12 +909,7 @@ impl AppBarCalls for RealBar {
 
     fn query(&mut self, edge: Rect) -> Rect {
         let mut d = bar_data(self.hwnd);
-        d.uEdge = match self.edge {
-            DockEdge::Top => windows::Win32::UI::Shell::ABE_TOP,
-            DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
-            DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
-            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
-        };
+        d.uEdge = self.appbar_edge();
         d.rc = windows::Win32::Foundation::RECT { left: edge.left, top: edge.top, right: edge.right, bottom: edge.bottom };
         unsafe { bar_message(windows::Win32::UI::Shell::ABM_QUERYPOS, &mut d) };
         let got = rect_of(d.rc);
@@ -920,12 +925,7 @@ impl AppBarCalls for RealBar {
 
     fn set_pos(&mut self, rc: Rect) {
         let mut d = bar_data(self.hwnd);
-        d.uEdge = match self.edge {
-            DockEdge::Top => windows::Win32::UI::Shell::ABE_TOP,
-            DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
-            DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
-            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
-        };
+        d.uEdge = self.appbar_edge();
         d.rc = windows::Win32::Foundation::RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom };
         unsafe { bar_message(windows::Win32::UI::Shell::ABM_SETPOS, &mut d) };
     }

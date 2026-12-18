@@ -45,9 +45,8 @@ impl Rect {
     }
 }
 
-/// Convert between screen coordinates and the dock's along-edge/inward axes.
-/// On either side the along-edge coordinate is screen Y. The cross-axis increases
-/// towards the screen edge, so it is negative screen X on the left.
+/// Use bottom-edge layout on every monitor (issues 3035 and 3238). The cross-axis
+/// increases toward the Dock, so the left and top edges reflect X and Y respectively.
 pub fn edge_axes(rect: Rect, edge: DockEdge) -> Rect {
     match edge {
         DockEdge::Bottom => rect,
@@ -65,7 +64,8 @@ pub fn screen_axes(rect: Rect, edge: DockEdge) -> Rect {
     }
 }
 
-/// Convert a screen pixel to dock axes, preserving membership in half-open rectangles.
+/// Reflecting the pixel [x, x + 1) gives [-x - 1, -x), so its index is -x - 1.
+/// Rectangle boundaries themselves only change sign (issues 3035 and 3238).
 pub fn edge_point((x, y): (i32, i32), edge: DockEdge) -> (i32, i32) {
     match edge {
         DockEdge::Bottom => (x, y),
