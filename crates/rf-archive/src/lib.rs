@@ -39,7 +39,7 @@
 //! # Extraction policy
 //! * Entry names are validated before anything is written to disk (zip / 7z) or when reached
 //!   (tar streams): absolute paths and `..` components abort the whole extraction with an error
-//!   (zip-slip protection). Characters Windows does not allow in a name (`< > : " | ? *`, control
+//!   (zip-slip protection). On Windows, characters it does not allow in a name (`< > : " | ? *`, control
 //!   characters, a trailing dot or space) are written as `_`, as Explorer and 7-Zip do, which also
 //!   leaves no drive prefix (`C:`) or alternate data stream (`file:stream`) to be written.
 //! * **Existing files are never overwritten** unless [`Options::taken`] says so: a colliding file is auto-renamed to
@@ -580,7 +580,7 @@ pub fn single_root(entries: &[ArchiveEntry]) -> Option<String> {
 /// after the archive.
 pub fn smart_dest(archive: &Path, into: &Path, entries: &[ArchiveEntry]) -> (PathBuf, PathBuf) {
     if let Some(root) = single_root(entries) {
-        return (into.to_path_buf(), into.join(windows_safe(&root)));
+        return (into.to_path_buf(), into.join(if cfg!(windows) { windows_safe(&root) } else { root }));
     }
     let files = entries.iter().filter(|e| !e.is_dir).count();
     if files == 1 && entries.iter().all(|e| !e.path.trim_matches('/').contains(['/', '\\'])) {
@@ -651,10 +651,11 @@ fn sanitize(name: &str) -> Result<Option<PathBuf>> {
             bail!(crate::tr::tr("Güvensiz arşiv girdisi (yol geçişi): {name}").replace("{name}", &name));
         }
         // Win32 strips trailing dots/spaces, so ".. " would resolve to "..".
-        if comp.trim_end_matches(['.', ' ']).is_empty() {
+        if cfg!(windows) && comp.trim_end_matches(['.', ' ']).is_empty() {
             bail!(crate::tr::tr("Güvensiz arşiv girdisi (geçersiz ad): {name}").replace("{name}", &name));
         }
-        out.push(windows_safe(&legal_chars(comp)));
+        // Elsewhere the name stays: callers look for a member under the name it is listed with.
+        out.push(if cfg!(windows) { windows_safe(&legal_chars(comp)) } else { comp.to_string() });
     }
     Ok(if out.as_os_str().is_empty() { None } else { Some(out) })
 }
@@ -2839,7 +2840,7 @@ mod tests {
         assert_eq!(windows_safe("COM1.tar.gz"), "COM1_.tar.gz");
         assert_eq!(windows_safe("Console.txt"), "Console.txt");
         assert_eq!(windows_safe("COM10"), "COM10");
-        assert_eq!(sanitize("a/AUX/b.txt").unwrap(), Some(PathBuf::from("a/AUX_/b.txt")));
+        assert_eq!(sanitize("a/AUX/b.txt").unwrap(), Some(PathBuf::from(if cfg!(windows) { "a/AUX_/b.txt" } else { "a/AUX/b.txt" })));
     }
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -3380,7 +3381,7 @@ mod tests {
     }
 
     /// A zip whose members have names Windows does not allow is extracted with those characters written as `_`, as Explorer does,
-    /// not stopped on (Discord #general, 2026-12-16).
+    /// not stopped on (Discord #general, 2026-12-16). On other systems they stay as they are.
     #[test]
     fn a_zip_with_names_windows_does_not_allow_extracts_with_underscores() {
         let out = tmp("badnames");
@@ -3396,10 +3397,35 @@ mod tests {
         }
         let dest = out.join("dest");
         extract(&arch, &dest, &mut |_| {}, &|| false).unwrap();
-        assert_eq!(fs::read(dest.join("a_b.txt")).unwrap(), b"1");
-        assert_eq!(fs::read(dest.join("what_.txt")).unwrap(), b"2");
-        assert_eq!(fs::read(dest.join("dir_x_").join("q_r_.txt")).unwrap(), b"3");
-        assert_eq!(fs::read(dest.join("ends_")).unwrap(), b"4");
+        let name = |windows: &'static str, other: &'static str| dest.join(if cfg!(windows) { windows } else { other });
+        assert_eq!(fs::read(name("a_b.txt", "a:b.txt")).unwrap(), b"1");
+        assert_eq!(fs::read(name("what_.txt", "what?.txt")).unwrap(), b"2");
+        assert_eq!(fs::read(name("dir_x_/q_r_.txt", "dir<x>/q|r*.txt")).unwrap(), b"3");
+        assert_eq!(fs::read(name("ends_", "ends.")).unwrap(), b"4");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// The Mac app opens, copies and previews a member under the name it is listed with.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_member_is_extracted_by_the_name_it_is_listed_with() {
+        let out = tmp("listed-names");
+        let root = out.join("NUL");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("what?.txt"), b"question").unwrap();
+        for (format, file) in [(Format::Zip, "n.zip"), (Format::SevenZ, "n.7z"), (Format::Tar, "n.tar")] {
+            let arch = out.join(file);
+            compress(&[root.clone()], &arch, format, 5, &mut |_| {}, &|| false).unwrap();
+            let listed = list(&arch).unwrap().into_iter().find(|e| !e.is_dir).unwrap().path;
+            let dest = out.join(format!("{file}-dest"));
+            let opts = Options { only: vec![listed.clone()], ..Default::default() };
+            extract_with(&arch, &dest, &opts, &mut |_| {}, &|| false).unwrap();
+            assert_eq!(fs::read(dest.join(&listed)).unwrap(), b"question", "{file}");
+            // the folder a smart extraction shows is the one it made
+            let into = out.join(format!("{file}-smart"));
+            let (_, shown) = extract_smart_with(&arch, &into, &Options::default(), &mut |_| {}, &|| false).unwrap();
+            assert!(shown.join("what?.txt").is_file(), "{file}: {}", shown.display());
+        }
         let _ = fs::remove_dir_all(&out);
     }
 
@@ -3410,12 +3436,17 @@ mod tests {
         assert_eq!(legal_chars("son."), "son_");
         assert_eq!(legal_chars("son . "), "son___");
         assert_eq!(legal_chars("Şirket ürün.txt"), "Şirket ürün.txt", "nothing else is touched");
-        assert_eq!(sanitize("dir/ya: da?/ad*.txt.").unwrap().unwrap(), PathBuf::from("dir").join("ya_ da_").join("ad_.txt_"));
-        // (a device name stays handled after the characters)
-        assert_eq!(sanitize("a/NUL:x").unwrap().unwrap(), PathBuf::from("a").join("NUL_x"));
-        // (still refused: leaving the target, and parts of nothing but dots and spaces)
+        if cfg!(windows) {
+            assert_eq!(sanitize("dir/ya: da?/ad*.txt.").unwrap().unwrap(), PathBuf::from("dir").join("ya_ da_").join("ad_.txt_"));
+            // (a device name stays handled after the characters)
+            assert_eq!(sanitize("a/NUL:x").unwrap().unwrap(), PathBuf::from("a").join("NUL_x"));
+            // (still refused: parts of nothing but dots and spaces)
+            assert!(sanitize("a/ . /b").is_err());
+        } else {
+            assert_eq!(sanitize("a/ . /NUL:x?").unwrap().unwrap(), PathBuf::from("a/ . /NUL:x?"));
+        }
+        // (still refused: leaving the target)
         assert!(sanitize("a/../b").is_err());
-        assert!(sanitize("a/ . /b").is_err());
         assert!(sanitize("a\0b").is_err());
     }
 
@@ -3425,10 +3456,12 @@ mod tests {
         assert!(sanitize("a/../../x").is_err());
         assert!(sanitize("/etc/passwd").is_err());
         assert!(sanitize("a\\..\\b").is_err());
-        assert!(sanitize(".. /x").is_err());
-        // (no drive prefix and no stream is written: the colon becomes an underscore, so both stay inside the target)
-        assert_eq!(sanitize("C:/Windows/x").unwrap().unwrap(), PathBuf::from("C_").join("Windows").join("x"));
-        assert_eq!(sanitize("file.txt:stream").unwrap().unwrap(), PathBuf::from("file.txt_stream"));
+        if cfg!(windows) {
+            assert!(sanitize(".. /x").is_err());
+            // (no drive prefix and no stream is written: the colon becomes an underscore, so both stay inside the target)
+            assert_eq!(sanitize("C:/Windows/x").unwrap().unwrap(), PathBuf::from("C_").join("Windows").join("x"));
+            assert_eq!(sanitize("file.txt:stream").unwrap().unwrap(), PathBuf::from("file.txt_stream"));
+        }
         assert_eq!(sanitize("./a//b/").unwrap().unwrap(), PathBuf::from("a").join("b"));
         assert_eq!(sanitize("./").unwrap(), None);
     }
