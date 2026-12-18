@@ -31,13 +31,14 @@ use crate::tbmodel::{MonitorGeom, WorkChange};
 pub enum DockEdge {
     #[default]
     Bottom,
+    Top,
     Right,
     Left,
 }
 
 impl DockEdge {
     pub const fn is_vertical(self) -> bool {
-        !matches!(self, Self::Bottom)
+        matches!(self, Self::Left | Self::Right)
     }
 }
 
@@ -46,6 +47,7 @@ pub fn monitor_less_band_on(monitor: [i32; 4], thickness: i32, edge: DockEdge) -
     let [left, top, right, bottom] = monitor;
     let thickness = thickness.max(1);
     match edge {
+        DockEdge::Top => [left, (top + thickness).min(bottom - 1), right, bottom],
         DockEdge::Bottom => [left, top, right, (bottom - thickness).max(top + 1)],
         DockEdge::Right => [left, top, (right - thickness).max(left + 1), bottom],
         DockEdge::Left => [(left + thickness).min(right - 1), top, right, bottom],
@@ -226,6 +228,7 @@ impl EdgePlan {
         let [l, t, r, b] = m.rect;
         let target = band.map_or(m.rect, |thickness| monitor_less_band_on(m.rect, thickness, edge));
         Some(match edge {
+            DockEdge::Top => [l, t, r, target[1]],
             DockEdge::Bottom => [l, target[3], r, b],
             DockEdge::Right => [target[2], t, r, b],
             DockEdge::Left => [l, t, target[0], b],
@@ -367,6 +370,13 @@ pub fn work_restore(originals: &[WorkAreaRec], monitors: &[MonitorGeom], bars: &
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn top_dock_reserves_space_above_the_primary_monitor() {
+        let monitor = [-1920, -1080, 0, 0];
+        assert_eq!(monitor_less_band_on(monitor, 72, DockEdge::Top), [-1920, -1008, 0, 0]);
+        assert_eq!(monitor_less_band_on(monitor, 5000, DockEdge::Top), [-1920, -1, 0, 0]);
+    }
+
     #[test]
     fn left_dock_reserves_the_left_edge_of_a_negative_origin_monitor() {
         let monitor = [-1920, 100, 0, 1180];
