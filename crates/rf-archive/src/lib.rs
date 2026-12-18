@@ -1791,6 +1791,23 @@ struct Item {
     is_dir: bool,
     size: u64,
     mtime: Option<SystemTime>,
+    /// Unix file type and permission bits; 0 on Windows.
+    mode: u32,
+}
+
+impl Item {
+    fn is_link(&self) -> bool {
+        self.mode & 0o170000 == 0o120000
+    }
+
+    /// The bytes to pack. ZIP and 7z hold a link as a file with its target in it.
+    fn open(&self) -> io::Result<Box<dyn Read>> {
+        if self.is_link() {
+            let to = fs::read_link(&self.path)?;
+            return Ok(Box::new(io::Cursor::new(to.into_os_string().into_encoded_bytes())));
+        }
+        Ok(Box::new(File::open(&self.path)?))
+    }
 }
 
 #[cfg(windows)]
@@ -1804,6 +1821,16 @@ fn is_reparse(m: &fs::Metadata) -> bool {
     m.file_type().is_symlink()
 }
 
+#[cfg(windows)]
+fn unix_mode(_: &fs::Metadata) -> u32 {
+    0
+}
+
+#[cfg(not(windows))]
+fn unix_mode(m: &fs::Metadata) -> u32 {
+    std::os::unix::fs::MetadataExt::mode(m)
+}
+
 fn collect(sources: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<Item>> {
     let mut items = Vec::new();
     let mut used: HashSet<String> = HashSet::new();
@@ -1812,7 +1839,11 @@ fn collect(sources: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<Item>> {
         .iter()
         .filter_map(|p| Some(fs::canonicalize(p.parent()?).ok()?.join(p.file_name()?)))
         .collect();
-    let is_skipped = |p: &Path| -> bool {
+    let is_skipped = |p: &Path, m: &fs::Metadata| -> bool {
+        // links and junctions are left out on Windows only; a link is packed even if it leads to the archive itself
+        if is_reparse(m) {
+            return cfg!(windows);
+        }
         let Some(n) = p.file_name() else { return false };
         if !skip_names.iter().any(|s| s.eq_ignore_ascii_case(n)) {
             return false;
@@ -1820,7 +1851,7 @@ fn collect(sources: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<Item>> {
         fs::canonicalize(p).map(|c| skip_canon.iter().any(|s| s.as_os_str().eq_ignore_ascii_case(c.as_os_str()))).unwrap_or(false)
     };
 
-    fn walk(dir: &Path, prefix: &str, items: &mut Vec<Item>, is_skipped: &dyn Fn(&Path) -> bool) -> Result<()> {
+    fn walk(dir: &Path, prefix: &str, items: &mut Vec<Item>, is_skipped: &dyn Fn(&Path, &fs::Metadata) -> bool) -> Result<()> {
         let mut children: Vec<_> = fs::read_dir(dir)
             .and_then(|d| d.collect::<io::Result<_>>())
             .with_context(|| crate::tr::tr("Klasör okunamadı: {path}").replace("{path}", &dir.display().to_string()))?;
@@ -1834,15 +1865,15 @@ fn collect(sources: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<Item>> {
                 // (left out without a word, it would be lost with the source)
                 Err(e) => return Err(e).with_context(|| crate::tr::tr("Okunamadı: {path}").replace("{path}", &p.display().to_string())),
             };
-            if is_reparse(&m) || is_skipped(&p) {
+            if is_skipped(&p, &m) {
                 continue;
             }
             let name = format!("{prefix}/{}", c.file_name().to_string_lossy());
             if m.is_dir() {
-                items.push(Item { path: p.clone(), name: name.clone(), is_dir: true, size: 0, mtime: m.modified().ok() });
+                items.push(Item { path: p.clone(), name: name.clone(), is_dir: true, size: 0, mtime: m.modified().ok(), mode: unix_mode(&m) });
                 walk(&p, &name, items, is_skipped)?;
-            } else if m.is_file() {
-                items.push(Item { path: p, name, is_dir: false, size: m.len(), mtime: m.modified().ok() });
+            } else if m.is_file() || is_reparse(&m) {
+                items.push(Item { path: p, name, is_dir: false, size: m.len(), mtime: m.modified().ok(), mode: unix_mode(&m) });
             }
         }
         Ok(())
@@ -1850,7 +1881,7 @@ fn collect(sources: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<Item>> {
 
     for src in sources {
         let m = fs::symlink_metadata(src).with_context(|| crate::tr::tr("Kaynak bulunamadı: {path}").replace("{path}", &src.display().to_string()))?;
-        if is_reparse(&m) || is_skipped(src) {
+        if is_skipped(src, &m) {
             continue;
         }
         let base = src.file_name().map(|n| n.to_string_lossy().into_owned()).context(crate::tr::tr("Geçersiz kaynak yolu"))?;
@@ -1863,10 +1894,10 @@ fn collect(sources: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<Item>> {
             n += 1;
         }
         if m.is_dir() {
-            items.push(Item { path: src.clone(), name: name.clone(), is_dir: true, size: 0, mtime: m.modified().ok() });
+            items.push(Item { path: src.clone(), name: name.clone(), is_dir: true, size: 0, mtime: m.modified().ok(), mode: unix_mode(&m) });
             walk(src, &name, &mut items, &is_skipped)?;
-        } else if m.is_file() {
-            items.push(Item { path: src.clone(), name, is_dir: false, size: m.len(), mtime: m.modified().ok() });
+        } else if m.is_file() || is_reparse(&m) {
+            items.push(Item { path: src.clone(), name, is_dir: false, size: m.len(), mtime: m.modified().ok(), mode: unix_mode(&m) });
         }
     }
     Ok(items)
@@ -1893,7 +1924,7 @@ impl CompressCtx<'_> {
 
 /// File reader that reports progress and honours cancellation.
 struct Feed<'a, 'b> {
-    file: File,
+    file: Box<dyn Read>,
     ctx: &'a mut CompressCtx<'b>,
 }
 
@@ -1924,8 +1955,8 @@ fn zstd_encoder<W: Write>(out: W, level: u32) -> io::Result<zstd::Encoder<'stati
 }
 
 /// Creates `dest_archive` from files / folders. `level` is 0 (store / fastest) to 9 (smallest);
-/// 5 is a good default. Folders are added recursively under their own name; symlinks and
-/// junctions are skipped. If `dest_archive` already exists a free name (`x (2).zip`) is used —
+/// 5 is a good default. Folders are added recursively under their own name; symlinks are added as
+/// links (on Windows, symlinks and junctions are skipped). If `dest_archive` already exists a free name (`x (2).zip`) is used —
 /// see [`CompressStats::path`]. The archive is written to `<name>.part` and renamed on success,
 /// so cancellation or failure never leaves a truncated archive behind.
 pub fn compress(
@@ -2060,13 +2091,14 @@ fn unique_split_path(p: &Path) -> PathBuf {
 fn feed<'a, 'b>(item: &Item, ctx: &'a mut CompressCtx<'b>) -> Result<Feed<'a, 'b>> {
     ctx.current = item.name.clone();
     ctx.emit(true);
-    let file = File::open(&item.path).with_context(|| crate::tr::tr("Dosya açılamadı: {path}").replace("{path}", &item.path.display().to_string()))?;
+    let file = item.open().with_context(|| crate::tr::tr("Dosya açılamadı: {path}").replace("{path}", &item.path.display().to_string()))?;
     Ok(Feed { file, ctx })
 }
 
 /// The options the `zip` crate writes `item` with, before any encryption.
 fn zip_options(item: &Item, level: u32) -> zip::write::SimpleFileOptions {
     use zip::write::SimpleFileOptions;
+    let level = if item.is_link() { 0 } else { level };
     let method = if level == 0 { zip::CompressionMethod::Stored } else { zip::CompressionMethod::Deflated };
     let mut opts = SimpleFileOptions::default().compression_method(method);
     if level > 0 {
@@ -2079,6 +2111,10 @@ fn zip_options(item: &Item, level: u32) -> zip::write::SimpleFileOptions {
     }
     if !item.is_dir {
         opts = opts.large_file(item.size >= 0xFFFF_0000);
+    }
+    if item.mode != 0 {
+        // (`unix_permissions` drops the file type, which is all that makes an entry a link)
+        opts = opts.external_attributes((item.mode & 0o170777) << 16);
     }
     opts
 }
@@ -2147,13 +2183,32 @@ fn sz_content_methods_mt(level: u32, password: Option<&str>, mt: bool, dict: Opt
     }
 }
 
+fn sz_entry(item: &Item) -> sevenz_rust2::ArchiveEntry {
+    use sevenz_rust2::{ArchiveEntry, NtTime};
+    let mut e;
+    if item.is_link() {
+        // (`from_path` would look at what the link leads to)
+        e = ArchiveEntry::new_file(&item.name);
+        if let Some(t) = item.mtime.and_then(|t| NtTime::try_from(t).ok()) {
+            (e.last_modified_date, e.has_last_modified_date) = (t, true);
+        }
+    } else {
+        e = ArchiveEntry::from_path(&item.path, item.name.clone());
+    }
+    if item.mode != 0 {
+        // as 7-Zip does: the mode is the upper half of the Windows attributes, and 0x8000 says so
+        e.has_windows_attributes = true;
+        e.windows_attributes = (item.mode << 16) | 0x8000 | if item.is_dir { 0x10 } else { 0x20 };
+    }
+    e
+}
+
 fn sz_put<W: Write + Seek>(sw: &mut sevenz_rust2::ArchiveWriter<W>, item: &Item, ctx: &mut CompressCtx) -> Result<()> {
-    use sevenz_rust2::ArchiveEntry;
     if (ctx.cancelled)() {
         ctx.was_cancelled = true;
         bail!("iptal");
     }
-    let entry = ArchiveEntry::from_path(&item.path, item.name.clone());
+    let entry = sz_entry(item);
     if item.is_dir {
         sw.push_archive_entry::<&[u8]>(entry, None).map_err(|e| anyhow::Error::new(e).context("7z'ye eklenemedi"))?;
     } else {
@@ -2168,8 +2223,8 @@ fn sz_put<W: Write + Seek>(sw: &mut sevenz_rust2::ArchiveWriter<W>, item: &Item,
 /// readers of all its files up front: thousands of open handles otherwise). Reports
 /// progress and honours cancellation from the calling thread.
 struct LazySource<'a, 'b> {
-    path: PathBuf,
-    file: Option<File>,
+    item: &'a Item,
+    file: Option<Box<dyn Read>>,
     finished: bool,
     ctx: &'a std::cell::RefCell<&'a mut CompressCtx<'b>>,
 }
@@ -2187,9 +2242,10 @@ impl Read for LazySource<'_, '_> {
             }
         }
         if self.file.is_none() {
-            let f = File::open(&self.path).map_err(|e| io::Error::new(e.kind(), crate::tr::tr("Dosya açılamadı: {path}: {error}").replace("{path}", &self.path.display().to_string()).replace("{error}", &e.to_string())))?;
+            let path = &self.item.path;
+            let f = self.item.open().map_err(|e| io::Error::new(e.kind(), crate::tr::tr("Dosya açılamadı: {path}: {error}").replace("{path}", &path.display().to_string()).replace("{error}", &e.to_string())))?;
             self.file = Some(f);
-            self.ctx.borrow_mut().current = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            self.ctx.borrow_mut().current = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         }
         let n = self.file.as_mut().unwrap().read(buf)?;
         if n == 0 {
@@ -2307,17 +2363,16 @@ fn write_7z(items: &[Item], part: &mut Part, level: u32, password: Option<&str>,
     let out = CancelOnWrite { inner: part, cancelled };
     let mut sw = sevenz_rust2::ArchiveWriter::new(out).map_err(|e| anyhow::Error::new(e).context(crate::tr::tr("7z oluşturulamadı")))?;
     sw.set_content_methods(sz_content_methods_mt(level, password, true, dict));
-    // folders and empty files carry no data
-    for item in items.iter().filter(|i| i.is_dir || i.size == 0) {
+    // folders and empty files carry no data (a link does: some file systems give its size as 0)
+    for item in items.iter().filter(|i| i.is_dir || i.size == 0 && !i.is_link()) {
         if (ctx.cancelled)() {
             ctx.was_cancelled = true;
             bail!("iptal");
         }
-        let entry = ArchiveEntry::from_path(&item.path, item.name.clone());
-        sw.push_archive_entry::<&[u8]>(entry, None).map_err(|e| anyhow::Error::new(e).context("7z'ye eklenemedi"))?;
+        sw.push_archive_entry::<&[u8]>(sz_entry(item), None).map_err(|e| anyhow::Error::new(e).context("7z'ye eklenemedi"))?;
     }
     // the rest solid (like 7-Zip), in blocks; LZMA2 compresses each block on several threads
-    let files: Vec<&Item> = items.iter().filter(|i| !i.is_dir && i.size > 0).collect();
+    let files: Vec<&Item> = items.iter().filter(|i| !i.is_dir && (i.size > 0 || i.is_link())).collect();
     let cell = std::cell::RefCell::new(ctx);
     let mut start = 0;
     while start < files.len() {
@@ -2328,9 +2383,9 @@ fn write_7z(items: &[Item], part: &mut Part, level: u32, password: Option<&str>,
             end += 1;
         }
         let block = &files[start..end];
-        let entries: Vec<ArchiveEntry> = block.iter().map(|i| ArchiveEntry::from_path(&i.path, i.name.clone())).collect();
+        let entries: Vec<ArchiveEntry> = block.iter().map(|i| sz_entry(i)).collect();
         let readers: Vec<SourceReader<LazySource>> =
-            block.iter().map(|i| SourceReader::new(LazySource { path: i.path.clone(), file: None, finished: false, ctx: &cell })).collect();
+            block.iter().map(|i| SourceReader::new(LazySource { item: i, file: None, finished: false, ctx: &cell })).collect();
         let r = sw.push_archive_entries(entries, readers);
         if cell.borrow().was_cancelled {
             bail!("iptal");
@@ -2352,13 +2407,17 @@ fn tar_put<W: Write>(tb: &mut tar::Builder<W>, item: &Item, ctx: &mut CompressCt
         ctx.was_cancelled = true;
         bail!("iptal");
     }
-    let meta = fs::metadata(&item.path).with_context(|| crate::tr::tr("Okunamadı: {path}").replace("{path}", &item.path.display().to_string()))?;
+    let failed = || crate::tr::tr("Okunamadı: {path}").replace("{path}", &item.path.display().to_string());
+    let meta = fs::symlink_metadata(&item.path).with_context(failed)?;
     let mut h = tar::Header::new_gnu();
     h.set_metadata(&meta);
     if item.is_dir {
         h.set_entry_type(tar::EntryType::Directory);
         h.set_size(0);
         tb.append_data(&mut h, format!("{}/", item.name), io::empty())?;
+    } else if item.is_link() {
+        tb.append_link(&mut h, &item.name, fs::read_link(&item.path).with_context(failed)?)?;
+        ctx.done += item.size;
     } else {
         h.set_entry_type(tar::EntryType::Regular);
         h.set_size(item.size);
@@ -3401,6 +3460,90 @@ mod tests {
         assert!(e.contains("proje/sub/b.txt"), "{e}");
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "no archive is left");
         let _ = fs::remove_dir_all(root.parent().unwrap());
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// Every member as the zip, 7z and tar crates read it: its name, its Unix mode, and its content or what it points to.
+    #[cfg(unix)]
+    fn stored(arch: &Path, pw: Option<&str>) -> Vec<(String, u32, String)> {
+        let mut out = Vec::new();
+        match kind_of(arch).unwrap() {
+            Kind::Zip => {
+                let mut za = zip::ZipArchive::new(File::open(arch).unwrap()).unwrap();
+                for i in 0..za.len() {
+                    let mut f = za.by_index_decrypt(i, pw.unwrap_or_default().as_bytes()).unwrap();
+                    let name = f.name().unwrap().to_string();
+                    assert_eq!(f.encrypted(), pw.is_some() && !f.is_dir(), "{name}");
+                    out.push((name, f.unix_mode().unwrap(), io::read_to_string(&mut f).unwrap()));
+                }
+            }
+            Kind::SevenZ => {
+                let mut r = sevenz_rust2::ArchiveReader::open(arch, sevenz_rust2::Password::empty()).unwrap();
+                r.for_each_entries(|e, data| {
+                    assert!(e.windows_attributes & 0x8000 != 0, "{} has no Unix mode", e.name);
+                    out.push((e.name.clone(), e.windows_attributes >> 16, io::read_to_string(data)?));
+                    Ok(true)
+                })
+                .unwrap();
+            }
+            kind => {
+                let mut ar = tar::Archive::new(open_stream(kind, arch, Rc::default()).unwrap());
+                for e in ar.entries().unwrap() {
+                    let mut e = e.unwrap();
+                    let (name, mode) = (e.path().unwrap().display().to_string(), e.header().mode().unwrap());
+                    let to = e.link_name().unwrap().map(|l| l.display().to_string());
+                    out.push((name, mode, to.unwrap_or_else(|| io::read_to_string(&mut e).unwrap())));
+                }
+            }
+        }
+        for m in &mut out {
+            m.0 = m.0.trim_end_matches('/').to_string();
+        }
+        out.sort();
+        out
+    }
+
+    /// Off Windows a link is packed as a link, never as what it leads to, and a script can still be run.
+    #[cfg(unix)]
+    #[test]
+    fn links_and_unix_permissions_are_packed() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let out = tmp("pack-links");
+        let root = out.join("app");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(root.join("bin/run.sh"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(root.join("bin/run.sh"), fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(root.join("bin"), fs::Permissions::from_mode(0o700)).unwrap();
+        symlink("..", root.join("bin/up")).unwrap();
+        symlink("not here", root.join("gone")).unwrap();
+        // (a link that is itself what was selected)
+        symlink("app/bin/run.sh", out.join("run")).unwrap();
+        let members = [
+            ("app", ""),
+            ("app/bin", ""),
+            ("app/bin/run.sh", "#!/bin/sh\n"),
+            ("app/bin/up", ".."),
+            ("app/gone", "not here"),
+            ("run", "app/bin/run.sh"),
+        ];
+        let mode = |name: &str| fs::symlink_metadata(out.join(name)).unwrap().permissions().mode();
+        let want = members.map(|(name, text)| (name.to_string(), mode(name), text.to_string()));
+
+        let sources = [root, out.join("run")];
+        for (format, pw) in [(Format::Zip, None), (Format::Zip, Some("pw")), (Format::SevenZ, None), (Format::Tar, None)] {
+            let password = pw.map(String::from);
+            let arch = out.join(format!("{}.{}", pw.unwrap_or("open"), format.extension()));
+            let co = CompressOptions { password: password.clone(), ..Default::default() };
+            let mut last = Progress::default();
+            compress_with(&sources, &arch, format, 5, &co, &mut |p| last = p, &|| false).unwrap();
+            assert_eq!(stored(&arch, pw), want, "{format:?}, password {pw:?}");
+            assert_eq!(last.done_bytes, last.total_bytes, "{format:?}, password {pw:?}");
+            // and when they are added to an archive
+            let opts = Options { password, ..Default::default() };
+            add(&arch, &sources, "new", &opts, &mut |_| {}, &|| false).unwrap();
+            let added = stored(&arch, pw).into_iter().filter_map(|m| Some((m.0.strip_prefix("new/")?.to_string(), m.1, m.2)));
+            assert_eq!(added.collect::<Vec<_>>(), want, "added, {format:?}, password {pw:?}");
+        }
         let _ = fs::remove_dir_all(&out);
     }
 
