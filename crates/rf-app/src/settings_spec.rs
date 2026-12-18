@@ -390,6 +390,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_autohide_search", Some(Dock), Child),
     p("dock_thin_when_idle", Some(DockLook), Child),
     p("dock_animation_speed", Some(DockLook), Top),
+    p("dock_hide_start_island", Some(DockStart), Top),
     p("dock_start_logo_round", Some(DockStart), Top),
     p("dock_leave_digits", Some(DockStart), Top),
     p("dock_start_main_only", Some(Dock), Child),

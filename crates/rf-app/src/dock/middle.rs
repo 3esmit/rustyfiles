@@ -515,7 +515,7 @@ impl MiddleIsland {
         self.last_foreground = foreground;
         // (the task list comes in Z order; the island's order must not follow the clicks)
         let groups = model::keep_order(&mut self.seen_order, groups);
-        let (pins_left, pins_main_only) = cx.try_global::<Settings>().map_or((false, false), |s| (s.dock_pins_left, s.dock_pins_main_only));
+        let (pins_left, pins_main_only, show_start) = cx.try_global::<Settings>().map_or((false, false, true), |s| (s.dock_pins_left && !s.dock_hide_start_island, s.dock_pins_main_only, !s.dock_hide_start_island));
         // The left island's own launchers (apps dropped on it) are merged in front as pins of their own, so that each takes its
         // running windows by the pins' rules, and are then taken out again: running or not they stand on the left island and are not
         // this island's. Not on another monitor's dock while the pins are the main dock's only (`dock_pins_main_only`): there their
@@ -526,13 +526,8 @@ impl MiddleIsland {
         let (_, elsewhere) = self.screen_pins(cx);
         let pins = pins_here(&self.pins, &elsewhere);
         let left_own = pins_here(&self.left_own, &elsewhere);
-        let own_n = if !self.mon.is_home() && pins_main_only { 0 } else { left_own.len() };
-        let (mut items, mut left) = if own_n == 0 {
-            (model::merge(&pins, groups, foreground), Vec::new())
-        } else {
-            let all: Vec<PinnedApp> = left_own.iter().chain(pins.iter()).cloned().collect();
-            split_own_left(model::merge(&all, groups, foreground), own_n)
-        };
+        let show_launchers = show_start && (self.mon.is_home() || !pins_main_only);
+        let (mut items, mut left) = merge_with_start(&pins, &left_own, groups, foreground, show_launchers);
         // what the user left out of the island or wants a line in (Settings › Dock)
         if let Some(s) = cx.try_global::<Settings>() {
             let hidden = hidden_places(s, self.mon.is_home());
@@ -2724,6 +2719,16 @@ fn hidden_places(s: &Settings, home: bool) -> model::HiddenPlaces {
     model::HiddenPlaces { recycle_bin: s.dock_hide_recycle_bin, downloads: s.dock_hide_downloads }
 }
 
+// Only visible Start launchers may claim running windows. With Start hidden
+// those windows belong in the middle, without changing the saved pins (issue 3238).
+fn merge_with_start(pins: &[PinnedApp], own: &[PinnedApp], groups: Vec<(String, Vec<Task>)>, foreground: isize, show_launchers: bool) -> (Vec<DockItem>, Vec<rf_win::dock::DockApp>) {
+    if !show_launchers || own.is_empty() {
+        return (model::merge(pins, groups, foreground), Vec::new());
+    }
+    let all: Vec<_> = own.iter().chain(pins).cloned().collect();
+    split_own_left(model::merge(&all, groups, foreground), own.len())
+}
+
 /// Takes the first `n` items of a merged list out: the left island's own launchers, which were merged in front of the pins. What is
 /// left is the middle island's list as it would be without them.
 fn split_own_left(mut items: Vec<DockItem>, n: usize) -> (Vec<DockItem>, Vec<rf_win::dock::DockApp>) {
@@ -3001,15 +3006,18 @@ mod tests {
     }
 
     #[test]
-    fn the_left_islands_own_launchers_leave_the_middle_island_whether_they_run_or_not() {
+    fn start_launchers_take_running_windows_only_while_the_island_is_visible() {
         use rf_win::dock::{IconSource, Launch, PinnedApp};
         let pin = |id: &str| PinnedApp { name: id.into(), aumid: Some(id.into()), exe: None, launch: Launch::Packaged(id.into()), icon: IconSource::Packaged(id.into()) };
         let task = |hwnd: isize, id: &str| Task { hwnd, title: id.into(), pid: hwnd as u32, exe: None, app_id: Some(id.into()), minimized: false, relaunch: None };
         // "l" and "m" were dropped on the left island, "p" is the middle island's pin; "l" and "r" run
         let (own, pins) = (vec![pin("l"), pin("m")], vec![pin("p")]);
         let running = || vec![("l".to_string(), vec![task(1, "l")]), ("r".to_string(), vec![task(2, "r")])];
-        let all: Vec<PinnedApp> = own.iter().chain(&pins).cloned().collect();
-        let (items, left) = split_own_left(model::merge(&all, running(), 1), own.len());
+        let (middle, left) = super::merge_with_start(&pins, &own, running(), 1, false);
+        assert!(left.is_empty());
+        assert_eq!(middle, model::merge(&pins, running(), 1));
+        assert!(middle.iter().any(|i| matches!(i, DockItem::App(a) if a.key == "l" && a.active && a.windows == [1])));
+        let (items, left) = super::merge_with_start(&pins, &own, running(), 1, true);
         assert_eq!(left.iter().map(|a| (a.key.as_str(), a.running(), a.active)).collect::<Vec<_>>(), [("l", true, true), ("m", false, false)], "each took its own windows: the launcher shows that its app runs");
         // the middle island is what it would be if those apps were not there at all: "l" is not shown a second time as a running app
         assert_eq!(items, model::merge(&pins, vec![("r".to_string(), vec![task(2, "r")])], 1));

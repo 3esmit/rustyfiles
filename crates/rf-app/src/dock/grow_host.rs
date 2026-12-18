@@ -124,6 +124,8 @@ pub fn config(id: PanelId, kind: Kind, cx: &App) -> Option<Cfg> {
     let s = cx.try_global::<Settings>()?;
     // Growing the Start glass hides its original window. In the shared island that would also hide the apps (issue 1939).
     if id == PanelId::START && host::leading_kind(cx) == Kind::Middle { return None; }
+    // A hidden Start island cannot grow into a panel opened by the Windows key (issue 3238).
+    if kind == Kind::Left && s.dock_hide_start_island { return None; }
     stays_for(id, kind, s.dock_start_grow, s.dock_own_start).map(|stays| Cfg { kind, stays })
 }
 

@@ -579,6 +579,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Aç düğmesiyle ya da Başlat menüsünden başlatılır. Kuruluyken rustyfiles'ın terminal seçiminde de yer alır: \"Terminalde aç\" komutu klasörü inalterm'de açabilir.", "It is started with the Open button or from the Start menu. While installed it is also among rustyfiles' terminal choices: \"Open in Terminal\" can open the folder in inalterm."),
     ("Nasıl çalışır?", "How it works"),
     ("Gizlenmeden önce bekleme", "Wait before hiding"),
+    ("Başlat adasını gizle", "Hide the Start island"),
+    ("Tüm ekranlarda Başlat, arama ve hava durumunu gizle. Başlat menüsünü Windows tuşuyla açabilirsiniz.", "Hide Start, search and weather on all displays. Press the Windows key to open Start."),
     ("Başlat yalnızca ana ekranda", "Start on the main screen only"),
     ("Takvimde ISO hafta numaralarını göster", "Show ISO week numbers in the calendar"),
     ("Her satırın başında o satırdaki perşembenin ISO 8601 hafta numarası görünür. Haftanın ilk günü değişmez.", "Each row starts with the ISO 8601 week number of its Thursday. Your first day of the week stays the same."),
