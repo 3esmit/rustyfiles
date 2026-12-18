@@ -51,6 +51,7 @@ impl Rect {
 pub fn edge_axes(rect: Rect, edge: DockEdge) -> Rect {
     match edge {
         DockEdge::Bottom => rect,
+        DockEdge::Top => Rect::new(rect.left, -rect.bottom, rect.right, -rect.top),
         DockEdge::Right => Rect::new(rect.top, rect.left, rect.bottom, rect.right),
         DockEdge::Left => Rect::new(rect.top, -rect.right, rect.bottom, -rect.left),
     }
@@ -68,6 +69,7 @@ pub fn screen_axes(rect: Rect, edge: DockEdge) -> Rect {
 pub fn edge_point((x, y): (i32, i32), edge: DockEdge) -> (i32, i32) {
     match edge {
         DockEdge::Bottom => (x, y),
+        DockEdge::Top => (x, -y - 1),
         DockEdge::Right => (y, x),
         DockEdge::Left => (y, -x - 1),
     }
@@ -413,6 +415,7 @@ mod tests {
         for (edge, expected, neighbor) in [
             (DockEdge::Left, Rect::new(-1920, 80, -1840, 1160), (-1921, 500)),
             (DockEdge::Right, Rect::new(-80, 80, 0, 1160), (0, 500)),
+            (DockEdge::Top, Rect::new(-1920, 80, 0, 160), (-500, 79)),
             (DockEdge::Bottom, Rect::new(-1920, 1080, 0, 1160), (-500, 1160)),
         ] {
             let band = edge_band(monitor, 80, edge);
@@ -420,6 +423,21 @@ mod tests {
             assert!(!band.contains(neighbor.0, neighbor.1));
             assert!(band.contains(band.left, band.top));
         }
+    }
+
+    #[test]
+    fn top_dock_extends_downward_and_uses_its_own_reserved_band() {
+        let screen = Rect::new(-1920, -1080, 0, 0);
+        let band = edge_band(screen, 80, DockEdge::Top);
+        let work = Rect::new(screen.left, band.bottom, screen.right, screen.bottom);
+        assert_eq!(placement_area_on_edge(work, Some(band), screen, DockEdge::Top), screen);
+        let i = islands_on_edge(screen, 1.0, W, SIDE_HEIGHT, DockEdge::Top);
+        assert_eq!(i.middle.top, screen.top + 4);
+        assert!(i.left.right < i.middle.left && i.middle.right < i.right.left);
+        let p = placements_on_edge(&i, screen, 1.0, false, DockEdge::Top).middle;
+        assert!(p.window.bottom > p.glass.bottom);
+        let (x, y) = edge_point((p.glass.left, p.glass.top), DockEdge::Top);
+        assert!(edge_axes(p.glass, DockEdge::Top).contains(x, y));
     }
 
     #[test]

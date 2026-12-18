@@ -435,7 +435,7 @@ impl DockSystem {
         // The active band may still belong to the previous edge during a change.
         let edge = band.map_or(shared.edge, |b| {
             if b.width() >= b.height() {
-                DockEdge::Bottom
+                if b.top - m.rect.top < m.rect.bottom - b.bottom { DockEdge::Top } else { DockEdge::Bottom }
             } else if b.left - m.rect.left < m.rect.right - b.right {
                 DockEdge::Left
             } else {
@@ -803,6 +803,7 @@ impl AppBarCalls for RealBar {
     fn query(&mut self, edge: Rect) -> Rect {
         let mut d = bar_data(self.hwnd);
         d.uEdge = match self.edge {
+            DockEdge::Top => windows::Win32::UI::Shell::ABE_TOP,
             DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
             DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
             DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
@@ -815,6 +816,7 @@ impl AppBarCalls for RealBar {
     fn set_pos(&mut self, rc: Rect) {
         let mut d = bar_data(self.hwnd);
         d.uEdge = match self.edge {
+            DockEdge::Top => windows::Win32::UI::Shell::ABE_TOP,
             DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
             DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
             DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,

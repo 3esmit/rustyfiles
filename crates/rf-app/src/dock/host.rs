@@ -330,7 +330,7 @@ pub fn insets_on(mon: MonId, kind: Kind, cx: &App) -> Insets {
     };
     let mut insets = Insets::of(&geo, kind);
     if kind != Kind::Middle {
-        insets.margins[match dock_edge(cx) { DockEdge::Bottom => 1, DockEdge::Right => 0, DockEdge::Left => 2 }] += drop as f32 / geo.scale;
+        insets.margins[match dock_edge(cx) { DockEdge::Bottom => 1, DockEdge::Top => 3, DockEdge::Right => 0, DockEdge::Left => 2 }] += drop as f32 / geo.scale;
     }
     insets
 }
@@ -576,6 +576,7 @@ pub fn start_in_middle(cx: &App) -> bool {
 pub fn inner_edge(glass: Rect, cx: &App) -> i32 {
     match dock_edge(cx) {
         DockEdge::Bottom => glass.top,
+        DockEdge::Top => glass.bottom,
         DockEdge::Right => glass.left,
         DockEdge::Left => glass.right,
     }
@@ -988,6 +989,7 @@ fn lowered(glass: [f32; 4], drop: i32) -> [f32; 4] {
 
 fn lowered_on_edge(glass: [f32; 4], drop: i32, edge: DockEdge) -> [f32; 4] {
     if edge == DockEdge::Bottom { return lowered(glass, drop); }
+    if edge == DockEdge::Top { return [glass[0], glass[1], glass[2], (glass[3] - drop as f32).max(0.0)]; }
     let [x, y, width, height] = glass;
     let inset = (drop as f32).clamp(0.0, width.max(0.0));
     let left = if edge == DockEdge::Right { x + inset } else { x };
@@ -2025,7 +2027,7 @@ fn slide_offset(edge: DockEdge, screen: Rect, wins: &[(isize, Rect)], p: f32) ->
         .unwrap_or(0)
         .max(0);
     let d = (far as f32 * p.clamp(0.0, 1.0)).round() as i32;
-    match edge { DockEdge::Bottom => (0, d), DockEdge::Right => (d, 0), DockEdge::Left => (-d, 0) }
+    match edge { DockEdge::Bottom => (0, d), DockEdge::Top => (0, -d), DockEdge::Right => (d, 0), DockEdge::Left => (-d, 0) }
 }
 
 /// Whether sliding all the way would put an island on another monitor (`others`): past this dock's edge there is no void to
@@ -3230,6 +3232,10 @@ mod tests {
         assert_eq!(slide_offset(DockEdge::Bottom, screen, &wins, 1.0), (0, 93));
         assert_eq!(slide_offset(DockEdge::Bottom, screen, &wins, 0.0), (0, 0));
         assert_eq!(slide_offset(DockEdge::Right, screen, &wins, 1.0), (2550, 0));
+        assert_eq!(slide_offset(DockEdge::Top, screen, &wins, 1.0), (0, -1436));
+        assert_eq!(slide_offset(DockEdge::Left, screen, &wins, 1.0), (-1600, 0));
+        assert!(slide_enters_other(DockEdge::Top, screen, &wins, &[Rect::new(0, -1440, 2560, 0)]));
+        assert!(slide_enters_other(DockEdge::Left, screen, &wins, &[Rect::new(-2560, 0, 0, 1440)]));
         // down starts slowly, up arrives slowly; each ends where the other begins
         for down in [true, false] {
             assert_eq!(slide_progress(down, 0.0), if down { 0.0 } else { 1.0 });

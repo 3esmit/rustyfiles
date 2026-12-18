@@ -242,6 +242,7 @@ pub fn icon_room(inner: i32, scale: f32, dock: f32, work: Rect, edge: super::lay
     use super::layout::DockEdge;
     let gap = px(icon_gap(dock), scale);
     match edge {
+        DockEdge::Top => Rect { top: (inner + gap).clamp(work.top, (work.bottom - 1).max(work.top)), ..work },
         DockEdge::Bottom => Rect { bottom: (inner - gap).max(work.top + 1), ..work },
         DockEdge::Left => Rect { left: (inner + gap).clamp(work.left, (work.right - 1).max(work.left)), ..work },
         DockEdge::Right => Rect { right: (inner - gap).clamp((work.left + 1).min(work.right), work.right), ..work },
@@ -256,6 +257,7 @@ pub fn at_icon(center: i32, inner: i32, size: (f32, f32), scale: f32, dock: f32,
     let h = px(size.1, scale).clamp(1, room.height().max(1));
     let centered = |start: i32, end: i32, length: i32| (center - length / 2).clamp(start, (end - length).max(start));
     match edge {
+        DockEdge::Top => Rect::from_xywh(centered(room.left, room.right, w), room.top, w, h),
         DockEdge::Bottom => Rect::from_xywh(centered(room.left, room.right, w), room.bottom - h, w, h),
         DockEdge::Left => Rect::from_xywh(room.left, centered(room.top, room.bottom, h), w, h),
         DockEdge::Right => Rect::from_xywh(room.right - w, centered(room.top, room.bottom, h), w, h),
