@@ -1899,6 +1899,8 @@ pub struct Settings {
     /// With a dock on every monitor: the Start button is on the main screen's dock only, and Start (its button, the Windows key, the
     /// corner, a search) always opens there (off; issue 907, as Windows' taskbar can be set).
     pub dock_start_main_only: bool,
+    /// Hide the entire Start island on every monitor, keeping Start available by keyboard (issue 3238).
+    pub dock_hide_start_island: bool,
     /// Published calendar addresses (iCal: Google Calendar's "secret address in iCal format", Outlook's or Apple's published link),
     /// one per line: their events are shown together in the Dock's calendar, read-only (empty: none, and nothing is fetched). Secrets:
     /// never logged.
@@ -2564,6 +2566,7 @@ impl Default for Settings {
             dock_autohide_delay: 9,
             dock_autohide_slide: false,
             dock_start_main_only: false,
+            dock_hide_start_island: false,
             dock_calendar_url: String::new(),
             dock_reveal_delay: 0,
             dock_opaque: false,
@@ -4479,6 +4482,12 @@ dock_own_notifications = 3
     fn the_dock_settings_round_trip() {
         use super::DockPosition;
         assert_eq!(Settings::default().dock_position, DockPosition::Bottom);
+        assert!(!Settings::default().dock_hide_start_island);
+        for (name, position) in [("left", DockPosition::Left), ("top", DockPosition::Top), ("bottom", DockPosition::Bottom), ("right", DockPosition::Right)] {
+            let settings = Settings::parse_lenient(&format!("dock_position = '{name}'\ndock_hide_start_island = true")).unwrap();
+            assert_eq!(settings.dock_position, position);
+            assert!(settings.dock_hide_start_island);
+        }
         assert!(Settings::default().dock_start_icon.is_empty());
         assert!(Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_start_icon.is_empty());
         let s = Settings { dock_enabled: true, dock_reserve: false, dock_show_task_manager: true, dock_window_titles: true, dock_bar_app_theme: true, dock_position: DockPosition::Right, dock_weather_city: "Erzincan".into(), dock_start_icon: "custom-start.png".into(), ..Default::default() };
