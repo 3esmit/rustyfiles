@@ -120,6 +120,7 @@ pub struct Prefs {
     pub search: crate::settings::DockSearch,
     /// Start is the main screen's only (`Settings::dock_start_main_only`).
     pub start_main_only: bool,
+    pub hide_start_island: bool,
     /// The Dock hides at its selected edge until the pointer reaches it.
     pub autohide: bool,
     /// The islands on a solid fill, without glass.
@@ -149,6 +150,16 @@ pub fn follows_app_theme(s: &Settings) -> bool {
 }
 
 impl Prefs {
+    // Keep a zero-length anchor for keyboard Start, without taking space from the apps (issue 3238).
+    fn layout_widths(&self, mut widths: Widths) -> Widths {
+        if self.hide_start_island { widths.left = 0.0; }
+        widths
+    }
+
+    fn shows(&self, kind: Kind) -> bool {
+        kind != Kind::Left || !self.hide_start_island
+    }
+
     pub fn of(s: &Settings) -> Prefs {
         let app_theme = follows_app_theme(s);
         Prefs {
@@ -162,16 +173,17 @@ impl Prefs {
             size: s.dock_size,
             all_monitors: s.dock_all_monitors,
             apps_where: s.dock_apps_where,
-            pins_left: s.dock_pins_left,
+            pins_left: s.dock_pins_left && !s.dock_hide_start_island,
             pins_main_only: s.dock_pins_main_only,
             apps_left: s.dock_apps_left,
-            left_centre: s.dock_left_centre.then_some(s.dock_left_centre_space),
+            left_centre: (s.dock_left_centre && !s.dock_hide_start_island).then_some(s.dock_left_centre_space),
             side_tall: s.dock_side_tall,
             side_same: s.dock_side_same,
             side_size: s.dock_side_size,
             status: [s.dock_status_order.clone(), s.dock_status_hidden.clone()],
             search: s.dock_search,
             start_main_only: s.dock_start_main_only,
+            hide_start_island: s.dock_hide_start_island,
             autohide: s.dock_autohide,
             opaque: s.dock_opaque || s.dock_performance,
             window_titles: super::thin::titles_wanted(s),
@@ -231,9 +243,9 @@ pub fn changes(old: &Prefs, new: &Prefs) -> Changes {
         city: old.city != new.city || old.location != new.location,
         size: old.size != new.size || old.position != new.position,
         monitors: old.all_monitors != new.all_monitors,
-        apps: old.apps_where != new.apps_where || old.pins_left != new.pins_left || old.pins_main_only != new.pins_main_only || old.window_titles != new.window_titles,
+        apps: old.apps_where != new.apps_where || old.hide_start_island != new.hide_start_island || old.pins_left != new.pins_left || old.pins_main_only != new.pins_main_only || old.window_titles != new.window_titles,
         // (a new corner radius: the islands' windows take new regions and their glass new corners, as when their height changes)
-        side: old.side_tall != new.side_tall || old.radius != new.radius || old.position != new.position || old.apps_left != new.apps_left || old.left_centre != new.left_centre,
+        side: old.hide_start_island != new.hide_start_island || old.side_tall != new.side_tall || old.radius != new.radius || old.position != new.position || old.apps_left != new.apps_left || old.left_centre != new.left_centre,
         side_size: old.side_same != new.side_same || old.side_size != new.side_size,
         status: old.status != new.status || old.position != new.position,
         search: old.search != new.search || old.start_main_only != new.start_main_only || old.position != new.position,
@@ -468,7 +480,7 @@ impl Host {
         let (mon, area) = self.area_of(dock)?;
         let size = fitted_factor(self.prefs.size, &mon, self.prefs.position);
         let side_size = fitted_side_factor(&self.prefs, &mon);
-        Some(geo_for(&mon, area, dock.widths, size, side_size, self.prefs.side_tall, self.prefs.apps_left, self.prefs.left_centre, self.prefs.position))
+        Some(geo_for(&mon, area, self.prefs.layout_widths(dock.widths), size, side_size, self.prefs.side_tall, self.prefs.apps_left, self.prefs.left_centre, self.prefs.position))
     }
 
     /// The scale and the size factor a dock is drawn at.
@@ -503,8 +515,8 @@ impl Host {
             false,
             &Wants {
                 area: layout::edge_axes(area, self.prefs.position).width() as f32 / side_unit,
-                left_field,
-                left_button,
+                left_field: if self.prefs.hide_start_island { 0.0 } else { left_field },
+                left_button: if self.prefs.hide_start_island { 0.0 } else { left_button },
                 right_with_bell,
                 middle: dock.widths.middle * (unit / side_unit),
             },
@@ -640,7 +652,7 @@ pub fn full_glass_span_on(mon: MonId, cx: &App) -> Option<Rect> {
     let geo = host.dock(mon)?.geo?;
     let edge = host.prefs.position;
     let axes = |r| layout::edge_axes(r, edge);
-    let logical = Islands { left: axes(geo.islands.left), middle: axes(geo.islands.middle), right: axes(geo.islands.right) };
+    let logical = Islands { left: axes(if host.prefs.hide_start_island { geo.islands.middle } else { geo.islands.left }), middle: axes(geo.islands.middle), right: axes(geo.islands.right) };
     Some(layout::screen_axes(full_glass_span(&logical, host.prefs.side_tall || edge.is_vertical()), edge))
 }
 
@@ -1184,10 +1196,12 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
     let Some(dock) = host.dock(mon) else { return };
     let visible = !dock.fullscreen && !dock.tucked;
     let for_fullscreen = dock.fullscreen;
-    let hwnds: Vec<isize> = dock.placed.iter().map(|p| p.hwnd).collect();
+    let hwnds: Vec<isize> = dock.placed.iter().filter(|p| host.prefs.shows(p.kind)).map(|p| p.hwnd).collect();
+    let hidden = dock.placed_of(Kind::Left).filter(|_| host.prefs.hide_start_island).map(|p| p.hwnd);
     let home: Vec<(isize, Rect)> = if stopped == Some(true) { island_windows(dock) } else { Vec::new() };
     let panel_here = host.active_dock().id == mon;
     on_message_loop(cx, move || {
+        if let Some(h) = hidden { island::set_visible(h, false); }
         // (hidden before they are put back: a slide away stopped by a full-screen program moved the islands back while they were
         // still shown, and the dock flashed up at its place for a frame before it went (issue 2718))
         if !visible {
@@ -1247,7 +1261,7 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
     let mons = host.docks
         .iter()
         .filter_map(|d| {
-            let hwnds: Vec<isize> = d.placed.iter().map(|p| p.hwnd).collect();
+            let hwnds: Vec<isize> = d.placed.iter().filter(|p| host.prefs.shows(p.kind)).map(|p| p.hwnd).collect();
             let behind_hwnd = rf_win::dock::band_backdrop::lowest_island(&hwnds);
             let middle_hwnd = d.placed_of(Kind::Middle).map_or(0, |p| p.hwnd);
             let (mon, area) = host.area_of(d).unwrap_or((d.monitor, d.monitor.rect));
@@ -1263,7 +1277,7 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
                 let g = d.geo?.glass(kind);
                 Some(layout::screen_axes(lowered_rect(layout::edge_axes(g, edge), d.side_drop), edge))
             };
-            let left_glass = rest_side(Kind::Left);
+            let left_glass = rest_side(Kind::Left).filter(|_| !host.prefs.hide_start_island);
             let sq = super::thin::squeeze(d.id, cx);
             let middle_glass = d.geo.map(|g| {
                 let raw = layout::edge_axes(g.glass(Kind::Middle), edge);
@@ -1276,7 +1290,7 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
                 layout::screen_axes(lowered_rect(raw, drop), edge)
             });
             let right_glass = rest_side(Kind::Right);
-            let left_win = d.geo.map(|g| g.placement(Kind::Left).window);
+            let left_win = d.geo.filter(|_| !host.prefs.hide_start_island).map(|g| g.placement(Kind::Left).window);
             let middle_win = d.geo.map(|g| g.placement(Kind::Middle).window);
             let right_win = d.geo.map(|g| g.placement(Kind::Right).window);
             let radius_px = super::backdrop::radius_px(unit);
@@ -1445,12 +1459,13 @@ pub(super) fn gaps(cx: &App) -> Vec<rf_win::dock::gaps::Gap> {
         let glass: Vec<Rect> = d
             .placed
             .iter()
+            .filter(|p| host.prefs.shows(p.kind))
             .map(|p| {
                 let rest = geo.glass(p.kind);
                 if p.kind == Kind::Middle { rest } else { layout::screen_axes(lowered_rect(layout::edge_axes(rest, edge), d.side_drop), edge) }
             })
             .collect();
-        let hwnds: Vec<isize> = d.placed.iter().map(|p| p.hwnd).collect();
+        let hwnds: Vec<isize> = d.placed.iter().filter(|p| host.prefs.shows(p.kind)).map(|p| p.hwnd).collect();
         let behind = rf_win::dock::band_backdrop::lowest_island(&hwnds);
         let mut rects = rf_win::dock::gaps::between(&glass, edge);
         rects.extend(host.area_of(d).and_then(|(_, area)| rf_win::dock::gaps::under(&glass, area, edge)));
@@ -2014,7 +2029,11 @@ const INSTANT_FLUSH: Duration = Duration::from_micros(500);
 /// Each island window of `dock` with the rectangle it stands at when it is up (device px, from the last layout).
 fn island_windows(dock: &Dock) -> Vec<(isize, Rect)> {
     let Some(geo) = dock.geo else { return Vec::new() };
-    dock.placed.iter().map(|p| (p.hwnd, geo.placement(p.kind).window)).collect()
+    // A slide back onto the screen shows every window it moves. Leave the hidden anchor out (issue 3238).
+    dock.placed.iter().filter(|p| {
+        let glass = geo.glass(p.kind);
+        glass.width() > 0 && glass.height() > 0
+    }).map(|p| (p.hwnd, geo.placement(p.kind).window)).collect()
 }
 
 /// How far a slide has moved the islands at `p` (0 up, 1 away), device px: at 1 all of them are past the screen's edge. Along y for
@@ -2211,7 +2230,8 @@ fn autohide_step(cx: &mut App) -> bool {
             // A dock without geometry counts as not covered: it must not tuck itself, let alone all docks.)
             let covered = !for_windows
                 || d.geo.as_ref().is_some_and(|g| {
-                    rf_win::dock::covered::window_over(&[g.islands.left, g.islands.middle, g.islands.right])
+                    let glass = [g.islands.left, g.islands.middle, g.islands.right];
+                    rf_win::dock::covered::window_over(&glass[usize::from(host.prefs.hide_start_island)..])
                 });
             (d.id, rect, band_thickness_for(unit, side_unit, host.prefs.position.is_vertical(), false), covered)
         })
@@ -2537,7 +2557,8 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     let Some(host) = host_mut(cx) else { return };
     host.settings_stamp = stamp;
     let ch = changes(&host.prefs, &new);
-    let popup_changed = host.prefs.popup_no_glass != new.popup_no_glass;
+    let visibility_changed = host.prefs.hide_start_island != new.hide_start_island;
+    let popup_changed = visibility_changed || host.prefs.popup_no_glass != new.popup_no_glass;
     // (no island watches the app's theme: the dock is drawn again when it follows the theme or just stopped)
     let repaint = host.prefs.app_theme || new.app_theme || host.prefs.text_color != new.text_color;
     rf_win::dock::layout::set_radius(new.radius as f32);
@@ -2631,6 +2652,10 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         for id in ids {
             resync_glass_of(id, cx);
         }
+    }
+    if visibility_changed {
+        let ids: Vec<_> = cx.global::<Host>().docks.iter().map(|d| d.id).collect();
+        for id in ids { apply_visibility(id, cx); }
     }
     if ch.status {
         // the right island's own buttons have another order, or one was hidden or shown: its width and its picture follow
@@ -2810,7 +2835,7 @@ fn open_island<V: Render + 'static>(
         display_id: display,
         titlebar: None,
         focus: false,
-        show: true,
+        show: kind != Kind::Left || !cx.global::<Settings>().dock_hide_start_island,
         kind: WindowKind::PopUp,
         is_movable: false,
         is_resizable: false,
@@ -2884,7 +2909,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
 
     let lines = super::right::clock_lines(super::right::clock_seconds_on(cx), cx);
     let widths = Widths { left: plan::left_width(None), middle: plan::middle_width_at_rest(2, 0), right: plan::right_width(&lines) };
-    let geo = geo_for(&monitor, area, widths, size, side_size, prefs.side_tall, prefs.apps_left, prefs.left_centre, prefs.position);
+    let geo = geo_for(&monitor, area, prefs.layout_widths(widths), size, side_size, prefs.side_tall, prefs.apps_left, prefs.left_centre, prefs.position);
 
     let mut home = Dock {
         id: MonId::HOME,
@@ -3221,7 +3246,37 @@ mod tests {
     }
 
     fn prefs(reserve: bool, city: &str) -> Prefs {
-        Prefs { reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, magnify: crate::settings::DockMagnify::Full, text_color: None, pins_main_only: false }
+        Prefs { reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, hide_start_island: false, autohide: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, magnify: crate::settings::DockMagnify::Full, text_color: None, pins_main_only: false }
+    }
+
+    #[test]
+    fn hiding_start_refreshes_running_apps_even_when_idle_pins_stay_in_the_middle() {
+        let shown = prefs(true, "");
+        let hidden = Prefs { hide_start_island: true, ..shown.clone() };
+        assert!(!shown.pins_left);
+        assert!(changes(&shown, &hidden).apps);
+        assert!(changes(&hidden, &shown).apps);
+    }
+
+    #[test]
+    fn hiding_start_keeps_the_keyboard_anchor_but_returns_the_space_and_pins_to_apps() {
+        let settings = Settings { dock_pins_left: true, dock_left_centre: true, ..Settings::default() };
+        let shown = Prefs::of(&settings);
+        let hidden = Prefs::of(&Settings { dock_hide_start_island: true, ..settings });
+        assert!(changes(&shown, &hidden).side && changes(&shown, &hidden).apps);
+        assert!(shown.shows(Kind::Left) && shown.pins_left && shown.left_centre.is_some());
+        assert!(!hidden.shows(Kind::Left) && !hidden.pins_left && hidden.left_centre.is_none());
+        assert!(hidden.shows(Kind::Middle) && hidden.shows(Kind::Right));
+        let widths = Widths { left: 330.0, middle: 850.0, right: 200.0 };
+        for edge in [DockEdge::Bottom, DockEdge::Top, DockEdge::Left, DockEdge::Right] {
+            let screen = Rect::new(-1200, -1200, 0, 0);
+            let place = |p: &Prefs| layout::islands_sized_on_edge(screen, 1.0, 1.0, p.layout_widths(widths), false, edge, false, None);
+            let a = place(&shown);
+            let b = place(&hidden);
+            assert_eq!(layout::edge_axes(b.left, edge).width(), 0);
+            assert!(layout::edge_axes(b.middle, edge).width() > layout::edge_axes(a.middle, edge).width());
+            assert_eq!(a.right, b.right);
+        }
     }
 
     #[test]
