@@ -94,6 +94,8 @@ pub struct Prefs {
     pub city: String,
     /// The weather from the PC's position (Windows' location service); the city is the fallback.
     pub location: bool,
+    /// Show the dock's weather temperature in Fahrenheit instead of Celsius (issue 3632).
+    pub fahrenheit: bool,
     /// How big the whole dock is.
     pub size: super::size_pref::DockSizePref,
     /// A dock on every monitor.
@@ -159,6 +161,7 @@ impl Prefs {
             position: s.dock_position.edge(),
             city: s.dock_weather_city.trim().to_string(),
             location: s.dock_weather_location,
+            fahrenheit: s.dock_weather_fahrenheit,
             size: s.dock_size,
             all_monitors: s.dock_all_monitors,
             apps_where: s.dock_apps_where,
@@ -206,6 +209,7 @@ pub struct Changes {
     pub reserve: bool,
     /// The weather's source changed: the city or the switch for the PC's position.
     pub city: bool,
+    pub weather_unit: bool,
     pub size: bool,
     /// The switch for a dock on every monitor.
     pub monitors: bool,
@@ -229,6 +233,7 @@ pub fn changes(old: &Prefs, new: &Prefs) -> Changes {
     Changes {
         reserve: old.reserve != new.reserve || old.position != new.position,
         city: old.city != new.city || old.location != new.location,
+        weather_unit: old.fahrenheit != new.fahrenheit,
         size: old.size != new.size || old.position != new.position,
         monitors: old.all_monitors != new.all_monitors,
         apps: old.apps_where != new.apps_where || old.pins_left != new.pins_left || old.pins_main_only != new.pins_main_only || old.window_titles != new.window_titles,
@@ -753,12 +758,6 @@ pub fn is_fullscreen(cx: &App) -> bool {
     cx.try_global::<Host>().is_some_and(|h| h.active_dock().fullscreen)
 }
 
-/// Whether the active monitor's dock is up for a moment over a full-screen program ([`peek_over_fullscreen`]), the moment not yet
-/// looked at again.
-pub fn is_peeking(cx: &App) -> bool {
-    cx.try_global::<Host>().is_some_and(|h| h.active_dock().peek_until.is_some())
-}
-
 /// Whether a full-screen application is in front on ANY monitor that has a dock: the keyboard layer stands down for it.
 pub fn any_fullscreen(cx: &App) -> bool {
     cx.try_global::<Host>().is_some_and(|h| h.docks.iter().any(|d| d.fullscreen))
@@ -1165,31 +1164,19 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
     let Some(host) = cx.try_global::<Host>() else { return };
     let Some(dock) = host.dock(mon) else { return };
     let visible = !dock.fullscreen && !dock.tucked;
-    let for_fullscreen = dock.fullscreen;
     let hwnds: Vec<isize> = dock.placed.iter().map(|p| p.hwnd).collect();
     let home: Vec<(isize, Rect)> = if stopped == Some(true) { island_windows(dock) } else { Vec::new() };
     let panel_here = host.active_dock().id == mon;
     on_message_loop(cx, move || {
-        // (hidden before they are put back: a slide away stopped by a full-screen program moved the islands back while they were
-        // still shown, and the dock flashed up at its place for a frame before it went (issue 2718))
-        if !visible {
-            for h in &hwnds {
-                island::set_visible(*h, false);
-            }
-        }
         for (h, r) in home {
             island::place(h, r);
         }
-        if visible {
-            for h in hwnds {
-                island::set_visible(h, true);
-            }
+        for h in hwnds {
+            island::set_visible(h, visible);
         }
     });
-    // a panel above an island hidden for a full-screen program would float on its own. Not for an auto-hidden dock: a panel opens
-    // above it and the auto-hide watch brings the dock up for it (`kept`); closing here closed the Start panel opened over a game
-    // whenever Windows' "no full-screen program" came before that watch (issue 2718)
-    if for_fullscreen && panel_here {
+    // a panel above a hidden island would float on its own
+    if !visible && panel_here {
         super::panel::close(rf_win::dock::panel::CloseCause::FullScreen, cx);
     }
     // (a full-screen program takes the screen's corners too)
@@ -2579,6 +2566,11 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         && let Some(left) = left
     {
         left.update(cx, |v, cx| v.set_weather_source(&new.city, new.location, cx));
+    }
+    if ch.weather_unit
+        && let Some(left) = left
+    {
+        left.update(cx, |v, cx| v.set_weather_fahrenheit(new.fahrenheit, cx));
     }
     if ch.search {
         // every monitor's left island is drawn again and tells its new width
