@@ -7,6 +7,7 @@ use std::sync::Arc;
 /// The mark's bytes.
 pub(crate) type Mark = Option<Arc<[u8]>>;
 
+#[cfg(windows)]
 fn stream(p: &Path) -> std::ffi::OsString {
     let mut s = p.as_os_str().to_owned();
     s.push(":Zone.Identifier");
@@ -26,17 +27,23 @@ pub(crate) fn of(archive: &Path, dest: &Path) -> Mark {
     (!mark.is_empty()).then(|| mark.into())
 }
 
+/// (the Mac has a mark of its own)
 #[cfg(not(windows))]
-pub(crate) fn of(_: &Path, _: &Path) -> Mark {
-    None
+pub(crate) fn of(archive: &Path, _: &Path) -> Mark {
+    crate::quarantine::of(archive)
 }
 
 /// Marks `file`. Before its times are set: writing the stream changes them. A file system without streams cannot carry it.
+#[cfg(windows)]
 pub(crate) fn put(mark: &Mark, file: &Path) {
     if let Some(m) = mark {
         let _ = std::fs::write(stream(file), m);
     }
 }
+
+/// (on the Mac the file got its mark when it was made: see `quarantine`)
+#[cfg(not(windows))]
+pub(crate) fn put(_: &Mark, _: &Path) {}
 
 #[cfg(all(test, windows))]
 mod tests {

@@ -44,16 +44,22 @@
 //!   leaves no drive prefix (`C:`) or alternate data stream (`file:stream`) to be written.
 //! * **Existing files are never overwritten** unless [`Options::taken`] says so: a colliding file is auto-renamed to
 //!   `name (2).ext`, `name (3).ext`, ... Directories merge into existing directories.
-//! * Symbolic / hard links inside archives are skipped (counted in [`ExtractStats::skipped`]).
+//! * Off Windows, symbolic links of zip / 7z / tar are made after all files, and only when they stay inside the destination (see
+//!   `links`). Other links, and every link on Windows, are skipped (counted in [`ExtractStats::skipped`]).
 //! * File times are restored from the entry time. Directory times are not. The created time
 //!   takes the entry time too since a plain archive entry carries no true created time and
 //!   Windows would otherwise stamp the extraction moment.
+//! * Off Windows, the Unix permissions of zip / 7z / tar are restored too, within the umask and without the set-uid, set-gid and
+//!   sticky bits; a folder that was there keeps its own. Those of a rar are not set: rarchive does not say which system made it, so a
+//!   Unix mode can't be told from Windows attributes.
+//! * On the Mac, everything written gets the download mark of the archive, when it has one (see `quarantine`).
 
 mod names;
 mod timeconv;
 mod convert;
 mod edit;
 mod iso;
+mod links;
 mod own;
 pub mod tr;
 
@@ -64,6 +70,7 @@ pub use zip::ZipArchive;
 pub use zip::{ZipWriter, write::SimpleFileOptions};
 mod pardeflate;
 mod parwrite;
+mod quarantine;
 mod zone;
 mod rar;
 mod volume;
@@ -208,6 +215,17 @@ impl Only {
         (renamed_as(self.1.get(rel), at), over)
     }
 
+    /// Whether `rel` itself is a selected item, not something in a selected folder.
+    pub(crate) fn picked(&self, rel: &Path) -> bool {
+        self.0.contains(&only_norm(&rel.to_string_lossy()))
+    }
+
+    /// How many folders of `rel` are above the selected item that brings it (0 when everything is extracted).
+    pub(crate) fn above(&self, rel: &Path) -> usize {
+        let p = only_norm(&rel.to_string_lossy());
+        self.0.iter().filter(|s| brings(s, &p)).map(|s| s.matches('/').count()).max().unwrap_or(0)
+    }
+
     pub(crate) fn wants(&self, rel: &Path) -> bool {
         if self.1.get(rel) == Some(&Taken::Skip) {
             return false;
@@ -216,8 +234,13 @@ impl Only {
             return true;
         }
         let p = only_norm(&rel.to_string_lossy());
-        self.0.iter().any(|s| p == *s || (p.len() > s.len() && p.starts_with(s.as_str()) && p.as_bytes()[s.len()] == b'/'))
+        self.0.iter().any(|s| brings(s, &p))
     }
+}
+
+/// Whether the selected item `s` is `p` or a folder above it (both through [`only_norm`]).
+fn brings(s: &str, p: &str) -> bool {
+    p == s || (p.len() > s.len() && p.starts_with(s) && p.as_bytes()[s.len()] == b'/')
 }
 
 fn only_norm(s: &str) -> String {
@@ -278,7 +301,7 @@ pub struct ExtractStats {
     pub bytes: u64,
     /// Files that were auto-renamed because the name already existed.
     pub renamed: u64,
-    /// Links / unsupported entry types that were skipped.
+    /// Links that were not made.
     pub skipped: u64,
 }
 
@@ -997,6 +1020,7 @@ struct Extractor<'a> {
     /// A folder of the archive whose name was taken in the destination by a link, and the free name it is made under instead (both
     /// relative to `dest`): see [`Extractor::unlinked`].
     relinked: std::collections::HashMap<PathBuf, PathBuf>,
+    links: links::Links,
 }
 
 impl<'a> Extractor<'a> {
@@ -1023,6 +1047,7 @@ impl<'a> Extractor<'a> {
             mark: MARK.with(|m| m.borrow().clone()),
             written_all: 0,
             relinked: std::collections::HashMap::new(),
+            links: links::Links::default(),
         }
     }
 
@@ -1048,19 +1073,54 @@ impl<'a> Extractor<'a> {
         if (self.cancelled)() { Err(Cancelled.into()) } else { Ok(()) }
     }
 
-    fn dir(&mut self, rel: &Path, display: &str) -> Result<()> {
+    fn dir(&mut self, rel: &Path, display: &str, mode: Option<u32>) -> Result<()> {
         self.check_cancel()?;
         if !self.only.wants(rel) {
             return Ok(());
         }
         let target = self.dest.join(self.unlinked(rel, true)?);
-        fs::create_dir_all(&target).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &target.display().to_string()))?;
+        // (a folder that is there already keeps its permissions)
+        let new = mode.is_some() && fs::symlink_metadata(&target).is_err();
+        quarantine::create_dir_all(&self.mark, &target).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &target.display().to_string()))?;
+        if new && let Ok(made) = File::open(&target) {
+            links::set_mode(&made, mode);
+        }
         self.stats.dirs += 1;
         self.emit(display, false);
         Ok(())
     }
 
-    fn file(&mut self, rel: &Path, display: &str, r: &mut dyn Read, mtime: Option<SystemTime>) -> Result<()> {
+    /// Keeps a link for [`Extractor::finish`]; `r` has what it points to, `size` bytes.
+    fn link(&mut self, rel: &Path, display: &str, size: u64, r: &mut dyn Read) -> Result<()> {
+        self.check_cancel()?;
+        if !self.only.wants(rel) {
+            return Ok(());
+        }
+        if !links::can_make(size) {
+            self.stats.skipped += 1;
+            return Ok(());
+        }
+        let mut to = Vec::new();
+        if let Err(e) = r.take(size).read_to_end(&mut to) {
+            self.read_failed = true;
+            return Err(anyhow::Error::new(e).context(crate::tr::tr("Arşiv girdisi okunamadı: {display}").replace("{display}", display)));
+        }
+        self.written_all = self.written_all.saturating_add(size);
+        if self.written_all > self.max {
+            return Err(too_big());
+        }
+        self.links.add(rel.to_path_buf(), to);
+        Ok(())
+    }
+
+    /// Every file is written: the links are made, and the extraction is over.
+    fn finish(mut self) -> Result<ExtractStats> {
+        std::mem::take(&mut self.links).make(self.dest, &self.only, &self.mark, &mut self.relinked, &mut self.stats)?;
+        self.emit("", true);
+        Ok(self.stats)
+    }
+
+    fn file(&mut self, rel: &Path, display: &str, r: &mut dyn Read, mtime: Option<SystemTime>, mode: Option<u32>) -> Result<()> {
         self.check_cancel()?;
         if !self.only.wants(rel) {
             // Read past it in chunks. Some readers expect each member to be consumed.
@@ -1079,7 +1139,7 @@ impl<'a> Extractor<'a> {
         let at = self.dest.join(self.unlinked(rel, false)?);
         let (wanted, over) = self.only.settle(rel, at);
         if let Some(parent) = wanted.parent() {
-            fs::create_dir_all(parent).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &parent.display().to_string()))?;
+            quarantine::create_dir_all(&self.mark, parent).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &parent.display().to_string()))?;
         }
         // Never overwrite: pick a free name; create_new closes the race window.
         let mut target = unique_path(&wanted, true);
@@ -1097,6 +1157,7 @@ impl<'a> Extractor<'a> {
                 Err(e) => return Err(e).with_context(|| crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string())),
             }
         };
+        let mode = quarantine::file(&self.mark, &file, mode);
         let over = over && target != wanted;
         if target != wanted && !over {
             self.stats.renamed += 1;
@@ -1132,6 +1193,7 @@ impl<'a> Extractor<'a> {
                 timeconv::set_created(&file, t);
                 let _ = file.set_modified(t);
             }
+            links::set_mode(&file, mode);
             Ok(n)
         })();
         drop(file);
@@ -1174,7 +1236,8 @@ pub fn extract_with(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
     let kind = kind_of(archive).with_context(|| crate::tr::tr("Desteklenmeyen arşiv türü: {path}").replace("{path}", &archive.display().to_string()))?;
-    fs::create_dir_all(dest_dir).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &dest_dir.display().to_string()))?;
+    let mark = zone::of(archive, dest_dir);
+    quarantine::create_dir_all(&mark, dest_dir).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &dest_dir.display().to_string()))?;
     // the limit for this extraction's writers, put back however it ends
     struct Limit(u64, zone::Mark);
     impl Drop for Limit {
@@ -1183,7 +1246,7 @@ pub fn extract_with(
             MARK.with(|m| m.replace(self.1.take()));
         }
     }
-    let _limit = Limit(MAX_BYTES.with(|m| m.replace(opts.max_bytes.unwrap_or(u64::MAX))), MARK.with(|m| m.replace(zone::of(archive, dest_dir))));
+    let _limit = Limit(MAX_BYTES.with(|m| m.replace(opts.max_bytes.unwrap_or(u64::MAX))), MARK.with(|m| m.replace(mark)));
     match kind {
         Kind::Zip => extract_zip(archive, dest_dir, opts, progress, cancelled),
         Kind::SevenZ => extract_7z(archive, dest_dir, opts, progress, cancelled),
@@ -1571,22 +1634,22 @@ fn extract_zip(
         let name = names.name(f.name_raw(), f.name().context(crate::tr::tr("Zip girdi adı çözülemedi"))?).into_owned();
         let Some(rel) = sanitize(&name)? else { continue };
         let encrypted = f.encrypted();
+        let mode = f.unix_mode().and_then(|m| links::mode_of(u64::from(m) << 16));
         let r = if f.is_symlink() {
-            ex.stats.skipped += 1;
-            Ok(())
+            let size = f.size();
+            ex.link(&rel, &name, size, &mut f)
         } else if f.is_dir() {
-            ex.dir(&rel, &name)
+            ex.dir(&rel, &name, mode)
         } else {
             let mt = zip_mtime(f.last_modified());
-            ex.file(&rel, &name, &mut f, mt)
+            ex.file(&rel, &name, &mut f, mt, mode)
         };
         if let Err(e) = r {
             // ZipCrypto's check byte lets 1 in 256 wrong passwords through: the CRC then fails.
             return Err(if encrypted && ex.read_failed { PasswordError::Wrong.into() } else { e });
         }
     }
-    ex.emit("", true);
-    Ok(ex.stats)
+    ex.finish()
 }
 
 /// The archive through our own decoder when it can do all of it; password problems come
@@ -1674,12 +1737,16 @@ fn extract_7z(
                 return Ok(());
             }
             let Some(rel) = sanitize(&e.name)? else { return Ok(()) };
-            if e.has_windows_attributes && e.windows_attributes & REPARSE_POINT != 0 {
+            let attributes = if e.has_windows_attributes { e.windows_attributes } else { 0 };
+            let mode = links::mode_of(attributes.into());
+            if attributes & REPARSE_POINT != 0 {
                 ex.stats.skipped += 1;
+            } else if cfg!(not(windows)) && links::is_link(attributes.into()) {
+                ex.link(&rel, &e.name, e.size, r)?;
             } else if e.is_directory {
-                ex.dir(&rel, &e.name)?;
+                ex.dir(&rel, &e.name, mode)?;
             } else {
-                ex.file(&rel, &e.name, r, nt_mtime(e))?;
+                ex.file(&rel, &e.name, r, nt_mtime(e), mode)?;
             }
             Ok(())
         };
@@ -1695,8 +1762,7 @@ fn extract_7z(
         return Err(if encrypted && ex.read_failed { PasswordError::Wrong.into() } else { e });
     }
     res.map_err(|e| map_7z_pw(e, opts))?;
-    ex.emit("", true);
-    Ok(ex.stats)
+    ex.finish()
 }
 
 fn extract_tar(
@@ -1722,9 +1788,10 @@ fn extract_tar(
             let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
             let t = e.header().entry_type();
             let mt = e.header().mtime().ok().and_then(tar_mtime);
+            let mode = e.header().mode().ok().filter(|_| cfg!(not(windows)));
             if t.is_dir() {
                 if let Some(rel) = sanitize(&name)? {
-                    ex.dir(&rel, &name)?;
+                    ex.dir(&rel, &name, mode)?;
                 }
             } else if t.is_file() || t.is_contiguous() {
                 let Some(rel) = sanitize(&name)? else { continue };
@@ -1748,13 +1815,15 @@ fn extract_tar(
                     }
                     pooled += data.len() as u64;
                     ex.emit(&name, false);
-                    pw.submit(dest.join(ex.unlinked(&rel, false)?), data, mt)?;
+                    pw.submit(dest.join(ex.unlinked(&rel, false)?), data, mt, mode)?;
                 } else {
-                    ex.file(&rel, &name, &mut e, mt)?;
+                    ex.file(&rel, &name, &mut e, mt, mode)?;
                 }
             } else if t.is_symlink() || t.is_hard_link() {
-                sanitize(&name)?;
-                ex.stats.skipped += 1;
+                let Some(rel) = sanitize(&name)? else { continue };
+                // (a hard link is another name for a file of the archive, not a path from where it is)
+                let to = e.link_name_bytes().filter(|_| t.is_symlink()).unwrap_or_default();
+                ex.link(&rel, &name, to.len() as u64, &mut &to[..])?;
             }
             // pax / GNU metadata entries are consumed by the tar crate itself.
         }
@@ -1769,8 +1838,7 @@ fn extract_tar(
     ex.stats.files += files;
     ex.stats.bytes += bytes;
     ex.stats.renamed += renamed;
-    ex.emit("", true);
-    Ok(ex.stats)
+    ex.finish()
 }
 
 fn extract_single(
@@ -1786,7 +1854,7 @@ fn extract_single(
     let mut s = open_stream(kind, archive, counter)?;
     let name = single_name(archive);
     let rel = sanitize(&name)?.context(crate::tr::tr("Geçersiz dosya adı"))?;
-    ex.file(&rel, &name, &mut s, meta.modified().ok())?;
+    ex.file(&rel, &name, &mut s, meta.modified().ok(), None)?;
     ex.emit("", true);
     Ok(ex.stats)
 }
