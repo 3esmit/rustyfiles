@@ -1822,13 +1822,18 @@ fn collect(sources: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<Item>> {
 
     fn walk(dir: &Path, prefix: &str, items: &mut Vec<Item>, is_skipped: &dyn Fn(&Path) -> bool) -> Result<()> {
         let mut children: Vec<_> = fs::read_dir(dir)
-            .with_context(|| crate::tr::tr("Klasör okunamadı: {path}").replace("{path}", &dir.display().to_string()))?
-            .filter_map(|e| e.ok())
-            .collect();
+            .and_then(|d| d.collect::<io::Result<_>>())
+            .with_context(|| crate::tr::tr("Klasör okunamadı: {path}").replace("{path}", &dir.display().to_string()))?;
         children.sort_by_key(|e| e.file_name());
         for c in children {
             let p = c.path();
-            let Ok(m) = fs::symlink_metadata(&p) else { continue };
+            let m = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                // (deleted since the folder was listed)
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                // (left out without a word, it would be lost with the source)
+                Err(e) => return Err(e).with_context(|| crate::tr::tr("Okunamadı: {path}").replace("{path}", &p.display().to_string())),
+            };
             if is_reparse(&m) || is_skipped(&p) {
                 continue;
             }
@@ -3377,6 +3382,24 @@ mod tests {
         let err = compress(&[root.clone()], &arch, Format::Zip, 5, &mut |_| {}, &|| true).unwrap_err();
         assert!(err.downcast_ref::<Cancelled>().is_some());
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// A folder whose names can be listed but not looked at (mode 444) was packed as an empty folder, with no message.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_looked_at_stops_the_archive_and_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = make_tree();
+        let out = tmp("unreadable");
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o444)).unwrap();
+        let r = compress(&[root.clone()], &out.join("x.zip"), Format::Zip, 5, &mut |_| {}, &|| false);
+        // (put back before the checks: if one fails, the folder can still be removed)
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+        let e = format!("{:#}", r.expect_err("a file left out is an error"));
+        assert!(e.contains("proje/sub/b.txt"), "{e}");
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "no archive is left");
         let _ = fs::remove_dir_all(root.parent().unwrap());
         let _ = fs::remove_dir_all(&out);
     }
