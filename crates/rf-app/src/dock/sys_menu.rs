@@ -205,6 +205,7 @@ fn basis_of(mon: MonId, cx: &App) -> Option<Basis> {
 /// `place_rect` shortens a taller menu to).
 fn room_of(basis: Basis) -> f32 {
     match basis.edge {
+        DockEdge::Top => room_above(basis.work.bottom, basis.glass.bottom, basis.scale, geo::GAP),
         DockEdge::Bottom => room_above(basis.glass.top, basis.work.top, basis.scale, geo::GAP),
         DockEdge::Right | DockEdge::Left => basis.work.height() as f32 / basis.scale.max(0.01),
     }

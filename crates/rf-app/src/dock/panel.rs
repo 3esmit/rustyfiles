@@ -235,7 +235,7 @@ impl Hooks for StartHooks {
         // keeps it inside the work area)
         let room = host::monitor_work(cx)
             .zip(host::visible_glass_rect(Kind::Left, cx))
-            .map(|((scale, work), glass)| if host::vertical(cx) { work.height() as f32 / scale } else { rf_win::dock::startpage::room_above(glass.top, work.top, scale, geo::GAP) });
+            .map(|((scale, work), glass)| if host::vertical(cx) { work.height() as f32 / scale } else if host::dock_edge(cx) == rf_win::dock::layout::DockEdge::Top { rf_win::dock::startpage::room_above(work.bottom, glass.bottom, scale, geo::GAP) } else { rf_win::dock::startpage::room_above(glass.top, work.top, scale, geo::GAP) });
         let d = super::start::dims(cx);
         (d.w, room.map_or(d.max_h, |room| rf_win::dock::startpage::panel_height_in(d, room)))
     }
@@ -630,7 +630,7 @@ fn open_panel(id: PanelId, cx: &mut App) {
     let size = hooks.size(cx);
     let panel_rect = centred_for_start(kind, geo::place_on_edge(glass, size, scale, side, work, host::dock_edge(cx)), work, cx);
     // (not where the grown glass would lie under another island: that screen opens the panel the ordinary way, see `grow_host::fits`)
-    let grow_cfg = grow_host::config(id, kind, cx).filter(|_| !host::vertical(cx)).filter(|cfg| grow_host::fits(*cfg, glass, panel_rect, scale, cx));
+    let grow_cfg = grow_host::config(id, kind, cx).filter(|_| host::dock_edge(cx) == rf_win::dock::layout::DockEdge::Bottom).filter(|cfg| grow_host::fits(*cfg, glass, panel_rect, scale, cx));
     // (a panel that grows gives up its own bottom row, the island's row is its bottom row: placed with the smaller height)
     let panel_rect = match grow_cfg {
         Some(cfg) => placed(kind, glass, grow_host::panel_size(cfg, size), scale, side, work, true, cx),

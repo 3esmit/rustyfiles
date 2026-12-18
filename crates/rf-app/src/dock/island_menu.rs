@@ -484,7 +484,7 @@ fn open_now(req: MenuRequest, cx: &mut App) {
     let k = if req.kind == host::Kind::Middle { host::size_on(req.mon, cx) } else { host::side_size_on(req.mon, cx) };
     // (a right click on the empty glass of a bottom dock opens the menu at the pointer, as a context menu: placed above the glass as from
     // an icon, it stood the room an icon grows into and the pointer's height in the glass above the click, issue 2069)
-    let at_pointer = (req.spot == Spot::Glass && !host::vertical(cx)).then(geo::cursor).flatten();
+    let at_pointer = (req.spot == Spot::Glass && host::dock_edge(cx) == rf_win::dock::layout::DockEdge::Bottom).then(geo::cursor).flatten();
     let rect = if let Some(c) = at_pointer {
         place::at_pointer(c, (w, h), scale, work)
     } else {

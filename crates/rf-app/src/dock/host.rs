@@ -121,7 +121,7 @@ pub struct Prefs {
     pub search: crate::settings::DockSearch,
     /// Start is the main screen's only (`Settings::dock_start_main_only`).
     pub start_main_only: bool,
-    /// The dock hides at the bottom edge until the pointer reaches it.
+    /// The Dock hides at its selected edge until the pointer reaches it.
     pub autohide: bool,
     /// The islands on a solid fill, without glass.
     pub opaque: bool,
@@ -338,7 +338,7 @@ pub fn insets_on(mon: MonId, kind: Kind, cx: &App) -> Insets {
     };
     let mut insets = Insets::of(&geo, kind);
     if kind != Kind::Middle {
-        insets.margins[match dock_edge(cx) { DockEdge::Bottom => 1, DockEdge::Right => 0, DockEdge::Left => 2 }] += drop as f32 / geo.scale;
+        insets.margins[match dock_edge(cx) { DockEdge::Bottom => 1, DockEdge::Top => 3, DockEdge::Right => 0, DockEdge::Left => 2 }] += drop as f32 / geo.scale;
     }
     insets
 }
@@ -420,7 +420,7 @@ pub struct Host {
     live: SizeLive,
     /// Looks for a full-screen program on the secondary monitors; there only while one exists.
     secondary_watch: Option<Task<()>>,
-    /// Auto-hide: watches the pointer at the screen's bottom edge; there only while the setting is on.
+    /// Auto-hide: watches the pointer at the Dock's edge; there only while the setting is on.
     autohide_watch: Option<Task<()>>,
     /// The primary monitor as the last layout saw it: a layout event that comes from another monitor's change does not move the home
     /// dock, and a panel open on the home dock stays where it is for it.
@@ -531,8 +531,8 @@ impl Host {
 /// to be given the monitor's scale: the one place the size enters.
 /// `side_size`: the independent size factor for the left and right islands (equal to `size` when `dock_side_same` is on).
 /// `side_tall`: the side islands are as tall as the middle one (the setting); the layout then gives them at least that height at rest.
-/// `apps_left`: the middle island beside the left one (the bottom edge only, issue 2004).
-/// `left_centre`: the left island this many design units before the middle one, the two centred together (the bottom edge only,
+/// `apps_left`: the middle island beside the left one (top or bottom, issue 2004).
+/// `left_centre`: the left island this many design units before the middle one, the two centred together (top or bottom,
 /// issue 971).
 fn geo_for(mon: &MonitorInfo, area: Rect, widths: Widths, size: f32, side_size: f32, side_tall: bool, apps_left: bool, left_centre: Option<u8>, edge: DockEdge) -> Geo {
     let scale = mon.scale();
@@ -576,15 +576,16 @@ pub(crate) fn secondary_dock_monitors(cx: &App) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Start and search stand in the middle with the apps ("Start and search in the middle"): on a bottom dock, apps not on the left.
+/// Start and search stand in the middle with the apps ("Start and search in the middle"): on a horizontal Dock with the apps centred.
 pub fn start_in_middle(cx: &App) -> bool {
-    cx.try_global::<Host>().is_some_and(|h| h.prefs.left_centre.is_some() && !h.prefs.apps_left && h.prefs.position == DockEdge::Bottom)
+    cx.try_global::<Host>().is_some_and(|h| h.prefs.left_centre.is_some() && !h.prefs.apps_left && !h.prefs.position.is_vertical())
 }
 
 /// Inner edge of a glass rectangle, where upright pop-ups open.
 pub fn inner_edge(glass: Rect, cx: &App) -> i32 {
     match dock_edge(cx) {
         DockEdge::Bottom => glass.top,
+        DockEdge::Top => glass.bottom,
         DockEdge::Right => glass.left,
         DockEdge::Left => glass.right,
     }
@@ -997,6 +998,7 @@ fn lowered(glass: [f32; 4], drop: i32) -> [f32; 4] {
 
 fn lowered_on_edge(glass: [f32; 4], drop: i32, edge: DockEdge) -> [f32; 4] {
     if edge == DockEdge::Bottom { return lowered(glass, drop); }
+    if edge == DockEdge::Top { return [glass[0], glass[1], glass[2], (glass[3] - drop as f32).max(0.0)]; }
     let [x, y, width, height] = glass;
     let inset = (drop as f32).clamp(0.0, width.max(0.0));
     let left = if edge == DockEdge::Right { x + inset } else { x };
@@ -2034,7 +2036,7 @@ fn sync_autohide(cx: &mut App) {
 }
 
 /// What auto-hide does with one dock: `Some(true)` puts it away, `Some(false)` brings it up, `None` leaves it as it is. `at_edge`: the
-/// pointer touches its monitor's bottom edge; `near`: the pointer is over the dock's band; `kept`: a panel, the app menu or a preview of
+/// pointer touches the Dock edge on its monitor; `near`: the pointer is over the dock's band; `kept`: a panel, the app menu or a preview of
 /// this dock is open; `covered`: a window lies where the dock stands (always true unless the dock hides only for windows,
 /// `Settings::dock_autohide_windows`: then it stays up while nothing covers it and comes back when the last window there goes);
 /// `away_since`: since when the pointer has been away from it.
@@ -2075,7 +2077,7 @@ fn slide_offset(edge: DockEdge, screen: Rect, wins: &[(isize, Rect)], p: f32) ->
         .unwrap_or(0)
         .max(0);
     let d = (far as f32 * p.clamp(-0.2, 1.0)).round() as i32;
-    match edge { DockEdge::Bottom => (0, d), DockEdge::Right => (d, 0), DockEdge::Left => (-d, 0) }
+    match edge { DockEdge::Bottom => (0, d), DockEdge::Top => (0, -d), DockEdge::Right => (d, 0), DockEdge::Left => (-d, 0) }
 }
 
 /// Whether sliding all the way would put an island on another monitor (`others`): past this dock's edge there is no void to
@@ -3391,6 +3393,10 @@ mod tests {
         assert_eq!(slide_offset(DockEdge::Bottom, screen, &wins, 1.0), (0, 93));
         assert_eq!(slide_offset(DockEdge::Bottom, screen, &wins, 0.0), (0, 0));
         assert_eq!(slide_offset(DockEdge::Right, screen, &wins, 1.0), (2550, 0));
+        assert_eq!(slide_offset(DockEdge::Top, screen, &wins, 1.0), (0, -1436));
+        assert_eq!(slide_offset(DockEdge::Left, screen, &wins, 1.0), (-1600, 0));
+        assert!(slide_enters_other(DockEdge::Top, screen, &wins, &[Rect::new(0, -1440, 2560, 0)]));
+        assert!(slide_enters_other(DockEdge::Left, screen, &wins, &[Rect::new(-2560, 0, 0, 1440)]));
         // a little past the place: a little above it
         assert_eq!(slide_offset(DockEdge::Bottom, screen, &wins, -0.1), (0, -9));
     }

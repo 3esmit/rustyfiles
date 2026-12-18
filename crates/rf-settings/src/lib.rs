@@ -441,6 +441,7 @@ pub const DOCK_WINDOW_TITLE_SIZE: u8 = 12;
 pub enum DockPosition {
     #[default]
     Bottom,
+    Top,
     Right,
     Left,
 }
@@ -455,6 +456,7 @@ impl DockPosition {
             Self::Bottom => rf_win::dock::layout::DockEdge::Bottom,
             Self::Right => rf_win::dock::layout::DockEdge::Right,
             Self::Left => rf_win::dock::layout::DockEdge::Left,
+            Self::Top => rf_win::dock::layout::DockEdge::Top,
         }
     }
 }
@@ -2150,7 +2152,7 @@ pub struct Settings {
     /// The bottom dock's apps beside Start and search instead of in the middle of the screen, as on Windows 10 (off). Issue 2004;
     /// the layout is vtinev's, from pull request 2021.
     pub dock_apps_left: bool,
-    /// The bottom dock's left island (Start and search) right before the apps instead of at the screen's left edge, the two centred
+    /// The horizontal Dock's left island (Start and search) right before the apps instead of at the screen's left edge, the two centred
     /// together, as on Windows 11 (off). Issue 971.
     pub dock_left_centre: bool,
     /// The space between Start and the apps while they are centred together, logical px (`layout::LEFT_CENTRE_SPACE`, 48, unless

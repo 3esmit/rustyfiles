@@ -199,6 +199,7 @@ pub struct MiddleIsland {
     /// "empty glass" or "an icon" by, and where an edge click is routed.
     last_glass: [f32; 4],
     viewport_width: Pixels,
+    viewport_height: Pixels,
     last_icons: Vec<super::empty::IconBox>,
     /// Inward coordinate of the window edge the dock stands at (the item hit regions end here).
     last_edge: f32,
@@ -315,6 +316,7 @@ impl MiddleIsland {
             min_told: None,
             last_glass: [0.0; 4],
             viewport_width: px(0.),
+            viewport_height: px(0.),
             last_icons: Vec::new(),
             last_edge: 0.0,
             edge_pressed_ix: None,
@@ -726,6 +728,7 @@ impl MiddleIsland {
         use rf_win::dock::layout::DockEdge;
         match host::dock_edge(cx) {
             DockEdge::Bottom => at,
+            DockEdge::Top => point(at.x, self.viewport_height - at.y),
             DockEdge::Right => point(at.y, at.x),
             DockEdge::Left => point(at.y, self.viewport_width - at.x),
         }
@@ -1632,6 +1635,7 @@ impl Render for MiddleIsland {
         let vertical = host::vertical(cx);
         // the One bar with window titles: a row of task buttons in the thin bar, which does not grow (thin.rs)
         let titles = super::thin::window_titles();
+        let on_top = host::dock_edge(cx) == rf_win::dock::layout::DockEdge::Top;
         let on_left = host::dock_edge(cx) == rf_win::dock::layout::DockEdge::Left;
         // the dock's size factor: the arithmetic below is in dock units, a length is drawn as units times `k`
         let k = env.size;
@@ -1677,6 +1681,7 @@ impl Render for MiddleIsland {
         }
         let mut inset = host::insets_on(mon, Kind::Middle, cx);
         inset.margins = inset.margins.map(|v| v / k);
+        if on_top { inset.margins.swap(1, 3); }
         if vertical {
             let [left, top, right, bottom] = inset.margins;
             inset.margins = if on_left { [top, right, bottom, left] } else { [top, left, bottom, right] };
@@ -1687,6 +1692,7 @@ impl Render for MiddleIsland {
         // island's real width at rest (the window less its margins), so none falls outside it.
         let size = window.viewport_size();
         self.viewport_width = size.width;
+        self.viewport_height = size.height;
         let (physical_w, physical_h) = (f32::from(size.width) / k, f32::from(size.height) / k);
         let (vw, vh) = if vertical { (physical_h, physical_w) } else { (physical_w, physical_h) };
         let real = vw - ml - mr;
@@ -1809,7 +1815,8 @@ impl Render for MiddleIsland {
         // the glass and the part of the window that takes the pointer follow the frame (only what moved is sent on)
         let scale = env.unit();
         let physical = |[x, y, w, h]: [f32; 4]| {
-            if on_left { [physical_w * scale - y - h, x, h, w] }
+            if on_top { [x, physical_h * scale - y - h, w, h] }
+            else if on_left { [physical_w * scale - y - h, x, h, w] }
             else if vertical { [y, x, h, w] }
             else { [x, y, w, h] }
         };
@@ -1861,7 +1868,7 @@ impl Render for MiddleIsland {
                     .into_any_element(),
                 DockItem::Separator => div()
                     .absolute()
-                    .when(!vertical, |d| d.left(u(x)).bottom(u(mb + baseline + (ICON_REST - 36.0) * sq.icon / 2.0)).w(u(w)).h(u(36. * sq.icon)))
+                    .when(!vertical, |d| d.left(u(x)).when(on_top, |d| d.top(u(mb + baseline + (ICON_REST - 36.0) * sq.icon / 2.0))).when(!on_top, |d| d.bottom(u(mb + baseline + (ICON_REST - 36.0) * sq.icon / 2.0))).w(u(w)).h(u(36. * sq.icon)))
                     .when(vertical, |d| {
                         let rest = u(mb + baseline + (ICON_REST - 36.0) * sq.icon / 2.0);
                         d.top(u(x)).h(u(w)).w(u(36. * sq.icon)).when(on_left, |d| d.left(rest)).when(!on_left, |d| d.right(rest))
@@ -2091,7 +2098,7 @@ impl Render for MiddleIsland {
                         if !has_marks { picture } else { marks(div().absolute().left(u(0.0)).top(u(0.0)).size(u(w)).child(picture)).into_any_element() }
                     } else {
                         let g = grow * w;
-                        marks(div().absolute().when(!vertical, |d| d.left(u(dx - g)).top(u(-up - g))).when(vertical, |d| d.top(u(dx - g)).when(on_left, |d| d.right(u(-up - g))).when(!on_left, |d| d.left(u(-up - g)))).w(u(w + 2.0 * g)).h(u(w + 2.0 * g)).opacity(opacity).child(picture)).into_any_element()
+                        marks(div().absolute().when(!vertical, |d| d.left(u(dx - g)).when(on_top, |d| d.bottom(u(-up - g))).when(!on_top, |d| d.top(u(-up - g)))).when(vertical, |d| d.top(u(dx - g)).when(on_left, |d| d.right(u(-up - g))).when(!on_left, |d| d.left(u(-up - g)))).w(u(w + 2.0 * g)).h(u(w + 2.0 * g)).opacity(opacity).child(picture)).into_any_element()
                     };
                     // the plate under the icon the pointer is on ("Highlight"): a little bigger than the icon, drawn first, under the picture.
                     // It must stay on the glass: the window shows nothing outside its region (the glass and the icons' boxes, `hit`), so
@@ -2101,15 +2108,15 @@ impl Render for MiddleIsland {
                         let (pw, ph) = (w + 2.0 * along, w + away + toward_edge);
                         div()
                             .absolute()
-                            .when(!vertical, |d| d.left(u(-along)).top(u(-away)).w(u(pw)).h(u(ph)))
-                            .when(vertical, |d| d.top(u(-along)).left(u(-away)).h(u(pw)).w(u(ph)))
+                            .when(!vertical, |d| d.left(u(-along)).top(u(if on_top { -toward_edge } else { -away })).w(u(pw)).h(u(ph)))
+                            .when(vertical, |d| d.top(u(-along)).left(u(if on_left { -toward_edge } else { -away })).h(u(pw)).w(u(ph)))
                             .rounded(u(4.0))
                             .bg(pal.hover_fill().hsla())
                     });
                     div()
                         .id(("dock-item", ix))
                         .absolute()
-                        .when(!vertical, |d| d.left(u(x)).bottom(u(mb + baseline)))
+                        .when(!vertical, |d| d.left(u(x)).when(on_top, |d| d.top(u(mb + baseline))).when(!on_top, |d| d.bottom(u(mb + baseline))))
                         .when(vertical, |d| d.top(u(x)).when(on_left, |d| d.left(u(mb + baseline))).when(!on_left, |d| d.right(u(mb + baseline))))
                         .w(u(w))
                         .h(u(w))
@@ -2146,7 +2153,8 @@ impl Render for MiddleIsland {
                             d.child(
                                 div()
                                     .absolute()
-                                    .top(u(w + 1.0))
+                                    .when(on_top, |d| d.bottom(u(w + 1.0)))
+                                    .when(!on_top, |d| d.top(u(w + 1.0)))
                                     .left(u((w - lw) / 2.0))
                                     .w(u(lw))
                                     .h(u(LABEL_H))
@@ -2176,7 +2184,7 @@ impl Render for MiddleIsland {
                             };
                             let (dw, dh) = (dw * size, dh * size);
                             // the mark stays under its icon: it is the icon's child, and the icons stand on one baseline
-                            d.child(div().absolute().when(!vertical, |d| d.bottom(u(-DOT_DROP - if labels { LABEL_H } else { 0.0 })).left(u((w - dw) / 2.0)).w(u(dw)).h(u(dh))).when(vertical, |d| {
+                            d.child(div().absolute().when(!vertical, |d| d.when(on_top, |d| d.top(u(-DOT_DROP - if labels { LABEL_H } else { 0.0 }))).when(!on_top, |d| d.bottom(u(-DOT_DROP - if labels { LABEL_H } else { 0.0 }))).left(u((w - dw) / 2.0)).w(u(dw)).h(u(dh))).when(vertical, |d| {
                                 let offset = u(-DOT_DROP - if labels { LABEL_H } else { 0.0 });
                                 d.top(u((w - dw) / 2.0)).w(u(dh)).h(u(dw)).when(on_left, |d| d.left(offset)).when(!on_left, |d| d.right(offset))
                             }).rounded_full().bg(color))

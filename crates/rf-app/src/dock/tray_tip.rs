@@ -256,8 +256,8 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
     let (width, lines) = handle.update(cx, |_, window, _| measure(&anchor.text, window)).ok().flatten()
         .unwrap_or_else(|| (rules::MAX_TEXT_W, anchor.text.lines().count().max(4)));
     let size = rules::size(width, lines);
-    let rect = if host::vertical(cx) && let Some(glass) = host::current_glass_rect_on(anchor.mon, host::Kind::Right, cx).filter(|g| g.covers(&anchor.rect)) {
-        rf_win::dock::preview::at_icon((anchor.rect.top + anchor.rect.bottom) / 2, host::inner_edge(glass, cx), size, scale, host::side_size_on(anchor.mon, cx), work, host::dock_edge(cx))
+    let rect = if host::dock_edge(cx) != rf_win::dock::layout::DockEdge::Bottom && let Some(glass) = host::current_glass_rect_on(anchor.mon, host::Kind::Right, cx).filter(|g| g.covers(&anchor.rect)) {
+        rf_win::dock::preview::at_icon(if host::vertical(cx) { (anchor.rect.top + anchor.rect.bottom) / 2 } else { (anchor.rect.left + anchor.rect.right) / 2 }, host::inner_edge(glass, cx), size, scale, host::side_size_on(anchor.mon, cx), work, host::dock_edge(cx))
     } else {
         rules::rect((anchor.rect.left + anchor.rect.right) / 2, anchor.clear_top.min(anchor.rect.top), anchor.rect.bottom, size, scale, work)
     };

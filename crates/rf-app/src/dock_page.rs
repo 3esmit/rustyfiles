@@ -58,7 +58,7 @@ impl Section {
     /// The title where the Dock is: on either vertical edge its islands stand top, middle and bottom (issue 907: "LEFT
     /// ISLAND" named the island at the top).
     pub(crate) fn title_at(self, position: crate::settings::DockPosition) -> &'static str {
-        match (self, position.edge().is_vertical()) {
+        match (self, position.is_vertical()) {
             (Section::Left, true) => t!("ÜST ADA"),
             (Section::Right, true) => t!("ALT ADA"),
             _ => self.title(),
@@ -319,7 +319,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             dock,
             L::ArrowDownToLine,
             t!("Dock'u otomatik gizle"),
-            Some(t!("Dock ekranın altında saklanır, imleç alt kenara gelince çıkar ve imleç ayrılınca yeniden saklanır. Açıkken pencereler için yer ayırmaz.")),
+            Some(t!("İmleç seçilen ekran kenarına gelince Dock görünür, ayrılınca gizlenir. Açıkken pencereler için yer ayırmaz.")),
             Control::Switch(|s| s.dock_autohide, |s, v| s.dock_autohide = v),
         ),
         e(
@@ -349,7 +349,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             Needs::AutoHide,
             L::MoveVertical,
             t!("Kayarak gizlen"),
-            Some(t!("Otomatik gizleme açıkken Dock bir anda kaybolmak yerine ekranın kenarından aşağı kayar ve yukarı kayarak geri gelir.")),
+            Some(t!("Otomatik gizleme açıkken Dock seçilen ekran kenarından kayarak gizlenir ve aynı kenardan geri gelir.")),
             Control::Switch(|s| s.dock_autohide_slide, |s, v| s.dock_autohide_slide = v),
         ),
         e(
@@ -490,7 +490,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             dock,
             L::PanelLeft,
             t!("Uygulamalar solda"),
-            Some(t!("Alttaki Dock'ta uygulamalar ekranın ortası yerine Başlat ve aramanın hemen yanında durur, Windows 10'daki gibi. Dock sağ kenardayken etkisi yoktur.")),
+            Some(t!("Yatay Dock'ta uygulamalar ekranın ortası yerine Başlat ve aramanın hemen yanında durur, Windows 10'daki gibi.")),
             Control::Switch(|s| s.dock_apps_left, |s, v| s.dock_apps_left = v),
         ),
         e(
@@ -500,7 +500,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             dock,
             L::PanelLeft,
             t!("Başlat ve arama ortada"),
-            Some(t!("Alttaki Dock'ta Başlat ve arama ekranın solu yerine uygulamaların hemen önünde durur ve ikisi birlikte ortalanır, Windows 11'deki gibi. Dock sağ kenardayken ya da uygulamalar soldayken etkisi yoktur.")),
+            Some(t!("Yatay Dock'ta Başlat ve arama ekranın solu yerine uygulamaların hemen önünde durur ve ikisi birlikte ortalanır, Windows 11'deki gibi. Uygulamalar soldayken etkisi yoktur.")),
             Control::Switch(|s| s.dock_left_centre, |s, v| s.dock_left_centre = v),
         ),
         e(
@@ -1436,7 +1436,7 @@ fn radius_choices() -> Vec<(u8, String)> {
 
 fn position_choices() -> Vec<(crate::settings::DockPosition, String)> {
     use crate::settings::DockPosition;
-    vec![(DockPosition::Bottom, t!("Alt kenar").into()), (DockPosition::Left, t!("Sol kenar").into()), (DockPosition::Right, t!("Sağ kenar").into())]
+    vec![(DockPosition::Bottom, t!("Alt kenar").into()), (DockPosition::Top, t!("Üst kenar").into()), (DockPosition::Left, t!("Sol kenar").into()), (DockPosition::Right, t!("Sağ kenar").into())]
 }
 
 fn magnify_choices() -> Vec<(DockMagnify, String)> {
@@ -1939,6 +1939,13 @@ mod tests {
             }
             for text in [intro(), Needs::DockOn.reason()] {
                 assert!(has(text), "{text}");
+            }
+            let positions = position_choices();
+            assert_eq!(positions.len(), 4);
+            for (position, label) in &positions {
+                assert!(has(label), "{label}");
+                assert_eq!(positions.iter().filter(|(p, _)| p == position).count(), 1);
+                assert_eq!(position.is_vertical(), position.edge().is_vertical());
             }
             for (_, l) in magnify_choices() {
                 assert!(has(&l), "{l}");
