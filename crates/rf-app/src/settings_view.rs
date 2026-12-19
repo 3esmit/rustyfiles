@@ -2222,6 +2222,14 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Kapalıyken seyrek kullanılan komutlar (Çoğalt, Kullanan programlar, Kalıcı olarak sil, Kısayol oluştur, takma ad, disk kullanımı…) menüde gösterilmez; Shift+sağ tık hepsini gösterir.")),
         sw("menu-all", p, s.menu_show_all, |s, v| s.menu_show_all = v),
     ));
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    v.push(card(
+        p,
+        L::Send,
+        t!("AirDrop komutlarını göster (deneysel)"),
+        Some(t!("AirDrop eklentisi ve etkin bir AWDL bağlantısı gerekir.")),
+        sw("airdrop-addon", p, s.airdrop_addon_enabled, |s, v| s.airdrop_addon_enabled = v),
+    ));
     part_at(v.len(), Sub::Tabs);
     v.push(card(
         p,
