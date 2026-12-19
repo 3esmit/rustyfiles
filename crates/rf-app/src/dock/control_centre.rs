@@ -458,7 +458,7 @@ impl CcView {
         )
     }
 
-    fn open_airdrop(&self, automatic: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_airdrop(&self, action: airdrop_dock::Action, window: &mut Window, cx: &mut Context<Self>) {
         if !self.shown || self.closing || !airdrop_controls(cx) {
             return;
         }
@@ -473,7 +473,7 @@ impl CcView {
         let lang = s.language.code().to_owned();
         let shell = airdrop_dock::managed_shell();
         cx.spawn(async move |_, cx| {
-            let result = cx.background_spawn(async move { airdrop_dock::open(theme, &lang, automatic, shell) }).await;
+            let result = cx.background_spawn(async move { airdrop_dock::open(theme, &lang, action, shell) }).await;
             if let Err(error) = result {
                 let _ = owner.update(cx, |_, window, cx| {
                     crate::prompt::notice(t!("AirDrop eklentisi başlatılamadı."), error, window, cx);
@@ -2262,7 +2262,7 @@ impl CcView {
         if self.airdrop_detail(cx) != Some(detail) { return; }
         let Some(status) = &self.airdrop else { return };
         let note = if status.ready { t!("AirDrop bağlantısı hazır") } else { t!("AirDrop bağlantısı kapalı") };
-        let click: RowClick = Rc::new(|this, window, cx| this.open_airdrop(false, window, cx));
+        let click: RowClick = Rc::new(|this, window, cx| this.open_airdrop(airdrop_dock::Action::Open, window, cx));
         rows.push(self.detail_row(("cc-airdrop", 0), Some(L::Send), t!("AirDrop'u aç").to_string(), Some(note.to_string()), None, look, Some(click), cx));
         if let Some(active) = status.radio_active {
             let title = if active { t!("AirDrop bağlantısını durdur") } else { t!("AirDrop bağlantısını başlat") };
@@ -2285,8 +2285,8 @@ impl CcView {
         }
         if !status.receive_controls { return; }
         if let Some(session) = &status.session {
-            let seconds = session.remaining();
-            let note = format!("{:02}:{:02}", seconds / 60, seconds % 60);
+            let note = session.remaining().map_or_else(|| t!("Güvenilen aygıtlar").to_string(),
+                |seconds| format!("{:02}:{:02}", seconds / 60, seconds % 60));
             let session = session.clone();
             let click: RowClick = Rc::new(move |this, window, cx| {
                 if !this.shown || this.closing || !airdrop_controls(cx) { return; }
@@ -2303,8 +2303,13 @@ impl CcView {
             });
             rows.push(self.detail_row(("cc-airdrop", 1), Some(L::X), t!("AirDrop alımını durdur").to_string(), Some(note), None, look, Some(click), cx));
         } else if status.ready {
-            let click: RowClick = Rc::new(|this, window, cx| this.open_airdrop(true, window, cx));
+            let click: RowClick = Rc::new(|this, window, cx| this.open_airdrop(airdrop_dock::Action::Everyone, window, cx));
             rows.push(self.detail_row(("cc-airdrop", 1), Some(L::Download), t!("Herkesi 10 dakika otomatik kabul et…").to_string(), None, None, look, Some(click), cx));
+            if status.trusted_controls {
+                let click: RowClick = Rc::new(|this, window, cx| this.open_airdrop(airdrop_dock::Action::Trusted, window, cx));
+                rows.push(self.detail_row(("cc-airdrop", 3), Some(L::Download), t!("Güvenilen aygıtları otomatik kabul et…").to_string(),
+                    None, None, look, Some(click), cx));
+            }
         }
     }
 

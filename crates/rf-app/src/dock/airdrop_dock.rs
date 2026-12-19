@@ -7,11 +7,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const ID: &str = "airdrop";
 const RECEIVE_UI_VERSION: &str = "0.2.0";
+const TRUSTED_UI_VERSION: &str = "0.3.0";
+
+#[derive(Clone, Copy)]
+pub(super) enum Action { Open, Everyone, Trusted }
 
 #[derive(Clone, Deserialize, Eq, PartialEq)]
 pub(super) struct Session {
     token: String,
-    end_ms: u64,
+    end_ms: Option<u64>,
+    #[serde(default)]
+    trusted: bool,
     pid: u32,
 }
 
@@ -19,14 +25,17 @@ pub(super) struct Session {
 pub(super) struct Status {
     pub ready: bool,
     pub receive_controls: bool,
+    pub trusted_controls: bool,
     pub session: Option<Session>,
     pub radio_active: Option<bool>,
 }
 
 impl Status {
     pub(super) fn rows(&self) -> usize {
-        1 + usize::from(self.radio_active.is_some())
-            + usize::from(self.receive_controls && (self.ready || self.session.is_some()))
+        let receiving = if self.session.is_some() { 1 }
+            else if self.ready { usize::from(self.receive_controls) + usize::from(self.trusted_controls) }
+            else { 0 };
+        1 + usize::from(self.radio_active.is_some()) + receiving
     }
 }
 
@@ -35,8 +44,8 @@ pub(super) fn managed_shell() -> bool {
         && crate::shell::live::current() == Some(rf_win::shellhost::ShellMode::Shell)
 }
 
-fn receive_capable() -> bool {
-    crate::addons::installed(ID).is_some_and(|addon| !crate::addons::newer(RECEIVE_UI_VERSION, &addon.version))
+fn receive_capable(minimum: &str) -> bool {
+    crate::addons::installed(ID).is_some_and(|addon| !crate::addons::newer(minimum, &addon.version))
 }
 
 fn state_directory() -> Option<PathBuf> {
@@ -55,8 +64,7 @@ fn read_session(dir: &Path, program: &Path) -> Option<Session> {
     let mut data = Vec::new();
     file.take(4097).read_to_end(&mut data).ok()?;
     if data.len() > 4096 { return None; }
-    let session: Session = serde_json::from_slice(&data).ok()?;
-    if !valid_token(&session.token) { return None; }
+    let session = Session::parse(&data)?;
     // Ignore a stale state file left by a previous process or an add-on update.
     rf_win::folder_procs::running_in(program.parent()?).into_iter()
         .any(|(pid, path)| pid == session.pid && path == program).then_some(session)
@@ -65,23 +73,31 @@ fn read_session(dir: &Path, program: &Path) -> Option<Session> {
 pub(super) fn status(enabled: bool, shell: bool) -> Option<Status> {
     if !enabled { return None; }
     let program = crate::addons::program(ID)?;
-    let receive_controls = shell && receive_capable();
+    let installed = if shell { crate::addons::installed(ID) } else { None };
+    let capable = |minimum| installed.as_ref().is_some_and(|addon| !crate::addons::newer(minimum, &addon.version));
+    let receive_controls = capable(RECEIVE_UI_VERSION);
+    let trusted_controls = capable(TRUSTED_UI_VERSION);
     let session = if receive_controls { state_directory().and_then(|dir| read_session(&dir, &program)) } else { None };
     let radio_active = if shell { rf_win::network::awdl::dock_radio_active() } else { None };
-    Some(Status { ready: rf_win::network::awdl::ready(), receive_controls, session, radio_active })
+    Some(Status { ready: rf_win::network::awdl::ready(), receive_controls, trusted_controls, session, radio_active })
 }
 
-pub(super) fn open(theme: &str, lang: &str, automatic: bool, shell: bool) -> Result<(), String> {
+pub(super) fn open(theme: &str, lang: &str, action: Action, shell: bool) -> Result<(), String> {
     let exe = crate::addons::program(ID).ok_or("The AirDrop add-on is unavailable.")?;
     let mut command = std::process::Command::new(exe);
     command.args(["--theme", theme, "--lang", lang]);
-    if automatic {
-        if !shell || !receive_capable() || !rf_win::network::awdl::ready() {
+    let receive = match action {
+        Action::Open => None,
+        Action::Everyone => Some(("--receive-everyone", RECEIVE_UI_VERSION)),
+        Action::Trusted => Some(("--receive-trusted", TRUSTED_UI_VERSION)),
+    };
+    if let Some((flag, minimum)) = receive {
+        if !shell || !receive_capable(minimum) || !rf_win::network::awdl::ready() {
             return Err("The AirDrop receive controls need an active link and the current add-on in the replacement shell.".into());
         }
-        command.arg("--receive-everyone");
+        command.arg(flag);
     }
-    if shell && receive_capable() {
+    if shell && receive_capable(RECEIVE_UI_VERSION) {
         command.args(["--shell-owner", &std::process::id().to_string()]);
     }
     command.spawn().map(|_| ()).map_err(|err| err.to_string())
@@ -101,9 +117,14 @@ pub(super) fn stop(session: &Session, shell: bool) -> Result<(), String> {
 }
 
 impl Session {
-    pub(super) fn remaining(&self) -> u64 {
+    fn parse(data: &[u8]) -> Option<Self> {
+        let session: Self = serde_json::from_slice(data).ok()?;
+        (valid_token(&session.token) && session.trusted == session.end_ms.is_none()).then_some(session)
+    }
+
+    pub(super) fn remaining(&self) -> Option<u64> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-        (u128::from(self.end_ms).saturating_sub(now).div_ceil(1000).min(600)) as u64
+        self.end_ms.map(|end| (u128::from(end).saturating_sub(now).div_ceil(1000).min(600)) as u64)
     }
 }
 
@@ -120,7 +141,7 @@ mod tests {
 
     #[test]
     fn dock_reserves_space_for_radio_controls_and_receive_policy_independently() {
-        let mut state = Status { ready: false, receive_controls: true, session: None, radio_active: None };
+        let mut state = Status { ready: false, receive_controls: true, trusted_controls: false, session: None, radio_active: None };
         assert_eq!(state.rows(), 1);
         state.radio_active = Some(false);
         assert_eq!(state.rows(), 2);
@@ -128,5 +149,20 @@ mod tests {
         assert_eq!(state.rows(), 3);
         state.radio_active = Some(true);
         assert_eq!(state.rows(), 3);
+        state.trusted_controls = true;
+        assert_eq!(state.rows(), 4);
+        state.session = Session::parse(br#"{"token":"0123456789abcdef0123456789abcdef","pid":5,"end_ms":null,"trusted":true}"#);
+        assert_eq!(state.rows(), 3);
+        state.ready = false;
+        assert_eq!(state.rows(), 3);
+    }
+
+    #[test]
+    fn status_distinguishes_old_timed_sessions_and_untimed_trusted_receiving() {
+        let timed = Session::parse(br#"{"token":"0123456789abcdef0123456789abcdef","pid":5,"end_ms":1}"#).unwrap();
+        let trusted = Session::parse(br#"{"token":"0123456789abcdef0123456789abcdef","pid":5,"end_ms":null,"trusted":true}"#).unwrap();
+        assert_eq!(timed.remaining(), Some(0));
+        assert_eq!(trusted.remaining(), None);
+        assert!(Session::parse(br#"{"token":"0123456789abcdef0123456789abcdef","pid":5,"end_ms":null}"#).is_none());
     }
 }
