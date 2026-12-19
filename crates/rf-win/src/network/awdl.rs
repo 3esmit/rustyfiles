@@ -127,7 +127,12 @@ fn select(
         }
         pending = true;
         // mDNS selects by name, TCP by index. They must identify the same adapter.
-        if rows.iter().any(|other| other.InterfaceIndex != row.InterfaceIndex && from_wide(&other.Alias).eq_ignore_ascii_case(&alias)) {
+        // A stale row cannot attract mDNS without a preferred IPv6 address.
+        if rows.iter().any(|other| {
+            other.InterfaceIndex != row.InterfaceIndex && from_wide(&other.Alias).eq_ignore_ascii_case(&alias)
+                && (other.OperStatus == IfOperStatusUp
+                    || ips.iter().any(|ip| ip.InterfaceIndex == other.InterfaceIndex && ip.DadState == IpDadStatePreferred))
+        }) {
             continue;
         }
         if let Some(candidate) = link(row, ips) {
@@ -253,6 +258,23 @@ mod tests {
         }
         row.OperStatus = IfOperStatusUp;
         assert!(matches!(select(&[row], &[], |_| true), Err(Unavailable::NotReady)));
+    }
+
+    #[test]
+    fn airdrop_reuses_a_stale_alias_only_when_mdns_cannot_select_it() {
+        use windows::Win32::NetworkManagement::Ndis::IfOperStatusDown;
+        let active = adapter("awdl0", 9, IF_TYPE_PROP_VIRTUAL);
+        let mut stale = adapter("AWDL0", 7, IF_TYPE_PROP_VIRTUAL);
+        stale.OperStatus = IfOperStatusDown;
+        let ip = address(9, "fe80::89:1aff:fe02:4567");
+        let random = address(7, "fe80::4567");
+        let pending = MIB_UNICASTIPADDRESS_ROW { DadState: Default::default(), ..random };
+        for ips in [&[ip][..], &[ip, pending][..]] {
+            let found = select(&[stale, active], ips, |_| true).unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].address.scope_id(), 9);
+        }
+        assert!(matches!(select(&[stale, active], &[ip, random], |_| true), Err(Unavailable::NotReady)));
     }
 
     #[test]

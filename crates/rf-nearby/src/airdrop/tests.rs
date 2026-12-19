@@ -73,6 +73,12 @@ fn discovery_requires_a_scoped_link() {
     }
 }
 
+#[test]
+fn discovery_reports_a_missing_adapter_before_browsing() {
+    let link = "[fe80::89:1aff:fe02:4567%7]:0".parse().unwrap();
+    assert!(Discovery::on("awdl-rustyfiles-missing-test-interface", link).is_err());
+}
+
 #[tokio::test]
 async fn outgoing_connections_stay_on_the_selected_link() -> Result<()> {
     let listener = TcpListener::bind("[::1]:0")?;

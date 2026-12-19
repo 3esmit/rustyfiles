@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{DaemonEvent, IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
 use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, StreamOwned};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
@@ -35,10 +35,20 @@ impl Discovery {
         ensure!(link.ip().is_unicast_link_local() && link.scope_id() != 0, "AirDrop needs a scoped link-local address");
         let this = Self(ServiceDaemon::new()?);
         this.0.disable_interface(IfKind::All)?;
+        let events = this.0.monitor()?;
         // A link-local IP alone can match several adapters on Windows.
         this.0.enable_interface(adapter)?;
         this.0.disable_interface(IfKind::IPv4)?;
-        Ok(this)
+        // Enabling an interface just queues a command. A failed multicast
+        // join would otherwise look like a minute with no phones nearby.
+        let until = Instant::now() + Duration::from_secs(2);
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            let Ok(event) = events.recv_timeout(left) else { break };
+            if matches!(event, DaemonEvent::IpAdd(IpAddr::V6(ip)) if ip == *link.ip()) {
+                return Ok(this);
+            }
+        }
+        bail!("AirDrop could not start multicast discovery on {adapter}")
     }
 
     fn find(&self, link: SocketAddrV6) -> Result<SocketAddrV6> {
