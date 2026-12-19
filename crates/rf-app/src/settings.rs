@@ -1296,6 +1296,8 @@ pub struct Settings {
     pub menu_side_buttons: bool,
     /// Every command in the right-click menu without Shift (off: the seldom needed ones come with Shift+right click).
     pub menu_show_all: bool,
+    /// Experimental commands provided by the optional AirDrop application.
+    pub airdrop_addon_enabled: bool,
     /// A new tab (Ctrl+T, the + button) puts the keyboard in the address bar, ready for a typed or pasted path (issue 240).
     pub new_tab_address: bool,
     /// Backspace opens the parent folder instead of going back in history (PR 1248). Off.
@@ -2323,6 +2325,7 @@ impl Default for Settings {
             tabs_reach_top: true,
             menu_side_buttons: true,
             menu_show_all: false,
+            airdrop_addon_enabled: false,
             new_tab_address: false,
             backspace_to_parent: false,
             this_pc_opens_home: true,
