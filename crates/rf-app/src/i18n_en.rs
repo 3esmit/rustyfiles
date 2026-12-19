@@ -1,6 +1,9 @@
 //! English translations: (Turkish source string, English). Generated table; keep keys unique.
 
 pub const EN: &[(&str, &str)] = &[
+    ("AirDrop alımı durdurulamadı.", "AirDrop receiving could not be stopped."),
+    ("AirDrop alımını durdur", "Stop AirDrop receiving"),
+    ("Herkesi 10 dakika otomatik kabul et…", "Auto-accept Everyone for 10 minutes…"),
     ("Dock ağ denetimlerinde AirDrop'u göster (deneysel)", "Show AirDrop in dock network controls (experimental)"),
     ("AirDrop eklentisi ve bir AWDL bağlantısı gerekir. Wi-Fi bağdaştırıcılarını Windows yönetmeye devam eder.", "Requires the AirDrop add-on and an AWDL link. Windows continues to manage Wi-Fi adapters."),
     ("AirDrop'u aç", "Open AirDrop"),

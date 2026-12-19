@@ -1,0 +1,111 @@
+//! The opt-in dock passes explicit requests to the installed AirDrop add-on.
+
+use serde::Deserialize;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const ID: &str = "airdrop";
+const RECEIVE_UI_VERSION: &str = "0.2.0";
+
+#[derive(Clone, Deserialize, Eq, PartialEq)]
+pub(super) struct Session {
+    token: String,
+    end_ms: u64,
+    pid: u32,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct Status {
+    pub ready: bool,
+    pub receive_controls: bool,
+    pub session: Option<Session>,
+}
+
+pub(super) fn managed_shell() -> bool {
+    std::env::var_os(rf_win::shellhost::ready::VAR).is_some()
+        && crate::shell::live::current() == Some(rf_win::shellhost::ShellMode::Shell)
+}
+
+fn receive_capable() -> bool {
+    crate::addons::installed(ID).is_some_and(|addon| !crate::addons::newer(RECEIVE_UI_VERSION, &addon.version))
+}
+
+fn state_directory() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir).join("airdrop-data"));
+    }
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("rustyfiles-addons").join("airdrop-data"))
+}
+
+fn valid_token(token: &str) -> bool {
+    token.len() == 32 && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn read_session(dir: &Path, program: &Path) -> Option<Session> {
+    let file = std::fs::File::open(dir.join("receive-state.json")).ok()?;
+    let mut data = Vec::new();
+    file.take(4097).read_to_end(&mut data).ok()?;
+    if data.len() > 4096 { return None; }
+    let session: Session = serde_json::from_slice(&data).ok()?;
+    if !valid_token(&session.token) { return None; }
+    // Ignore a stale state file left by a previous process or an add-on update.
+    rf_win::folder_procs::running_in(program.parent()?).into_iter()
+        .any(|(pid, path)| pid == session.pid && path == program).then_some(session)
+}
+
+pub(super) fn status(enabled: bool, shell: bool) -> Option<Status> {
+    if !enabled { return None; }
+    let program = crate::addons::program(ID)?;
+    let receive_controls = shell && receive_capable();
+    let session = if receive_controls { state_directory().and_then(|dir| read_session(&dir, &program)) } else { None };
+    Some(Status { ready: rf_win::network::awdl::ready(), receive_controls, session })
+}
+
+pub(super) fn open(theme: &str, lang: &str, automatic: bool, shell: bool) -> Result<(), String> {
+    let exe = crate::addons::program(ID).ok_or("The AirDrop add-on is unavailable.")?;
+    let mut command = std::process::Command::new(exe);
+    command.args(["--theme", theme, "--lang", lang]);
+    if automatic {
+        if !shell || !receive_capable() || !rf_win::network::awdl::ready() {
+            return Err("The AirDrop receive controls need an active link and the current add-on in the replacement shell.".into());
+        }
+        command.arg("--receive-everyone");
+    }
+    if shell && receive_capable() {
+        command.args(["--shell-owner", &std::process::id().to_string()]);
+    }
+    command.spawn().map(|_| ()).map_err(|err| err.to_string())
+}
+
+pub(super) fn stop(session: &Session, shell: bool) -> Result<(), String> {
+    if !shell || !valid_token(&session.token) { return Err("The AirDrop session is unavailable.".into()); }
+    let dir = state_directory().ok_or("No AirDrop state directory.")?;
+    let program = crate::addons::program(ID).ok_or("The AirDrop add-on is unavailable.")?;
+    if read_session(&dir, &program).as_ref() != Some(session) { return Ok(()); }
+    let flag = dir.join(format!("stop-{}", session.token));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(flag) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+impl Session {
+    pub(super) fn remaining(&self) -> u64 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+        (u128::from(self.end_ms).saturating_sub(now).div_ceil(1000).min(600)) as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_generated_tokens_can_name_a_stop_request() {
+        assert!(valid_token("0123456789abcdef0123456789abcdef"));
+        assert!(!valid_token("../a9876543210fedcba9876543210fed"));
+        assert!(!valid_token("abc"));
+    }
+}
