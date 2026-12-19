@@ -101,11 +101,24 @@ fn upload_needs_the_approved_id_but_not_the_last_http_chunk() -> Result<()> {
         "SenderComputerName": "Phone", "TransferID": {"id": ID}, "TransferType": {"files": {}},
         "Files": [{"FileName":"a.txt", "FileSize":3, "FileIsDirectory":false, "FileBomPath":"./a.txt"}]
     }))?;
+    let file = b"0707070000010003771006000005010000240000010000001451234567000000600000000003a.txt\0abc";
+    let trailer = b"0707070000000000000000000000000000000000010000000000000000000001300000000000TRAILER!!!\0";
     let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    gzip.write_all(b"0707070000010003771006000005010000240000010000001451234567000000600000000003a.txt\0abc")?;
-    gzip.write_all(b"0707070000000000000000000000000000000000010000000000000000000001300000000000TRAILER!!!\0")?;
+    gzip.write_all(file)?;
+    gzip.write_all(trailer)?;
     let archive = gzip.finish()?;
-    for id in [ID, "89F95D26-FD3F-47D4-873B-CA883EB4748E"] {
+    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    zlib.write_all(file)?;
+    let compressed = zlib.finish()?;
+    let mut dvzip = (compressed.len() as u32).to_be_bytes().to_vec();
+    dvzip.extend_from_slice(&compressed);
+    dvzip.extend_from_slice(&(0x8000_0000 | trailer.len() as u32).to_be_bytes());
+    dvzip.extend_from_slice(trailer);
+    for (id, mime, archive) in [
+        (ID, "application/x-cpio", &archive),
+        (ID, "application/x-dvzip", &dvzip),
+        ("89F95D26-FD3F-47D4-873B-CA883EB4748E", "application/x-cpio", &archive),
+    ] {
         let folder = tempfile::tempdir()?;
         let listener = TcpListener::bind("[::1]:0")?;
         let addr = listener.local_addr()?;
@@ -132,7 +145,7 @@ fn upload_needs_the_approved_id_but_not_the_last_http_chunk() -> Result<()> {
         let out = wire.get_mut();
         write!(out, "POST /Ask HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len())?;
         out.write_all(&body)?;
-        write!(out, "POST /Upload HTTP/1.1\r\nContent-Type: application/x-cpio\r\nTransferID: {id}\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+        write!(out, "POST /Upload HTTP/1.1\r\nContent-Type: {mime}\r\nTransferID: {id}\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n")?;
         out.flush()?;
         let ask = http::read_head(&mut wire)?;
         assert!(!ask.close && ask.line.contains("200 OK"));
@@ -141,7 +154,7 @@ fn upload_needs_the_approved_id_but_not_the_last_http_chunk() -> Result<()> {
         if id == ID {
             assert!(head.line.contains("100 Continue"));
             write!(wire.get_mut(), "{:x}\r\n", archive.len())?;
-            wire.get_mut().write_all(&archive)?;
+            wire.get_mut().write_all(archive)?;
             wire.get_mut().write_all(b"\r\n")?;
             wire.get_mut().flush()?;
             let ack = http::read_head(&mut wire)?;

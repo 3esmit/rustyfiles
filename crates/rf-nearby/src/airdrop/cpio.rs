@@ -60,7 +60,7 @@ fn read_header(input: &mut impl Read, folder: Option<&str>) -> Result<(String, u
     Ok((path, size))
 }
 
-pub(super) fn unpack(mut input: impl Read, archive_name: &str, expected_size: Option<u64>, mut output: impl Write) -> Result<()> {
+pub(super) fn unpack_entries(mut input: impl Read, archive_name: &str, expected_size: Option<u64>, mut output: impl Write) -> Result<()> {
     let (folder, name) = archive_path(archive_name)?;
     let (mut path, mut size) = read_header(&mut input, folder)?;
     // Earlier AirDrop senders omit the root directory (UP-2a).
@@ -88,6 +88,11 @@ pub(super) fn unpack(mut input: impl Read, archive_name: &str, expected_size: Op
         (path, size) = read_header(&mut input, None)?;
     }
     ensure!(got_file, "missing offered file");
+    Ok(())
+}
+
+pub(super) fn unpack(mut input: impl Read, archive_name: &str, expected_size: Option<u64>, output: impl Write) -> Result<()> {
+    unpack_entries(&mut input, archive_name, expected_size, output)?;
     // Read to EOF so the gzip reader checks its checksum. Only final block padding can follow the trailer.
     let mut padding = Vec::new();
     input.take(MAX_PADDING as u64 + 1).read_to_end(&mut padding)?;

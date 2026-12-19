@@ -4,6 +4,7 @@
 //! transfer. Only the TLS connection carrying an accepted offer may upload.
 
 mod cpio;
+mod dvzip;
 mod http;
 mod messages;
 
@@ -22,8 +23,8 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use crate::tls::AnyCert;
 
 const SERVICE: &str = "_airdrop._tcp.local.";
-// Discover and pipelined requests. Do not advertise URL sharing or DVZip.
-const FLAGS: u32 = 0x80 | 0x04;
+// Discover, pipelined requests and DVZip. URL sharing is not supported.
+const FLAGS: u32 = 0x80 | 0x04 | 0x02;
 const CONTROL_LIMIT: u64 = 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -318,7 +319,9 @@ fn listen(
             reply(input.get_mut(), "403 Forbidden", &[])?;
             bail!("Upload does not match the approved AirDrop offer");
         }
-        if !head.content_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("application/x-cpio")) {
+        let mime = head.content_type.as_deref().unwrap_or_default();
+        let dvzip = mime.eq_ignore_ascii_case("application/x-dvzip");
+        if !dvzip && !mime.eq_ignore_ascii_case("application/x-cpio") {
             reply(input.get_mut(), "406 Not Acceptable", &[])?;
             bail!("Unsupported AirDrop archive format");
         }
@@ -328,13 +331,20 @@ fn listen(
         }
         let mut tmp = tempfile::NamedTempFile::new_in(folder)?;
         let body = http::read_body(&mut input, &head, cpio::MAX_FILE + CONTROL_LIMIT)?;
-        let mut gzip = flate2::bufread::GzDecoder::new(BufReader::new(body));
-        cpio::unpack(&mut gzip, &offer.archive_name, offer.size, &mut tmp)?;
-        // The archive trailer and gzip checksum are verified. Some senders wait
-        // for our 200 before writing the final HTTP chunk. Never reuse this socket.
-        let remainder = gzip.into_inner();
-        ensure!(remainder.buffer().is_empty() && remainder.get_ref().left == 0, "AirDrop upload length does not match the archive");
-        drop(remainder);
+        // A phone can wait for our 200 before sending the final HTTP chunk.
+        // Stop after the verified archive and never reuse this connection.
+        let left = if dvzip {
+            let mut decoder = dvzip::Decoder::new(body);
+            cpio::unpack_entries(&mut decoder, &offer.archive_name, offer.size, &mut tmp)?;
+            decoder.finish()?.left
+        } else {
+            let mut gzip = flate2::bufread::GzDecoder::new(BufReader::new(body));
+            cpio::unpack(&mut gzip, &offer.archive_name, offer.size, &mut tmp)?;
+            let remainder = gzip.into_inner();
+            ensure!(remainder.buffer().is_empty(), "Extra data after AirDrop archive");
+            remainder.get_ref().left
+        };
+        ensure!(left == 0, "AirDrop upload length does not match the archive");
         tmp.flush()?;
         mark(tmp.path())?;
         let path = folder.join(offer.name);
