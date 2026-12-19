@@ -2944,6 +2944,8 @@ pub const EN: &[(&str, &str)] = &[
     ("AirDrop ile alınıyor…", "Receiving via AirDrop…"),
     ("Dosyayı gönder", "Send file"),
     ("Alıcı doğrulanmadı", "Unverified recipient"),
+    ("Cihaz adları doğrulanmadı. Bir alıcı seçin.", "Device names are unverified. Choose one recipient."),
+    ("Yalnızca bir alıcı seçin.", "Select exactly one recipient."),
     ("Gönderen doğrulanmadı", "Unverified sender"),
     ("AirDrop aktarımı başarısız oldu.", "The AirDrop transfer failed."),
     ("AirDrop için etkin bir Apple Wireless Direct Link (AWDL) bağlantısı gerekir. Normal Wi-Fi sürücüsü tek başına bu bağlantıyı sağlamaz.", "AirDrop needs an active Apple Wireless Direct Link (AWDL) connection. A standard Wi-Fi driver alone does not provide one."),

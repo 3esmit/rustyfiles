@@ -133,14 +133,22 @@ fn start(path: PathBuf, send: bool, window: &mut Window, cx: &mut App) {
             let _ = done.send(transfer(&link, &path, send, ask));
         });
         let mut dialog = None;
-        if let Ok((message, answer)) = question.await {
+        if let Ok((message, peers, answer)) = question.await {
             let _ = owner.update(cx, |_, window, cx| {
                 if prompt::active_id(window, cx).is_some() {
                     return;
                 }
+                // A single peer is already named in the question. Never preselect one of several.
+                let selected: Vec<_> = peers.iter().map(|_| std::rc::Rc::new(std::cell::Cell::new(peers.len() == 1))).collect();
+                let checks = if peers.len() > 1 {
+                    peers.into_iter().zip(&selected).map(|(label, on)| prompt::Check {
+                        label: label.into(), note: "".into(), on: on.clone(),
+                    }).collect()
+                } else { Vec::new() };
                 let action = if send { t!("Dosyayı gönder") } else { t!("Kabul et") };
                 let accept = Button::new(action, Kind::Normal, move |_, _, cx| {
-                    if answer.send(()).is_ok() {
+                    let index = recipient(selected.iter().map(|on| on.get())).ok_or_else(|| t!("Yalnızca bir alıcı seçin.").to_string())?;
+                    if answer.send(index).is_ok() {
                         cx.set_global(Progress(if send { t!("AirDrop ile gönderiliyor…") } else { t!("AirDrop ile alınıyor…") }));
                         cx.refresh_windows();
                     }
@@ -148,7 +156,7 @@ fn start(path: PathBuf, send: bool, window: &mut Window, cx: &mut App) {
                 });
                 // Enter defaults to Cancel. Escape and closing the dialog drop the only sender without approving.
                 let cancel = Button::new(t!("İptal"), Kind::Primary, |_, _, _| Ok(()));
-                prompt::show(title, Some(message), None, vec![accept, cancel], window, cx);
+                prompt::show_with_checks(title, Some(message), Vec::new(), checks, vec![accept, cancel], None, window, cx);
                 dialog = prompt::active_id(window, cx);
             });
         }
@@ -174,11 +182,19 @@ fn start(path: PathBuf, send: bool, window: &mut Window, cx: &mut App) {
     }).detach();
 }
 
-type Question = oneshot::Sender<(String, std::sync::mpsc::Sender<()>)>;
+fn recipient(checked: impl Iterator<Item = bool>) -> Option<usize> {
+    let mut choices = checked.enumerate().filter_map(|(i, on)| on.then_some(i));
+    let index = choices.next()?;
+    choices.next().is_none().then_some(index)
+}
 
-fn approved(ask: Question, message: String) -> bool {
+type Question = oneshot::Sender<(String, Vec<String>, std::sync::mpsc::Sender<usize>)>;
+
+fn approved(ask: Question, message: String, peers: &[String]) -> Option<usize> {
+    if peers.is_empty() { return None; }
     let (answer, reply) = std::sync::mpsc::channel();
-    ask.send((message, answer)).is_ok() && reply.recv_timeout(Duration::from_secs(60)).is_ok()
+    ask.send((message, peers.to_vec(), answer)).ok()?;
+    reply.recv_timeout(Duration::from_secs(60)).ok().filter(|&i| i < peers.len())
 }
 
 fn transfer(link: &Link, path: &Path, send: bool, ask: Question) -> anyhow::Result<String> {
@@ -194,32 +210,36 @@ fn transfer(link: &Link, path: &Path, send: bool, ask: Question) -> anyhow::Resu
     let changed = t!("Seçilen AWDL bağlantısı değişti. Aktarımı yeniden başlatın.");
     anyhow::ensure!(link.is_current(), "{changed}");
     let mut replaced = false;
-    let confirm = |peer: &str, name: &str| {
-        let device = if send { t!("Alıcı doğrulanmadı") } else { t!("Gönderen doğrulanmadı") };
-        let mut message = format!("{device}\n{peer}\n\n{}\n{name}", t!("Dosya adı"));
+    let confirm = |peers: &[String], name: &str| {
+        let mut message = if let [peer] = peers {
+            let device = if send { t!("Alıcı doğrulanmadı") } else { t!("Gönderen doğrulanmadı") };
+            format!("{device}\n{peer}")
+        } else {
+            t!("Cihaz adları doğrulanmadı. Bir alıcı seçin.").to_string()
+        };
+        message.push_str(&format!("\n\n{}\n{name}", t!("Dosya adı")));
         if !send {
             message.push_str(&format!("\n\n{}\n{}", t!("Hedef"), path.display()));
         }
-        if !approved(ask, message) {
-            return false;
-        }
+        let index = approved(ask, message, peers)?;
         // A restarted driver can reuse the old interface index while the question is open.
         replaced = !link.is_current();
-        !replaced
+        (!replaced).then_some(index)
     };
     if send {
         let name = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| anyhow::anyhow!("{local}"))?;
         // Already active receivers can still respond when Bluetooth is unavailable.
         let wake = rf_win::network::airdrop_wake().ok();
-        if rf_nearby::airdrop::send(&link.alias, link.address, path, |peer| {
+        if rf_nearby::airdrop::send(&link.alias, link.address, path, |peers| {
             drop(wake);
-            confirm(peer, name)
+            confirm(peers, name)
         })? {
             return Ok(format!("{}\n{name}", t!("Dosya gönderildi.")));
         }
     } else {
         let mark = |tmp: &Path| Ok(rf_win::fileinfo::mark_downloaded(tmp, "airdrop://nearby")?);
-        if let Some(saved) = rf_nearby::airdrop::receive(&link.alias, link.address, path, confirm, mark)? {
+        let accept = |peer: &str, name: &str| confirm(&[peer.to_owned()], name).is_some();
+        if let Some(saved) = rf_nearby::airdrop::receive(&link.alias, link.address, path, accept, mark)? {
             return Ok(format!("{}\n{}", t!("Dosya kaydedildi."), saved.display()));
         }
     }
@@ -229,7 +249,7 @@ fn transfer(link: &Link, path: &Path, send: bool, ask: Question) -> anyhow::Resu
 
 #[cfg(test)]
 mod tests {
-    use super::{Unavailable, approved, local_file, local_folder, picked, unavailable};
+    use super::{Unavailable, approved, local_file, local_folder, picked, recipient, unavailable};
     use futures::channel::oneshot;
     use rf_core::Entry;
     use rf_win::drives::DriveKind;
@@ -275,19 +295,29 @@ mod tests {
     }
 
     #[test]
+    fn only_one_checked_device_can_receive_the_file() {
+        assert_eq!(recipient([true].into_iter()), Some(0));
+        assert_eq!(recipient([false, true].into_iter()), Some(1));
+        assert_eq!(recipient([false, false].into_iter()), None);
+        assert_eq!(recipient([true, true].into_iter()), None);
+    }
+
+    #[test]
     fn a_missing_or_dismissed_question_never_grants_consent() {
         let (ask, question) = oneshot::channel();
         drop(question);
-        assert!(!approved(ask, String::new()));
-        for accept in [false, true] {
+        assert_eq!(approved(ask, String::new(), &["Phone".into()]), None);
+        assert_eq!(approved(oneshot::channel().0, String::new(), &[]), None);
+        for (pick, expected) in [(None, None), (Some(1), Some(1)), (Some(2), None)] {
             let (ask, question) = oneshot::channel();
-            let worker = std::thread::spawn(move || approved(ask, String::new()));
-            let (_, answer) = futures::executor::block_on(question).unwrap();
-            if accept {
-                answer.send(()).unwrap();
+            let worker = std::thread::spawn(move || approved(ask, String::new(), &["Phone".into(), "Tablet".into()]));
+            let (_, peers, answer) = futures::executor::block_on(question).unwrap();
+            assert_eq!(peers, ["Phone", "Tablet"]);
+            if let Some(index) = pick {
+                answer.send(index).unwrap();
             }
             drop(answer);
-            assert_eq!(worker.join().unwrap(), accept);
+            assert_eq!(worker.join().unwrap(), expected);
         }
     }
 }

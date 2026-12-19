@@ -29,9 +29,9 @@ fn pair(accept: bool, collision: bool, fail_mark: bool) -> Result<()> {
             ensure!(!fail_mark, "Cannot mark the download");
             Ok(())
         }));
-        let sent = send_to("[::1]:0".parse().unwrap(), || Ok(addr), &path, |peer| {
+        let sent = send_to("[::1]:0".parse().unwrap(), || Ok(vec![addr]), &path, |peers| {
             assert!(std::fs::rename(&path, path.with_extension("old")).is_err());
-            peer == "RustyFiles"
+            (peers == ["RustyFiles"]).then_some(0)
         });
         (sent, handle.join().unwrap())
     });
@@ -176,13 +176,67 @@ fn upload_needs_the_approved_id_but_not_the_last_http_chunk() -> Result<()> {
 }
 
 #[test]
+fn only_the_selected_phone_gets_an_offer() -> Result<()> {
+    for ambiguous in [false, true] {
+        let source = tempfile::NamedTempFile::new()?.into_temp_path();
+        let mut endpoints = Vec::new();
+        let mut phones = Vec::new();
+        for _ in 0..3 {
+            let listener = TcpListener::bind("[::1]:0")?;
+            listener.set_nonblocking(true)?;
+            let SocketAddr::V6(addr) = listener.local_addr()? else { unreachable!() };
+            endpoints.push(addr);
+            phones.push((listener, server()?.1));
+        }
+        let sender = std::thread::spawn(move || send_to("[::1]:0".parse().unwrap(), || Ok(endpoints), &source, |names| {
+            assert_eq!(names, ["Phone A", if ambiguous { "phone a" } else { "Phone B" }]);
+            Some(1)
+        }));
+        let next = |index: usize| {
+            let (listener, config) = &phones[index];
+            accept(listener, config, Instant::now() + Duration::from_secs(5), &mut None, || Ok(()))
+        };
+        // One receiver declines anonymous discovery. Answer in reverse order
+        // to make sure the picker still identifies the right certificate.
+        for ix in (0..3).rev() {
+            let mut wire = next(ix)?;
+            let head = http::read_head(&mut wire)?;
+            assert_eq!(head.line, "POST /Discover HTTP/1.1");
+            assert_eq!(control(&mut wire, &head)?, messages::discover()?);
+            if ix == 1 {
+                reply(wire.get_mut(), "403 Forbidden", &[])?;
+            } else {
+                let name = if ix == 0 { "Phone A" } else if ambiguous { "phone a" } else { "Phone B" };
+                let mut data = Vec::new();
+                plist::to_writer_binary(&mut data, &serde_json::json!({"ReceiverComputerName": name}))?;
+                reply(wire.get_mut(), "200 OK", &data)?;
+            }
+        }
+        if ambiguous {
+            assert!(sender.join().unwrap().unwrap_err().to_string().contains("same name"));
+        } else {
+            let mut wire = next(2)?;
+            let head = http::read_head(&mut wire)?;
+            assert_eq!(head.line, "POST /Ask HTTP/1.1");
+            assert!(messages::offer(&control(&mut wire, &head)?).is_ok());
+            reply(wire.get_mut(), "403 Forbidden", &[])?;
+            assert!(sender.join().unwrap().unwrap_err().to_string().contains("declined"));
+        }
+        for (listener, _) in phones {
+            assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn decline_or_a_changed_receiver_stops_before_the_name_is_sent() -> Result<()> {
     for approve in [false, true] {
         let source = tempfile::NamedTempFile::new()?.into_temp_path();
         let listener = TcpListener::bind("[::1]:0")?;
         listener.set_nonblocking(true)?;
         let SocketAddr::V6(addr) = listener.local_addr()? else { unreachable!() };
-        let sender = std::thread::spawn(move || send_to("[::1]:0".parse().unwrap(), || Ok(addr), &source, |_| approve));
+        let sender = std::thread::spawn(move || send_to("[::1]:0".parse().unwrap(), || Ok(vec![addr]), &source, |_| approve.then_some(0)));
         let next = || -> Result<_> {
             accept(&listener, &server()?.1, Instant::now() + Duration::from_secs(5), &mut None, || Ok(()))
         };

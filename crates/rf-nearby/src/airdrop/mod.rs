@@ -51,26 +51,27 @@ impl Discovery {
         bail!("AirDrop could not start multicast discovery on {adapter}")
     }
 
-    fn find(&self, link: SocketAddrV6) -> Result<SocketAddrV6> {
+    fn find(&self, link: SocketAddrV6) -> Result<Vec<SocketAddrV6>> {
         let events = self.0.browse(SERVICE)?;
         let mut until = Instant::now() + Duration::from_secs(15);
-        let mut found = None;
+        let mut found = Vec::new();
         while Instant::now() < until && let Ok(event) = events.recv_timeout(until.saturating_duration_since(Instant::now())) {
             if let ServiceEvent::ServiceResolved(info) = event && info.get_port() != 0 {
                 for addr in info.get_addresses() {
                     if let IpAddr::V6(ip) = addr && ip.is_unicast_link_local() && ip != link.ip() {
                         let peer = SocketAddrV6::new(*ip, info.get_port(), 0, link.scope_id());
-                        if let Some(first) = found {
-                            ensure!(peer == first, "Multiple AirDrop receivers. Leave only the intended receiver visible.");
-                        } else {
-                            found = Some(peer);
-                            until = until.min(Instant::now() + Duration::from_secs(1));
+                        if !found.contains(&peer) {
+                            // Bound the number of simultaneous anonymous discovery requests.
+                            ensure!(found.len() < 8, "Too many AirDrop receivers nearby");
+                            found.push(peer);
+                            until = until.min(Instant::now() + Duration::from_secs(2));
                         }
                     }
                 }
             }
         }
-        found.context("No AirDrop receiver found")
+        ensure!(!found.is_empty(), "No AirDrop receiver found");
+        Ok(found)
     }
 }
 
@@ -127,7 +128,7 @@ impl Write for Incoming {
 }
 
 /// The callback runs on the calling worker, before even the file name leaves the PC.
-pub fn send(adapter: &str, link: SocketAddrV6, path: &Path, confirm: impl FnOnce(&str) -> bool) -> Result<bool> {
+pub fn send(adapter: &str, link: SocketAddrV6, path: &Path, confirm: impl FnOnce(&[String]) -> Option<usize>) -> Result<bool> {
     send_to(link, || Discovery::on(adapter, link)?.find(link), path, confirm)
 }
 
@@ -143,7 +144,10 @@ async fn connect_from(link: SocketAddrV6, peer: SocketAddrV6) -> Result<TcpStrea
     Ok(stream)
 }
 
-fn send_to(link: SocketAddrV6, find: impl FnOnce() -> Result<SocketAddrV6>, path: &Path, confirm: impl FnOnce(&str) -> bool) -> Result<bool> {
+fn send_to(
+    link: SocketAddrV6, find: impl FnOnce() -> Result<Vec<SocketAddrV6>>, path: &Path,
+    confirm: impl FnOnce(&[String]) -> Option<usize>,
+) -> Result<bool> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
     let name = path.file_name().and_then(|s| s.to_str()).filter(|n| cpio::valid_name(n)).context("Invalid file name")?;
@@ -152,37 +156,50 @@ fn send_to(link: SocketAddrV6, find: impl FnOnce() -> Result<SocketAddrV6>, path
     let mut file = File::options().read(true).share_mode(1).custom_flags(0x0020_0000).open(path)?;
     let meta = file.metadata()?;
     ensure!(meta.is_file() && meta.file_attributes() & 0x400 == 0 && meta.len() <= cpio::MAX_FILE, "AirDrop supports one regular file up to 512 MiB");
-    let peer = find()?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build()?;
+    let peers = find()?;
     let (id, cert, key) = credentials()?;
-    let mut pinned = None;
-    let mut connect = |discovery: bool| -> Result<_> {
+    let connect = |peer: SocketAddrV6, discovery: bool| -> Result<_> {
         let builder = ClientConfig::builder_with_provider(crate::tls::provider())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous().with_custom_certificate_verifier(Arc::new(AnyCert::new()));
         let config = if discovery { builder.with_no_client_auth() } else {
             builder.with_client_auth_cert(vec![cert.clone()], key.clone_key().into())?
         };
-        let mut tcp = runtime.block_on(connect_from(link, peer))?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build()?;
+        let tcp = runtime.block_on(connect_from(link, peer))?;
         socket(&tcp)?;
+        if discovery { tcp.set_write_timeout(Some(Duration::from_secs(5)))?; }
+        let mut tcp = Incoming(tcp, discovery.then(|| Instant::now() + Duration::from_secs(5)));
         let mut tls = ClientConnection::new(Arc::new(config), (*peer.ip()).into())?;
         tls.complete_io(&mut tcp)?;
         let fingerprint = crate::identity::fingerprint(tls.peer_certificates().and_then(|chain| chain.first()).context("No device certificate")?);
-        ensure!(pinned.get_or_insert(fingerprint.clone()) == &fingerprint, "AirDrop device changed");
-        Ok(BufReader::new(StreamOwned::new(tls, tcp)))
+        Ok((BufReader::new(StreamOwned::new(tls, tcp)), fingerprint))
     };
-    let receiver = {
-        let mut discovery = connect(true)?;
+    let identify = |peer| -> Result<_> {
+        let (mut discovery, fingerprint) = connect(peer, true)?;
         let body = messages::discover()?;
         write!(discovery.get_mut(), "POST /Discover HTTP/1.1\r\nUser-Agent: AirDrop/1.0\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", body.len())?;
         discovery.get_mut().write_all(&body)?;
         discovery.get_mut().flush()?;
-        messages::receiver(&response(&mut discovery)?)?
+        Ok((messages::receiver(&response(&mut discovery)?)?, (peer, fingerprint)))
     };
-    if !confirm(&receiver) {
-        return Ok(false);
-    }
-    let mut transfer = connect(false)?;
+    // A stale advertisement or a phone in Contacts Only must not hide a
+    // responsive receiver. Keep the name, endpoint and certificate together.
+    let replies = std::thread::scope(|scope| -> Result<Vec<_>> {
+        let workers = peers.into_iter().map(|peer| {
+            std::thread::Builder::new().spawn_scoped(scope, move || identify(peer))
+        }).collect::<std::io::Result<Vec<_>>>()?;
+        workers.into_iter().map(|w| w.join().map_err(|_| anyhow::anyhow!("AirDrop discovery stopped"))).collect()
+    })?;
+    let (names, devices): (Vec<_>, Vec<_>) = replies.into_iter().flatten().unzip();
+    ensure!(!devices.is_empty(), "No AirDrop receiver answered. Check AirDrop visibility on the phone.");
+    let Some(index) = confirm(&names) else { return Ok(false) };
+    let (peer, pinned) = devices.get(index).context("Invalid AirDrop recipient")?;
+    let name_key = names[index].trim().to_lowercase();
+    ensure!(names.iter().filter(|n| n.trim().to_lowercase() == name_key).count() == 1,
+        "Two AirDrop receivers have the same name. Leave only the intended one visible.");
+    let (mut transfer, fingerprint) = connect(*peer, false)?;
+    ensure!(&fingerprint == pinned, "AirDrop device changed");
     let (transfer_id, body) = messages::ask(&id, name, meta.len())?;
     write!(transfer.get_mut(), "POST /Ask HTTP/1.1\r\nUser-Agent: AirDrop/1.0\r\nConnection: keep-alive\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n")?;
     http::write_chunked(transfer.get_mut(), |out| Ok(out.write_all(&body)?))?;
