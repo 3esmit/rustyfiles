@@ -1856,6 +1856,8 @@ pub struct Settings {
     /// The dock's network and volume symbols open our own control centre (on). Off: the old behaviour, they send Win+A (Windows' quick
     /// settings).
     pub dock_own_control_centre: bool,
+    /// Show the experimental AirDrop add-on in the dock's network controls.
+    pub dock_airdrop_controls: bool,
     /// Our control centre's volume slider plays Windows' Default Beep when the volume is changed, as Windows 10's taskbar slider did
     /// (off; PR 1435).
     pub dock_volume_preview_sound: bool,
@@ -2562,6 +2564,7 @@ impl Default for Settings {
             dock_own_start: true,
             dock_start_icon: String::new(),
             dock_own_control_centre: true,
+            dock_airdrop_controls: false,
             dock_volume_preview_sound: false,
             dock_volume_mixer: false,
             dock_volume_right_click_menu: false,

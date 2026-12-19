@@ -1,6 +1,12 @@
 //! English translations: (Turkish source string, English). Generated table; keep keys unique.
 
 pub const EN: &[(&str, &str)] = &[
+    ("Dock ağ denetimlerinde AirDrop'u göster (deneysel)", "Show AirDrop in dock network controls (experimental)"),
+    ("AirDrop eklentisi ve bir AWDL bağlantısı gerekir. Wi-Fi bağdaştırıcılarını Windows yönetmeye devam eder.", "Requires the AirDrop add-on and an AWDL link. Windows continues to manage Wi-Fi adapters."),
+    ("AirDrop'u aç", "Open AirDrop"),
+    ("AirDrop bağlantısı hazır", "AirDrop link ready"),
+    ("AirDrop bağlantısı kapalı", "AirDrop link inactive"),
+    ("Windows Wi-Fi denetimleri kullanılamıyor", "Windows Wi-Fi controls unavailable"),
     ("AirDrop komutlarını göster (deneysel)", "Show AirDrop commands (experimental)"),
     ("AirDrop eklentisi ve etkin bir AWDL bağlantısı gerekir.", "The AirDrop add-on and an active AWDL link are required."),
     ("AirDrop ile gönder (deneysel)…", "Send via AirDrop (preview)…"),
