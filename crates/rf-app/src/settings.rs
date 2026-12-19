@@ -1296,6 +1296,8 @@ pub struct Settings {
     pub menu_side_buttons: bool,
     /// Every command in the right-click menu without Shift (off: the seldom needed ones come with Shift+right click).
     pub menu_show_all: bool,
+    /// Experimental AirDrop commands use a separate AWDL link, independent of Ferry.
+    pub airdrop_enabled: bool,
     /// A new tab (Ctrl+T, the + button) puts the keyboard in the address bar, ready for a typed or pasted path (issue 240).
     pub new_tab_address: bool,
     /// Backspace opens the parent folder instead of going back in history (PR 1248). Off.
@@ -2319,6 +2321,7 @@ impl Default for Settings {
             tabs_reach_top: true,
             menu_side_buttons: true,
             menu_show_all: false,
+            airdrop_enabled: false,
             new_tab_address: false,
             backspace_to_parent: false,
             this_pc_opens_home: true,
@@ -3532,6 +3535,20 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn airdrop_is_opt_in_and_independent_of_ferry() {
+        let mut settings = super::Settings::default();
+        assert!(!settings.airdrop_enabled);
+        let older = super::Settings::parse_migrated("ferry_enabled = true\n").unwrap();
+        assert!(!older.airdrop_enabled);
+
+        settings.airdrop_enabled = true;
+        let text = toml::to_string_pretty(&settings).unwrap();
+        let restored = super::Settings::parse_migrated(&text).unwrap();
+        assert!(restored.airdrop_enabled);
+        assert!(!restored.ferry_enabled);
+    }
+
     #[test]
     fn hypersearch_file_result_limit_defaults_and_survives_save_and_load() {
         let mut settings = super::Settings::parse_lenient("quick_search = true\n").unwrap();

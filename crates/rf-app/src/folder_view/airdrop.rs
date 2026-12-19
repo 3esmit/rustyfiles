@@ -1,12 +1,12 @@
 //! One explicit AirDrop operation at a time. The folder menu never starts discovery on its own.
 
 use super::FolderView;
-use crate::fluent_menu::{Item, MenuIcon};
+use crate::fluent_menu::{self, Item, MenuIcon, MenuView};
 use crate::prompt::{self, Button, Kind};
 use crate::t;
 use futures::channel::oneshot;
 use gpui_kit::assets::IconName as L;
-use gpui_kit::{AnyWindowHandle, App, AsyncApp, Global, Window};
+use gpui_kit::{AnyWindowHandle, App, AsyncApp, Global, WeakEntity, Window};
 use rf_core::{Entry, Location};
 use rf_win::drives::DriveKind;
 use rf_win::network::awdl::{self, Link, Unavailable};
@@ -26,23 +26,58 @@ fn local_file(entry: &Entry) -> bool {
     !entry.is_dir() && !entry.is_symlink() && !entry.is_cloud_placeholder()
 }
 
+fn enabled(cx: &App) -> bool {
+    cx.global::<crate::settings::Settings>().airdrop_enabled
+}
+
+fn menu_path<'a>(enabled: bool, dir: &'a Path, items: &'a [PathBuf], has_selection: bool) -> Option<&'a Path> {
+    if !enabled {
+        return None;
+    }
+    match items {
+        [] if !has_selection => Some(dir),
+        [file] if file.parent() == Some(dir) => Some(file),
+        _ => None,
+    }
+}
+
 impl FolderView {
-    pub(crate) fn airdrop_action(&self, file: Option<&Path>, cx: &App) -> Option<Item> {
+    pub(crate) fn offer_airdrop(&self, items: &[PathBuf], menu: WeakEntity<MenuView>, cx: &mut App) {
+        let Some(action) = self.airdrop_action(items, cx) else { return };
+        // The bridge can appear or disappear between menu opens even while the internet connection stays the same.
+        cx.spawn(async move |cx| {
+            if !cx.background_executor().spawn(async { awdl::ready() }).await {
+                return;
+            }
+            cx.update(|cx| {
+                if let Some(view) = menu.upgrade() && fluent_menu::is_showing(&view, cx) && enabled(cx) {
+                    view.update(cx, |m, cx| {
+                        m.append_row(action);
+                        cx.notify();
+                    });
+                }
+            });
+        }).detach();
+    }
+
+    fn airdrop_action(&self, items: &[PathBuf], cx: &App) -> Option<Item> {
         let Location::Path(dir) = self.location() else { return None };
+        let path = menu_path(enabled(cx), dir, items, !self.selected.is_empty())?;
         let drives = &self.places.read(cx).drives;
         if self.picking || !local_folder(dir, |letter| drives.iter().find(|d| d.letter == letter).map(|d| d.kind)) {
             return None;
         }
-        let (label, icon, path) = if let Some(file) = file {
+        let send = !items.is_empty();
+        let (label, icon) = if send {
             let &[ix] = self.acted_on().as_slice() else { return None };
-            if !local_file(self.entries.get(ix as usize)?) || file.parent() != Some(dir.as_path()) {
+            if !local_file(self.entries.get(ix as usize)?) {
                 return None;
             }
-            (t!("AirDrop ile gönder (deneysel)…"), L::Send, file.to_path_buf())
+            (t!("AirDrop ile gönder (deneysel)…"), L::Send)
         } else {
-            (t!("AirDrop ile al (deneysel)…"), L::Download, dir.clone())
+            (t!("AirDrop ile al (deneysel)…"), L::Download)
         };
-        let send = file.is_some();
+        let path = path.to_path_buf();
         Some(Item::action(label, MenuIcon::Lucide(icon), move |window, cx| {
             start(path.clone(), send, window, cx);
         }).enabled(!cx.has_global::<Progress>()))
@@ -99,7 +134,7 @@ fn clear_progress(cx: &mut App) {
 }
 
 fn start(path: PathBuf, send: bool, window: &mut Window, cx: &mut App) {
-    if cx.has_global::<Progress>() {
+    if !enabled(cx) || cx.has_global::<Progress>() {
         return;
     }
     cx.set_global(Progress(t!("AirDrop bağdaştırıcıları aranıyor…")));
@@ -119,10 +154,14 @@ fn start(path: PathBuf, send: bool, window: &mut Window, cx: &mut App) {
             }
             return;
         };
-        if owner.update(cx, |_, _, cx| {
+        if !owner.update(cx, |_, _, cx| {
+            if !enabled(cx) {
+                return false;
+            }
             cx.set_global(Progress(if send { t!("AirDrop cihazı aranıyor…") } else { t!("AirDrop ile bir dosya bekleniyor (60 sn)…") }));
             cx.refresh_windows();
-        }).is_err() {
+            true
+        }).unwrap_or(false) {
             cx.update(clear_progress);
             return;
         }
@@ -249,7 +288,7 @@ fn transfer(link: &Link, path: &Path, send: bool, ask: Question) -> anyhow::Resu
 
 #[cfg(test)]
 mod tests {
-    use super::{Unavailable, approved, local_file, local_folder, picked, recipient, unavailable};
+    use super::{Unavailable, approved, local_file, local_folder, menu_path, picked, recipient, unavailable};
     use futures::channel::oneshot;
     use rf_core::Entry;
     use rf_win::drives::DriveKind;
@@ -272,6 +311,19 @@ mod tests {
         let message = unavailable(Unavailable::NoLink(radios.clone()));
         assert!(message.contains(&radios.join("\n")));
         assert!(!unavailable(Unavailable::NoLink(Vec::new())).contains("\n\n"));
+    }
+
+    #[test]
+    fn airdrop_only_checks_for_an_adapter_after_opt_in_and_for_one_target() {
+        let dir = Path::new(r"C:\Pictures");
+        let files = [dir.join("one.jpg"), dir.join("two.jpg")];
+        assert_eq!(menu_path(false, dir, &[], false), None);
+        assert_eq!(menu_path(false, dir, &files[..1], true), None);
+        assert_eq!(menu_path(true, dir, &[], false), Some(dir));
+        assert_eq!(menu_path(true, dir, &files[..1], true), Some(files[0].as_path()));
+        assert_eq!(menu_path(true, dir, &[], true), None);
+        assert_eq!(menu_path(true, dir, &files, true), None);
+        assert_eq!(menu_path(true, dir, &[dir.join("other\\file.jpg")], true), None);
     }
 
     #[test]

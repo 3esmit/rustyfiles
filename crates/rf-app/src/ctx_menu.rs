@@ -210,6 +210,8 @@ impl FolderView {
         };
         let MenuJob { first: rx, later: rx_later, open_with: rx_ow } = job;
         let menu_weak = menu_view.downgrade();
+        #[cfg(windows)]
+        self.offer_airdrop(&items, menu_weak.clone(), cx);
         // "Open with" on its own thread (issue 2115, 2756): it must not wait for the menu job above.
         let ow_weak = menu_weak.clone();
         let ow_me = me.clone();
@@ -839,10 +841,6 @@ impl FolderView {
         if !in_archive && crate::ferry::running(cx) {
             v.push(Item::sub(t!("Ferry ile gönder"), icon(L::Send), crate::ferry::menu_items(items, cx)));
         }
-        #[cfg(windows)]
-        if !in_archive && let [file] = items {
-            v.extend(self.airdrop_action(Some(file), cx));
-        }
         if !self.is_search() && !in_archive && crate::bulk_rename::can_bulk_rename(items) {
             let b = items.to_vec();
             v.push(Item::action(t!("Toplu yeniden adlandır…"), icon(L::PencilLine), act(me, move |_, _, cx| cx.emit(FolderEvent::BulkRename(b.clone())))).hint("F2"));
@@ -974,10 +972,6 @@ impl FolderView {
         // HyperDownload installed: a link downloaded into this folder (it was only in the command palette)
         if !in_archive && !rf_win::ftp::is_remote(dir) && crate::addons::installed(crate::hyperdownload::ID).is_some() {
             v.push(Item::action(t!("Bağlantıdan indir…"), icon(L::Download), act(me, |v, w, cx| v.download_from_link(w, cx))));
-        }
-        #[cfg(windows)]
-        if !in_archive && self.selected.is_empty() {
-            v.extend(self.airdrop_action(None, cx));
         }
         let d = dir.to_path_buf();
         v.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));

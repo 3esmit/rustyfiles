@@ -144,6 +144,10 @@ fn hidden(part: &str, cx: &App) -> bool {
     without(part) || cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_cc_hidden.iter().any(|h| h == part))
 }
 
+fn airdrop_enabled(cx: &App) -> bool {
+    cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.airdrop_enabled)
+}
+
 /// How long a network's row says "connecting" after it was chosen, when Windows never says it is connected.
 const JOIN_WAIT: Duration = Duration::from_secs(16);
 /// How long a Bluetooth device's row says "connecting" or "disconnecting" after its sound was asked to.
@@ -407,7 +411,7 @@ impl CcView {
         let wifi = self.wifi.as_ref().filter(|_| !hidden("wifi", cx));
         let bt = self.bluetooth.as_ref().filter(|_| !hidden("bluetooth", cx));
         let mut tiles = cc_model::tiles(net.as_ref(), wifi, bt, self.battery.as_ref().filter(|_| !hidden("battery", cx)));
-        if wifi.is_some() && self.dedicated_link().is_some() {
+        if wifi.is_some() && self.dedicated_link(cx).is_some() {
             tiles.insert(0, Tile::Wifi);
         }
         // a PC with a wired card always has the network tile: its button turns the card on and off, also while the PC is on Wi-Fi or
@@ -541,8 +545,8 @@ impl CcView {
         self.detail == Some(d) && self.unfold.opening()
     }
 
-    fn dedicated_link(&self) -> Option<AirDropLink> {
-        self.dedicated.filter(|_| cc_model::dedicated_wifi(self.guarded, crate::shell::mode(), self.wifi.as_ref()))
+    fn dedicated_link(&self, cx: &App) -> Option<AirDropLink> {
+        self.dedicated.filter(|_| cc_model::dedicated_wifi(airdrop_enabled(cx), self.guarded, crate::shell::mode(), self.wifi.as_ref()))
     }
 
     /// Wi-Fi as it is shown: the radio's state is what the user has just pressed for while Windows has not yet said so.
@@ -693,7 +697,7 @@ impl CcView {
         }
         // the list of networks is asked for afresh when it is opened
         if self.is_open(Detail::Wifi)
-            && self.dedicated_link().is_none()
+            && self.dedicated_link(cx).is_none()
             && let Some(live) = &self.live
         {
             live.wifi.scan();
@@ -948,7 +952,7 @@ impl CcView {
         // who uses the microphone and the camera, Windows' dark mode and the power mode: read off this thread now, and the first
         // of them again every few seconds while the panel is open
         // A dedicated card has no WLAN events. Refresh its link only while the panel is open.
-        let mut check_card = self.guarded;
+        let mut check_card = self.guarded && airdrop_enabled(cx) && !hidden("wifi", cx);
         let seen = cx.spawn(async move |this, cx| {
             loop {
                 let read = cx.background_executor().spawn(async move {
@@ -961,7 +965,7 @@ impl CcView {
                 cx.background_executor().timer(IN_USE_POLL).await;
                 // (the mixer too, while the list of outputs is out: a program that began to play gets its row)
                 let Ok(shown) = this.update(cx, |me, cx| {
-                    check_card = cc_model::dedicated_wifi(me.guarded, crate::shell::mode(), me.wifi.as_ref()) && !hidden("wifi", cx);
+                    check_card = cc_model::dedicated_wifi(airdrop_enabled(cx), me.guarded, crate::shell::mode(), me.wifi.as_ref()) && !hidden("wifi", cx);
                     if me.shown && me.is_open(Detail::Mixer) {
                         me.read_mixer(cx);
                     }
@@ -1455,7 +1459,7 @@ impl CcView {
         for t in tiles {
             let act = cc_model::detail_of(t).map_or(TileAct::Page("ms-settings:powersleep"), TileAct::Detail);
             items.push(match t {
-                Tile::Wifi if self.dedicated_link().is_some() => {
+                Tile::Wifi if self.dedicated_link(cx).is_some() => {
                     let text = cc_model::TileText { title: "Wi-Fi".into(), subtitle: t!("Yalnız AirDrop").into(), active: false };
                     self.tile("cc-wifi", L::WifiOff, text, None, look, act, None, cx)
                 }
@@ -2026,7 +2030,7 @@ impl CcView {
 
     /// Wi-Fi: its switch, the networks in range (see `choose_network` for what a click does), Windows' Wi-Fi page.
     fn detail_wifi(&self, look: &Look, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
-        if let Some(link) = self.dedicated_link() {
+        if let Some(link) = self.dedicated_link(cx) {
             let head = self.detail_head("MediaTek MT7925 · AirDrop".into(), None, look, cx);
             return (head, vec![
                 self.detail_line(t!("Bu sürücüyle Wi-Fi ağına bağlanılamaz."), look),

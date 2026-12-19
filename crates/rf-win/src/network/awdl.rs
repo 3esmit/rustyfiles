@@ -1,6 +1,6 @@
-//! AWDL is a separate link even when one card handles both it and ordinary Wi-Fi.
-//! The MT7925 and RTL8852CE Windows radios both expose an awdlN tunnel. Never
-//! open the physical adapter, and never treat a VPN as a radio by its type alone.
+//! Discover an existing awdlN link without opening the physical adapter.
+//! Only the dedicated MT7925 with Wintun has been tested on hardware.
+//! A virtual adapter's type alone cannot distinguish AWDL from a VPN.
 
 use std::net::{Ipv6Addr, SocketAddrV6};
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -144,6 +144,11 @@ fn select(
     }
     found.sort_by(|a, b| a.alias.cmp(&b.alias));
     Ok(found)
+}
+
+/// Menu probe on a worker. Only inspect local interfaces, skipping PCI diagnostics and peer discovery.
+pub fn ready() -> bool {
+    scan().is_ok_and(|links| !links.is_empty())
 }
 
 pub fn links() -> Result<Vec<Link>, Unavailable> {

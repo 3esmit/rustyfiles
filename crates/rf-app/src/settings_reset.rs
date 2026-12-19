@@ -181,7 +181,7 @@ const FIELD_NAMES: &[&str] = &[
     "keybindings", "dialog_folders", "dialog_last_folders", "dialog_windows_apps", "window", 
     "window_display", "date_format", "startup", "startup_pages", "focus_new_tab", "reuse_existing_tab", "new_tab_opens", 
     "new_tab_folder", "last_tab_close", "tab_close_buttons", "tabs_reach_top", "menu_side_buttons", 
-    "menu_show_all", "new_tab_address", "backspace_to_parent", "tc_keys", "tc_confirm_ops", "this_pc_opens_home", "ctrl_number_tabs", 
+    "menu_show_all", "airdrop_enabled", "new_tab_address", "backspace_to_parent", "tc_keys", "tc_confirm_ops", "this_pc_opens_home", "ctrl_number_tabs",
     "ctrl_9_last_tab", "pages_in_new_tab", "item_hover_details", "launch_in_new_window", "reuse_window_on_launch", 
     "sessions_in_this_window", "dual_pane_new_tabs", "reveal_single_pane", "dual_pane_close", 
     "dual_pane_vertical", "dual_pane_paths", "pane_nav_buttons", "dual_pane_tab_titles", "dual_pane_tab_card", "dual_pane_split", "menu",
@@ -273,7 +273,7 @@ const FIELDS_ON: &[(Sub, &[&str])] = &[
     (Sub::Tags, &[]),
     (Sub::Aliases, &["folder_aliases"]),
     (Sub::FileTypes, &["open_packaged_alone", "open_rules"]),
-    (Sub::ContextMenu, &["menu", "menu_show_all", "menu_side_buttons", "menu_windows_icons", "show_flatten"]),
+    (Sub::ContextMenu, &["airdrop_enabled", "menu", "menu_show_all", "menu_side_buttons", "menu_windows_icons", "show_flatten"]),
     (Sub::Shortcuts, &["keybindings", "palette_folder_history", "snip_autosave", "tab_focus_cycle"]),
     (Sub::Scrolling, &["smooth_scroll"]),
     // (the HyperMouse page had no row here: its "Reset to defaults" changed nothing, reported on Discord for 1.3.0)

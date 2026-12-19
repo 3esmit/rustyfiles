@@ -67,10 +67,10 @@ pub enum Tile {
     Battery,
 }
 
-/// Only the replacement shell explains a dedicated card. A Windows radio,
+/// Only the replacement shell with AirDrop enabled explains a dedicated card. A Windows radio,
 /// even when switched off, keeps its own controls.
-pub fn dedicated_wifi(guarded: bool, mode: Option<ShellMode>, wifi: Option<&WifiSnapshot>) -> bool {
-    guarded && mode == Some(ShellMode::Shell) && wifi.is_some_and(|w| !w.available)
+pub fn dedicated_wifi(airdrop_enabled: bool, guarded: bool, mode: Option<ShellMode>, wifi: Option<&WifiSnapshot>) -> bool {
+    airdrop_enabled && guarded && mode == Some(ShellMode::Shell) && wifi.is_some_and(|w| !w.available)
 }
 
 /// The connectivity tiles this machine gets, in their order. A tile whose source is not there (no Wi-Fi or Bluetooth radio, no
@@ -1156,13 +1156,14 @@ mod tests {
     fn airdrop_only_fills_in_for_missing_windows_wifi_in_the_replacement_shell() {
         let absent = WifiSnapshot::default();
         let shell = Some(ShellMode::Shell);
-        assert!(dedicated_wifi(true, shell, Some(&absent)));
-        assert!(!dedicated_wifi(false, shell, Some(&absent)));
-        assert!(!dedicated_wifi(true, Some(ShellMode::Beside), Some(&absent)));
-        assert!(!dedicated_wifi(true, None, Some(&absent)));
-        assert!(!dedicated_wifi(true, shell, None));
+        assert!(dedicated_wifi(true, true, shell, Some(&absent)));
+        assert!(!dedicated_wifi(false, true, shell, Some(&absent)));
+        assert!(!dedicated_wifi(true, false, shell, Some(&absent)));
+        assert!(!dedicated_wifi(true, true, Some(ShellMode::Beside), Some(&absent)));
+        assert!(!dedicated_wifi(true, true, None, Some(&absent)));
+        assert!(!dedicated_wifi(true, true, shell, None));
         for power in [Power::On, Power::Off, Power::Disabled] {
-            assert!(!dedicated_wifi(true, shell, Some(&wifi(power, &[]))));
+            assert!(!dedicated_wifi(true, true, shell, Some(&wifi(power, &[]))));
         }
         assert_eq!(awdl_status(AirDropLink::Active, EN), "Local AWDL link active");
         assert_eq!(awdl_status(AirDropLink::Inactive, EN), "Local AWDL link inactive");

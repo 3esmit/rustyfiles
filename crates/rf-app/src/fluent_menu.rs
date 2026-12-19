@@ -1207,17 +1207,22 @@ impl MenuView {
         }
     }
 
+    /// Add a late command at the end so an open submenu and the keyboard highlight keep their indices.
+    pub(crate) fn append_row(&mut self, item: Item) {
+        let mut root: Vec<Item> = self.root.iter().cloned().collect();
+        root.push(Item::Separator);
+        root.push(item);
+        self.root = Rc::new(without_stray_separators(root));
+        self.root_gen += 1;
+        self.glides.borrow_mut().clear();
+    }
+
     pub fn set_pending(&mut self, key: &'static str, p: Pending, cx: &mut Context<Self>) {
         self.pending_since.remove(key);
         let empty = matches!(&p, Pending::Ready(v) if v.is_empty());
         // a held-back row whose items came: it joins the menu at the end
         if !empty && matches!(p, Pending::Ready(_)) && let Some(item) = self.held.remove(key) {
-            let mut root: Vec<Item> = self.root.iter().cloned().collect();
-            root.push(Item::Separator);
-            root.push(item);
-            self.root = Rc::new(without_stray_separators(root));
-            self.root_gen += 1;
-            self.glides.borrow_mut().clear();
+            self.append_row(item);
         }
         self.pending.insert(key, p);
         // Nothing came for a submenu that has nothing else to show: its row goes, rather than opening on "No other options"

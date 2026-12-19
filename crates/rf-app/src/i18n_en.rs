@@ -2941,6 +2941,8 @@ pub const EN: &[(&str, &str)] = &[
     ("AirDrop ile gönder (deneysel)…", "Send via AirDrop (preview)…"),
     ("AirDrop ile al (deneysel)…", "Receive via AirDrop (preview)…"),
     ("AirDrop (deneysel)", "AirDrop (preview)"),
+    ("AirDrop komutlarını göster (deneysel)", "Show AirDrop commands (experimental)"),
+    ("Göndermek için yerel bir dosyaya, almak için klasörde boş bir yere sağ tıklayın. Etkin bir AWDL bağlantısı gerekir.", "Right-click a local file to send it or an empty area in a folder to receive a file. Requires an active AWDL link."),
     ("AirDrop bağdaştırıcıları aranıyor…", "Looking for AirDrop adapters…"),
     ("Bu aktarım için bir AWDL bağdaştırıcısı seçin.", "Choose an AWDL adapter for this transfer."),
     ("AirDrop cihazı aranıyor…", "Looking for an AirDrop device…"),

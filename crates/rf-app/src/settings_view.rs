@@ -2188,6 +2188,14 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Kapalıyken seyrek kullanılan komutlar (Çoğalt, Kullanan programlar, Kalıcı olarak sil, Kısayol oluştur, takma ad, disk kullanımı…) menüde gösterilmez; Shift+sağ tık hepsini gösterir.")),
         sw("menu-all", p, s.menu_show_all, |s, v| s.menu_show_all = v),
     ));
+    #[cfg(windows)]
+    v.push(card(
+        p,
+        L::Send,
+        t!("AirDrop komutlarını göster (deneysel)"),
+        Some(t!("Göndermek için yerel bir dosyaya, almak için klasörde boş bir yere sağ tıklayın. Etkin bir AWDL bağlantısı gerekir.")),
+        sw("airdrop-enabled", p, s.airdrop_enabled, |s, v| s.airdrop_enabled = v),
+    ));
     part_at(v.len(), Sub::Tabs);
     v.push(card(
         p,
@@ -8063,6 +8071,7 @@ mod placement_tests {
         let on = |func: &str, title: &str| sub_in_source(func, title);
         // Discord, Dugl: the context menu's switches are with the context menu now, not among the tabs
         assert_eq!(on("general", "Sağ tık menüsünde her zaman tüm komutlar").as_deref(), Some("ContextMenu"));
+        assert_eq!(on("general", "AirDrop komutlarını göster (deneysel)").as_deref(), Some("ContextMenu"));
         assert_eq!(on("general", "Benzer komutlar satırın yanında düğme olarak").as_deref(), Some("ContextMenu"));
         assert_eq!(on("general", "Sekmelerde kapatma düğmesi").as_deref(), Some("Tabs"));
         assert_eq!(on("general", "Dil"), None, "the language stays on the page's own sub-page");
