@@ -29,7 +29,7 @@ fn pair(accept: bool, collision: bool, fail_mark: bool) -> Result<()> {
             ensure!(!fail_mark, "Cannot mark the download");
             Ok(())
         }));
-        let sent = send_to(|| Ok(addr), &path, |peer| {
+        let sent = send_to("[::1]:0".parse().unwrap(), || Ok(addr), &path, |peer| {
             assert!(std::fs::rename(&path, path.with_extension("old")).is_err());
             peer == "RustyFiles"
         });
@@ -71,6 +71,24 @@ fn discovery_requires_a_scoped_link() {
     for address in ["[::1]:0", "[fe80::1234]:0", "[2001:db8::1]:0"] {
         assert!(Discovery::on("awdl0", address.parse().unwrap()).is_err());
     }
+}
+
+#[tokio::test]
+async fn outgoing_connections_stay_on_the_selected_link() -> Result<()> {
+    let listener = TcpListener::bind("[::1]:0")?;
+    let SocketAddr::V6(peer) = listener.local_addr()? else { unreachable!() };
+    let local: SocketAddrV6 = "[::1]:0".parse()?;
+    let mut other = peer;
+    other.set_scope_id(7);
+    assert!(connect_from(local, other).await.unwrap_err().to_string().contains("different interface"));
+    // An occupied source endpoint must fail instead of falling back to the OS default.
+    let occupied = TcpListener::bind("[::1]:0")?;
+    let SocketAddr::V6(source) = occupied.local_addr()? else { unreachable!() };
+    assert!(connect_from(source, peer).await.is_err());
+    let connection = connect_from(local, peer).await?;
+    assert_eq!(connection.local_addr()?.ip(), *local.ip());
+    assert_eq!(connection.peer_addr()?, SocketAddr::V6(peer));
+    Ok(())
 }
 
 // A minimal independent wire fixture. A sender may pipeline the request and wait
@@ -145,7 +163,7 @@ fn decline_or_a_changed_receiver_stops_before_the_name_is_sent() -> Result<()> {
         let listener = TcpListener::bind("[::1]:0")?;
         listener.set_nonblocking(true)?;
         let SocketAddr::V6(addr) = listener.local_addr()? else { unreachable!() };
-        let sender = std::thread::spawn(move || send_to(|| Ok(addr), &source, |_| approve));
+        let sender = std::thread::spawn(move || send_to("[::1]:0".parse().unwrap(), || Ok(addr), &source, |_| approve));
         let next = || -> Result<_> {
             accept(&listener, &server()?.1, Instant::now() + Duration::from_secs(5), &mut None, || Ok(()))
         };

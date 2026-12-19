@@ -6,9 +6,10 @@ use crate::prompt::{self, Button, Kind};
 use crate::t;
 use futures::channel::oneshot;
 use gpui_kit::assets::IconName as L;
-use gpui_kit::{App, Global, Window};
+use gpui_kit::{AnyWindowHandle, App, AsyncApp, Global, Window};
 use rf_core::{Entry, Location};
 use rf_win::drives::DriveKind;
+use rf_win::network::awdl::{self, Link, Unavailable};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -48,21 +49,89 @@ impl FolderView {
     }
 }
 
+fn unavailable(error: Unavailable) -> String {
+    match error {
+        Unavailable::NoLink(radios) => {
+            let mut message = t!("AirDrop için etkin bir Apple Wireless Direct Link (AWDL) bağlantısı gerekir. Normal Wi-Fi sürücüsü tek başına bu bağlantıyı sağlamaz.").to_string();
+            if !radios.is_empty() {
+                message.push_str(&format!("\n\n{}\n{}", t!("Algılanan Wi-Fi bağdaştırıcıları ve sürücüleri"), radios.join("\n")));
+            }
+            message
+        }
+        Unavailable::NotReady => t!("AWDL bağdaştırıcısı henüz hazır değil. IPv6 bağlantısı kurulduğunda yeniden deneyin.").to_string(),
+        Unavailable::LookupFailed => t!("Windows ağ bağdaştırıcıları okunamadı.").to_string(),
+    }
+}
+
+async fn choose_link(owner: AnyWindowHandle, cx: &mut AsyncApp) -> Result<Option<Link>, Unavailable> {
+    let mut links = cx.background_executor().spawn(async { awdl::links() }).await?;
+    if links.len() == 1 {
+        return Ok(links.pop());
+    }
+    let cancel = links.len();
+    let Ok(Some(pick)) = owner.update(cx, |_, window, cx| {
+        if prompt::active_id(window, cx).is_some() {
+            return None;
+        }
+        let mut labels: Vec<_> = links.iter().map(|l| (l.alias.clone().into(), Kind::Normal)).collect();
+        labels.push((t!("İptal").into(), Kind::Normal));
+        Some(prompt::pick_rich_with_default(t!("AirDrop (deneysel)"), t!("Bu aktarım için bir AWDL bağdaştırıcısı seçin.").into(), None, labels, cancel, window, cx))
+    }) else { return Ok(None) };
+    // Closing the owner can leave its dialog alive. Cancel the pending choice then too.
+    let (stop, closed) = oneshot::channel();
+    let mut stop = Some(stop);
+    let _watch = cx.update(|cx| cx.on_window_closed(move |_, id| {
+        if id == owner.window_id() {
+            stop.take();
+        }
+    }));
+    Ok(picked(links, pick, closed).await)
+}
+
+async fn picked<T>(links: Vec<T>, pick: oneshot::Receiver<usize>, closed: oneshot::Receiver<()>) -> Option<T> {
+    let futures::future::Either::Right((Ok(ix), _)) = futures::future::select(closed, pick).await else { return None };
+    links.into_iter().nth(ix)
+}
+
+fn clear_progress(cx: &mut App) {
+    cx.remove_global::<Progress>();
+    cx.refresh_windows();
+}
+
 fn start(path: PathBuf, send: bool, window: &mut Window, cx: &mut App) {
     if cx.has_global::<Progress>() {
         return;
     }
-    cx.set_global(Progress(if send { t!("AirDrop cihazı aranıyor…") } else { t!("AirDrop ile bir dosya bekleniyor (60 sn)…") }));
+    cx.set_global(Progress(t!("AirDrop bağdaştırıcıları aranıyor…")));
     cx.refresh_windows();
     let owner = window.window_handle();
-    let (ask, question) = oneshot::channel();
-    let (done, result) = oneshot::channel();
-    // Listening and waiting for an answer can each take a minute. Keep both off the UI and the shared worker pool.
-    let _ = std::thread::Builder::new().name("rf-airdrop".into()).spawn(move || {
-        let _ = done.send(transfer(&path, send, ask));
-    });
     cx.spawn(async move |cx| {
         let title = t!("AirDrop (deneysel)");
+        let selection = choose_link(owner, cx).await;
+        let Ok(Some(link)) = selection else {
+            cx.update(clear_progress);
+            if let Err(e) = selection {
+                let _ = owner.update(cx, |_, window, cx| {
+                    if prompt::active_id(window, cx).is_none() {
+                        prompt::notice(title, unavailable(e), window, cx);
+                    }
+                });
+            }
+            return;
+        };
+        if owner.update(cx, |_, _, cx| {
+            cx.set_global(Progress(if send { t!("AirDrop cihazı aranıyor…") } else { t!("AirDrop ile bir dosya bekleniyor (60 sn)…") }));
+            cx.refresh_windows();
+        }).is_err() {
+            cx.update(clear_progress);
+            return;
+        }
+        let (ask, question) = oneshot::channel();
+        let (done, result) = oneshot::channel();
+        // Listening and waiting for an answer can each take a minute. Keep both off the UI and the shared worker pool.
+        let _ = std::thread::Builder::new().name("rf-airdrop".into()).spawn(move || {
+            let _ = done.send(transfer(&link, &path, send, ask));
+        });
         let mut dialog = None;
         if let Ok((message, answer)) = question.await {
             let _ = owner.update(cx, |_, window, cx| {
@@ -88,10 +157,7 @@ fn start(path: PathBuf, send: bool, window: &mut Window, cx: &mut App) {
             Ok(Err(e)) => format!("{}\n{e:#}", t!("AirDrop aktarımı başarısız oldu.")),
             Err(_) => t!("İşlem beklenmedik şekilde sonlandı").to_string(),
         };
-        cx.update(|cx| {
-            cx.remove_global::<Progress>();
-            cx.refresh_windows();
-        });
+        cx.update(clear_progress);
         // A timed-out offer can still be on screen, including as a separate window. Leave other dialogs alone.
         while owner.update(cx, |_, window, cx| {
             if let Some(active) = prompt::active_id(window, cx) {
@@ -115,8 +181,7 @@ fn approved(ask: Question, message: String) -> bool {
     ask.send((message, answer)).is_ok() && reply.recv_timeout(Duration::from_secs(60)).is_ok()
 }
 
-fn transfer(path: &Path, send: bool, ask: Question) -> anyhow::Result<String> {
-    let (adapter, link) = rf_win::network::awdl_link().ok_or_else(|| anyhow::anyhow!("{}", t!("Windows'ta etkin bir Apple Wireless Direct Link (AWDL) bağlantısı yok. AirDrop için AWDL uyumlu bir sürücü gerekir.")))?;
+fn transfer(link: &Link, path: &Path, send: bool, ask: Question) -> anyhow::Result<String> {
     // A drive can be remapped or the selected item replaced after the menu opens.
     let local = t!("AirDrop için yerel bir dosya veya klasör seçin.");
     anyhow::ensure!(!rf_win::drives::is_network_path(path), "{local}");
@@ -126,19 +191,27 @@ fn transfer(path: &Path, send: bool, ask: Question) -> anyhow::Result<String> {
     if !send {
         anyhow::ensure!(rf_win::fileinfo::supports_named_streams(path), "{}", t!("İndirilen dosyaları işaretlemek için NTFS gibi alternatif veri akışlarını destekleyen bir disk seçin."));
     }
+    let changed = t!("Seçilen AWDL bağlantısı değişti. Aktarımı yeniden başlatın.");
+    anyhow::ensure!(link.is_current(), "{changed}");
+    let mut replaced = false;
     let confirm = |peer: &str, name: &str| {
         let device = if send { t!("Alıcı doğrulanmadı") } else { t!("Gönderen doğrulanmadı") };
         let mut message = format!("{device}\n{peer}\n\n{}\n{name}", t!("Dosya adı"));
         if !send {
             message.push_str(&format!("\n\n{}\n{}", t!("Hedef"), path.display()));
         }
-        approved(ask, message)
+        if !approved(ask, message) {
+            return false;
+        }
+        // A restarted driver can reuse the old interface index while the question is open.
+        replaced = !link.is_current();
+        !replaced
     };
     if send {
         let name = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| anyhow::anyhow!("{local}"))?;
         // Already active receivers can still respond when Bluetooth is unavailable.
         let wake = rf_win::network::airdrop_wake().ok();
-        if rf_nearby::airdrop::send(&adapter, link, path, |peer| {
+        if rf_nearby::airdrop::send(&link.alias, link.address, path, |peer| {
             drop(wake);
             confirm(peer, name)
         })? {
@@ -146,20 +219,40 @@ fn transfer(path: &Path, send: bool, ask: Question) -> anyhow::Result<String> {
         }
     } else {
         let mark = |tmp: &Path| Ok(rf_win::fileinfo::mark_downloaded(tmp, "airdrop://nearby")?);
-        if let Some(saved) = rf_nearby::airdrop::receive(&adapter, link, path, confirm, mark)? {
+        if let Some(saved) = rf_nearby::airdrop::receive(&link.alias, link.address, path, confirm, mark)? {
             return Ok(format!("{}\n{}", t!("Dosya kaydedildi."), saved.display()));
         }
     }
+    anyhow::ensure!(!replaced, "{changed}");
     Ok(t!("İptal edildi").to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{approved, local_file, local_folder};
+    use super::{Unavailable, approved, local_file, local_folder, picked, unavailable};
     use futures::channel::oneshot;
     use rf_core::Entry;
     use rf_win::drives::DriveKind;
     use std::path::Path;
+
+    #[test]
+    fn only_an_explicit_choice_in_an_open_window_selects_a_link() {
+        for (answer, close, expected) in [(Some(1), false, Some("awdl1")), (Some(2), false, None), (None, false, None), (Some(0), true, None)] {
+            let (select, pick) = oneshot::channel();
+            let (stop, closed) = oneshot::channel();
+            if close { drop(stop); }
+            if let Some(index) = answer { select.send(index).unwrap(); } else { drop(select); }
+            assert_eq!(futures::executor::block_on(picked(vec!["awdl0", "awdl1"], pick, closed)), expected);
+        }
+    }
+
+    #[test]
+    fn missing_awdl_shows_the_detected_radios() {
+        let radios = vec!["MT7925 (mtkwecx)".to_string(), "RTL8852CE".to_string()];
+        let message = unavailable(Unavailable::NoLink(radios.clone()));
+        assert!(message.contains(&radios.join("\n")));
+        assert!(!unavailable(Unavailable::NoLink(Vec::new())).contains("\n\n"));
+    }
 
     #[test]
     fn only_known_local_folders_offer_airdrop() {

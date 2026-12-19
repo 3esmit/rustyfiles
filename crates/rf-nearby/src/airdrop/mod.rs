@@ -117,10 +117,22 @@ impl Write for Incoming {
 
 /// The callback runs on the calling worker, before even the file name leaves the PC.
 pub fn send(adapter: &str, link: SocketAddrV6, path: &Path, confirm: impl FnOnce(&str) -> bool) -> Result<bool> {
-    send_to(|| Discovery::on(adapter, link)?.find(link), path, confirm)
+    send_to(link, || Discovery::on(adapter, link)?.find(link), path, confirm)
 }
 
-fn send_to(find: impl FnOnce() -> Result<SocketAddrV6>, path: &Path, confirm: impl FnOnce(&str) -> bool) -> Result<bool> {
+async fn connect_from(link: SocketAddrV6, peer: SocketAddrV6) -> Result<TcpStream> {
+    ensure!(link.scope_id() == peer.scope_id(), "AirDrop peer is on a different interface");
+    // Windows can assign another link-local address to the tunnel. AWDL peers
+    // can only reply to the one derived from the radio's MAC address.
+    let tcp = tokio::net::TcpSocket::new_v6()?;
+    tcp.bind(SocketAddr::V6(link))?;
+    let stream = tokio::time::timeout(Duration::from_secs(5), tcp.connect(SocketAddr::V6(peer))).await??;
+    let stream = stream.into_std()?;
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+fn send_to(link: SocketAddrV6, find: impl FnOnce() -> Result<SocketAddrV6>, path: &Path, confirm: impl FnOnce(&str) -> bool) -> Result<bool> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
     let name = path.file_name().and_then(|s| s.to_str()).filter(|n| cpio::valid_name(n)).context("Invalid file name")?;
@@ -130,6 +142,7 @@ fn send_to(find: impl FnOnce() -> Result<SocketAddrV6>, path: &Path, confirm: im
     let meta = file.metadata()?;
     ensure!(meta.is_file() && meta.file_attributes() & 0x400 == 0 && meta.len() <= cpio::MAX_FILE, "AirDrop supports one regular file up to 512 MiB");
     let peer = find()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build()?;
     let (id, cert, key) = credentials()?;
     let mut pinned = None;
     let mut connect = |discovery: bool| -> Result<_> {
@@ -139,7 +152,7 @@ fn send_to(find: impl FnOnce() -> Result<SocketAddrV6>, path: &Path, confirm: im
         let config = if discovery { builder.with_no_client_auth() } else {
             builder.with_client_auth_cert(vec![cert.clone()], key.clone_key().into())?
         };
-        let mut tcp = TcpStream::connect_timeout(&SocketAddr::V6(peer), Duration::from_secs(5))?;
+        let mut tcp = runtime.block_on(connect_from(link, peer))?;
         socket(&tcp)?;
         let mut tls = ClientConnection::new(Arc::new(config), (*peer.ip()).into())?;
         tls.complete_io(&mut tcp)?;

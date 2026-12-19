@@ -12,44 +12,7 @@ use crate::wide::wide;
 const MAX_PREFERRED_LENGTH: u32 = u32::MAX;
 const ERROR_MORE_DATA: u32 = 234;
 
-/// Restrict AirDrop to an active AWDL link. A regular Wi-Fi or Ethernet address must
-/// never make a receiver visible on the LAN. Keep the scope for link-local TCP.
-pub fn awdl_link() -> Option<(String, std::net::SocketAddrV6)> {
-    use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfEntry2, GetUnicastIpAddressTable, MIB_IF_ROW2, MIB_UNICASTIPADDRESS_ROW};
-    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-    use windows::Win32::Networking::WinSock::{AF_INET6, IpDadStatePreferred};
-
-    let mut table = std::ptr::null_mut();
-    // SAFETY: IP Helper returns NumEntries IPv6 rows, valid up to FreeMibTable.
-    unsafe {
-        GetUnicastIpAddressTable(AF_INET6, &mut table).ok().ok()?;
-        let rows = std::slice::from_raw_parts(std::ptr::addr_of!((*table).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(), (*table).NumEntries as usize);
-        let link = rows.iter().find_map(|row| {
-            let ip = std::net::Ipv6Addr::from(row.Address.Ipv6.sin6_addr.u.Byte);
-            if !ip.is_unicast_link_local() || row.DadState != IpDadStatePreferred || row.InterfaceIndex == 0 {
-                return None;
-            }
-            let mut adapter = MIB_IF_ROW2 { InterfaceLuid: row.InterfaceLuid, ..Default::default() };
-            GetIfEntry2(&mut adapter).ok().ok()?;
-            let name = String::from_utf16_lossy(adapter.Alias.split(|&c| c == 0).next()?);
-            (adapter.OperStatus == IfOperStatusUp && awdl_name(&name)).then(|| (name, std::net::SocketAddrV6::new(ip, 0, 0, row.InterfaceIndex)))
-        });
-        FreeMibTable(table.cast());
-        link
-    }
-}
-
-fn awdl_name(alias: &str) -> bool {
-    alias.to_ascii_lowercase().strip_prefix("awdl").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
-#[test]
-fn only_numbered_awdl_interfaces_are_candidates() {
-    assert!(awdl_name("awdl0") && awdl_name("AWDL12"));
-    for name in ["Wi-Fi", "Ethernet", "awdl", "awdl0 VPN", "NotAWDL0"] {
-        assert!(!awdl_name(name));
-    }
-}
+pub mod awdl;
 
 // AirDrop BLE v3. A fresh tag per search and no contact hashes for Everyone mode.
 fn airdrop_payload(tag: u32) -> [u8; 20] {
