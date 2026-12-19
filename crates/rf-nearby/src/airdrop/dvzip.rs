@@ -5,7 +5,8 @@ use std::io::{self, Read};
 use flate2::{Decompress, FlushDecompress, Status};
 
 const STORED: u32 = 1 << 31;
-const BLOCK: usize = 64 * 1024;
+// iOS photo uploads can use 128 KiB blocks as well as the 64 KiB in DVZ-2.
+const BLOCK: usize = 128 * 1024;
 
 pub(super) struct Decoder<R: Read> {
     input: R,
@@ -42,7 +43,11 @@ impl<R: Read> Decoder<R> {
         // Leave room for zlib overhead on an incompressible block.
         let limit = if stored { BLOCK } else { BLOCK + 1024 };
         if len == 0 || len > limit {
+            log::debug!("AirDrop rejected DVZip chunk: stored={stored}, length={len}, limit={limit}");
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid DVZip chunk length"));
+        }
+        if len > 64 * 1024 {
+            log::debug!("AirDrop large DVZip chunk: stored={stored}, length={len}");
         }
         if stored {
             self.decoded.resize(len, 0);
@@ -86,6 +91,20 @@ mod tests {
     }
 
     #[test]
+    fn accepts_ios_photo_blocks_across_different_chunk_sizes() -> io::Result<()> {
+        let photo = vec![42; 128 * 1024];
+        let mut wire = (STORED | photo.len() as u32).to_be_bytes().to_vec();
+        wire.extend_from_slice(&photo);
+        wire.extend(compressed(&photo));
+        wire.extend(compressed(&photo[..64 * 1024]));
+        wire.extend(compressed(b"end"));
+        let mut output = Vec::new();
+        Decoder::new(&wire[..]).read_to_end(&mut output)?;
+        assert_eq!(output, [&photo[..], &photo, &photo[..64 * 1024], b"end"].concat());
+        Ok(())
+    }
+
+    #[test]
     fn mixed_blocks_and_short_reads() -> io::Result<()> {
         let full = vec![1; BLOCK];
         let wire = [compressed(&full), b"\x80\0\0\x03abc".to_vec(), compressed(b"xyz")].concat();
@@ -120,7 +139,8 @@ mod tests {
         let mut extra = compressed(b"ok");
         extra.push(0);
         extra[3] += 1;
-        for wire in [vec![0, 0], vec![0; 4], STORED.to_be_bytes().to_vec(), u32::MAX.to_be_bytes().to_vec(),
+        let oversized = (STORED | (BLOCK + 1) as u32).to_be_bytes();
+        for wire in [vec![0, 0], vec![0; 4], STORED.to_be_bytes().to_vec(), oversized.to_vec(), u32::MAX.to_be_bytes().to_vec(),
                      b"\x80\0\0\x03ab".to_vec(), compressed(&[]), compressed(&vec![0; BLOCK + 1]), corrupt, truncated, extra] {
             assert!(Decoder::new(&wire[..]).read_to_end(&mut Vec::new()).is_err());
         }
