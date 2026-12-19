@@ -148,16 +148,7 @@ fn airdrop_controls(cx: &App) -> bool {
         .is_some_and(|s| s.dock_airdrop_controls && s.dock_own_control_centre)
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct AirDropStatus {
-    ready: bool,
-}
-
-fn read_airdrop_status(enabled: bool) -> Option<AirDropStatus> {
-    if !enabled { return None; }
-    crate::addons::program("airdrop")?;
-    Some(AirDropStatus { ready: rf_win::network::awdl::ready() })
-}
+use super::airdrop_dock::{self, Status as AirDropStatus};
 
 fn airdrop_network_detail(wifi_visible: bool, network_visible: bool) -> Option<Detail> {
     if wifi_visible { Some(Detail::Wifi) }
@@ -167,7 +158,7 @@ fn airdrop_network_detail(wifi_visible: bool, network_visible: bool) -> Option<D
 
 #[cfg(test)]
 mod airdrop_network_tests {
-    use super::{Detail, airdrop_network_detail, read_airdrop_status};
+    use super::{Detail, airdrop_dock, airdrop_network_detail};
 
     #[test]
     fn airdrop_uses_wifi_when_visible_and_network_when_it_is_absent() {
@@ -179,7 +170,7 @@ mod airdrop_network_tests {
 
     #[test]
     fn an_off_setting_skips_the_addon_probe() {
-        assert!(read_airdrop_status(false).is_none());
+        assert!(airdrop_dock::status(false, true).is_none());
         assert!(!crate::settings::Settings::default().dock_airdrop_controls);
     }
 }
@@ -467,7 +458,7 @@ impl CcView {
         )
     }
 
-    fn open_airdrop(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_airdrop(&self, automatic: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.shown || self.closing || !airdrop_controls(cx) {
             return;
         }
@@ -480,14 +471,9 @@ impl CcView {
             crate::settings::ThemePref::Black => "black",
         };
         let lang = s.language.code().to_owned();
+        let shell = airdrop_dock::managed_shell();
         cx.spawn(async move |_, cx| {
-            let result = cx.background_spawn(async move {
-                let exe = crate::addons::program("airdrop").ok_or_else(|| t!("AirDrop eklentisi başlatılamadı.").to_string())?;
-                std::process::Command::new(exe)
-                    .args(["--theme", theme, "--lang", &lang])
-                    .spawn()
-                    .map_err(|e| e.to_string())
-            }).await;
+            let result = cx.background_spawn(async move { airdrop_dock::open(theme, &lang, automatic, shell) }).await;
             if let Err(error) = result {
                 let _ = owner.update(cx, |_, window, cx| {
                     crate::prompt::notice(t!("AirDrop eklentisi başlatılamadı."), error, window, cx);
@@ -583,7 +569,9 @@ impl CcView {
                 let mixer = if d == Detail::Mixer { cc_model::mixer_rows(&self.mixer_apps()) } else { 0 };
                 // (two: the field, and "Connect automatically" under it)
                 let asking = 2 * usize::from(d == Detail::Wifi && self.wifi_asking.is_some());
-                let airdrop = usize::from(self.airdrop_detail(cx) == Some(d));
+                let airdrop = if self.airdrop_detail(cx) == Some(d) {
+                    1 + usize::from(self.airdrop.as_ref().is_some_and(|s| s.receive_controls && (s.ready || s.session.is_some())))
+                } else { 0 };
                 let no_wifi = usize::from(airdrop != 0 && d == Detail::Network && self.wifi.as_ref().is_some_and(|w| !w.available));
                 let rows = cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref());
                 let settings_row = usize::from(d == Detail::Network && net.is_none());
@@ -1025,9 +1013,9 @@ impl CcView {
         // of them again every few seconds while the panel is open
         let seen = cx.spawn(async move |this, cx| {
             loop {
-                let Ok(enabled) = this.update(cx, |me, cx| me.shown && airdrop_controls(cx)) else { break };
+                let Ok((enabled, shell)) = this.update(cx, |me, cx| (me.shown && airdrop_controls(cx), airdrop_dock::managed_shell())) else { break };
                 let read = cx.background_executor().spawn(async move {
-                    (inuse::read(), toggles::is_dark(), toggles::power_mode(), read_airdrop_status(enabled))
+                    (inuse::read(), toggles::is_dark(), toggles::power_mode(), airdrop_dock::status(enabled, shell))
                 }).await;
                 if this.update(cx, |me, cx| me.apply(Ev::Seen(read.0, read.1, read.2, read.3), cx)).is_err() {
                     break;
@@ -2097,7 +2085,7 @@ impl CcView {
     fn detail_wifi(&self, look: &Look, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
         let w = self.wifi_now().unwrap_or_default();
         let mut rows = Vec::new();
-        rows.extend(self.airdrop_row(Detail::Wifi, look, cx));
+        self.airdrop_rows(Detail::Wifi, &mut rows, look, cx);
         match w.power {
             RadioPower::Disabled => rows.push(self.detail_line(t!("Kullanılamıyor"), look)),
             RadioPower::Off => rows.push(self.detail_line(t!("Wi-Fi kapalı"), look)),
@@ -2252,8 +2240,8 @@ impl CcView {
     fn detail_network(&self, look: &Look, words: Words, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
         let n = sysstate::network(cx).unwrap_or_default();
         let mut rows = Vec::new();
-        if let Some(row) = self.airdrop_row(Detail::Network, look, cx) {
-            rows.push(row);
+        if self.airdrop_detail(cx) == Some(Detail::Network) {
+            self.airdrop_rows(Detail::Network, &mut rows, look, cx);
             if self.wifi.as_ref().is_some_and(|wifi| !wifi.available) {
                 rows.push(self.detail_line(t!("Windows Wi-Fi denetimleri kullanılamıyor"), look));
             }
@@ -2270,11 +2258,35 @@ impl CcView {
         (self.detail_head(cc_model::network_text(&n, words).title, None, look, cx), rows)
     }
 
-    fn airdrop_row(&self, detail: Detail, look: &Look, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.airdrop_detail(cx) != Some(detail) { return None; }
-        let note = if self.airdrop?.ready { t!("AirDrop bağlantısı hazır") } else { t!("AirDrop bağlantısı kapalı") };
-        let click: RowClick = Rc::new(|this, window, cx| this.open_airdrop(window, cx));
-        Some(self.detail_row(("cc-airdrop", 0), Some(L::Send), t!("AirDrop'u aç").to_string(), Some(note.to_string()), None, look, Some(click), cx))
+    fn airdrop_rows(&self, detail: Detail, rows: &mut Vec<AnyElement>, look: &Look, cx: &mut Context<Self>) {
+        if self.airdrop_detail(cx) != Some(detail) { return; }
+        let Some(status) = &self.airdrop else { return };
+        let note = if status.ready { t!("AirDrop bağlantısı hazır") } else { t!("AirDrop bağlantısı kapalı") };
+        let click: RowClick = Rc::new(|this, window, cx| this.open_airdrop(false, window, cx));
+        rows.push(self.detail_row(("cc-airdrop", 0), Some(L::Send), t!("AirDrop'u aç").to_string(), Some(note.to_string()), None, look, Some(click), cx));
+        if !status.receive_controls { return; }
+        if let Some(session) = &status.session {
+            let seconds = session.remaining();
+            let note = format!("{:02}:{:02}", seconds / 60, seconds % 60);
+            let session = session.clone();
+            let click: RowClick = Rc::new(move |this, window, cx| {
+                if !this.shown || this.closing || !airdrop_controls(cx) { return; }
+                let shell = airdrop_dock::managed_shell();
+                let session = session.clone();
+                let owner = window.window_handle();
+                cx.spawn(async move |_, cx| {
+                    if let Err(err) = cx.background_spawn(async move { airdrop_dock::stop(&session, shell) }).await {
+                        let _ = owner.update(cx, |_, window, cx| {
+                            crate::prompt::notice(t!("AirDrop alımı durdurulamadı."), err, window, cx);
+                        });
+                    }
+                }).detach();
+            });
+            rows.push(self.detail_row(("cc-airdrop", 1), Some(L::X), t!("AirDrop alımını durdur").to_string(), Some(note), None, look, Some(click), cx));
+        } else if status.ready {
+            let click: RowClick = Rc::new(|this, window, cx| this.open_airdrop(true, window, cx));
+            rows.push(self.detail_row(("cc-airdrop", 1), Some(L::Download), t!("Herkesi 10 dakika otomatik kabul et…").to_string(), None, None, look, Some(click), cx));
+        }
     }
 
     /// The elements of one section (a detail's card is not one of them: `render_area`).

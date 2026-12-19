@@ -10,15 +10,19 @@ use std::path::{Path, PathBuf};
 
 const ID: &str = "airdrop";
 
-fn target<'a>(dir: &'a Path, items: &'a [PathBuf], background: bool) -> Option<(&'a Path, bool)> {
-    match items {
-        [] if background => Some((dir, false)),
-        [file] if !background && file.parent() == Some(dir) => Some((file, true)),
-        _ => None,
+fn target(dir: &Path, items: &[PathBuf], background: bool) -> Option<Vec<PathBuf>> {
+    if background {
+        return items.is_empty().then(|| vec![dir.to_owned()]);
     }
+    (1..=64).contains(&items.len()).then_some(())?;
+    items.iter().enumerate().all(|(i, file)| file.parent() == Some(dir) && !items[..i].contains(file))
+        .then(|| items.to_vec())
 }
 
-fn available() -> Option<PathBuf> {
+fn available(needs_batch: bool) -> Option<PathBuf> {
+    if needs_batch && crate::addons::installed(ID).is_none_or(|addon| crate::addons::newer("0.2.0", &addon.version)) {
+        return None;
+    }
     let program = crate::addons::program(ID)?;
     rf_win::network::awdl::ready().then_some(program)
 }
@@ -35,26 +39,27 @@ impl FolderView {
         {
             return;
         }
-        let Some((path, send)) = target(dir, items, background) else { return };
+        let Some(paths) = target(dir, items, background) else { return };
+        let send = !background;
         let drives = &self.places.read(cx).drives;
         if !rf_win::diskusage::drive_letter(dir).is_some_and(|letter| drives.iter().any(|d|
             d.letter == letter && matches!(d.kind, DriveKind::Fixed | DriveKind::Removable | DriveKind::RamDisk)))
         {
             return;
         }
+        let mut needs_batch = paths.len() > 1;
         if send {
             let acted = self.acted_on();
-            let [index] = acted.as_slice() else { return };
-            if self.entries.get(*index as usize).is_none_or(|entry|
-                entry.is_dir() || entry.is_symlink() || entry.is_cloud_placeholder())
-            {
-                return;
+            if acted.len() != paths.len() { return; }
+            for index in acted {
+                let Some(entry) = self.entries.get(index as usize) else { return };
+                if entry.is_symlink() || entry.is_cloud_placeholder() { return; }
+                needs_batch |= entry.is_dir();
             }
         }
-        let path = path.to_path_buf();
         cx.spawn(async move |cx| {
             // Check local state only. Opening a menu must never start the helper or the radio.
-            if cx.background_executor().spawn(async { available() }).await.is_none() {
+            if cx.background_executor().spawn(async move { available(needs_batch) }).await.is_none() {
                 return;
             }
             cx.update(|cx| {
@@ -77,16 +82,15 @@ impl FolderView {
                             ThemePref::Dark => "dark", ThemePref::Black => "black",
                         };
                         let lang = settings.language.code().to_owned();
-                        let path = path.clone();
+                        let paths = paths.clone();
                         cx.spawn(async move |cx| {
                             // The interface or installed version may have changed since the menu was opened.
                             let result = cx.background_executor().spawn(async move {
-                                let exe = available().ok_or_else(|| t!("AirDrop eklentisi ve etkin bir AWDL bağlantısı gerekir.").to_string())?;
-                                std::process::Command::new(exe)
-                                    .args(["--theme", theme, "--lang", &lang, if send { "--send" } else { "--receive" }])
-                                    .arg(path)
-                                    .spawn()
-                                    .map_err(|e| e.to_string())
+                                let exe = available(needs_batch).ok_or_else(|| t!("AirDrop eklentisi ve etkin bir AWDL bağlantısı gerekir.").to_string())?;
+                                let mut command = std::process::Command::new(exe);
+                                command.args(["--theme", theme, "--lang", &lang]);
+                                for path in paths { command.arg(if send { "--send" } else { "--receive" }).arg(path); }
+                                command.spawn().map_err(|e| e.to_string())
                             }).await;
                             if let Err(error) = result {
                                 let _ = owner.update(cx, |_, window, cx| {
@@ -111,10 +115,11 @@ mod tests {
         let dir = Path::new(r"C:\Pictures");
         let file = dir.join("ação --receive.png");
         let elsewhere = PathBuf::from(r"D:\Other\image.png");
-        assert_eq!(target(dir, &[], true), Some((dir, false)));
-        assert_eq!(target(dir, std::slice::from_ref(&file), false), Some((file.as_path(), true)));
+        assert_eq!(target(dir, &[], true), Some(vec![dir.to_owned()]));
+        assert_eq!(target(dir, std::slice::from_ref(&file), false), Some(vec![file.clone()]));
         assert_eq!(target(dir, &[], false), None);
         assert_eq!(target(dir, &[elsewhere], false), None);
-        assert_eq!(target(dir, &[file.clone(), file], false), None);
+        assert_eq!(target(dir, &[file.clone(), file.clone()], false), None);
+        assert_eq!(target(dir, &[file.clone(), dir.join("folder")], false), Some(vec![file, dir.join("folder")]));
     }
 }
