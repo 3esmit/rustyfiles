@@ -3,13 +3,17 @@
 //! A virtual adapter's type alone cannot distinguish AWDL from a VPN.
 
 use std::net::{Ipv6Addr, SocketAddrV6};
+use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2, GetUnicastIpAddressTable, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_PROP_VIRTUAL,
     MIB_IF_ROW2, MIB_UNICASTIPADDRESS_ROW,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{AF_INET6, IpDadStatePreferred};
-use windows::core::GUID;
+use windows::Win32::System::Threading::{
+    EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
+};
+use windows::core::{GUID, PCWSTR, w};
 use windows_registry::LOCAL_MACHINE;
 
 fn from_wide(raw: &[u16]) -> String {
@@ -144,6 +148,39 @@ fn select(
 
 /// Read-only interface check for the AirDrop add-on menus.
 pub fn ready() -> bool { scan().is_ok_and(|links| !links.is_empty()) }
+
+fn radio_request(attach: bool) -> PCWSTR {
+    if attach { w!(r"Local\RustyFiles.MT7925.v1.Attach") } else { w!(r"Local\RustyFiles.MT7925.v1.Detach") }
+}
+
+/// The separately started managed controller owns this event. An active
+/// request can be starting, ready or stopping. Check the link independently.
+pub fn dock_radio_active() -> Option<bool> {
+    unsafe {
+        let handle = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, w!(r"Local\RustyFiles.MT7925.v1.Active")).ok()?;
+        let state = WaitForSingleObject(handle, 0);
+        let _ = CloseHandle(handle);
+        let active = match state {
+            WAIT_OBJECT_0 => true,
+            WAIT_TIMEOUT => false,
+            _ => return None,
+        };
+        let request = OpenEventW(EVENT_MODIFY_STATE, false, radio_request(!active)).ok()?;
+        let _ = CloseHandle(request);
+        Some(active)
+    }
+}
+
+/// Request a fixed transition from the managed controller. The dock has no
+/// access to the physical adapter or to the controller's elevated tools.
+pub fn request_dock_radio(attach: bool) -> windows::core::Result<()> {
+    unsafe {
+        let handle = OpenEventW(EVENT_MODIFY_STATE, false, radio_request(attach))?;
+        let result = SetEvent(handle);
+        let _ = CloseHandle(handle);
+        result
+    }
+}
 
 #[cfg(test)]
 mod tests {

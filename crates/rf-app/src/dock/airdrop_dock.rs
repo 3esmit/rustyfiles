@@ -20,6 +20,14 @@ pub(super) struct Status {
     pub ready: bool,
     pub receive_controls: bool,
     pub session: Option<Session>,
+    pub radio_active: Option<bool>,
+}
+
+impl Status {
+    pub(super) fn rows(&self) -> usize {
+        1 + usize::from(self.radio_active.is_some())
+            + usize::from(self.receive_controls && (self.ready || self.session.is_some()))
+    }
 }
 
 pub(super) fn managed_shell() -> bool {
@@ -59,7 +67,8 @@ pub(super) fn status(enabled: bool, shell: bool) -> Option<Status> {
     let program = crate::addons::program(ID)?;
     let receive_controls = shell && receive_capable();
     let session = if receive_controls { state_directory().and_then(|dir| read_session(&dir, &program)) } else { None };
-    Some(Status { ready: rf_win::network::awdl::ready(), receive_controls, session })
+    let radio_active = if shell { rf_win::network::awdl::dock_radio_active() } else { None };
+    Some(Status { ready: rf_win::network::awdl::ready(), receive_controls, session, radio_active })
 }
 
 pub(super) fn open(theme: &str, lang: &str, automatic: bool, shell: bool) -> Result<(), String> {
@@ -107,5 +116,17 @@ mod tests {
         assert!(valid_token("0123456789abcdef0123456789abcdef"));
         assert!(!valid_token("../a9876543210fedcba9876543210fed"));
         assert!(!valid_token("abc"));
+    }
+
+    #[test]
+    fn dock_reserves_space_for_radio_controls_and_receive_policy_independently() {
+        let mut state = Status { ready: false, receive_controls: true, session: None, radio_active: None };
+        assert_eq!(state.rows(), 1);
+        state.radio_active = Some(false);
+        assert_eq!(state.rows(), 2);
+        state.ready = true;
+        assert_eq!(state.rows(), 3);
+        state.radio_active = Some(true);
+        assert_eq!(state.rows(), 3);
     }
 }
