@@ -570,7 +570,7 @@ impl CcView {
                 // (two: the field, and "Connect automatically" under it)
                 let asking = 2 * usize::from(d == Detail::Wifi && self.wifi_asking.is_some());
                 let airdrop = if self.airdrop_detail(cx) == Some(d) {
-                    1 + usize::from(self.airdrop.as_ref().is_some_and(|s| s.receive_controls && (s.ready || s.session.is_some())))
+                    self.airdrop.as_ref().map_or(0, AirDropStatus::rows)
                 } else { 0 };
                 let no_wifi = usize::from(airdrop != 0 && d == Detail::Network && self.wifi.as_ref().is_some_and(|w| !w.available));
                 let rows = cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref());
@@ -2264,6 +2264,25 @@ impl CcView {
         let note = if status.ready { t!("AirDrop bağlantısı hazır") } else { t!("AirDrop bağlantısı kapalı") };
         let click: RowClick = Rc::new(|this, window, cx| this.open_airdrop(false, window, cx));
         rows.push(self.detail_row(("cc-airdrop", 0), Some(L::Send), t!("AirDrop'u aç").to_string(), Some(note.to_string()), None, look, Some(click), cx));
+        if let Some(active) = status.radio_active {
+            let title = if active { t!("AirDrop bağlantısını durdur") } else { t!("AirDrop bağlantısını başlat") };
+            let click: RowClick = Rc::new(move |this, window, cx| {
+                if !this.shown || this.closing || !airdrop_controls(cx) || !airdrop_dock::managed_shell() { return; }
+                let owner = window.window_handle();
+                cx.spawn(async move |_, cx| {
+                    let result = cx.background_spawn(async move {
+                        rf_win::network::awdl::request_dock_radio(!active).map_err(|error| error.to_string())
+                    }).await;
+                    if let Err(error) = result {
+                        let _ = owner.update(cx, |_, window, cx| {
+                            crate::prompt::notice(t!("AirDrop radyo denetimi kullanılamıyor."), error, window, cx);
+                        });
+                    }
+                }).detach();
+            });
+            rows.push(self.detail_row(("cc-airdrop", 2), Some(if active { L::X } else { L::Send }), title.to_string(),
+                None, None, look, Some(click), cx));
+        }
         if !status.receive_controls { return; }
         if let Some(session) = &status.session {
             let seconds = session.remaining();
