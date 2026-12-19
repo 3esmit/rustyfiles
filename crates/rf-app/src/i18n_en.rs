@@ -1,6 +1,11 @@
 //! English translations: (Turkish source string, English). Generated table; keep keys unique.
 
 pub const EN: &[(&str, &str)] = &[
+    ("AirDrop komutlarını göster (deneysel)", "Show AirDrop commands (experimental)"),
+    ("AirDrop eklentisi ve etkin bir AWDL bağlantısı gerekir.", "The AirDrop add-on and an active AWDL link are required."),
+    ("AirDrop ile gönder (deneysel)…", "Send via AirDrop (preview)…"),
+    ("AirDrop ile al (deneysel)…", "Receive via AirDrop (preview)…"),
+    ("AirDrop eklentisi başlatılamadı.", "The AirDrop add-on could not open."),
     ("Yapıştırılan resmin biçimi", "Format of the pasted picture"),
     ("Panodaki resim dosya olarak yapıştırıldığında kaydedileceği biçim. PNG kayıpsız; JPG ve WebP daha küçük dosya verir.", "The format a picture from the clipboard is saved in when it is pasted as a file. PNG is lossless; JPG and WebP give smaller files."),
     ("Sistem özniteliği", "System attribute"),
