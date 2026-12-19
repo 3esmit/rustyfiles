@@ -29,7 +29,7 @@ thiserror.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 crossbeam-channel.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = ["Devices_Bluetooth_Advertisement"] }
 windows-core.workspace = true
 windows-collections.workspace = true
 notify.workspace = true

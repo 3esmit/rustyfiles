@@ -9426,6 +9426,11 @@ impl Workspace {
         };
         let mut left = h_flex().gap_3();
         let mut busy = false;
+        #[cfg(windows)]
+        if let Some(progress) = cx.try_global::<crate::folder_view::airdrop::Progress>() {
+            left = left.child(div().text_color(p.accent).child(progress.0));
+            busy = true;
+        }
         let mut has_dur = false;
         if in_folder {
             left = left.child(crate::i18n::items(count));

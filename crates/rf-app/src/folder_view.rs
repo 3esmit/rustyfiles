@@ -28,6 +28,8 @@ use crate::image_cache::ImageCache;
 use crate::places::{self, Places};
 use crate::theme::{self, Palette};
 
+#[cfg(windows)]
+pub(crate) mod airdrop;
 /// Details columns that are as wide as what they show.
 mod auto_cols;
 /// The text of the heatmap's age column.

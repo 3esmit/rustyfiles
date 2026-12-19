@@ -130,6 +130,13 @@ pub struct Rich {
 struct Host(Option<(AnyWindowHandle, Entity<DialogView>, Option<FocusHandle>, Option<AnyWindowHandle>)>);
 impl Global for Host {}
 
+/// A timed-out question may only close its own dialog. A closed owner can leave a stale Host behind.
+#[cfg(windows)]
+pub(crate) fn active_id(window: &Window, cx: &App) -> Option<EntityId> {
+    let (owner, view, _, _) = cx.try_global::<Host>()?.0.as_ref()?;
+    (*owner == window.window_handle() || cx.windows().contains(owner)).then(|| view.entity_id())
+}
+
 /// Shows a dialog. `input = Some(initial)` adds a text box (Enter = first Primary button).
 pub fn show(
     title: impl Into<SharedString>,

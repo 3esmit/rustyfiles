@@ -1,0 +1,338 @@
+//! One explicitly requested transfer over an existing Apple Wireless Direct Link.
+//! No background listener, contacts, or persistent identity. An unverified device
+//! name is only a hint for the user. Pin the receiver across discovery and the
+//! transfer. Only the TLS connection carrying an accepted offer may upload.
+
+mod cpio;
+mod http;
+mod messages;
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, SocketAddr, SocketAddrV6, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
+use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, StreamOwned};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+
+use crate::tls::AnyCert;
+
+const SERVICE: &str = "_airdrop._tcp.local.";
+// Discover and pipelined requests. Do not advertise URL sharing or DVZip.
+const FLAGS: u32 = 0x80 | 0x04;
+const CONTROL_LIMIT: u64 = 1024 * 1024;
+const WAIT: Duration = Duration::from_secs(60);
+
+struct Discovery(ServiceDaemon);
+
+impl Discovery {
+    fn on(adapter: &str, link: SocketAddrV6) -> Result<Self> {
+        ensure!(link.ip().is_unicast_link_local() && link.scope_id() != 0, "AirDrop needs a scoped link-local address");
+        let this = Self(ServiceDaemon::new()?);
+        this.0.disable_interface(IfKind::All)?;
+        // A link-local IP alone can match several adapters on Windows.
+        this.0.enable_interface(adapter)?;
+        this.0.disable_interface(IfKind::IPv4)?;
+        Ok(this)
+    }
+
+    fn find(&self, link: SocketAddrV6) -> Result<SocketAddrV6> {
+        let events = self.0.browse(SERVICE)?;
+        let mut until = Instant::now() + Duration::from_secs(15);
+        let mut found = None;
+        while Instant::now() < until && let Ok(event) = events.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            if let ServiceEvent::ServiceResolved(info) = event && info.get_port() != 0 {
+                for addr in info.get_addresses() {
+                    if let IpAddr::V6(ip) = addr && ip.is_unicast_link_local() && ip != link.ip() {
+                        let peer = SocketAddrV6::new(*ip, info.get_port(), 0, link.scope_id());
+                        if let Some(first) = found {
+                            ensure!(peer == first, "Multiple AirDrop receivers. Leave only the intended receiver visible.");
+                        } else {
+                            found = Some(peer);
+                            until = until.min(Instant::now() + Duration::from_secs(1));
+                        }
+                    }
+                }
+            }
+        }
+        found.context("No AirDrop receiver found")
+    }
+}
+
+impl Drop for Discovery {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown();
+    }
+}
+
+fn credentials() -> Result<(String, CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)> {
+    let key = rcgen::generate_simple_self_signed(vec!["rustyfiles.local".to_owned()])?;
+    let cert = key.cert.der().clone();
+    let id = crate::identity::fingerprint(&cert)[..12].to_string();
+    Ok((id, cert, key.signing_key.serialize_der().into()))
+}
+
+fn control(input: &mut impl BufRead, head: &http::Head) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    http::read_body(input, head, CONTROL_LIMIT)?.read_to_end(&mut data)?;
+    Ok(data)
+}
+
+fn response(input: &mut impl BufRead) -> Result<Vec<u8>> {
+    let mut head = http::read_head(input)?;
+    if head.line.starts_with("HTTP/1.1 100 ") {
+        head = http::read_head(input)?;
+    }
+    ensure!(head.line.split_whitespace().take(2).eq(["HTTP/1.1", "200"]), "AirDrop request declined");
+    control(input, &head)
+}
+
+fn socket(stream: &TcpStream) -> Result<()> {
+    stream.set_read_timeout(Some(WAIT))?;
+    stream.set_write_timeout(Some(WAIT))?;
+    Ok(())
+}
+
+// Per-read timeouts alone would let a slow request keep the receiver open indefinitely.
+struct Incoming(TcpStream, Option<Instant>);
+
+impl Read for Incoming {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(end) = self.1 {
+            let left = end.checked_duration_since(Instant::now()).ok_or(std::io::ErrorKind::TimedOut)?;
+            self.0.set_read_timeout(Some(left.min(Duration::from_secs(5))))?;
+        }
+        self.0.read(buf)
+    }
+}
+
+impl Write for Incoming {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.0.write(buf) }
+    fn flush(&mut self) -> std::io::Result<()> { self.0.flush() }
+}
+
+/// The callback runs on the calling worker, before even the file name leaves the PC.
+pub fn send(adapter: &str, link: SocketAddrV6, path: &Path, confirm: impl FnOnce(&str) -> bool) -> Result<bool> {
+    send_to(|| Discovery::on(adapter, link)?.find(link), path, confirm)
+}
+
+fn send_to(find: impl FnOnce() -> Result<SocketAddrV6>, path: &Path, confirm: impl FnOnce(&str) -> bool) -> Result<bool> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    let name = path.file_name().and_then(|s| s.to_str()).filter(|n| cpio::valid_name(n)).context("Invalid file name")?;
+    // Open the selection once, before discovery. FILE_SHARE_READ prevents replacement
+    // during the prompts. FILE_FLAG_OPEN_REPARSE_POINT keeps the last component literal.
+    let mut file = File::options().read(true).share_mode(1).custom_flags(0x0020_0000).open(path)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file() && meta.file_attributes() & 0x400 == 0 && meta.len() <= cpio::MAX_FILE, "AirDrop supports one regular file up to 512 MiB");
+    let peer = find()?;
+    let (id, cert, key) = credentials()?;
+    let mut pinned = None;
+    let mut connect = |discovery: bool| -> Result<_> {
+        let builder = ClientConfig::builder_with_provider(crate::tls::provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous().with_custom_certificate_verifier(Arc::new(AnyCert::new()));
+        let config = if discovery { builder.with_no_client_auth() } else {
+            builder.with_client_auth_cert(vec![cert.clone()], key.clone_key().into())?
+        };
+        let mut tcp = TcpStream::connect_timeout(&SocketAddr::V6(peer), Duration::from_secs(5))?;
+        socket(&tcp)?;
+        let mut tls = ClientConnection::new(Arc::new(config), (*peer.ip()).into())?;
+        tls.complete_io(&mut tcp)?;
+        let fingerprint = crate::identity::fingerprint(tls.peer_certificates().and_then(|chain| chain.first()).context("No device certificate")?);
+        ensure!(pinned.get_or_insert(fingerprint.clone()) == &fingerprint, "AirDrop device changed");
+        Ok(BufReader::new(StreamOwned::new(tls, tcp)))
+    };
+    let receiver = {
+        let mut discovery = connect(true)?;
+        let body = messages::discover()?;
+        write!(discovery.get_mut(), "POST /Discover HTTP/1.1\r\nUser-Agent: AirDrop/1.0\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", body.len())?;
+        discovery.get_mut().write_all(&body)?;
+        discovery.get_mut().flush()?;
+        messages::receiver(&response(&mut discovery)?)?
+    };
+    if !confirm(&receiver) {
+        return Ok(false);
+    }
+    let mut transfer = connect(false)?;
+    let (transfer_id, body) = messages::ask(&id, name, meta.len())?;
+    write!(transfer.get_mut(), "POST /Ask HTTP/1.1\r\nUser-Agent: AirDrop/1.0\r\nConnection: keep-alive\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+    http::write_chunked(transfer.get_mut(), |out| Ok(out.write_all(&body)?))?;
+    response(&mut transfer)?;
+    write!(transfer.get_mut(), "POST /Upload HTTP/1.1\r\nUser-Agent: AirDrop/1.0\r\nTransferID: {transfer_id}\r\nTotalBytes: {}\r\nConnection: keep-alive\r\nContent-Type: application/x-cpio\r\nTransfer-Encoding: chunked\r\n\r\n", meta.len())?;
+    http::write_chunked(transfer.get_mut(), |out| {
+        let mut gzip = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
+        cpio::pack(&mut gzip, name, &mut file)?;
+        gzip.finish()?;
+        Ok(())
+    })?;
+    response(&mut transfer)?;
+    Ok(true)
+}
+
+/// Listen for one offer. The caller confirms a sender and file name, then marks
+/// the completed temporary file as downloaded before it gets its final name.
+pub fn receive(
+    adapter: &str, link: SocketAddrV6, folder: &Path, confirm: impl FnOnce(&str, &str) -> bool,
+    mark: impl FnOnce(&Path) -> Result<()>,
+) -> Result<Option<PathBuf>> {
+    let discovery = Discovery::on(adapter, link)?;
+    let listener = TcpListener::bind(link)?;
+    let (id, config) = server()?;
+    let flags = FLAGS.to_string();
+    let service = ServiceInfo::new(SERVICE, &id, &format!("{id}.local."), IpAddr::V6(*link.ip()),
+        listener.local_addr()?.port(), &[("flags", flags.as_str())][..])?;
+    // Peers are only on our channel during some availability windows. Each
+    // registration sends an announcement and repeats it a second later.
+    let mut next = Instant::now();
+    let result = listen(listener, config, folder, || {
+        if Instant::now() >= next {
+            discovery.0.register(service.clone())?;
+            next = Instant::now() + Duration::from_secs(2);
+        }
+        Ok(())
+    }, confirm, mark);
+    let _ = discovery.0.unregister(service.get_fullname());
+    result
+}
+
+fn server() -> Result<(String, Arc<ServerConfig>)> {
+    let (id, cert, key) = credentials()?;
+    let config = ServerConfig::builder_with_provider(crate::tls::provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key.into())?;
+    Ok((id, Arc::new(config)))
+}
+
+fn reply(out: &mut impl Write, status: &str, body: &[u8]) -> Result<()> {
+    respond(out, status, body, false)
+}
+
+fn respond(out: &mut impl Write, status: &str, body: &[u8], keep_alive: bool) -> Result<()> {
+    let connection = if keep_alive { "keep-alive" } else { "close" };
+    write!(out, "HTTP/1.1 {status}\r\nConnection: {connection}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", body.len())?;
+    out.write_all(body)?;
+    out.flush()?;
+    Ok(())
+}
+
+type RequestStream = BufReader<StreamOwned<ServerConnection, Incoming>>;
+
+fn accept(
+    listener: &TcpListener, config: &Arc<ServerConfig>, deadline: Instant,
+    idle: &mut Option<RequestStream>, mut announce: impl FnMut() -> Result<()>,
+) -> Result<RequestStream> {
+    while Instant::now() < deadline {
+        announce()?;
+        // A sender can reuse discovery for Ask or leave it idle while opening a
+        // new connection. Keep at most one idle session and never wait on it.
+        if let Some(mut input) = idle.take() {
+            match input.fill_buf() {
+                Ok(data) if !data.is_empty() => {
+                    input.get_ref().sock.0.set_nonblocking(false)?;
+                    return Ok(input);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => *idle = Some(input),
+                _ => {}
+            }
+        }
+        match listener.accept() {
+            Ok((tcp, _)) => {
+                tcp.set_nonblocking(false)?;
+                socket(&tcp)?;
+                let tls = ServerConnection::new(config.clone())?;
+                return Ok(BufReader::new(StreamOwned::new(tls, Incoming(tcp, Some(deadline)))));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("AirDrop timed out")
+}
+
+fn listen(
+    listener: TcpListener, config: Arc<ServerConfig>, folder: &Path, mut announce: impl FnMut() -> Result<()>,
+    confirm: impl FnOnce(&str, &str) -> bool, mark: impl FnOnce(&Path) -> Result<()>,
+) -> Result<Option<PathBuf>> {
+    let deadline = Instant::now() + WAIT;
+    listener.set_nonblocking(true)?;
+    let mut idle = None;
+    loop {
+        let mut input = accept(&listener, &config, deadline, &mut idle, &mut announce)?;
+        // Some clients close the discovery connection without making a request.
+        let Ok(head) = http::read_head(&mut input) else { continue };
+        if head.line == "POST /Discover HTTP/1.1" {
+            let _ = control(&mut input, &head)?;
+            log::info!("AirDrop discovery request");
+            respond(input.get_mut(), "200 OK", &messages::reply()?, !head.close)?;
+            if !head.close {
+                input.get_ref().sock.0.set_nonblocking(true)?;
+                idle = Some(input);
+            }
+            continue;
+        }
+        if head.line != "POST /Ask HTTP/1.1" {
+            let status = if head.line == "POST /Upload HTTP/1.1" { "403 Forbidden" } else { "400 Bad Request" };
+            reply(input.get_mut(), status, &[])?;
+            continue;
+        }
+        let body = control(&mut input, &head)?;
+        let Ok(offer) = messages::offer(&body) else {
+            reply(input.get_mut(), "400 Bad Request", &[])?;
+            continue;
+        };
+        ensure!(Instant::now() < deadline, "AirDrop timed out");
+        drop(idle);
+        drop(listener);
+        log::info!("AirDrop file offered");
+        if !confirm(&offer.device, &offer.name) {
+            reply(input.get_mut(), "403 Forbidden", &[])?;
+            return Ok(None);
+        }
+        // Keep the same reader: the sender may already have pipelined the upload.
+        // Approval never carries over to another connection, even from the same IP.
+        let socket = &mut input.get_mut().sock;
+        socket.1 = None;
+        socket.0.set_read_timeout(Some(WAIT))?;
+        respond(input.get_mut(), "200 OK", &messages::reply()?, true)?;
+        let head = http::read_head(&mut input)?;
+        if head.line != "POST /Upload HTTP/1.1" || head.transfer_id != offer.transfer_id {
+            reply(input.get_mut(), "403 Forbidden", &[])?;
+            bail!("Upload does not match the approved AirDrop offer");
+        }
+        if !head.content_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("application/x-cpio")) {
+            reply(input.get_mut(), "406 Not Acceptable", &[])?;
+            bail!("Unsupported AirDrop archive format");
+        }
+        if head.expect_continue {
+            input.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            input.get_mut().flush()?;
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(folder)?;
+        let body = http::read_body(&mut input, &head, cpio::MAX_FILE + CONTROL_LIMIT)?;
+        let mut gzip = flate2::bufread::GzDecoder::new(BufReader::new(body));
+        cpio::unpack(&mut gzip, &offer.archive_name, offer.size, &mut tmp)?;
+        // The archive trailer and gzip checksum are verified. Some senders wait
+        // for our 200 before writing the final HTTP chunk. Never reuse this socket.
+        let remainder = gzip.into_inner();
+        ensure!(remainder.buffer().is_empty() && remainder.get_ref().left == 0, "AirDrop upload length does not match the archive");
+        drop(remainder);
+        tmp.flush()?;
+        mark(tmp.path())?;
+        let path = folder.join(offer.name);
+        // PersistError owns the temporary file. Drop it here even if the UI keeps the error.
+        tmp.persist_noclobber(&path).map_err(|e| e.error)?;
+        if let Err(e) = reply(input.get_mut(), "200 OK", &[]) {
+            log::warn!("AirDrop file saved, sender acknowledgement failed: {e}");
+        }
+        return Ok(Some(path));
+    }
+}
+
+#[cfg(test)]
+mod tests;

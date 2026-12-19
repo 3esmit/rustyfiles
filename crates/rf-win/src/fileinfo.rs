@@ -329,16 +329,26 @@ pub fn set_encrypted(path: &Path, on: bool) -> std::io::Result<()> {
 /// What the volume holding `path` supports: (compression, encryption), from the FILE_FILE_COMPRESSION /
 /// FILE_SUPPORTS_ENCRYPTION flags of GetVolumeInformationW.
 pub fn volume_caps(path: &Path) -> (bool, bool) {
+    let flags = volume_flags(path);
+    (flags & 0x10 != 0, flags & 0x2_0000 != 0)
+}
+
+/// An incoming file needs a Zone.Identifier stream before it can be published.
+pub fn supports_named_streams(path: &Path) -> bool {
+    volume_flags(path) & 0x4_0000 != 0 // FILE_NAMED_STREAMS
+}
+
+fn volume_flags(path: &Path) -> u32 {
     let w = wide(path);
     let mut root = [0u16; 261];
     if unsafe { GetVolumePathNameW(PCWSTR(w.as_ptr()), &mut root) }.is_err() {
-        return (false, false);
+        return 0;
     }
     let mut flags = 0u32;
     if unsafe { GetVolumeInformationW(PCWSTR(root.as_ptr()), None, None, None, Some(&mut flags), None) }.is_err() {
-        return (false, false);
+        return 0;
     }
-    (flags & 0x10 != 0, flags & 0x2_0000 != 0)
+    flags
 }
 
 /// The path a folder is shared as on the network (`\\PC\Paylaşım`), from the LanmanServer share list

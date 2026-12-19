@@ -15,15 +15,15 @@ use crate::identity::Identity;
 /// The ALPN of the protocol: a peer that does not speak it is turned away in the handshake.
 pub const ALPN: &[u8] = b"rustyfiles-nearby/1";
 
-fn provider() -> Arc<CryptoProvider> {
+pub(crate) fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
 #[derive(Debug)]
-struct AnyCert(WebPkiSupportedAlgorithms);
+pub(crate) struct AnyCert(WebPkiSupportedAlgorithms);
 
 impl AnyCert {
-    fn new() -> AnyCert {
+    pub(crate) fn new() -> AnyCert {
         AnyCert(provider().signature_verification_algorithms)
     }
 }

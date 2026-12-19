@@ -10,6 +10,8 @@
 //! device becomes trusted only by pairing (both users confirm the same six-digit code, drawn from the TLS session). An offer from a
 //! device that is not trusted is always asked; with the visibility "trusted devices only", such offers are refused outright.
 
+#[cfg(windows)]
+pub mod airdrop;
 mod discovery;
 mod identity;
 mod proto;
