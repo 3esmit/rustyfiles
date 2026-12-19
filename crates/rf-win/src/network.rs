@@ -9,6 +9,8 @@ use windows::core::PCWSTR;
 
 use crate::wide::wide;
 
+pub mod awdl;
+
 const MAX_PREFERRED_LENGTH: u32 = u32::MAX;
 const ERROR_MORE_DATA: u32 = 234;
 

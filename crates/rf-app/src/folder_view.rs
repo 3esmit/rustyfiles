@@ -30,6 +30,8 @@ use crate::theme::{self, Palette};
 
 /// Details columns that are as wide as what they show.
 mod auto_cols;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod airdrop_addon;
 /// The text of the heatmap's age column.
 mod file_age;
 /// Columns for any Windows property (the "Diğer sütunlar…" columns).
