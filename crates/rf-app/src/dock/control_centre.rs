@@ -2285,7 +2285,8 @@ impl CcView {
         }
         if !status.receive_controls { return; }
         if let Some(session) = &status.session {
-            let note = session.remaining().map_or_else(|| t!("Güvenilen aygıtlar").to_string(),
+            let note = session.remaining().map_or_else(
+                || if session.prompted { t!("Her aktarım için onay iste").to_string() } else { t!("Güvenilen aygıtlar").to_string() },
                 |seconds| format!("{:02}:{:02}", seconds / 60, seconds % 60));
             let session = session.clone();
             let click: RowClick = Rc::new(move |this, window, cx| {
@@ -2303,6 +2304,11 @@ impl CcView {
             });
             rows.push(self.detail_row(("cc-airdrop", 1), Some(L::X), t!("AirDrop alımını durdur").to_string(), Some(note), None, look, Some(click), cx));
         } else if status.ready {
+            if status.prompted_controls {
+                let click: RowClick = Rc::new(|this, window, cx| this.open_airdrop(airdrop_dock::Action::Prompted, window, cx));
+                rows.push(self.detail_row(("cc-airdrop", 4), Some(L::Download), t!("Görünür kal ve onay iste…").to_string(),
+                    None, None, look, Some(click), cx));
+            }
             let click: RowClick = Rc::new(|this, window, cx| this.open_airdrop(airdrop_dock::Action::Everyone, window, cx));
             rows.push(self.detail_row(("cc-airdrop", 1), Some(L::Download), t!("Herkesi 10 dakika otomatik kabul et…").to_string(), None, None, look, Some(click), cx));
             if status.trusted_controls {

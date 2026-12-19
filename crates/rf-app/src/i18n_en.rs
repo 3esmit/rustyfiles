@@ -1,6 +1,8 @@
 //! English translations: (Turkish source string, English). Generated table; keep keys unique.
 
 pub const EN: &[(&str, &str)] = &[
+    ("Görünür kal ve onay iste…", "Stay visible and ask…"),
+    ("Her aktarım için onay iste", "Ask before each transfer"),
     ("AirDrop alımı durdurulamadı.", "AirDrop receiving could not be stopped."),
     ("AirDrop alımını durdur", "Stop AirDrop receiving"),
     ("Güvenilen aygıtlar", "Trusted devices"),

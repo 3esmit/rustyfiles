@@ -8,9 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const ID: &str = "airdrop";
 const RECEIVE_UI_VERSION: &str = "0.2.0";
 const TRUSTED_UI_VERSION: &str = "0.3.0";
+const PROMPTED_UI_VERSION: &str = "0.4.0";
 
 #[derive(Clone, Copy)]
-pub(super) enum Action { Open, Everyone, Trusted }
+pub(super) enum Action { Open, Everyone, Trusted, Prompted }
 
 #[derive(Clone, Deserialize, Eq, PartialEq)]
 pub(super) struct Session {
@@ -18,6 +19,8 @@ pub(super) struct Session {
     end_ms: Option<u64>,
     #[serde(default)]
     trusted: bool,
+    #[serde(default)]
+    pub(super) prompted: bool,
     pid: u32,
 }
 
@@ -26,6 +29,7 @@ pub(super) struct Status {
     pub ready: bool,
     pub receive_controls: bool,
     pub trusted_controls: bool,
+    pub prompted_controls: bool,
     pub session: Option<Session>,
     pub radio_active: Option<bool>,
 }
@@ -33,7 +37,7 @@ pub(super) struct Status {
 impl Status {
     pub(super) fn rows(&self) -> usize {
         let receiving = if self.session.is_some() { 1 }
-            else if self.ready { usize::from(self.receive_controls) + usize::from(self.trusted_controls) }
+            else if self.ready { usize::from(self.receive_controls) + usize::from(self.trusted_controls) + usize::from(self.prompted_controls) }
             else { 0 };
         1 + usize::from(self.radio_active.is_some()) + receiving
     }
@@ -77,9 +81,10 @@ pub(super) fn status(enabled: bool, shell: bool) -> Option<Status> {
     let capable = |minimum| installed.as_ref().is_some_and(|addon| !crate::addons::newer(minimum, &addon.version));
     let receive_controls = capable(RECEIVE_UI_VERSION);
     let trusted_controls = capable(TRUSTED_UI_VERSION);
+    let prompted_controls = capable(PROMPTED_UI_VERSION);
     let session = if receive_controls { state_directory().and_then(|dir| read_session(&dir, &program)) } else { None };
     let radio_active = if shell { rf_win::network::awdl::dock_radio_active() } else { None };
-    Some(Status { ready: rf_win::network::awdl::ready(), receive_controls, trusted_controls, session, radio_active })
+    Some(Status { ready: rf_win::network::awdl::ready(), receive_controls, trusted_controls, prompted_controls, session, radio_active })
 }
 
 pub(super) fn open(theme: &str, lang: &str, action: Action, shell: bool) -> Result<(), String> {
@@ -90,6 +95,7 @@ pub(super) fn open(theme: &str, lang: &str, action: Action, shell: bool) -> Resu
         Action::Open => None,
         Action::Everyone => Some(("--receive-everyone", RECEIVE_UI_VERSION)),
         Action::Trusted => Some(("--receive-trusted", TRUSTED_UI_VERSION)),
+        Action::Prompted => Some(("--receive-prompted", PROMPTED_UI_VERSION)),
     };
     if let Some((flag, minimum)) = receive {
         if !shell || !receive_capable(minimum) || !rf_win::network::awdl::ready() {
@@ -119,7 +125,9 @@ pub(super) fn stop(session: &Session, shell: bool) -> Result<(), String> {
 impl Session {
     fn parse(data: &[u8]) -> Option<Self> {
         let session: Self = serde_json::from_slice(data).ok()?;
-        (valid_token(&session.token) && session.trusted == session.end_ms.is_none()).then_some(session)
+        let policy_is_valid = matches!((session.end_ms, session.trusted, session.prompted),
+            (Some(_), false, false) | (None, true, false) | (None, false, true));
+        (valid_token(&session.token) && policy_is_valid).then_some(session)
     }
 
     pub(super) fn remaining(&self) -> Option<u64> {
@@ -141,7 +149,7 @@ mod tests {
 
     #[test]
     fn dock_reserves_space_for_radio_controls_and_receive_policy_independently() {
-        let mut state = Status { ready: false, receive_controls: true, trusted_controls: false, session: None, radio_active: None };
+        let mut state = Status { ready: false, receive_controls: true, trusted_controls: false, prompted_controls: false, session: None, radio_active: None };
         assert_eq!(state.rows(), 1);
         state.radio_active = Some(false);
         assert_eq!(state.rows(), 2);
@@ -151,6 +159,8 @@ mod tests {
         assert_eq!(state.rows(), 3);
         state.trusted_controls = true;
         assert_eq!(state.rows(), 4);
+        state.prompted_controls = true;
+        assert_eq!(state.rows(), 5);
         state.session = Session::parse(br#"{"token":"0123456789abcdef0123456789abcdef","pid":5,"end_ms":null,"trusted":true}"#);
         assert_eq!(state.rows(), 3);
         state.ready = false;
@@ -158,11 +168,16 @@ mod tests {
     }
 
     #[test]
-    fn status_distinguishes_old_timed_sessions_and_untimed_trusted_receiving() {
+    fn status_distinguishes_legacy_timed_sessions_from_both_untimed_policies() {
         let timed = Session::parse(br#"{"token":"0123456789abcdef0123456789abcdef","pid":5,"end_ms":1}"#).unwrap();
         let trusted = Session::parse(br#"{"token":"0123456789abcdef0123456789abcdef","pid":5,"end_ms":null,"trusted":true}"#).unwrap();
+        let prompted = Session::parse(br#"{"token":"0123456789abcdef0123456789abcdef","pid":5,"end_ms":null,"trusted":false,"prompted":true}"#).unwrap();
         assert_eq!(timed.remaining(), Some(0));
         assert_eq!(trusted.remaining(), None);
+        assert_eq!(prompted.remaining(), None);
+        assert!(!timed.prompted && !trusted.prompted && prompted.prompted);
         assert!(Session::parse(br#"{"token":"0123456789abcdef0123456789abcdef","pid":5,"end_ms":null}"#).is_none());
+        assert!(Session::parse(br#"{"token":"0123456789abcdef0123456789abcdef","pid":5,"end_ms":null,"trusted":true,"prompted":true}"#).is_none());
+        assert!(Session::parse(br#"{"token":"0123456789abcdef0123456789abcdef","pid":5,"end_ms":1,"prompted":true}"#).is_none());
     }
 }
