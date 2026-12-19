@@ -95,6 +95,7 @@ pub mod status_card;
 pub(crate) mod side_card;
 pub(crate) mod size_slider;
 mod search;
+mod airdrop_dock;
 mod start;
 mod start_button;
 mod sys_menu;
