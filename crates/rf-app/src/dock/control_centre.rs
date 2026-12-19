@@ -143,6 +143,47 @@ fn hidden(part: &str, cx: &App) -> bool {
     without(part) || cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_cc_hidden.iter().any(|h| h == part))
 }
 
+fn airdrop_controls(cx: &App) -> bool {
+    cfg!(target_arch = "x86_64") && cx.try_global::<crate::settings::Settings>()
+        .is_some_and(|s| s.dock_airdrop_controls && s.dock_own_control_centre)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct AirDropStatus {
+    ready: bool,
+}
+
+fn read_airdrop_status(enabled: bool) -> Option<AirDropStatus> {
+    if !enabled { return None; }
+    crate::addons::program("airdrop")?;
+    Some(AirDropStatus { ready: rf_win::network::awdl::ready() })
+}
+
+fn airdrop_network_detail(wifi_visible: bool, network_visible: bool) -> Option<Detail> {
+    if wifi_visible { Some(Detail::Wifi) }
+    else if network_visible { Some(Detail::Network) }
+    else { None }
+}
+
+#[cfg(test)]
+mod airdrop_network_tests {
+    use super::{Detail, airdrop_network_detail, read_airdrop_status};
+
+    #[test]
+    fn airdrop_uses_wifi_when_visible_and_network_when_it_is_absent() {
+        assert_eq!(airdrop_network_detail(true, true), Some(Detail::Wifi));
+        assert_eq!(airdrop_network_detail(true, false), Some(Detail::Wifi));
+        assert_eq!(airdrop_network_detail(false, true), Some(Detail::Network));
+        assert_eq!(airdrop_network_detail(false, false), None);
+    }
+
+    #[test]
+    fn an_off_setting_skips_the_addon_probe() {
+        assert!(read_airdrop_status(false).is_none());
+        assert!(!crate::settings::Settings::default().dock_airdrop_controls);
+    }
+}
+
 /// How long a network's row says "connecting" after it was chosen, when Windows never says it is connected.
 const JOIN_WAIT: Duration = Duration::from_secs(16);
 /// How long a Bluetooth device's row says "connecting" or "disconnecting" after its sound was asked to.
@@ -165,7 +206,7 @@ enum Ev {
     /// The output devices and the programs that play on them, with their levels (read while the mixer is out).
     Mixer(Vec<MixerDevice>),
     /// What was read off the interface's thread: who uses the microphone and the camera, Windows' dark mode, the power mode.
-    Seen(InUse, bool, Option<PowerMode>),
+    Seen(InUse, bool, Option<PowerMode>, Option<AirDropStatus>),
     Wifi(WifiSnapshot),
     Bluetooth(BluetoothSnapshot),
     Battery(BatterySnapshot),
@@ -218,6 +259,7 @@ pub struct CcView {
     dark: bool,
     power: Option<PowerMode>,
     wifi: Option<WifiSnapshot>,
+    airdrop: Option<AirDropStatus>,
     bluetooth: Option<BluetoothSnapshot>,
     battery: Option<BatterySnapshot>,
     /// Every display's brightness, the primary one first (one that does not answer DDC/CI is there too, without a row).
@@ -338,6 +380,7 @@ impl CcView {
             dark: false,
             power: None,
             wifi: None,
+            airdrop: None,
             bluetooth: None,
             battery: None,
             brightness: Vec::new(),
@@ -408,7 +451,49 @@ impl CcView {
             let at = tiles.iter().position(|t| *t == Tile::Battery).unwrap_or(tiles.len());
             tiles.insert(at, Tile::Network);
         }
+        if self.airdrop_detail(cx) == Some(Detail::Network) && !tiles.contains(&Tile::Network) {
+            tiles.insert(0, Tile::Network);
+        }
         tiles
+    }
+
+    fn airdrop_detail(&self, cx: &App) -> Option<Detail> {
+        if !airdrop_controls(cx) || self.airdrop.is_none() {
+            return None;
+        }
+        airdrop_network_detail(
+            self.wifi.as_ref().is_some_and(|wifi| wifi.available) && !hidden("wifi", cx),
+            !hidden("network", cx),
+        )
+    }
+
+    fn open_airdrop(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shown || self.closing || !airdrop_controls(cx) {
+            return;
+        }
+        let owner = window.window_handle();
+        let s = cx.global::<crate::settings::Settings>();
+        let theme = match s.theme {
+            crate::settings::ThemePref::System => "system",
+            crate::settings::ThemePref::Light => "light",
+            crate::settings::ThemePref::Dark => "dark",
+            crate::settings::ThemePref::Black => "black",
+        };
+        let lang = s.language.code().to_owned();
+        cx.spawn(async move |_, cx| {
+            let result = cx.background_spawn(async move {
+                let exe = crate::addons::program("airdrop").ok_or_else(|| t!("AirDrop eklentisi başlatılamadı.").to_string())?;
+                std::process::Command::new(exe)
+                    .args(["--theme", theme, "--lang", &lang])
+                    .spawn()
+                    .map_err(|e| e.to_string())
+            }).await;
+            if let Err(error) = result {
+                let _ = owner.update(cx, |_, window, cx| {
+                    crate::prompt::notice(t!("AirDrop eklentisi başlatılamadı."), error, window, cx);
+                });
+            }
+        }).detach();
     }
 
     /// The wired card the Ethernet tile stands for: the first one that is on, else the first one.
@@ -498,7 +583,11 @@ impl CcView {
                 let mixer = if d == Detail::Mixer { cc_model::mixer_rows(&self.mixer_apps()) } else { 0 };
                 // (two: the field, and "Connect automatically" under it)
                 let asking = 2 * usize::from(d == Detail::Wifi && self.wifi_asking.is_some());
-                (d, cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref()) + mixer + asking)
+                let airdrop = usize::from(self.airdrop_detail(cx) == Some(d));
+                let no_wifi = usize::from(airdrop != 0 && d == Detail::Network && self.wifi.as_ref().is_some_and(|w| !w.available));
+                let rows = cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref());
+                let settings_row = usize::from(d == Detail::Network && net.is_none());
+                (d, rows + mixer + asking + airdrop + no_wifi + settings_row)
             }),
         }
     }
@@ -575,6 +664,7 @@ impl CcView {
         self.unfold = Unfold::folded();
         self._unfold = None;
         self.wifi_ask = None;
+        self.airdrop = None;
         self.bt_ask = None;
         self.read_wired(cx);
         self.joining = None;
@@ -935,8 +1025,11 @@ impl CcView {
         // of them again every few seconds while the panel is open
         let seen = cx.spawn(async move |this, cx| {
             loop {
-                let read = cx.background_executor().spawn(async { (inuse::read(), toggles::is_dark(), toggles::power_mode()) }).await;
-                if this.update(cx, |me, cx| me.apply(Ev::Seen(read.0, read.1, read.2), cx)).is_err() {
+                let Ok(enabled) = this.update(cx, |me, cx| me.shown && airdrop_controls(cx)) else { break };
+                let read = cx.background_executor().spawn(async move {
+                    (inuse::read(), toggles::is_dark(), toggles::power_mode(), read_airdrop_status(enabled))
+                }).await;
+                if this.update(cx, |me, cx| me.apply(Ev::Seen(read.0, read.1, read.2, read.3), cx)).is_err() {
                     break;
                 }
                 cx.background_executor().timer(IN_USE_POLL).await;
@@ -1001,10 +1094,11 @@ impl CcView {
                     self.mixer = mixer;
                 }
             }
-            Ev::Seen(using, dark, power) => {
+            Ev::Seen(using, dark, power, airdrop) => {
                 self.in_use = using;
                 self.dark = dark;
                 self.power = power;
+                self.airdrop = airdrop;
             }
             // (Windows has said what was pressed for: the pressed state has done its work)
             Ev::Wifi(w) => {
@@ -2003,6 +2097,7 @@ impl CcView {
     fn detail_wifi(&self, look: &Look, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
         let w = self.wifi_now().unwrap_or_default();
         let mut rows = Vec::new();
+        rows.extend(self.airdrop_row(Detail::Wifi, look, cx));
         match w.power {
             RadioPower::Disabled => rows.push(self.detail_line(t!("Kullanılamıyor"), look)),
             RadioPower::Off => rows.push(self.detail_line(t!("Wi-Fi kapalı"), look)),
@@ -2157,6 +2252,12 @@ impl CcView {
     fn detail_network(&self, look: &Look, words: Words, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
         let n = sysstate::network(cx).unwrap_or_default();
         let mut rows = Vec::new();
+        if let Some(row) = self.airdrop_row(Detail::Network, look, cx) {
+            rows.push(row);
+            if self.wifi.as_ref().is_some_and(|wifi| !wifi.available) {
+                rows.push(self.detail_line(t!("Windows Wi-Fi denetimleri kullanılamıyor"), look));
+            }
+        }
         for (i, r) in cc_model::network_rows(&n, words).into_iter().enumerate() {
             // (the modem's row is a way to its own pages: a click opens them in the browser)
             let (mark, click) = match r.open {
@@ -2167,6 +2268,13 @@ impl CcView {
         }
         rows.push(self.detail_link("cc-net-settings", t!("Ağ ayarları"), "ms-settings:network", look, cx));
         (self.detail_head(cc_model::network_text(&n, words).title, None, look, cx), rows)
+    }
+
+    fn airdrop_row(&self, detail: Detail, look: &Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.airdrop_detail(cx) != Some(detail) { return None; }
+        let note = if self.airdrop?.ready { t!("AirDrop bağlantısı hazır") } else { t!("AirDrop bağlantısı kapalı") };
+        let click: RowClick = Rc::new(|this, window, cx| this.open_airdrop(window, cx));
+        Some(self.detail_row(("cc-airdrop", 0), Some(L::Send), t!("AirDrop'u aç").to_string(), Some(note.to_string()), None, look, Some(click), cx))
     }
 
     /// The elements of one section (a detail's card is not one of them: `render_area`).
