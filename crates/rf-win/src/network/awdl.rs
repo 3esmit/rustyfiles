@@ -171,7 +171,7 @@ fn model(instance: &str) -> Option<&'static str> {
     }
 }
 
-fn radios() -> Vec<String> {
+fn radio_drivers() -> Vec<(&'static str, Option<String>)> {
     use windows::Win32::Devices::DeviceAndDriverInstallation::{
         CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW, CR_SUCCESS,
     };
@@ -192,12 +192,39 @@ fn radios() -> Vec<String> {
     };
     ids.split(|u| *u == 0).filter_map(|id| {
         let instance = String::from_utf16_lossy(id);
-        let name = model(&instance)?;
-        Some(match service(&instance) {
-            Some(driver) => format!("{name} ({driver})"),
-            None => name.to_owned(),
-        })
+        Some((model(&instance)?, service(&instance)))
     }).collect()
+}
+
+fn radios() -> Vec<String> {
+    radio_drivers().into_iter().map(|(name, driver)| match driver {
+        Some(driver) => format!("{name} ({driver})"),
+        None => name.to_owned(),
+    }).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AirDropLink {
+    Active,
+    Inactive,
+    Unknown,
+}
+
+fn dedicated(name: &str, driver: Option<&str>) -> bool {
+    name == "MediaTek MT7925" && driver.is_some_and(|d| d.eq_ignore_ascii_case("mt7925_bringup"))
+}
+
+/// The dedicated driver does not register with Windows Wi-Fi. Report the local
+/// AWDL link separately: a working tunnel says nothing about nearby peers.
+pub fn dedicated_mt7925() -> Option<AirDropLink> {
+    if !radio_drivers().iter().any(|(name, driver)| dedicated(name, driver.as_deref())) {
+        return None;
+    }
+    Some(match scan() {
+        Ok(links) if links.is_empty() => AirDropLink::Inactive,
+        Ok(_) => AirDropLink::Active,
+        Err(_) => AirDropLink::Unknown,
+    })
 }
 
 #[cfg(test)]
@@ -217,8 +244,16 @@ mod tests {
     }
 
     #[test]
+    fn airdrop_requires_the_dedicated_driver_on_the_right_card() {
+        assert!(dedicated("MediaTek MT7925", Some("MT7925_BRINGUP")));
+        assert!(!dedicated("MediaTek MT7925", Some("mtkwl6ex")));
+        assert!(!dedicated("MediaTek MT7925", None));
+        assert!(!dedicated("MediaTek MT7902", Some("mt7925_bringup")));
+    }
+
+    #[test]
     fn airdrop_distinguishes_the_radio_from_the_tunnel() {
-        assert_eq!(model(r"PCI\VEN_14C3&DEV_7925&SUBSYS_60001A3B&REV_00\6&3ADF24B1&0&00280011"), Some("MediaTek MT7925"));
+        assert_eq!(model(r"PCI\VEN_14C3&DEV_7925&SUBSYS_60001A3B&REV_00\test"), Some("MediaTek MT7925"));
         assert_eq!(model(r"PCI\VEN_10ec&DEV_c852&REV_00\1"), Some("Realtek RTL8852CE"));
         assert_eq!(model(r"PCI\VEN_14C3&DEV_7902&REV_01\1"), Some("MediaTek MT7902"));
         assert_eq!(model(r"PCI\VEN_14C3&DEV_79250&REV_00\1"), None);

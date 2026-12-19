@@ -6,6 +6,8 @@
 //! same run without touching the global one; every Turkish text used here has its English pair in `i18n_en` (a test checks that).
 
 use gpui_kit::assets::IconName as L;
+use rf_win::network::awdl::AirDropLink;
+use rf_win::shellhost::ShellMode;
 use rf_win::sysstatus::audio::{AudioSnapshot, VolumeGlyph};
 use rf_win::sysstatus::bluetooth::{BluetoothSnapshot, Power};
 use rf_win::sysstatus::inuse::InUse;
@@ -63,6 +65,12 @@ pub enum Tile {
     Network,
     Bluetooth,
     Battery,
+}
+
+/// Only the replacement shell explains a dedicated card. A Windows radio,
+/// even when switched off, keeps its own controls.
+pub fn dedicated_wifi(guarded: bool, mode: Option<ShellMode>, wifi: Option<&WifiSnapshot>) -> bool {
+    guarded && mode == Some(ShellMode::Shell) && wifi.is_some_and(|w| !w.available)
 }
 
 /// The connectivity tiles this machine gets, in their order. A tile whose source is not there (no Wi-Fi or Bluetooth radio, no
@@ -766,6 +774,14 @@ pub fn wifi_text(s: &WifiSnapshot, net: Option<&NetworkSnapshot>, w: Words) -> T
     TileText { title: "Wi-Fi".into(), subtitle, active: s.power == Power::On }
 }
 
+pub fn awdl_status(link: AirDropLink, w: Words) -> &'static str {
+    (w.tr)(match link {
+        AirDropLink::Active => "Yerel AWDL bağlantısı etkin",
+        AirDropLink::Inactive => "Yerel AWDL bağlantısı etkin değil",
+        AirDropLink::Unknown => "AWDL bağlantı durumu bilinmiyor",
+    })
+}
+
 /// The Wi-Fi version, short ("6E", "7"): the standard of the connection in use while there is one, else the highest the card
 /// supports. (At first it was the
 /// connection's alone, as Windows' network properties and the quick settings of phones show it, and on a PC on Ethernet the tile then
@@ -1134,6 +1150,23 @@ mod tests {
         assert!(tiles(None, None, None, None).is_empty());
         // a machine without a Wi-Fi radio is as before, whatever the Wi-Fi source says about there being none
         assert_eq!(tiles(Some(&n), Some(&WifiSnapshot::default()), Some(&b), None), vec![Tile::Network, Tile::Bluetooth]);
+    }
+
+    #[test]
+    fn airdrop_only_fills_in_for_missing_windows_wifi_in_the_replacement_shell() {
+        let absent = WifiSnapshot::default();
+        let shell = Some(ShellMode::Shell);
+        assert!(dedicated_wifi(true, shell, Some(&absent)));
+        assert!(!dedicated_wifi(false, shell, Some(&absent)));
+        assert!(!dedicated_wifi(true, Some(ShellMode::Beside), Some(&absent)));
+        assert!(!dedicated_wifi(true, None, Some(&absent)));
+        assert!(!dedicated_wifi(true, shell, None));
+        for power in [Power::On, Power::Off, Power::Disabled] {
+            assert!(!dedicated_wifi(true, shell, Some(&wifi(power, &[]))));
+        }
+        assert_eq!(awdl_status(AirDropLink::Active, EN), "Local AWDL link active");
+        assert_eq!(awdl_status(AirDropLink::Inactive, EN), "Local AWDL link inactive");
+        assert_eq!(awdl_status(AirDropLink::Unknown, EN), "AWDL link status unknown");
     }
 
     #[test]
