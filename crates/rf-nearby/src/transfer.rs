@@ -562,7 +562,7 @@ pub fn targets(dest: &Path, items: &[Item]) -> Vec<PathBuf> {
         .collect()
 }
 
-fn numbered(name: &str, n: u32) -> String {
+pub(super) fn numbered(name: &str, n: u32) -> String {
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),

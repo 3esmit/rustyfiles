@@ -12,6 +12,7 @@ fn pair(accept: bool, collision: bool, fail_mark: bool) -> Result<()> {
     std::fs::write(&path, &bytes)?;
     if collision {
         std::fs::write(&received, b"original")?;
+        std::fs::write(destination.path().join("café (2).txt"), b"copy")?;
     }
     let listener = TcpListener::bind("[::1]:0")?;
     let SocketAddr::V6(addr) = listener.local_addr()? else { unreachable!() };
@@ -40,7 +41,11 @@ fn pair(accept: bool, collision: bool, fail_mark: bool) -> Result<()> {
     if fail_mark {
         assert!(sent.is_err() && saved.is_err() && !received.exists());
     } else if collision {
-        assert!(sent.is_err() && saved.is_err());
+        assert!(sent?);
+        let target = destination.path().join("café (3).txt");
+        assert_eq!(saved?.as_ref(), Some(&target));
+        assert_eq!(std::fs::read(&target)?, bytes);
+        assert_eq!(std::fs::read(destination.path().join("café (2).txt"))?, b"copy");
         assert_eq!(std::fs::read(&received)?, b"original");
     } else if accept {
         assert!(sent?);
@@ -50,7 +55,7 @@ fn pair(accept: bool, collision: bool, fail_mark: bool) -> Result<()> {
         assert!(sent.is_err() && saved?.is_none());
         assert!(!received.exists());
     }
-    assert_eq!(std::fs::read_dir(destination.path())?.count(), usize::from((accept && !fail_mark) || collision));
+    assert_eq!(std::fs::read_dir(destination.path())?.count(), usize::from(accept && !fail_mark) + 2 * usize::from(collision));
     Ok(())
 }
 
@@ -65,6 +70,15 @@ fn never_replace_an_existing_file() -> Result<()> { pair(true, true, false) }
 
 #[test]
 fn unmarked_files_are_discarded() -> Result<()> { pair(true, false, true) }
+
+#[test]
+fn receiver_uses_the_bridge_port_only_on_the_selected_link() {
+    for index in [7, 12] {
+        let ip = "fe80::89:1aff:fe02:4567".parse().unwrap();
+        let link = SocketAddrV6::new(ip, 0, 0, index);
+        assert_eq!(receiver_address(link), SocketAddrV6::new(ip, 8770, 0, index));
+    }
+}
 
 #[test]
 fn discovery_requires_a_scoped_link() {
@@ -149,7 +163,10 @@ fn upload_needs_the_approved_id_but_not_the_last_http_chunk() -> Result<()> {
         // One client leaves discovery idle. The other reuses it for the transfer.
         let mut wire = if id == ID { connect()? } else { discovery };
         let out = wire.get_mut();
-        write!(out, "POST /Ask HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len())?;
+        write!(out, "POST /Ask HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n", body.len())?;
+        out.flush()?;
+        assert!(http::read_head(&mut wire)?.line.contains("100 Continue"));
+        let out = wire.get_mut();
         out.write_all(&body)?;
         write!(out, "POST /Upload HTTP/1.1\r\nContent-Type: {mime}\r\nTransferID: {id}\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n")?;
         out.flush()?;

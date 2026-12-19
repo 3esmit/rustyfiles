@@ -94,6 +94,14 @@ fn control(input: &mut impl BufRead, head: &http::Head) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+fn allow_body(out: &mut impl Write, head: &http::Head) -> Result<()> {
+    if head.expect_continue {
+        out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
 fn response(input: &mut impl BufRead) -> Result<Vec<u8>> {
     let mut head = http::read_head(input)?;
     if head.line.starts_with("HTTP/1.1 100 ") {
@@ -215,6 +223,13 @@ fn send_to(
     Ok(true)
 }
 
+// The radio bridge opens exactly one inbound TCP port on its own interface.
+// Preserve the IPv6 scope even if a second adapter uses the same address.
+fn receiver_address(mut link: SocketAddrV6) -> SocketAddrV6 {
+    link.set_port(8770);
+    link
+}
+
 /// Listen for one offer. The caller confirms a sender and file name, then marks
 /// the completed temporary file as downloaded before it gets its final name.
 pub fn receive(
@@ -222,7 +237,7 @@ pub fn receive(
     mark: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<Option<PathBuf>> {
     let discovery = Discovery::on(adapter, link)?;
-    let listener = TcpListener::bind(link)?;
+    let listener = TcpListener::bind(receiver_address(link)).context("AirDrop could not listen on TCP port 8770")?;
     let (id, config) = server()?;
     let flags = FLAGS.to_string();
     let service = ServiceInfo::new(SERVICE, &id, &format!("{id}.local."), IpAddr::V6(*link.ip()),
@@ -284,6 +299,7 @@ fn accept(
         }
         match listener.accept() {
             Ok((tcp, _)) => {
+                log::info!("AirDrop connection opened");
                 tcp.set_nonblocking(false)?;
                 socket(&tcp)?;
                 let tls = ServerConnection::new(config.clone())?;
@@ -306,8 +322,12 @@ fn listen(
     loop {
         let mut input = accept(&listener, &config, deadline, &mut idle, &mut announce)?;
         // Some clients close the discovery connection without making a request.
-        let Ok(head) = http::read_head(&mut input) else { continue };
+        let Ok(head) = http::read_head(&mut input) else {
+            log::info!("AirDrop connection ended before a complete HTTP request");
+            continue;
+        };
         if head.line == "POST /Discover HTTP/1.1" {
+            allow_body(input.get_mut(), &head)?;
             let _ = control(&mut input, &head)?;
             log::info!("AirDrop discovery request");
             respond(input.get_mut(), "200 OK", &messages::reply()?, !head.close)?;
@@ -318,12 +338,27 @@ fn listen(
             continue;
         }
         if head.line != "POST /Ask HTTP/1.1" {
+            log::info!("AirDrop unexpected request before offer");
             let status = if head.line == "POST /Upload HTTP/1.1" { "403 Forbidden" } else { "400 Bad Request" };
             reply(input.get_mut(), status, &[])?;
             continue;
         }
+        log::info!("AirDrop offer headers received");
+        allow_body(input.get_mut(), &head)?;
         let body = control(&mut input, &head)?;
         let Ok(offer) = messages::offer(&body) else {
+            // A plist error can include private values. Only log the structure.
+            log::info!("AirDrop offer rejected");
+            if log::log_enabled!(log::Level::Debug) && body.starts_with(b"bplist00")
+                && let Ok(plist::Value::Dictionary(fields)) = plist::from_bytes(&body) {
+                let files = fields.get("Files").and_then(|v| v.as_array());
+                let file = files.and_then(|v| v.first()).and_then(|v| v.as_dictionary());
+                log::debug!("AirDrop files={:?} sender={} id={} type={} name={} size={} path={} directory={}",
+                    files.map(Vec::len), fields.contains_key("SenderComputerName"), fields.contains_key("TransferID"),
+                    fields.contains_key("TransferType"), file.is_some_and(|f| f.contains_key("FileName")),
+                    file.is_some_and(|f| f.contains_key("FileSize")), file.is_some_and(|f| f.contains_key("FileBomPath")),
+                    file.is_some_and(|f| f.contains_key("FileIsDirectory")));
+            }
             reply(input.get_mut(), "400 Bad Request", &[])?;
             continue;
         };
@@ -352,10 +387,8 @@ fn listen(
             reply(input.get_mut(), "406 Not Acceptable", &[])?;
             bail!("Unsupported AirDrop archive format");
         }
-        if head.expect_continue {
-            input.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
-            input.get_mut().flush()?;
-        }
+        log::info!("AirDrop upload accepted, DVZip={dvzip}");
+        allow_body(input.get_mut(), &head)?;
         let mut tmp = tempfile::NamedTempFile::new_in(folder)?;
         let body = http::read_body(&mut input, &head, cpio::MAX_FILE + CONTROL_LIMIT)?;
         // A phone can wait for our 200 before sending the final HTTP chunk.
@@ -374,12 +407,25 @@ fn listen(
         ensure!(left == 0, "AirDrop upload length does not match the archive");
         tmp.flush()?;
         mark(tmp.path())?;
-        let path = folder.join(offer.name);
-        // PersistError owns the temporary file. Drop it here even if the UI keeps the error.
-        tmp.persist_noclobber(&path).map_err(|e| e.error)?;
+        // A file sent back from the phone often has the original name. Reserve
+        // each candidate atomically, including if another writer wins the race.
+        let mut path = folder.join(&offer.name);
+        let mut sequence = 1;
+        loop {
+            match tmp.persist_noclobber(&path) {
+                Ok(_) => break,
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && sequence < 1000 => {
+                    tmp = e.file;
+                    sequence += 1;
+                    path = folder.join(crate::transfer::numbered(&offer.name, sequence));
+                }
+                Err(e) => return Err(e.error.into()),
+            }
+        }
         if let Err(e) = reply(input.get_mut(), "200 OK", &[]) {
             log::warn!("AirDrop file saved, sender acknowledgement failed: {e}");
         }
+        log::info!("AirDrop file saved");
         return Ok(Some(path));
     }
 }
