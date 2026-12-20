@@ -884,7 +884,7 @@ impl MiddleIsland {
             for (item, &(x, w)) in self.items.iter().zip(spans) {
                 let DockItem::App(a) = item else { continue };
                 let (left, right) = min_target_span(glass.left, x, w, unit);
-                let r = rf_win::dock::layout::edge_axes(rf_win::dock::layout::Rect::new(left, glass.top, right, glass.bottom), edge);
+                let r = rf_win::dock::layout::edge_axes_back(rf_win::dock::layout::Rect::new(left, glass.top, right, glass.bottom), edge);
                 targets.extend(a.windows.iter().map(|&h| (h, [r.left, r.top, r.right, r.bottom])));
             }
         }

@@ -432,8 +432,18 @@ impl DockSystem {
         let m = primary_monitor()?;
         let shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
         let band = edge_band().or(shared.band).or(own_band());
-        // The active band may still belong to the previous edge during a change.
-        let edge = band.map_or(shared.edge, |b| if b.width() < b.height() { DockEdge::Right } else { DockEdge::Bottom });
+        // The active band may still belong to the previous edge during a change: its SHAPE tells the orientation (tall or wide),
+        // and within that orientation the edge the dock now stands at (`shared.edge`) tells which side — the shape alone cannot
+        // tell left from right or top from bottom. Before `shared.edge` was ever set on this orientation it keeps the old default.
+        let edge = band.map_or(shared.edge, |b| {
+            let vertical = b.width() < b.height();
+            match (vertical, shared.edge) {
+                (true, e @ (DockEdge::Left | DockEdge::Right)) => e,
+                (true, _) => DockEdge::Right,
+                (false, e @ (DockEdge::Bottom | DockEdge::Top)) => e,
+                (false, _) => DockEdge::Bottom,
+            }
+        });
         Some((m, placement_area_on_edge(m.work, band, m.rect, edge)))
     }
 
@@ -796,7 +806,9 @@ impl AppBarCalls for RealBar {
         let mut d = bar_data(self.hwnd);
         d.uEdge = match self.edge {
             DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
+            DockEdge::Top => windows::Win32::UI::Shell::ABE_TOP,
             DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
+            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
         };
         d.rc = windows::Win32::Foundation::RECT { left: edge.left, top: edge.top, right: edge.right, bottom: edge.bottom };
         unsafe { bar_message(windows::Win32::UI::Shell::ABM_QUERYPOS, &mut d) };
@@ -807,7 +819,9 @@ impl AppBarCalls for RealBar {
         let mut d = bar_data(self.hwnd);
         d.uEdge = match self.edge {
             DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
+            DockEdge::Top => windows::Win32::UI::Shell::ABE_TOP,
             DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
+            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
         };
         d.rc = windows::Win32::Foundation::RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom };
         unsafe { bar_message(windows::Win32::UI::Shell::ABM_SETPOS, &mut d) };

@@ -235,7 +235,11 @@ impl Hooks for StartHooks {
         // keeps it inside the work area)
         let room = host::monitor_work(cx)
             .zip(host::visible_glass_rect(Kind::Left, cx))
-            .map(|((scale, work), glass)| if host::vertical(cx) { work.height() as f32 / scale } else { rf_win::dock::startpage::room_above(glass.top, work.top, scale, geo::GAP) });
+            .map(|((scale, work), glass)| match host::dock_edge(cx) {
+                rf_win::dock::layout::DockEdge::Bottom => rf_win::dock::startpage::room_above(glass.top, work.top, scale, geo::GAP),
+                rf_win::dock::layout::DockEdge::Top => rf_win::dock::startpage::room_above(work.bottom, glass.bottom, scale, geo::GAP),
+                _ => work.height() as f32 / scale,
+            });
         let d = super::start::dims(cx);
         (d.w, room.map_or(d.max_h, |room| rf_win::dock::startpage::panel_height_in(d, room)))
     }

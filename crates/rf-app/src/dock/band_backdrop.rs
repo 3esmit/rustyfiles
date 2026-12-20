@@ -170,7 +170,7 @@ fn resolve_style_change(current: Style, incoming: Style, active: bool, animation
 fn inset_start_rect(start_raw: Rect, win_rect: Rect, radius_px: f32, edge: DockEdge) -> Rect {
     let inset = (radius_px * 0.5).round() as i32;
     match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             let l = (start_raw.left + inset).min((start_raw.left + start_raw.right) / 2);
             let r = (start_raw.right - inset).max(l + 1);
             Rect::new(
@@ -180,7 +180,7 @@ fn inset_start_rect(start_raw: Rect, win_rect: Rect, radius_px: f32, edge: DockE
                 start_raw.bottom.clamp(win_rect.top, win_rect.bottom),
             )
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let t = (start_raw.top + inset).min((start_raw.top + start_raw.bottom) / 2);
             let b = (start_raw.bottom - inset).max(t + 1);
             Rect::new(

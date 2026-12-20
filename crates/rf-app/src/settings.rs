@@ -376,6 +376,8 @@ pub enum DockPosition {
     #[default]
     Bottom,
     Right,
+    Left,
+    Top,
 }
 
 impl DockPosition {
@@ -383,7 +385,14 @@ impl DockPosition {
         match self {
             Self::Bottom => rf_win::dock::layout::DockEdge::Bottom,
             Self::Right => rf_win::dock::layout::DockEdge::Right,
+            Self::Left => rf_win::dock::layout::DockEdge::Left,
+            Self::Top => rf_win::dock::layout::DockEdge::Top,
         }
+    }
+
+    /// Whether the dock stands on a side edge: its islands are columns, top, middle and bottom.
+    pub fn is_vertical(self) -> bool {
+        self.edge().is_vertical()
     }
 }
 
@@ -2777,11 +2786,22 @@ static WINDOWS_PLACEHOLDER_ICONS: AtomicU8 = AtomicU8::new(0);
 static SOLID_CLEARTYPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static EXPLORER_METRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static COMPACT_MENUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static DOCK_ON_RIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DOCK_EDGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// The Dock stands on the screen's right edge: its islands are top, middle and bottom (the texts that name them follow).
+/// The Dock stands on a side edge (left or right): its islands are top, middle and bottom (the texts that name them follow).
+/// Kept under its first name: every reader of it means exactly this.
 pub fn dock_on_right() -> bool {
-    DOCK_ON_RIGHT.load(Ordering::Relaxed)
+    dock_position().is_vertical()
+}
+
+/// The edge the Dock stands at, for texts read outside the dock process (the island pages' names, the pins' title).
+pub fn dock_position() -> DockPosition {
+    match DOCK_EDGE.load(Ordering::Relaxed) {
+        1 => DockPosition::Right,
+        2 => DockPosition::Left,
+        3 => DockPosition::Top,
+        _ => DockPosition::Bottom,
+    }
 }
 static COMMAND_BAR_HEIGHT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static TEXT_PERCENT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(100);
@@ -3373,7 +3393,7 @@ impl Settings {
         COMPACT_MENUS.store(self.windows_file_explorer_theme && self.compact_menus, Ordering::Relaxed);
         self.apply_text_size();
         COMMAND_BAR_HEIGHT.store(self.command_bar_height, Ordering::Relaxed);
-        DOCK_ON_RIGHT.store(self.dock_position == DockPosition::Right, Ordering::Relaxed);
+        DOCK_EDGE.store(self.dock_position as u8, Ordering::Relaxed);
         MAIN_ONLY.store(main_window_only(self.backdrop), Ordering::Relaxed);
         // (the Dock's performance mode: no motion in the Dock's process, whatever the app's own setting)
         let dock_still = self.dock_performance && crate::background::DOCK_PROCESS.load(Ordering::Relaxed);
@@ -4689,6 +4709,15 @@ dock_own_notifications = 3
         assert_eq!(back.dock_weather_city, "Erzincan");
         assert_eq!(back.dock_start_icon, "custom-start.png");
         assert_eq!(back.dock_position, DockPosition::Right);
+        // (issue 1996: the two newer edges round-trip the same way, and an unknown value still falls back to the bottom)
+        for pos in [DockPosition::Left, DockPosition::Top] {
+            let s = Settings { dock_position: pos, ..Default::default() };
+            let back = Settings::parse_lenient(&toml::to_string_pretty(&s).unwrap()).unwrap();
+            assert_eq!(back.dock_position, pos);
+            assert!(pos.is_vertical() == (pos == DockPosition::Left), "only the left edge is vertical here");
+            assert_eq!(pos.edge().is_vertical(), pos.is_vertical());
+        }
+        assert_eq!(Settings::parse_lenient("dock_position = \"diagonal\"\n").unwrap().dock_position, DockPosition::Bottom, "a wrong value falls back to the bottom");
         assert_eq!(back.dock_position.edge(), rf_win::dock::layout::DockEdge::Right);
         assert_eq!(Settings::default().dock_maximized_backdrop, super::DockMaximizedBackdrop::Off);
         assert!(!Settings::default().dock_backdrop_always);
