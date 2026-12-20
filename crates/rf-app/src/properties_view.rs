@@ -2348,7 +2348,12 @@ fn check_row(
 
 impl Render for PropsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::for_window(window);
+        let mut p = Palette::for_window(window);
+        // over HyperGlass the cards take the light wash the Settings cards have, as the window's own ground does: the opaque card
+        // colour covered the glass, so only the title bar and the gaps between the cards showed it (the user, 2026-12-20)
+        if crate::glass::shown(Self::hwnd(window)) {
+            p.card_bg = p.hover;
+        }
         self.hotkey.sync(window);
         if self.frame_dark != Some(p.dark) {
             self.frame_dark = Some(p.dark);

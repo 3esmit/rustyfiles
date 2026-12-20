@@ -2449,6 +2449,19 @@ fn apply_opacity(cx: &mut App) {
     .detach();
 }
 
+/// Whether a dock brought up over a full-screen program stays up a while longer at the end of its moment: the pointer is on one of
+/// its islands (with a few px of slack, as a hand rests there), or a menu or preview of the dock is open. Pure.
+fn keep_peek(pointer: Option<(i32, i32)>, islands: Option<&layout::Islands>, ours_open: bool) -> bool {
+    const SLACK: i32 = 8;
+    if ours_open {
+        return true;
+    }
+    let (Some((x, y)), Some(i)) = (pointer, islands) else { return false };
+    [i.left, i.middle, i.right]
+        .iter()
+        .any(|r| r.right > r.left && x >= r.left - SLACK && x < r.right + SLACK && y >= r.top - SLACK && y < r.bottom + SLACK)
+}
+
 fn hidden_for_fullscreen(told: bool, peek_until: Option<Instant>, now: Instant) -> bool {
     told && !peek_until.is_some_and(|until| now < until)
 }
@@ -2499,6 +2512,21 @@ fn end_peek(id: MonId, cx: &mut App) {
         look_at_peek_end(id, cx);
         return;
     }
+    // The pointer on the dock, or a menu or preview of it open: the moment goes on too. A click on the dock leaves the game in front
+    // (the dock never takes the keyboard), so the look above found the game and the dock went down half a second after the click,
+    // under the pointer, before its windows could be seen (the user, 2026-12-20: "in a game I press Win, point at the dock to see an
+    // app's windows; I click the dock and it closes by itself half a second later").
+    let islands = d.geo.as_ref().map(|g| g.islands);
+    let ours_open = super::app_menu::is_open(cx) || super::island_menu::is_open(cx) || super::sys_menu::is_open(cx) || super::hover_preview::is_shown(cx);
+    if keep_peek(cursor_px(), islands.as_ref(), ours_open) {
+        let Some(host) = host_mut(cx) else { return };
+        let Some(d) = host.dock_mut(id) else { return };
+        d.peek_until = Some(now + PEEK_FOR);
+        look_at_peek_end(id, cx);
+        return;
+    }
+    let Some(host) = host_mut(cx) else { return };
+    let Some(d) = host.dock_mut(id) else { return };
     d.peek_until = None;
     let on = rf_win::dock::fullscreen::on_monitor(d.monitor.rect);
     if on != d.fullscreen {
@@ -3291,6 +3319,22 @@ mod tests {
         assert!(!super::hidden_for_fullscreen(true, Some(until), now + Duration::from_millis(1499)));
         assert!(super::hidden_for_fullscreen(true, Some(until), until), "the moment is over");
         assert!(!super::hidden_for_fullscreen(false, Some(until), now), "nothing full-screen in front: shown either way");
+    }
+
+    /// A dock brought up over a game stays up while the pointer is on it or its menu or preview is open, and goes when the pointer
+    /// has left: a click on the dock leaves the game in front, and the dock went down under the pointer half a second later.
+    #[test]
+    fn a_dock_over_a_game_stays_while_the_pointer_is_on_it() {
+        use rf_win::dock::layout::{Islands, Rect};
+        let i = Islands { left: Rect::new(10, 1000, 110, 1060), middle: Rect::new(800, 1000, 1100, 1060), right: Rect::new(1800, 1000, 1900, 1060) };
+        assert!(super::keep_peek(Some((900, 1030)), Some(&i), false), "on the middle island");
+        assert!(super::keep_peek(Some((105, 995)), Some(&i), false), "a few px off an island's edge counts");
+        assert!(!super::keep_peek(Some((900, 500)), Some(&i), false), "the pointer is back in the game");
+        assert!(super::keep_peek(Some((900, 500)), Some(&i), true), "a menu or preview of the dock is open");
+        assert!(!super::keep_peek(None, Some(&i), false), "no pointer read");
+        assert!(!super::keep_peek(Some((900, 1030)), None, false), "a dock without geometry");
+        let empty = Islands { left: Rect::new(0, 0, 0, 0), middle: Rect::new(800, 1000, 1100, 1060), right: Rect::new(0, 0, 0, 0) };
+        assert!(!super::keep_peek(Some((3, 3)), Some(&empty), false), "an empty island has no area");
     }
     use rf_win::dock::hit::{self, Part};
     use rf_win::dock::layout::{self, Rect, Widths};
