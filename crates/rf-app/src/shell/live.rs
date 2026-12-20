@@ -332,7 +332,7 @@ fn sync_work_area(cx: &App) {
         // shrunken area (they float inside the band): the home dock's as its own band, the others' by the flag the host reads.
         if let Some(w) = plan.iter().find(|w| w.primary) {
             let m = rf_win::dock::layout::edge_axes(w.monitor, edge);
-            rf_win::dock::system::set_own_band(Some(rf_win::dock::layout::edge_axes(Rect { top: m.bottom - w.band.max(1), ..m }, edge)));
+            rf_win::dock::system::set_own_band(Some(rf_win::dock::layout::edge_axes_back(Rect { top: m.bottom - w.band.max(1), ..m }, edge)));
         }
         HOLDS.store(!plan.is_empty(), Ordering::Relaxed);
         for w in &plan {
