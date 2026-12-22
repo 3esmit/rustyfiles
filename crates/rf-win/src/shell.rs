@@ -667,7 +667,7 @@ pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
 }
 
 /// Starts `program` with `args` in `dir` as administrator (Windows asks for permission): the terminal add-on, when it is the
-/// terminal chosen, for "Open in terminal as administrator". A "no" at the prompt is not an error.
+/// terminal chosen, for "Open in Terminal as administrator". A "no" at the prompt is not an error.
 pub fn run_elevated(program: &Path, args: &[String], dir: &Path) -> anyhow::Result<()> {
     off_ui(|| {
         ensure_com();
