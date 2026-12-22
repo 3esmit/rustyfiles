@@ -54,6 +54,26 @@ const HIDDEN_VERBS: &[&str] = &[
 
 type Me = WeakEntity<FolderView>;
 
+#[cfg(windows)]
+static BRIDGE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Bridge registers its versioned install folder in App Paths. Look it up once off the UI thread
+/// so opening the menu never waits for the registry or for the executable on disk.
+#[cfg(windows)]
+pub(crate) fn find_bridge() {
+    if let Some(exe) = rf_win::runcmd::app_paths_lookup("Adobe Bridge.exe")
+        && exe.is_absolute() && exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Adobe Bridge.exe")) && exe.is_file()
+    {
+        let _ = BRIDGE.set(exe);
+    }
+}
+
+#[cfg(windows)]
+fn bridge_file(items: &[PathBuf], single_dir: bool, in_archive: bool) -> Option<&PathBuf> {
+    let [file] = items else { return None };
+    (!single_dir && !in_archive && file.is_absolute() && !rf_win::ftp::is_remote(file)).then_some(file)
+}
+
 /// A menu action that runs on the folder view.
 fn act(me: &Me, f: impl Fn(&mut FolderView, &mut Window, &mut Context<FolderView>) + 'static) -> impl Fn(&mut Window, &mut App) + 'static {
     let me = me.clone();
@@ -572,6 +592,22 @@ impl FolderView {
                 items: Sub::Pending { key: "openwith", fallback: None },
                 click: None,
             });
+        }
+        #[cfg(windows)]
+        if let Some(exe) = BRIDGE.get()
+            && let Some(file) = bridge_file(items, single_dir, in_archive)
+        {
+            let file = file.clone();
+            v.push(Item::action(t!("Adobe Bridge'de aç"), icon(L::Images), act(me, move |_, _, cx| {
+                let file = file.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = cx.background_spawn(async move { std::process::Command::new(exe).arg(file).spawn() }).await;
+                    if let Err(e) = result {
+                        let _ = this.update(cx, |v, cx| v.show_error(format!("Adobe Bridge: {e}"), cx));
+                    }
+                })
+                .detach();
+            })));
         }
         if explorer_theme && rf_win::clipboard::can_paste() {
             v.push(
@@ -2573,6 +2609,24 @@ fn tidy_separators(items: Vec<Item>) -> Vec<Item> {
         out.pop();
     }
     out
+}
+
+#[cfg(all(test, windows))]
+mod bridge_tests {
+    use super::bridge_file;
+    use std::path::PathBuf;
+
+    #[test]
+    fn bridge_only_takes_one_file_on_disk() {
+        let file = PathBuf::from(r"C:\Photos\测试 选中.avif");
+        let one = std::slice::from_ref(&file);
+        assert_eq!(bridge_file(one, false, false), Some(&file));
+        assert!(bridge_file(one, true, false).is_none());
+        assert!(bridge_file(one, false, true).is_none());
+        assert!(bridge_file(&[], false, false).is_none());
+        assert!(bridge_file(&[file.clone(), file], false, false).is_none());
+        assert!(bridge_file(&[PathBuf::from("sftp://host/a.nef")], false, false).is_none());
+    }
 }
 
 #[cfg(test)]

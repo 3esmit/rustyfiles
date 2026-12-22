@@ -583,6 +583,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Sil  (Del)", "Delete  (Del)"),
     ("Sütunlar", "Columns"),
     ("Şununla aç", "Open with"),
+    ("Adobe Bridge'de aç", "Open in Adobe Bridge"),
     ("Toplu yeniden adlandır…", "Bulk rename…"),
     ("Yapıştır  (Ctrl+V)", "Paste  (Ctrl+V)"),
     ("Yeni", "New"),

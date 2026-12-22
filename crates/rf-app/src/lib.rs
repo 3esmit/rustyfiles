@@ -643,6 +643,8 @@ pub(crate) fn activate_main_services(cx: &mut App) {
     // Ferry (off until the user turns it on): only the main process listens
     ferry::init(cx);
     cx.background_spawn(async { crate::admin_helper::check_version() }).detach();
+    #[cfg(windows)]
+    cx.background_spawn(async { ctx_menu::find_bridge() }).detach();
 }
 
 fn open_main_window_handle(
