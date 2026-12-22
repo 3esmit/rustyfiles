@@ -61,7 +61,8 @@ static BRIDGE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// so opening the menu never waits for the registry or for the executable on disk.
 #[cfg(windows)]
 pub(crate) fn find_bridge() {
-    if let Some(exe) = rf_win::runcmd::app_paths_lookup("Adobe Bridge.exe")
+    use rf_win::dock::pins::{Disk, RealDisk};
+    if let Some(exe) = RealDisk.registered("Adobe Bridge.exe")
         && exe.is_absolute() && exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Adobe Bridge.exe")) && exe.is_file()
     {
         let _ = BRIDGE.set(exe);

@@ -62,7 +62,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 /// The `App Paths` entry of `exe_name` (`wt.exe`): its default value, current user first. Read-only.
-pub fn app_paths_lookup(exe_name: &str) -> Option<PathBuf> {
+fn app_paths_lookup(exe_name: &str) -> Option<PathBuf> {
     let key = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}");
     for root in [windows_registry::CURRENT_USER, windows_registry::LOCAL_MACHINE] {
         let Ok(k) = root.open(&key) else { continue };
