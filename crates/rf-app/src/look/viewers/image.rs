@@ -227,7 +227,8 @@ struct Ready {
 }
 
 fn ready(d: rf_win::look::decode::Decoded) -> Ready {
-    let has_alpha = d.frames.first().is_some_and(|(b, _)| b.data.chunks_exact(4).any(|p| p[3] < 255));
+    // A GIF can open on an opaque canvas and clear it before the next frame.
+    let has_alpha = d.frames.iter().any(|(b, _)| b.data.chunks_exact(4).any(|p| p[3] < 255));
     let delays = d.frames.iter().map(|(_, ms)| *ms).collect();
     let frames = d.frames.into_iter().filter_map(|(b, _)| render_image_owned(b)).collect();
     Ready { source: d.source, width: d.width, height: d.height, exif: d.exif, has_alpha, delays, frames }
@@ -738,6 +739,23 @@ mod tests {
     use rf_win::thumbs::Bgra;
 
     use super::{FileStamp, ImageAction, PendingActions, detail_improves, encode_png, invert_pixels};
+
+    #[test]
+    fn transparency_after_an_opaque_first_frame_needs_the_checkerboard() {
+        let frame = |alpha| Bgra { width: 1, height: 1, data: vec![0, 0, 255, alpha] };
+        for alpha in [255, 0, 128] {
+            let image = super::ready(rf_win::look::decode::Decoded {
+                source: super::DecodedSource::Image,
+                frames: vec![(frame(255), 30), (frame(alpha), 70)],
+                orientation: 1,
+                exif: Vec::new(),
+                width: 1,
+                height: 1,
+            });
+            assert_eq!(image.has_alpha, alpha < 255);
+            assert_eq!(image.delays, [30, 70]);
+        }
+    }
 
     #[test]
     fn detail_must_add_pixels_without_changing_the_crop() {
