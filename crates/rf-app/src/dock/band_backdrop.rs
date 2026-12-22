@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use gpui_kit::*;
 use rf_win::dock::band_backdrop::{
-    self, Spec, Style, blur_under_weights, merge_bar_frame, morph_rect, pill_wipe_effects, to_local_shape,
+    self, Spec, Style, blur_under_weights, merge_bar_frame, morph_rect, pill_wipe_effects, to_local_shape, unified_frame,
 };
 use rf_win::dock::layout::{DockEdge, Rect};
 use rf_win::glass::GlassEffects;
@@ -63,6 +63,12 @@ pub(super) struct MonInput {
     pub solid_theme: Option<(u32, u32)>,
     pub behind_hwnd: isize,
     pub middle_hwnd: isize,
+    /// The style "Tek ada": the three islands are drawn as one Dock. The glass is one pill over `pill`, the islands hand their own
+    /// glass over, and nothing else about them changes.
+    pub unified: bool,
+    /// The bounding rectangle of the three islands' glasses (screen device px): where the unified Dock's glass ends up. `None`
+    /// while the islands are not placed.
+    pub pill: Option<Rect>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -301,9 +307,11 @@ pub(super) fn start(cx: &mut App) {
     on_settings(cx);
 }
 
-/// Starts, refreshes, or tears down the backdrop tasks when `dock_maximized_backdrop` or related dock settings change (issue 1065).
+/// Starts, refreshes, or tears down the backdrop tasks when `dock_maximized_backdrop`, `dock_unified` or related dock settings change (issue 1065).
 pub(super) fn on_settings(cx: &mut App) {
-    let want_on = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_maximized_backdrop.is_on());
+    let want_on = cx
+        .try_global::<crate::settings::Settings>()
+        .is_some_and(|s| s.dock_maximized_backdrop.is_on() || s.dock_unified);
     match lifecycle_action(want_on, cx.has_global::<BackdropHost>()) {
         LifecycleAction::Start => start_running(cx),
         LifecycleAction::Refresh => {
@@ -477,8 +485,9 @@ pub(super) fn refresh(cx: &mut App) {
         for m in &h.mons {
             need_anim |= m.is_animating();
             let inp = m.last;
-            let visible = m.is_active() && inp.behind_hwnd != 0;
-            if visible && m.progress >= 0.999 && !m.is_animating() {
+            // (the one Dock needs its islands' rectangle: without one there is nowhere to put the pill, so nothing is drawn)
+            let visible = m.is_active() && inp.behind_hwnd != 0 && (!inp.unified || inp.pill.is_some());
+            if visible && m.progress >= 0.999 && !m.is_animating() && !inp.unified {
                 snow.push(super::snow_strip::Want { mon: m.mon, band: inp.band, dark: inp.dark, behind: inp.behind_hwnd });
             }
             if !visible {
@@ -495,7 +504,9 @@ pub(super) fn refresh(cx: &mut App) {
 
             match m.style {
                 Style::MergeBar => {
-                    let win_rect = inp.band;
+                    // "Tek ada": the same hand-off and wipe as the one bar, but the glass ends as one pill over the three islands
+                    // instead of a bar across the whole edge. Its window is the pill itself, so no strip of the screen is taken.
+                    let win_rect = if inp.unified { inp.pill.unwrap_or(inp.band) } else { inp.band };
                     let start_raw = inp.middle_glass.unwrap_or(win_rect);
                     let start_rect = Rect::new(
                         start_raw.left.clamp(win_rect.left, win_rect.right),
@@ -503,8 +514,11 @@ pub(super) fn refresh(cx: &mut App) {
                         start_raw.right.clamp(win_rect.left, win_rect.right),
                         start_raw.bottom.clamp(win_rect.top, win_rect.bottom),
                     );
-                    let (bar_ltrb, radius_px, rim_edges) =
-                        merge_bar_frame(start_rect, win_rect, inp.radius_px, inp.edge, m.progress);
+                    let (bar_ltrb, radius_px, rim_edges) = if inp.unified {
+                        unified_frame(start_rect, win_rect, inp.radius_px, m.progress)
+                    } else {
+                        merge_bar_frame(start_rect, win_rect, inp.radius_px, inp.edge, m.progress)
+                    };
                     let shape = to_local_shape(bar_ltrb, win_rect);
                     let active_wipe = m.arming_since.is_none() && m.disarming.is_none() && m.progress > 0.001;
 
@@ -535,7 +549,8 @@ pub(super) fn refresh(cx: &mut App) {
                         shape,
                         radius_px,
                         rim_edges,
-                        alpha: 1.0,
+                        // (the Dock's opacity slider is the islands' own; the one Dock's glass is an island's glass too)
+                        alpha: if inp.unified { super::look::opacity().map_or(1.0, |v| f32::from(v.min(100)) / 100.0) } else { 1.0 },
                         solid_theme: inp.solid_theme,
                         behind_hwnd: inp.behind_hwnd,
                     });
@@ -824,6 +839,8 @@ mod tests {
             solid_theme: None,
             behind_hwnd: 100,
             middle_hwnd: 200,
+            unified: false,
+            pill: None,
         }
     }
 

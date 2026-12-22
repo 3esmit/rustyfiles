@@ -110,6 +110,12 @@ pub fn wanted(reserve: bool, fullscreen: bool, tucked: bool, maximized: bool, al
     reserve && !fullscreen && !tucked && if hide_maximized { maximized } else { always || maximized }
 }
 
+/// Whether the one Dock ("Tek ada") stands: it is a look at rest, so it stands while the dock is up, whatever the work area or a
+/// maximised window is, and hides only with the dock (a full-screen program, auto hide).
+pub fn wanted_unified(fullscreen: bool, tucked: bool) -> bool {
+    !fullscreen && !tucked
+}
+
 /// Smooth S-curve cubic ease-in-out (`0.0..=1.0` -> `0.0..=1.0`).
 #[inline]
 pub fn ease_in_out_cubic(t: f32) -> f32 {
@@ -403,6 +409,15 @@ pub fn merge_bar_frame(start: Rect, band: Rect, start_radius: f32, edge: DockEdg
             ([l, top, r, bottom], radius, rim)
         }
     }
+}
+
+/// Pure unified-island frame for the "Tek ada" style: from the middle island's own pill out to `pill`, the bounding rectangle of the
+/// three islands' glasses. Unlike [`merge_bar_frame`] nothing is dissolved: this is still an island (its rim all round, its corner
+/// radius), only one wide enough to hold the three.
+pub fn unified_frame(start: Rect, pill: Rect, radius: f32, t: f32) -> ([f32; 4], f32, [f32; 4]) {
+    let r = radius.max(0.0);
+    let (ltrb, rad) = morph_rect(start, pill, r, r, t.clamp(0.0, 1.0));
+    (ltrb, rad, [1.0; 4])
 }
 
 /// Converts a screen-space `[left, top, right, bottom]` rectangle into window-local `[x, y, w, h]` relative to `win`.
@@ -928,6 +943,11 @@ mod tests {
     #[test]
     fn wanted_requires_reserve_visible_and_maximized() {
         assert!(wanted(true, false, false, true, false, false));
+        // the unified Dock needs no reserved band and no maximised window: it stands while the dock is up
+        assert!(wanted_unified(false, false));
+        assert!(!wanted_unified(true, false));
+        assert!(!wanted_unified(false, true));
+        assert!(!wanted_unified(true, true));
         assert!(!wanted(false, false, false, true, false, false));
         assert!(!wanted(true, true, false, true, false, false));
         assert!(!wanted(true, false, true, true, false, false));
@@ -1074,6 +1094,48 @@ mod tests {
         assert_eq!(rr1, [2480.0, 0.0, 2560.0, 1440.0]);
         assert_eq!(rrad1, 0.0);
         assert_eq!(rrim1, [0.0; 4]);
+    }
+
+    #[test]
+    fn unified_frame_starts_at_the_middle_island_and_ends_as_one_bordered_pill() {
+        let mid = Rect::new(900, 1364, 1660, 1436);
+        let pill = Rect::new(12, 1364, 2548, 1436);
+
+        // t = 0: exactly the middle island, as it is drawn today
+        let (rect0, rad0, rim0) = unified_frame(mid, pill, 24.0, 0.0);
+        assert_eq!(rect0, [900.0, 1364.0, 1660.0, 1436.0]);
+        assert!((rad0 - 24.0).abs() < 0.01);
+        assert_eq!(rim0, [1.0; 4]);
+
+        // halfway: one glass growing over the gaps, still an island: its radius and all four rims stay
+        let (rect_mid, rad_mid, rim_mid) = unified_frame(mid, pill, 24.0, 0.5);
+        assert!(rect_mid[0] < 900.0 && rect_mid[0] > 12.0);
+        assert!(rect_mid[2] > 1660.0 && rect_mid[2] < 2548.0);
+        assert_eq!((rect_mid[1], rect_mid[3]), (1364.0, 1436.0), "its height never changes");
+        assert!((rad_mid - 24.0).abs() < 0.01);
+        assert_eq!(rim_mid, [1.0; 4]);
+
+        // t = 1: exactly the bounding rectangle of the three islands, still rounded and bordered
+        let (rect1, rad1, rim1) = unified_frame(mid, pill, 24.0, 1.0);
+        assert_eq!(rect1, [12.0, 1364.0, 2548.0, 1436.0]);
+        assert_eq!(rad1, 24.0);
+        assert_eq!(rim1, [1.0; 4]);
+    }
+
+    #[test]
+    fn the_unified_pill_is_the_bounding_box_of_the_islands() {
+        let l = Rect::new(10, 1392, 310, 1440);
+        let m = Rect::new(900, 1368, 1660, 1440);
+        let r = Rect::new(2250, 1392, 2550, 1440);
+        // the tallest island sets the top, the outer edges the ends: nothing is squeezed or moved
+        assert_eq!(union_rects(&[l, m, r]), Some(Rect::new(10, 1368, 2550, 1440)));
+        assert_eq!(union_rects(&[l]), Some(l));
+        assert_eq!(union_rects(&[]), None);
+        // a zero-size rectangle (an island that is not drawn) adds nothing
+        assert_eq!(union_rects(&[l, Rect::new(500, 1400, 500, 1440), r]), Some(Rect::new(10, 1392, 2550, 1440)));
+        // a taller side island is followed too
+        let tall = Rect::new(2250, 1368, 2550, 1440);
+        assert_eq!(union_rects(&[l, m, tall]), Some(Rect::new(10, 1368, 2550, 1440)));
     }
 
     #[test]

@@ -272,6 +272,21 @@ pub fn islands_sized_on_edge(work: Rect, scale: f32, side_scale: f32, widths: Wi
     }
 }
 
+/// The three islands joined into one Dock ("Tek ada", issues 1864 and 3385): the side islands move toward the middle until they
+/// touch it, keeping their own width and height; the middle does not move. Along an edge, so a right-edge dock's islands join one
+/// under the other. Nothing else is imposed: the room between them was the middle's to widen into, so [`growth_room`] becomes 0
+/// and the magnified icons make room among themselves instead.
+pub fn joined(islands: Islands, edge: DockEdge) -> Islands {
+    let left = edge_axes(islands.left, edge);
+    let middle = edge_axes(islands.middle, edge);
+    let right = edge_axes(islands.right, edge);
+    Islands {
+        left: edge_axes(Rect { left: middle.left - left.width(), right: middle.left, ..left }, edge),
+        middle: islands.middle,
+        right: edge_axes(Rect { left: middle.right, right: middle.right + right.width(), ..right }, edge),
+    }
+}
+
 /// An island's window and the glass inside it, device px, screen coordinates. The window is bigger than the glass: the margin holds the
 /// shadow and, for the middle island, what grows out of the glass and the room for it to widen. The margin is transparent and lets
 /// the pointer through (see `hit`).
@@ -463,6 +478,28 @@ mod tests {
         let closest = place(0.0);
         assert_eq!(closest.middle.left - closest.left.right, px(MIN_GAP, 1.25));
         assert_eq!(growth_room(&closest, 1.25), 0);
+    }
+
+    #[test]
+    fn the_unified_dock_joins_the_three_islands_without_a_gap() {
+        let work = Rect::from_xywh(0, 0, 1920, 1080);
+        let i = islands_on_edge(work, 1.0, W, SIDE_HEIGHT, DockEdge::Bottom);
+        let j = joined(i, DockEdge::Bottom);
+        assert_eq!(j.left.right, j.middle.left, "no room between the left island and the middle");
+        assert_eq!(j.middle.right, j.right.left, "none between the middle and the right one");
+        // nothing was resized or moved but the side islands: the middle stays exactly where it was
+        assert_eq!(j.middle, i.middle);
+        assert_eq!((j.left.width(), j.right.width()), (i.left.width(), i.right.width()));
+        assert_eq!((j.left.top, j.left.bottom), (i.left.top, i.left.bottom));
+        // the room to widen is gone: the magnified icons make room among themselves instead
+        assert_eq!(growth_room(&j, 1.0), 0);
+        // a right-edge dock joins one under the other
+        let v = islands_on_edge(Rect::new(-1920, 100, 0, 1540), 1.0, W, SIDE_HEIGHT, DockEdge::Right);
+        let vj = joined(v, DockEdge::Right);
+        assert_eq!(vj.left.bottom, vj.middle.top);
+        assert_eq!(vj.middle.bottom, vj.right.top);
+        assert_eq!((vj.left.height(), vj.right.height()), (v.left.height(), v.right.height()));
+        assert_eq!(vj.middle, v.middle);
     }
 
     #[test]

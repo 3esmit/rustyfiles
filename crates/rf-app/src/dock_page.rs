@@ -219,8 +219,10 @@ pub(crate) fn entries() -> Vec<Entry> {
             Some(t!("Büyütülmüş pencereler dock'un üstünde durur. Kapalıyken dock yalnızca pencerelerin üstünde yüzer.")),
             Control::Switch(|s| s.dock_reserve, |s, v| s.dock_reserve = v),
         ),
-        // The Dock's style (the owner, 2026-12-12: "always one bar" is a look of its own, not a detail of the backdrop): separate islands, or
-        // one bar across the whole edge. The file keeps the value it always had (`dock_backdrop_always`), so nothing is migrated.
+        // The Dock's style (the owner, 2026-12-12: "always one bar" is a look of its own, not a detail of the backdrop): separate islands,
+        // one bar across the whole edge, or the three islands drawn as one Dock (issues 1864, 3385). The one-bar choices keep the
+        // fields they always had (`dock_backdrop_always`, `dock_maximized_backdrop`), so nothing is migrated; the unified Dock has a
+        // field of its own and leaves them as they are.
         e(
             "dock-backdrop-always",
             "dock_backdrop_always",
@@ -228,7 +230,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             dock,
             L::PanelBottom,
             t!("Dock tarzı"),
-            Some(t!("Tek çubukta üç ada, ekranın tüm genişliğinde tek bir çubukta birleşir: yalnızca bir pencere büyütülmüşken ya da her zaman. Çubuğun görünüşü \"Büyütülmüş pencerede dock arka planı\" seçiminden gelir. Tek çubuk seçilince \"Pencereler dock'un altına girmesin\" açılır. Otomatik gizleme açıkken çubuk dock ile birlikte gizlenir. Tam ekranda da gizlenir.")),
+            Some(t!("Tek çubukta üç ada, ekranın tüm genişliğinde tek bir çubukta birleşir: yalnızca bir pencere büyütülmüşken ya da her zaman. Çubuğun görünüşü \"Büyütülmüş pencerede dock arka planı\" seçiminden gelir. Tek çubuk seçilince \"Pencereler dock'un altına girmesin\" açılır. Otomatik gizleme açıkken çubuk dock ile birlikte gizlenir. Tam ekranda da gizlenir.\nTek ada seçilirse üç ada görsel olarak tek bir Dock'ta birleşir; her ada kendi ayarları, içeriği ve işlevleriyle çalışmaya devam eder.")),
             Control::Pick(style_of, set_style, style_choices),
         ),
         e(
@@ -1375,12 +1377,14 @@ fn preview_choices() -> Vec<(u8, String)> {
 
 /// What the style's dropdown writes: one bar while the backdrop is off also picks the merged glass, so the bar shows at once (the
 /// entry's own setter writes the field alone, which ties the entry to it in the tests).
-/// The Dock's style from the two fields that make it: 0 separate islands, 1 one bar while a window is maximized (the backdrop on),
-/// 2 always one bar (`dock_backdrop_always`). People who picked "Separate islands" after trying one bar kept the backdrop that one
-/// bar had turned on, and saw one bar again at every maximized window ("I set separate but it shows one dock"): the style shows that
-/// case as its own choice now, and "Separate islands" turns the backdrop off.
+/// The Dock's style from the fields that make it: 0 separate islands, 1 one bar while a window is maximized (the backdrop on),
+/// 2 always one bar (`dock_backdrop_always`), 3 the three islands drawn as one Dock (`dock_unified`). People who picked "Separate
+/// islands" after trying one bar kept the backdrop that one bar had turned on, and saw one bar again at every maximized window ("I set
+/// separate but it shows one dock"): the style shows that case as its own choice now, and "Separate islands" turns the backdrop off.
 fn style_of(s: &Settings) -> u8 {
-    if s.dock_backdrop_always {
+    if s.dock_unified {
+        3
+    } else if s.dock_backdrop_always {
         2
     } else if s.dock_maximized_backdrop.is_on() {
         1
@@ -1390,6 +1394,12 @@ fn style_of(s: &Settings) -> u8 {
 }
 
 fn set_style(s: &mut Settings, v: u8) {
+    // The unified Dock is a look of its own: it writes its field and leaves the one bar's fields alone, so another style chosen
+    // after it is exactly the look that was there before (nothing is turned on or off behind the user's back).
+    s.dock_unified = v == 3;
+    if v == 3 {
+        return;
+    }
     match v {
         0 => {
             s.set_dock_backdrop_always(false);
@@ -1415,9 +1425,14 @@ fn needs_for_one_bar(s: &mut Settings) {
     s.dock_reserve = true;
 }
 
-/// The Dock's three styles, as [`style_of`] numbers them.
+/// The Dock's styles, as [`style_of`] numbers them.
 fn style_choices() -> Vec<(u8, String)> {
-    vec![(0, t!("Ayrı adalar").into()), (1, t!("Büyütülmüş pencerede tek çubuk").into()), (2, t!("Her zaman tek çubuk").into())]
+    vec![
+        (0, t!("Ayrı adalar").into()),
+        (1, t!("Büyütülmüş pencerede tek çubuk").into()),
+        (2, t!("Her zaman tek çubuk").into()),
+        (3, t!("Tek ada").into()),
+    ]
 }
 
 /// The wait before an auto-hidden dock comes up, in tens of milliseconds (`Settings::dock_reveal_delay`).
@@ -1712,8 +1727,10 @@ mod tests {
                 // its own at the end of the right island's section, `dock/status_card.rs`, added by `page` above)
                 // (`dock_cc_hidden` is on this page too: what our control centre shows, a card of its own: `dock/cc_card.rs`)
                 // (`dock_side_same`, `dock_side_size` live in the side-islands size card right under `dock_size`: `dock/side_card.rs`)
+                // (`dock_unified` has its place too: it is the fourth choice of the Dock style's one pick, whose row is `dock_backdrop_always`: `style_of`)
+                let written_by_a_control = ["dock_unified"];
                 let own_cards = ["dock_weather_location", "dock_status_order", "dock_status_hidden", "dock_cc_hidden", "dock_side_same", "dock_side_size"];
-                let ours = (name.starts_with("dock_") || name.starts_with("shell_")) && name != "shell_submenu" && !overrides.contains(&name) && !own_cards.contains(&name) && name != "dock_one_switch" && name != "dock_hide_places";
+                let ours = (name.starts_with("dock_") || name.starts_with("shell_")) && name != "shell_submenu" && !overrides.contains(&name) && !own_cards.contains(&name) && !written_by_a_control.contains(&name) && name != "dock_one_switch" && name != "dock_hide_places";
                 (ours && rest.contains(':') && !rest.contains('(')).then(|| name.to_string())
             })
             .collect()
@@ -2016,6 +2033,19 @@ mod tests {
             assert_eq!(get(&s), 1);
             set(&mut s, 1);
             assert_eq!((s.dock_backdrop_always, s.dock_maximized_backdrop), (false, crate::settings::DockMaximizedBackdrop::Solid));
+            // the unified Dock is a look of its own: it writes its own field and leaves the one bar's settings as they were (issue 1864)
+            s.dock_backdrop_always = true;
+            s.dock_maximized_backdrop = crate::settings::DockMaximizedBackdrop::Solid;
+            set(&mut s, 3);
+            assert_eq!(get(&s), 3);
+            assert!(s.dock_unified);
+            assert!(s.dock_backdrop_always);
+            assert_eq!(s.dock_maximized_backdrop, crate::settings::DockMaximizedBackdrop::Solid);
+            // and choosing the one bar again gives back exactly that look, nothing turned off behind the user's back
+            set(&mut s, 2);
+            assert_eq!(get(&s), 2);
+            assert!(!s.dock_unified);
+            assert!(s.dock_backdrop_always);
         }
         let p = Palette::light();
         let s = Settings { dock_enabled: true, ..Default::default() };
