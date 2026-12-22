@@ -4277,6 +4277,11 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 sub(&pp, t!("Boş alanı göster"), Some(t!("Sayılar kullanılan yerine boş alanı ve toplamı söyler")), switch("sb-drive-free", &pp, free, move |_, cx| {
                     settings::update(cx, |s| s.sidebar_drive_free = !free)
                 })),
+                // phones and cameras, apart from the drives (issue 4976)
+                sub(&pp, t!("Cihazlar"), None, switch("sb-devices", &pp, shown("devices"), {
+                    let on = shown("devices");
+                    move |_, cx| settings::update(cx, |s| show_section(s, "devices", !on))
+                })),
                 sub(&pp, t!("Bulut ve Linux"), None, switch("sb-cloud", &pp, shown("cloud"), {
                     let on = shown("cloud");
                     move |_, cx| settings::update(cx, |s| show_section(s, "cloud", !on))
