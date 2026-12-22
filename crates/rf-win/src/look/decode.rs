@@ -392,7 +392,7 @@ fn tiff_previews(file: &mut std::fs::File, header: &[u8; 16]) -> Option<(Vec<(u3
             continue;
         }
         let (mut jpeg, mut jpeg_len, mut strip, mut strip_len) = (0, 0, 0, 0);
-        let (mut compression, mut photometric) = (0, 0);
+        let (mut compression, mut photometric) = (0, None);
         for entry in entries[..count * 12].chunks_exact(12) {
             let tag = word(entry);
             let kind = word(&entry[2..]);
@@ -411,7 +411,7 @@ fn tiff_previews(file: &mut std::fs::File, header: &[u8; 16]) -> Option<(Vec<(u3
                 };
                 match tag {
                     259 => compression = value,
-                    262 => photometric = value,
+                    262 => photometric = Some(value),
                     273 => strip = value,
                     274 if index == 0 && (1..=8).contains(&value) => orientation = Some(value as u8),
                     279 => strip_len = value,
@@ -425,7 +425,9 @@ fn tiff_previews(file: &mut std::fs::File, header: &[u8; 16]) -> Option<(Vec<(u3
         if jpeg != 0 && jpeg_len != 0 {
             previews.push((jpeg, jpeg_len));
         }
-        if matches!(compression, 6 | 7) && matches!(photometric, 2 | 6) && strip != 0 && strip_len != 0 {
+        // Canon can omit PhotometricInterpretation in IFD0. Later CR2 strips may be sensor data (#4917).
+        let canon = index == 0 && header.starts_with(b"II*\0\x10\0\0\0CR\x02\0") && compression == 6 && photometric.is_none();
+        if (canon || (matches!(compression, 6 | 7) && matches!(photometric, Some(2 | 6)))) && strip != 0 && strip_len != 0 {
             previews.push((strip, strip_len));
         }
         let next = long(&entries[count * 12..]);
@@ -899,6 +901,31 @@ mod tests {
         let d = decode_full(&data("look/rot6.jpg"), 4096).unwrap();
         assert_eq!(d.orientation, 6);
         assert!(d.exif.iter().any(|(k, v)| k == "Model" && v.contains("Test Kamera")), "{:?}", d.exif);
+    }
+
+    #[test]
+    fn only_the_first_cr2_strip_can_omit_the_photometric_tag() {
+        let path = std::env::temp_dir().join(format!("rf-look-strip-{}.cr2", std::process::id()));
+        let mut bytes = b"II*\0\x10\0\0\0CR\x02\0\0\0\0\0".to_vec();
+        for (offset, next) in [(1024u32, 58u32), (8192, 0)] {
+            bytes.extend(3u16.to_le_bytes());
+            for (tag, kind, value) in [(259u16, 3u16, 6), (273, 4, offset), (279, 4, 4096)] {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(kind.to_le_bytes());
+                bytes.extend(1u32.to_le_bytes());
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(next.to_le_bytes());
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let mut header = [0; 16];
+        file.read_exact(&mut header).unwrap();
+        assert_eq!(tiff_previews(&mut file, &header).unwrap().0, [(1024, 4096)]);
+        header[8] = 0;
+        assert!(tiff_previews(&mut file, &header).unwrap().0.is_empty());
+        drop(file);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
