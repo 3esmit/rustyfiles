@@ -624,6 +624,21 @@ pub fn dock_away_on(mon: MonId, cx: &App) -> bool {
     cx.try_global::<Host>().and_then(|h| h.dock(mon)).is_some_and(|d| d.tucked || d.fullscreen)
 }
 
+/// Whether an island can be seen now or is still moving during an auto-hide slide.
+pub fn dock_frame_visible_on(mon: MonId, cx: &App) -> bool {
+    cx.try_global::<Host>().and_then(|h| h.dock(mon)).is_some_and(|d| dock_frame_visible(d.tucked, d.fullscreen, d.sliding))
+}
+
+fn dock_frame_visible(tucked: bool, fullscreen: bool, sliding: bool) -> bool {
+    sliding || (!tucked && !fullscreen)
+}
+
+fn notify_right_island(mon: MonId, cx: &mut App) {
+    if let Some(right) = right_island_on(mon, cx) {
+        right.update(cx, |_, cx| cx.notify());
+    }
+}
+
 /// A side island's glass as it is DRAWN NOW on this monitor's dock (device px, screen coordinates): [`visible_glass_rect_on`] with its
 /// top where a thin dock's tall side island has it at the moment. For what is placed on the island's own content (the tray strip's
 /// cells, which are centred in the glass) and for the panels above it: an open panel leaves a thin dock thin (`thin::open_anything`).
@@ -1212,6 +1227,10 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
             }
         }
     });
+    if visible {
+        // Tray snapshots are kept while the dock is away; redraw once it returns (issue 5354).
+        notify_right_island(mon, cx);
+    }
     // a panel above an island hidden for a full-screen program would float on its own. Not for an auto-hidden dock: a panel opens
     // above it and the auto-hide watch brings the dock up for it (`kept`); closing here closed the Start panel opened over a game
     // whenever Windows' "no full-screen program" came before that watch (issue 2718)
@@ -2203,6 +2222,7 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
                 island::set_visible(h, true);
             }
         });
+        notify_right_island(mon, cx);
     } else if active == Some(mon) {
         // a panel above a sliding island would float on its own
         super::panel::close(rf_win::dock::panel::CloseCause::FullScreen, cx);
@@ -3376,6 +3396,16 @@ mod tests {
         assert!(!super::slide_ends_hidden(true, false), "sliding up: stopped, the islands are hidden at once");
         assert!(!super::slide_ends_hidden(false, true), "already away, no slide");
         assert!(!super::slide_ends_hidden(false, false));
+    }
+
+    #[test]
+    fn tray_redraws_stop_only_after_the_dock_is_hidden() {
+        assert!(super::dock_frame_visible(false, false, false), "an ordinary visible dock");
+        assert!(super::dock_frame_visible(true, false, true), "keep drawing while it slides away");
+        assert!(super::dock_frame_visible(false, false, true), "keep drawing while it slides back");
+        assert!(super::dock_frame_visible(false, true, true), "a full-screen transition still in progress");
+        assert!(!super::dock_frame_visible(true, false, false), "a tucked dock");
+        assert!(!super::dock_frame_visible(false, true, false), "a dock hidden for a full-screen program");
     }
 
     /// A dock brought up over a game stays up while the pointer is on it or its menu or preview is open, and goes when the pointer
