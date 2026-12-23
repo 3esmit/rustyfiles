@@ -9789,6 +9789,8 @@ impl Workspace {
         let drop_border = p.accent;
         // on the rail only the icon; hovering the rail opens the full sidebar over the content
         let rail = self.sidebar_rail;
+        // The hover peek must keep shared rows under their rail icons (issue #5330).
+        let rail_peek = !rail && (self.rail_peek_open || self.rail_peek_closing);
         // a pinned place takes dragged folders at its top or bottom edge as new pins there (a line shows where)
         let pin_row = pin_indicator && !rail;
         let insert_here = drop_dir.as_ref().filter(|_| pin_row).and_then(|dir| {
@@ -9853,7 +9855,7 @@ impl Workspace {
         // the sidebar's own text size as a scale (1 when it follows the window's), for the text and the pin button beside it
         let text_scale = if text_percent == 0 { 1. } else { f32::from(text_percent.clamp(75, 125)) / 100. };
         // (Explorer's measures: its navigation pane's rows 32 px apart; 8 px less in a compact sidebar)
-        let row_h = sidebar_row_height(if metrics && !rail { 32. } else if windows_theme || rail { 36. } else { 32. }, compact, medium, extra_compact);
+        let row_h = sidebar_row_height(sidebar_row_base_height(metrics, windows_theme, rail, rail_peek), compact, medium, extra_compact);
         let pin_target = if pin_indicator && !rail && windows_theme && (target.path().is_some() || matches!(target, Location::RecycleBin)) {
             Some(target.clone())
         } else {
@@ -10331,6 +10333,8 @@ impl Workspace {
         // (the pins and drives are read off the UI thread and are there a moment after the window: see the tags below)
         let places_loaded = places.loaded;
         let rail = self.sidebar_rail;
+        let rail_peek = !rail && (self.rail_peek_open || self.rail_peek_closing);
+        let rail_layout = rail || rail_peek;
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         // the compact sidebar (Settings > Appearance) also closes up the room under a section's divider and above its heading: the
         // heading's small grey text reads as farther off than it is, so the line keeps no room of its own under it
@@ -10361,8 +10365,24 @@ impl Workspace {
         let bar_room = if classic_bar { f32::from(scroll::CLASSIC_TRACK) } else { 0. };
         let header = |t: &'static str| {
             if rail {
-                let d = div().mx_2().my(px(if extra_compact { 4. } else { 8. })).h(px(1.));
+                let height = sidebar_section_separator_height(extra_compact);
+                let d = div().mx_2().my(px((height - 1.) / 2.)).h(px(1.));
                 return if explorer_look { d.flex_shrink_0().bg(section_divider) } else { d.bg(p.divider) };
+            }
+            if rail_peek {
+                let height = sidebar_section_separator_height(extra_compact);
+                let text_size = if extra_compact { 8. } else { 12. };
+                let d = div()
+                    .h(px(height))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .text_size(px(text_size))
+                    .line_height(px(height))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_tertiary)
+                    .child(t);
+                return if explorer_look { d.flex_shrink_0() } else { d };
             }
             let d = div()
                 .px_2()
@@ -10392,7 +10412,7 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             // (Explorer's measures: rows one under the other with no gap)
-            .when((!metrics || rail) && !extra_compact, |d| d.gap_0p5())
+            .when((!metrics || rail_layout) && !extra_compact, |d| d.gap_0p5())
             .overflow_y_scroll()
             .track_scroll(&sidebar_scroll)
             // (the rail keeps no room for the scrollbar: on a strip 56 px wide those 20 px and the 8 on the right put the icons, the
@@ -10416,7 +10436,7 @@ impl Workspace {
         let mut head = v_flex()
             .id("sidebar-pins")
             .w_full()
-            .when((!metrics || rail) && !extra_compact, |d| d.gap_0p5())
+            .when((!metrics || rail_layout) && !extra_compact, |d| d.gap_0p5())
             .when(explorer_look, |d| d.flex_shrink_0())
             // a bookmark dropped on the pinned folders is pinned too (it stays on the bookmarks bar)
             .on_drop(cx.listener(|this, d: &bookmarks_bar::BookmarkDrag, _, cx| this.pin_bookmark(d, cx)))
@@ -10439,7 +10459,7 @@ impl Workspace {
             cx,
             &["user-home", "folder-home"],
         ));
-        if !rail && explorer_look {
+        if !rail_layout && explorer_look {
             head = head.child(div().mx_2().mt(px(if extra_compact { 4. } else { 8. })).mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider));
         }
         // Dropping folders on the header pins them at the end of the list (the way in while nothing is pinned yet); between the pins a
@@ -10633,7 +10653,7 @@ impl Workspace {
         // the folder tree stands right under the pinned folders, above the drives and the tags (the
         // tree is what one works in, the drives and tags are looked at less often)
         // the user's folder groups, under the pins (`sidebar_groups_on`, off by default)
-        let (with_groups, group_shown) = self.append_sidebar_groups(col, &cur, rail, p, cx);
+        let (with_groups, group_shown) = self.append_sidebar_groups(col, &cur, rail, rail_peek, p, cx);
         col = with_groups;
         shown_elsewhere |= group_shown;
         let hidden = cx.global::<crate::settings::Settings>().sidebar_hidden.clone();
@@ -10724,7 +10744,7 @@ impl Workspace {
             let text_percent = cx.global::<crate::settings::Settings>().sidebar_text_percent;
             let text_scale = if text_percent == 0 { 1. } else { f32::from(text_percent.clamp(75, 125)) / 100. };
             let icon_px = sidebar_icon_px(cx.global::<crate::settings::Settings>());
-            let row_h = sidebar_row_height(if metrics && !rail { 32. } else if explorer_look || rail { 36. } else { 32. }, compact, medium, extra_compact);
+            let row_h = sidebar_row_height(sidebar_row_base_height(metrics, explorer_look, rail, rail_peek), compact, medium, extra_compact);
             for (i, d) in stopped.into_iter().enumerate() {
                 let is_busy = busy == Some(d.letter);
                 let label = if d.label.trim().is_empty() {
@@ -10866,7 +10886,7 @@ impl Workspace {
             }
             #[cfg(windows)]
             if has_accounts {
-                let row_h = sidebar_row_height(if metrics && !rail { 32. } else if explorer_look || rail { 36. } else { 32. }, compact, medium, extra_compact);
+                let row_h = sidebar_row_height(sidebar_row_base_height(metrics, explorer_look, rail, rail_peek), compact, medium, extra_compact);
                 col = col.children(self.cloud_accounts(accounts, p, row_h, cx));
             }
         }
@@ -11911,9 +11931,22 @@ fn sidebar_row_height(base: f32, compact: bool, medium: bool, extra_compact: boo
     base - if extra_compact { 12. } else if compact { 8. } else if medium { 4. } else { 0. }
 }
 
+fn sidebar_row_base_height(metrics: bool, explorer_look: bool, rail: bool, rail_peek: bool) -> f32 {
+    let rail_layout = rail || rail_peek;
+    if rail_layout || (explorer_look && !metrics) {
+        36.
+    } else {
+        32.
+    }
+}
+
+fn sidebar_section_separator_height(extra_compact: bool) -> f32 {
+    if extra_compact { 10. } else { 17. }
+}
+
 #[cfg(test)]
 mod sidebar_density_tests {
-    use super::{sidebar_icon_px, sidebar_row_height};
+    use super::{sidebar_icon_px, sidebar_row_base_height, sidebar_row_height, sidebar_section_separator_height};
 
     /// Issue 1888: an icon of any size fits the row of any density with the row's own padding, so the rows stay as high as they were.
     #[test]
@@ -11938,6 +11971,20 @@ mod sidebar_density_tests {
             assert_eq!(sidebar_row_height(base, false, false, true), base - 12.);
             assert_eq!(sidebar_row_height(base, true, true, true), base - 12.);
         }
+    }
+
+    #[test]
+    fn rail_and_hover_peek_share_row_heights_and_section_spacing() {
+        for metrics in [false, true] {
+            for explorer_look in [false, true] {
+                assert_eq!(
+                    sidebar_row_base_height(metrics, explorer_look, true, false),
+                    sidebar_row_base_height(metrics, explorer_look, false, true),
+                );
+            }
+        }
+        assert_eq!(sidebar_section_separator_height(false), 17.);
+        assert_eq!(sidebar_section_separator_height(true), 10.);
     }
 }
 /// The icons-only sidebar, and the width below which a drag collapses to it.

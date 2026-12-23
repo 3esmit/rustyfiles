@@ -29,7 +29,7 @@ impl Render for GroupFolderDrag {
 impl Workspace {
     /// Adds the folder groups to the sidebar column, with the New group button under them, while they are on. Also says whether one
     /// of their rows is the open folder (the folder tree then draws no second selection).
-    pub(super) fn append_sidebar_groups(&mut self, mut col: Stateful<Div>, cur: &Location, rail: bool, p: &Palette, cx: &mut Context<Self>) -> (Stateful<Div>, bool) {
+    pub(super) fn append_sidebar_groups(&mut self, mut col: Stateful<Div>, cur: &Location, rail: bool, rail_peek: bool, p: &Palette, cx: &mut Context<Self>) -> (Stateful<Div>, bool) {
         let s = cx.global::<crate::settings::Settings>();
         if !s.sidebar_groups_on {
             return (col, false);
@@ -38,7 +38,7 @@ impl Workspace {
         let mut active_shown = false;
         let count = list.len();
         for (gi, g) in list.into_iter().enumerate() {
-            col = col.child(self.group_heading(gi, count, &g, rail, p, cx));
+            col = col.child(self.group_heading(gi, count, &g, rail, rail_peek, p, cx));
             // folded, its rows are not made at all (as the other sections'); not on the rail, which has no heading to open them with
             if g.folded && !rail {
                 continue;
@@ -61,7 +61,7 @@ impl Workspace {
 
     /// A group's heading: its name, + (the open folder into the group), ⋯ (the group's menu) and the chevron. A click folds the group;
     /// folders dropped on it go into the group (at its end), and so does a pinned folder or another group's folder dragged onto it.
-    fn group_heading(&self, gi: usize, count: usize, g: &SidebarGroup, rail: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn group_heading(&self, gi: usize, count: usize, g: &SidebarGroup, rail: bool, rail_peek: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let (compact, extra_compact) = {
             let s = cx.global::<crate::settings::Settings>();
@@ -69,7 +69,23 @@ impl Workspace {
         };
         if rail {
             // (on the rail every heading is a bare divider, the sections' too)
-            return div().mx_2().my(px(if extra_compact { 4. } else { 8. })).h(px(1.)).bg(p.divider).when(explorer_look, |d| d.flex_shrink_0()).into_any_element();
+            let height = sidebar_section_separator_height(extra_compact);
+            return div().mx_2().my(px((height - 1.) / 2.)).h(px(1.)).bg(p.divider).when(explorer_look, |d| d.flex_shrink_0()).into_any_element();
+        }
+        if rail_peek {
+            let height = sidebar_section_separator_height(extra_compact);
+            let text_size = if extra_compact { 8. } else { 12. };
+            let d = div()
+                .h(px(height))
+                .px_2()
+                .flex()
+                .items_center()
+                .text_size(px(text_size))
+                .line_height(px(height))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_tertiary)
+                .child(g.name.clone());
+            return if explorer_look { d.flex_shrink_0().into_any_element() } else { d.into_any_element() };
         }
         let name = g.name.clone();
         let folded = g.folded;
