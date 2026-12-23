@@ -52,7 +52,25 @@ pub enum Reach {
     None,
     /// The local network only (no internet).
     Local,
+    /// A network that wants a sign-in on its own web page first (a train's, a hotel's, a café's): Windows' "constrained" level,
+    /// which it gives exactly for such a portal. Not the internet yet.
+    SignIn,
     Internet,
+}
+
+/// Where the browser is sent to reach a network's sign-in page: Windows' own address for this (what its "Open browser" opens). A
+/// network that wants a sign-in answers any plain web address with its page, and this one is plain HTTP so that it can.
+pub const SIGN_IN_PAGE: &str = "http://www.msftconnecttest.com/redirect";
+
+/// How far a connection reaches, from Windows' level for it.
+pub fn reach_of(level: NetworkConnectivityLevel) -> Reach {
+    match level {
+        NetworkConnectivityLevel::LocalAccess => Reach::Local,
+        // (this was read as the internet: on a train's Wi-Fi the panel said "Connected" and showed no way to the sign-in page)
+        NetworkConnectivityLevel::ConstrainedInternetAccess => Reach::SignIn,
+        NetworkConnectivityLevel::InternetAccess => Reach::Internet,
+        _ => Reach::None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -183,7 +201,7 @@ pub fn glyph(s: &NetworkSnapshot) -> NetworkGlyph {
     }
     match &s.link {
         Link::Disconnected => NetworkGlyph::Off,
-        _ if s.reach == Reach::Local => NetworkGlyph::NoInternet,
+        _ if matches!(s.reach, Reach::Local | Reach::SignIn) => NetworkGlyph::NoInternet,
         Link::Ethernet => NetworkGlyph::Ethernet,
         Link::WiFi { bars, .. } => NetworkGlyph::WiFi(wifi_steps(*bars)),
         Link::Cellular | Link::Other => NetworkGlyph::Other,
@@ -313,7 +331,7 @@ fn read() -> NetworkSnapshot {
     if level == NetworkConnectivityLevel::None {
         return NetworkSnapshot { available: true, ..Default::default() };
     }
-    let reach = if level == NetworkConnectivityLevel::LocalAccess { Reach::Local } else { Reach::Internet };
+    let reach = reach_of(level);
     let route = profile.NetworkAdapter().and_then(|a| a.NetworkAdapterId()).map(|id| route_of(&adapter_name(&id))).unwrap_or_default();
     let mut link = link_of(&profile);
     let mut speed_mbps = route.2;
@@ -553,6 +571,19 @@ mod tests {
         assert_eq!(glyph(&local(Link::WiFi { name: "x".into(), bars: 5 })), NetworkGlyph::NoInternet);
         assert_eq!(glyph(&local(Link::Ethernet)), NetworkGlyph::NoInternet);
         assert_eq!(glyph(&local(Link::Disconnected)), NetworkGlyph::Off);
+        // a network that wants a sign-in first has no internet yet either
+        let sign_in = NetworkSnapshot { reach: Reach::SignIn, ..snap(Link::WiFi { name: "Train".into(), bars: 4 }) };
+        assert_eq!(glyph(&sign_in), NetworkGlyph::NoInternet);
+    }
+
+    #[test]
+    fn windows_levels_become_how_far_the_connection_reaches() {
+        assert_eq!(reach_of(NetworkConnectivityLevel::None), Reach::None);
+        assert_eq!(reach_of(NetworkConnectivityLevel::LocalAccess), Reach::Local);
+        // a train's or a hotel's Wi-Fi before its sign-in page: not "connected"
+        assert_eq!(reach_of(NetworkConnectivityLevel::ConstrainedInternetAccess), Reach::SignIn);
+        assert_eq!(reach_of(NetworkConnectivityLevel::InternetAccess), Reach::Internet);
+        assert!(SIGN_IN_PAGE.starts_with("http://"), "a portal can only answer a plain address");
     }
 
     #[test]

@@ -45,9 +45,8 @@ const FILE_NAME_MATCH: i32 = 60;
 const RUN_COMMAND: i32 = 990;
 /// Results per kind.
 const MAX_APPS: usize = 4;
-pub(crate) const DEFAULT_FILE_RESULT_LIMIT: usize = 7;
-/// The most file candidates the index returns per drive (issue 1847).
-pub(crate) const MAX_FILE_RESULT_LIMIT: usize = 60;
+// how many files are listed, and the most the index returns per drive (issue 1847): in rf-settings, the setting is read with them
+pub(crate) use rf_settings::{DEFAULT_FILE_RESULT_LIMIT, MAX_FILE_RESULT_LIMIT};
 const MAX_BOOKMARKS: usize = 3;
 /// Minimum pointer travel (logical px) before a held press becomes a file drag.
 const DRAG_THRESHOLD_PX: f32 = 8.0;
@@ -1168,13 +1167,8 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
             }
         }
     }
-    // what was opened before is always a candidate (the cap above could leave it out); only a
-    // name that matches is looked for on the disk
-    for u in used.values() {
-        if let Target::Path { path, .. } = &u.target
-            && (glob || score(&file_name(path), &q).is_some())
-            && path.exists()
-        {
+    for path in matching_history(&used, query) {
+        if path.exists() {
             add(path.clone(), &mut hits);
         }
     }
@@ -1193,6 +1187,20 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
         }
     }
     FilesFound { items: f, index_building, index_off }
+}
+
+/// History can include a file beyond the index's result cap. Only probe matching paths on disk.
+fn matching_history<'a>(used: &'a HashMap<String, Use>, query: &str) -> impl Iterator<Item = &'a PathBuf> {
+    let q = fold(query.trim());
+    // Index hits already matched the wildcard, but a history entry has not.
+    let glob = query.contains(['*', '?']).then(|| rf_win::search::name_matcher(query));
+    used.values().filter_map(move |u| match &u.target {
+        Target::Path { path, .. } => {
+            let name = file_name(path);
+            glob.as_ref().map_or_else(|| score(&name, &q).is_some(), |matches| matches(&name)).then_some(path)
+        }
+        _ => None,
+    })
 }
 
 /// What was opened before (for the candidates it adds) and what use lifts an item by for this query: how often it is opened
@@ -1252,6 +1260,14 @@ fn host(cx: &mut App) -> &mut Host {
 pub fn close(cx: &mut App) {
     if let Some(w) = host(cx).window.take() {
         let _ = w.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+/// DirectLook closed its last preview: a search still open goes back to the topmost band it left for the preview (issue 4399), so
+/// the Dock or another topmost window does not cover it while it holds the keyboard.
+pub fn preview_closed(cx: &mut App) {
+    if let Some(w) = host(cx).window {
+        let _ = w.update(cx, |this, _, _| rf_win::look::win::set_topmost(this.hwnd, true));
     }
 }
 
@@ -1326,8 +1342,7 @@ pub fn toggle(cx: &mut App) {
         ..Default::default()
     };
     match cx.open_window_sync(opts, move |window, cx| {
-        let hwnd = crate::look::window::hwnd_of(window);
-        rf_win::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
+        let hwnd = theme::style_popup(window, cx, Palette::for_window(window).dark, false);
         if opaque {
             rf_win::window::set_rounded_no_border(hwnd);
             if black {
@@ -1376,6 +1391,8 @@ pub struct QuickSearch {
     suppress_click: bool,
     /// The glass behind the window, when HyperGlass is the app's backdrop (`None`: Windows' acrylic).
     glass: Option<crate::glass_watch::PopupGlass>,
+    /// The search window: a preview asked from it is let above it (issue 4399).
+    hwnd: isize,
     _glass_watch: Option<Task<()>>,
     _search: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -1452,6 +1469,7 @@ impl QuickSearch {
             dragging: false,
             suppress_click: false,
             glass,
+            hwnd: crate::look::window::hwnd_of(window),
             _glass_watch: glass_watch,
             _search: None,
             _subs: subs,
@@ -1545,6 +1563,11 @@ impl QuickSearch {
                 cx.defer(move |cx| crate::workspace::route_ipc(msg, cx));
             }
             (Target::Path { path, .. }, How::Preview) => {
+                // The search window is topmost (a GPUI pop-up) and the preview opens without focus at the top of the ordinary
+                // windows, so it sat under the search (issue 4399). The search leaves the topmost band until the preview closes
+                // (`preview_closed`); it keeps the keyboard, so the arrows and Shift+Enter still pick the next file, and it still
+                // closes when another window takes the foreground
+                rf_win::look::win::set_topmost(self.hwnd, false);
                 rf_win::look::win::allow_any_foreground();
                 crate::look::ipc::send(crate::look::ipc::Msg::Show(path.clone(), crate::look::ShowOpts::default()), true);
             }
@@ -1875,6 +1898,9 @@ impl Render for QuickSearch {
                     .group("qs-row")
                     .relative()
                     .h(px(ROW_H))
+                    // the list has a max height and scrolls: a row that may shrink is pressed down to its icon instead when
+                    // the results are taller than the list (a letter or two typed), and the rows touch (issue 4416)
+                    .flex_shrink_0()
                     .px_2()
                     .gap_3()
                     .items_center()
@@ -2126,6 +2152,20 @@ mod tests {
     use super::{Bookmark, Section, Target, WebSearch, direct_web_url, drag_path, fold, parse_bookmarks, recycle_bin_item, score, score_with, search, web_url};
 
     #[test]
+    fn punctuation_in_a_web_query_does_not_bring_back_unrelated_files() {
+        use super::{Use, matching_history};
+        let target = Target::Path { path: "Report7.PDF".into(), dir: false };
+        let used = [(target.key(), Use { count: 50, last: 1, title: String::new(), detail: String::new(), target })].into();
+        for query in ["what is rust?", "why * here", "*.txt", "report??.pdf", "report* ext:txt"] {
+            assert_eq!(matching_history(&used, query).count(), 0, "{query}");
+        }
+        for query in ["report", "*.pdf", "REPORT?.pdf", "report* ext:pdf", "*"] {
+            assert_eq!(matching_history(&used, query).count(), 1, "{query}");
+        }
+        assert_eq!(web_url(WebSearch::Google, "why? *"), "https://www.google.com/search?q=why%3F+%2A");
+    }
+
+    #[test]
     fn forgetting_one_item_takes_its_use_and_its_choices_and_nothing_else() {
         use super::{Pick, Picks, Target, Use, forget_in};
         use std::collections::HashMap;
@@ -2157,6 +2197,7 @@ mod tests {
         assert!(whole > start && start > word && word > inside && inside > initials, "{whole} {start} {word} {inside} {initials}");
         assert_eq!(score("Notepad", "xyz"), None);
         assert!(score("Şarkı listesi", "sarki").is_some());
+        assert!(score("أحمد", &fold("احمد")).is_some());
         // spaces in the query still find a name written as one word
         let spaced = score_with("OneNote", "one note", true).unwrap();
         assert!(spaced < initials);

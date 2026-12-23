@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use chrono::{Local, TimeZone};
+use chrono::{Datelike, Local, TimeZone, Timelike};
 
 static ENGLISH: AtomicBool = AtomicBool::new(false);
 static DECIMAL: AtomicBool = AtomicBool::new(false);
@@ -116,8 +116,9 @@ pub fn units_for(code: &str) -> Option<Units> {
 ///
 /// This crate has no translation table of its own (the texts live in `rf-app`), so the app hands the words over instead of a
 /// flag: `set_english` alone made every language but Turkish say "3 h ago". The function is asked for a template ("{n} min ago",
-/// "vor {n} Min.", "3 分钟前") and puts the number in where `{n}` stands.
-pub type RelativeWords = fn(Relative) -> &'static str;
+/// "vor {n} Min.", "3 分钟前") and puts the number in where `{n}` stands. It is given the number too, because in some languages
+/// the word changes with it (Arabic), and a template without `{n}` is shown as it is.
+pub type RelativeWords = fn(Relative, i64) -> &'static str;
 
 static RELATIVE_WORDS: std::sync::OnceLock<RelativeWords> = std::sync::OnceLock::new();
 
@@ -163,11 +164,17 @@ fn turkish_relative(kind: Relative) -> &'static str {
 /// Turkish by `en` (the flag `set_english` sets).
 fn relative(kind: Relative, n: i64, en: bool) -> String {
     let template = match RELATIVE_WORDS.get() {
-        Some(f) => f(kind),
+        Some(f) => f(kind, n),
         None if en => english_relative(kind),
         None => turkish_relative(kind),
     };
     template.replace("{n}", &n.to_string())
+}
+
+/// A relative time in the UI language's words, for a place that counts the time itself (the Start panel's recent documents): the
+/// same text as the file list's, "5 min ago", "vor 5 Min.", "منذ 5 دقائق", so the number and "ago" stand where the language puts them.
+pub fn ago(kind: Relative, n: i64) -> String {
+    relative(kind, n, ENGLISH.load(Ordering::Relaxed))
 }
 
 /// "0 bayt", "512 bayt", "1,2 KB", "34,5 MB", "1,02 GB" (Turkish decimal comma).
@@ -318,6 +325,12 @@ pub fn datetime_full(ms: i64) -> String {
     datetime_with(ms, DateStyle::Local, 0, false)
 }
 
+/// The DOS epoch: a file with no stored time arrives as local midnight on 1 January 1980 from FAT volumes and ZIP entries.
+/// Explorer leaves that field blank (issue 4545). Only the exact epoch is blank here. A real time later that day still shows.
+fn is_dos_epoch(dt: &chrono::DateTime<Local>) -> bool {
+    dt.year() == 1980 && dt.month() == 1 && dt.day() == 1 && dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0 && dt.timestamp_subsec_millis() == 0
+}
+
 /// The date alone, "05.11.2026", in the system's own short date: a day heading, a "last modified on" line.
 pub fn date(ms: i64) -> String {
     // Only 0 is "no time": a negative one is a real date before 1970 (issue 2615), and NTFS goes back to 1601.
@@ -325,6 +338,9 @@ pub fn date(ms: i64) -> String {
         return String::new();
     }
     let chrono::LocalResult::Single(dt) = Local.timestamp_millis_opt(ms) else { return String::new() };
+    if is_dos_epoch(&dt) {
+        return String::new();
+    }
     local_date(&dt)
 }
 
@@ -334,6 +350,9 @@ fn datetime_with(ms: i64, style: DateStyle, now: i64, en: bool) -> String {
         return String::new();
     }
     let chrono::LocalResult::Single(dt) = Local.timestamp_millis_opt(ms) else { return String::new() };
+    if is_dos_epoch(&dt) {
+        return String::new();
+    }
     match style {
         DateStyle::Universal => dt.format("%Y-%m-%d %H:%M").to_string(),
         DateStyle::Local => local(&dt),
@@ -413,8 +432,10 @@ mod tests {
         assert_eq!(datetime_with(now, DateStyle::Universal, now, false).len(), 16);
         // and once the UI language hands its words over, they are the ones every relative time says, whatever `en` holds.
         // (one value for the whole process, so the fallback above is asked for first, in this same test)
-        fn german(kind: Relative) -> &'static str {
+        // (they are asked with the number: a word may change with it)
+        fn german(kind: Relative, n: i64) -> &'static str {
             match kind {
+                Relative::Day if n == 1 => "gestern",
                 Relative::Now => "gerade eben",
                 Relative::Minute => "vor {n} Min.",
                 Relative::Hour => "vor {n} Std.",
@@ -427,6 +448,7 @@ mod tests {
             assert_eq!(datetime_with(now - 5 * 60_000, DateStyle::Relative, now, en), "vor 5 Min.");
             assert_eq!(datetime_with(now - 3 * 3_600_000, DateStyle::Relative, now, en), "vor 3 Std.");
             assert_eq!(datetime_with(now - 2 * 86_400_000, DateStyle::Relative, now, en), "vor 2 Tagen");
+            assert_eq!(datetime_with(now - 86_400_000, DateStyle::Relative, now, en), "gestern");
         }
         assert_eq!(size_with(1500, false, true, false), "1,50 KB");
         assert_eq!(size_with(1500, false, false, false), "1,46 KB");
@@ -469,6 +491,18 @@ mod tests {
         assert_ne!(datetime(other), first);
         assert_eq!(datetime(ms), first, "the other date did not spoil this one");
         assert_eq!(datetime(0), "", "no time stays empty");
+    }
+
+    /// A file with no stored time shows no date. It arrives as the DOS epoch and Explorer leaves the field blank (issue 4545).
+    #[test]
+    fn the_dos_epoch_is_no_date() {
+        let epoch = Local.with_ymd_and_hms(1980, 1, 1, 0, 0, 0).earliest().expect("local midnight on 1 January 1980").timestamp_millis();
+        for style in [DateStyle::Relative, DateStyle::Local, DateStyle::Universal] {
+            assert_eq!(datetime_with(epoch, style, 0, true), "", "the epoch is blank in {style:?}");
+        }
+        assert_eq!(date(epoch), "", "the epoch day is blank");
+        assert!(!datetime_with(epoch + 30_000, DateStyle::Universal, 0, true).is_empty(), "a real time that morning still shows");
+        assert!(!date(epoch + 86_400_000).is_empty(), "the next day still shows");
     }
 
     #[test]

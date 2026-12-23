@@ -26,6 +26,7 @@
 //! shows or hides a window is made from a foreground-executor task, which runs from the message loop with nothing borrowed (this is
 //! also how GPUI's own `Window::resize` does it).
 
+use crate::settings::SettingsExt as _;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
@@ -136,6 +137,7 @@ pub struct Prefs {
     pub popup_no_glass: bool,
     /// The islands' corner radius (logical px).
     pub radius: u8,
+    pub edge_gap: u8,
     /// How much the middle island icons grow under the pointer. Kept here so a change redraws them at once (issue 2431).
     pub magnify: crate::settings::DockMagnify,
     /// The Dock's text colour (`dock_text_color`, 0xRRGGBB; `None`: the look's own). A change draws the islands again.
@@ -183,6 +185,7 @@ impl Prefs {
                     || s.dock_maximized_backdrop == crate::settings::DockMaximizedBackdrop::Solid),
             popup_no_glass: app_theme && s.backdrop != crate::settings::BackdropPref::Glass,
             radius: s.dock_corner_radius,
+            edge_gap: s.dock_edge_gap,
             magnify: s.dock_magnify,
             // (what is not a colour, as a hand-edited "white", is the look's own colour)
             text_color: rf_win::accent::parse_hex(&s.dock_text_color),
@@ -231,13 +234,13 @@ pub struct Changes {
 
 pub fn changes(old: &Prefs, new: &Prefs) -> Changes {
     Changes {
-        reserve: old.reserve != new.reserve || old.position != new.position,
+        reserve: old.reserve != new.reserve || old.position != new.position || old.edge_gap != new.edge_gap,
         city: old.city != new.city || old.location != new.location,
         size: old.size != new.size || old.position != new.position,
         monitors: old.all_monitors != new.all_monitors,
         apps: old.apps_where != new.apps_where || old.pins_left != new.pins_left || old.pins_main_only != new.pins_main_only || old.window_titles != new.window_titles,
         // (a new corner radius: the islands' windows take new regions and their glass new corners, as when their height changes)
-        side: old.side_tall != new.side_tall || old.radius != new.radius || old.position != new.position || old.apps_left != new.apps_left || old.left_centre != new.left_centre,
+        side: old.side_tall != new.side_tall || old.radius != new.radius || old.edge_gap != new.edge_gap || old.position != new.position || old.apps_left != new.apps_left || old.left_centre != new.left_centre,
         side_size: old.side_same != new.side_same || old.side_size != new.side_size,
         status: old.status != new.status || old.position != new.position,
         search: old.search != new.search || old.start_main_only != new.start_main_only || old.position != new.position,
@@ -422,8 +425,6 @@ pub struct Host {
     /// The primary monitor as the last layout saw it: a layout event that comes from another monitor's change does not move the home
     /// dock, and a panel open on the home dock stays where it is for it.
     last_primary: Option<MonitorInfo>,
-    /// Our hide of Explorer's taskbar is in force: the work areas of the monitors with a dock of ours hold the docks' bands.
-    hide_in_force: bool,
 }
 
 impl Global for Host {}
@@ -451,16 +452,13 @@ impl Host {
     }
 
     /// The monitor and the area a dock's islands are placed in. The home dock: the work area with our own toolbar band put back, so the
-    /// islands do not climb the screen by the band's height. A secondary dock: its monitor's work area, with the band the host holds
-    /// there (while Explorer's taskbar is hidden by us) put back (`monitors::placement_area`).
+    /// islands do not climb the screen by the band's height. A secondary dock: its monitor's work area, with the band it keeps there put
+    /// back, whether Explorer's taskbar is shown (a toolbar of the dock's own) or hidden by us (`monitors::placement_area`).
     fn area_of(&self, dock: &Dock) -> Option<(MonitorInfo, Rect)> {
         if dock.id.is_home() {
             self.system.as_ref().and_then(|s| s.placement_area()).or_else(|| rf_win::dock::primary_monitor().map(|m| (m, m.work)))
         } else {
-            let told: &[i32] = if self.hide_in_force { &dock.told_bands } else { &[] };
-            let edge = self.prefs.position;
-            let area = monitors::placement_area(layout::edge_axes(dock.monitor.rect, edge), layout::edge_axes(dock.monitor.work, edge), told);
-            Some((dock.monitor, layout::edge_axes(area, edge)))
+            Some(secondary_area(dock.monitor, self.prefs.position, &dock.told_bands))
         }
     }
 
@@ -521,6 +519,15 @@ impl Host {
     fn has_secondary(&self) -> bool {
         self.docks.len() > 1
     }
+}
+
+/// The area a secondary dock is placed in: its monitor's work area, with the band the dock keeps there put back when the work area is
+/// the monitor less that band ([`monitors::placement_area`]). Whether Explorer's taskbar is shown or hidden by us makes no difference:
+/// the band is kept either way (a toolbar of the dock's own while the taskbar is shown, the guard's work area while it is hidden), and
+/// the islands stand inside it (issue 2191).
+fn secondary_area(monitor: MonitorInfo, edge: DockEdge, told: &[i32]) -> (MonitorInfo, Rect) {
+    let area = monitors::placement_area(layout::edge_axes(monitor.rect, edge), layout::edge_axes(monitor.work, edge), told);
+    (monitor, layout::edge_axes(area, edge))
 }
 
 /// The layout for a monitor, the area the islands are placed in, the islands' widths (dock units) and the dock's size factors. Every
@@ -1081,7 +1088,6 @@ pub fn set_side_squeeze(mon: MonId, sq: &Squeeze, cx: &mut App) {
 /// (a rest region here would cut off an icon that is grown at this moment), so it is only told to draw again, and the region it was
 /// last given is forgotten so that the view's next frame sets it for the new window even if its pieces came out the same.
 pub fn request_layout(cx: &mut App) {
-    refresh_hide_flag(cx);
     // (how thin each dock is right now: a tall side island's glass is placed for it, see `side_drop`)
     let squeezes: Vec<(MonId, Squeeze)> = cx.try_global::<Host>().map(|h| h.docks.iter().map(|d| (d.id, super::thin::squeeze(d.id, cx))).collect()).unwrap_or_default();
     let Some(host) = host_mut(cx) else { return };
@@ -1133,7 +1139,7 @@ pub fn request_layout(cx: &mut App) {
 }
 
 /// A middle island's frame of the animation: where its glass is inside its window (device px) and which parts of the window take the
-/// pointer. Called for every frame while the icons are magnified (and when the layout changes). Nothing is sent when neither differs
+/// pointer: the glass, icons that stand out of it, and item-aligned strips to the window edge. Called for every frame while the icons are
 /// from what was sent last. What is sent goes in ONE task from the message loop, the region first and then the glass: the window's
 /// region only ever lags the scene by the task, and never lets the system clip a glass or an icon that has just grown (the region is
 /// only a pixel larger than they are).
@@ -1170,11 +1176,20 @@ fn region_differs(last: Option<&[hit::Part]>, parts: &[hit::Part]) -> bool {
 
 /// Shows or hides the islands of one dock (a full-screen application is in front on its monitor, or left it).
 fn apply_visibility(mon: MonId, cx: &mut App) {
-    // a slide under way stops here, and its windows go back to their places
-    let stopped = host_mut(cx).and_then(|h| h.dock_mut(mon)).map(|d| {
-        d.slide_gen = d.slide_gen.wrapping_add(1);
-        std::mem::replace(&mut d.sliding, false)
-    });
+    // A slide that takes the dock away is left to run: it hides the islands at its end anyway. Stopped here, the dock vanished in the
+    // middle of its slide whenever a full-screen program came in front during it: the Windows key that put the Start panel away over
+    // a game gives the game the keyboard back only after the panel has shrunk into its island, by which time auto-hide's slide has
+    // begun (a click on the game brings the game in front before the slide begins, and the dock slid away in full).
+    let leaving = host_mut(cx).and_then(|h| h.dock_mut(mon)).is_some_and(|d| slide_ends_hidden(d.sliding, d.tucked));
+    // any other slide under way stops here, and its windows go back to their places
+    let stopped = if leaving {
+        None
+    } else {
+        host_mut(cx).and_then(|h| h.dock_mut(mon)).map(|d| {
+            d.slide_gen = d.slide_gen.wrapping_add(1);
+            std::mem::replace(&mut d.sliding, false)
+        })
+    };
     // (the middle island tells the shell hook again where minimized windows go: at the icon that is on screen, or nowhere while the
     // dock is away (issue 2759); taken out first so the borrow of the host below is free)
     let middle = host_mut(cx).and_then(|h| h.dock_mut(mon)).and_then(|d| d.middle.take());
@@ -1191,7 +1206,8 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
     let Some(dock) = host.dock(mon) else { return };
     let visible = !dock.fullscreen && !dock.tucked;
     let for_fullscreen = dock.fullscreen;
-    let hwnds: Vec<isize> = dock.placed.iter().map(|p| p.hwnd).collect();
+    // (a slide left to run hides and puts back the islands itself)
+    let hwnds: Vec<isize> = if leaving { Vec::new() } else { dock.placed.iter().map(|p| p.hwnd).collect() };
     let home: Vec<(isize, Rect)> = if stopped == Some(true) { island_windows(dock) } else { Vec::new() };
     let panel_here = host.active_dock().id == mon;
     on_message_loop(cx, move || {
@@ -1423,8 +1439,7 @@ pub(super) fn poll_tones_now(cx: &mut App) {
 }
 
 /// The monitors whose bottom corners are ours now (see `rf_win::dock::corners`): each as `(dock id, monitor rect, DPI scale)`. An
-/// auto-hidden dock counts: its corners work while it is away. The taskbar's state is read now, not from `hide_in_force`, which
-/// follows the layout only.
+/// auto-hidden dock counts: its corners work while it is away. The taskbar's state is read now, not from the last layout.
 pub(super) fn corner_monitors(cx: &App) -> Vec<(u32, Rect, f32)> {
     let Some(host) = cx.try_global::<Host>() else { return Vec::new() };
     let hidden = crate::shell::taskbar_hide::in_force(cx) || crate::shell::live::holds_edges();
@@ -1513,13 +1528,12 @@ pub(super) fn apply_reserve(cx: &mut App) {
     apply_secondary_bands(cx);
 }
 
-/// Tells the host that holds Explorer's taskbar hidden the band each secondary dock needs: while the hide is in force the work area of
-/// such a monitor is the monitor less its dock's band, restored like the primary's on every way out (`rf_shellguard::tbwork`). Without
-/// the hide a secondary dock reserves nothing: the monitor's own taskbar, if it has one, reserves its strip, and the dock stands above it
-/// inside the work area (it does not register a desktop toolbar on a second monitor; see docs/design/dock.md). With one monitor, or the
-/// switch off, the list is empty and nothing is sent that was not sent before (a lock and a comparison).
+/// Tells the band each secondary dock needs to both keepers of those monitors' work areas: while our hide of Explorer's taskbar is in
+/// force the work area of such a monitor is the monitor less its dock's band, restored like the primary's on every way out
+/// (`rf_shellguard::tbwork`); while the taskbar is shown the dock keeps a toolbar of its own there
+/// (`rf_win::dock::system::set_other_bands`), so a maximised window on that monitor stops above the dock as on the primary one (issue
+/// 2191). With one monitor, or the switch off, the list is empty and nothing is sent that was not sent before (a lock and a comparison).
 pub(super) fn apply_secondary_bands(cx: &mut App) {
-    refresh_hide_flag(cx);
     let list: Vec<(String, i32)> = {
         let Some(host) = cx.try_global::<Host>() else { return };
         if !host.prefs.reserves() {
@@ -1548,18 +1562,12 @@ pub(super) fn apply_secondary_bands(cx: &mut App) {
             }
         }
     }
+    // Explorer's toolbar list on those monitors keeps the room while its taskbar is shown (the host sets no work area then), the
+    // guard's controller while our hide of it is in force (the toolbar registrations are given back, see rf_win::dock::system).
+    rf_win::dock::system::set_other_bands(list.clone());
     crate::shell::taskbar_hide::other_bands_changed(list, cx);
     // (with no shell the host keeps these monitors' work areas itself)
     crate::shell::live::layout_changed(cx);
-}
-
-/// Looks at whether our hide of Explorer's taskbar is in force (the layout of a secondary dock depends on it).
-fn refresh_hide_flag(cx: &mut App) {
-    // (or the host holds the work areas itself, with no shell at all: the same bands, the same placement; see shell::live)
-    let force = crate::shell::taskbar_hide::in_force(cx) || crate::shell::live::holds_edges();
-    if let Some(host) = host_mut(cx) {
-        host.hide_in_force = force;
-    }
 }
 
 fn apply_home_reserve(cx: &mut App) {
@@ -1590,7 +1598,6 @@ fn apply_home_reserve(cx: &mut App) {
 fn on_system_event(ev: SystemEvent, cx: &mut App) {
     match ev {
         SystemEvent::LayoutChanged => {
-            refresh_hide_flag(cx);
             let scale = cx.try_global::<Host>().and_then(|h| h.area()).map_or(1.0, |(m, _)| m.scale());
             let scale_changed = cx.try_global::<Env>().is_none_or(|e| (e.scale - scale).abs() > 0.001);
             publish_env(scale, cx);
@@ -1626,10 +1633,20 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
             publish_env(scale, cx);
         }
         SystemEvent::Fullscreen(on) => {
+            // Windows says a full-screen program is in front again while a panel or a menu of the dock is open over it (the click
+            // that opened the tray handed the game the foreground back): the dock stays for a moment, and the look at the moment's end
+            // ([`end_peek`]) keeps it as long as something of it is open, then hides it (issue 4790)
+            let hold = on && ours_open(cx);
             if let Some(host) = host_mut(cx)
                 && let Some(d) = host.dock_mut(MonId::HOME)
             {
+                if hold {
+                    d.peek_until = Some(Instant::now() + PEEK_FOR);
+                }
                 d.fullscreen = hidden_for_fullscreen(on, d.peek_until, Instant::now());
+            }
+            if hold {
+                look_at_peek_end(MonId::HOME, cx);
             }
             apply_visibility(MonId::HOME, cx);
             look_for_fullscreen(cx);
@@ -2285,6 +2302,7 @@ fn autohide_step(cx: &mut App) -> bool {
         || super::island_menu::is_open(cx)
         || super::sys_menu::is_open(cx)
         || super::hover_preview::is_shown(cx);
+    let wanting = rf_win::dock::attention::any_wanting();
     let for_windows = cx.try_global::<Settings>().is_some_and(|s| s.dock_autohide_windows);
     let after = cx.try_global::<Settings>().map_or(AUTOHIDE_AFTER, |s| Duration::from_millis(u64::from(s.dock_autohide_delay) * 100));
     let reveal_after = Duration::from_millis(cx.try_global::<Settings>().map_or(0, |s| s.dock_reveal_delay as u64 * 10));
@@ -2306,17 +2324,13 @@ fn autohide_step(cx: &mut App) -> bool {
             (d.id, rect, band_thickness_for(unit, side_unit, host.prefs.position.is_vertical(), false), covered)
         })
         .collect();
-    // Auto-hide is one setting for every dock: a window covering the dock on
-    // any monitor tucks all of them in the same step, so the secondary dock
-    // does not linger up just because its own screen has no covering window.
-    // (A dock still untucks on its own edge, a kept panel, or when nothing
-    // covers any dock any more — the decision's `!covered` branch.)
-    let any_covered = looks.iter().any(|(_, _, _, covered)| *covered);
+    // Each dock answers for its own monitor: with hiding only for windows a window over one dock
+    // tucks that dock alone and the dock on the next monitor stays up while nothing covers it
+    // (issue 4667). Without that setting every dock already counts as covered above.
     let now = Instant::now();
     let mut changed = Vec::new();
     let Some(h) = host_mut(cx) else { return false };
-    for (id, r, band, _covered) in looks {
-        let covered = any_covered;
+    for (id, r, band, covered) in looks {
         let Some(d) = h.docks.iter_mut().find(|d| d.id == id) else { continue };
         let edge = h.prefs.position;
         let r = layout::edge_axes(r, edge);
@@ -2329,7 +2343,7 @@ fn autohide_step(cx: &mut App) -> bool {
         let (at_edge, near, kept) = (
             in_x && in_y && y >= r.bottom - 2,
             in_x && in_y && y >= r.bottom - band - 16,
-            busy && id == active,
+            (busy && id == active) || wanting,
         );
         // Only the pointer is made to wait: the Start panel opened by the Windows key (`kept`) still brings the dock up at once.
         d.edge_since = if at_edge { Some(d.edge_since.unwrap_or(now)) } else { None };
@@ -2462,6 +2476,19 @@ fn keep_peek(pointer: Option<(i32, i32)>, islands: Option<&layout::Islands>, our
         .any(|r| r.right > r.left && x >= r.left - SLACK && x < r.right + SLACK && y >= r.top - SLACK && y < r.bottom + SLACK)
 }
 
+/// Whether a slide under way goes on when the dock's visibility is applied again: one that takes the dock away (auto-hide tucked it,
+/// and a slide's direction is the dock's `tucked` when it began, a change of which starts a new slide) ends with the islands hidden. Pure.
+fn slide_ends_hidden(sliding: bool, tucked: bool) -> bool {
+    sliding && tucked
+}
+
+/// Something of the dock is open: a panel (Start, the tray, the control centre, the calendar...), an app's or an island's menu, a
+/// window preview. Over a full-screen program that keeps the dock up ([`end_peek`], the `Fullscreen` event): the panels were missing
+/// here, and opening the tray or Start over a borderless game took the dock and the panel down at once (issue 4790).
+fn ours_open(cx: &App) -> bool {
+    super::panel::is_open(cx) || super::app_menu::is_open(cx) || super::island_menu::is_open(cx) || super::sys_menu::is_open(cx) || super::hover_preview::is_shown(cx)
+}
+
 fn hidden_for_fullscreen(told: bool, peek_until: Option<Instant>, now: Instant) -> bool {
     told && !peek_until.is_some_and(|until| now < until)
 }
@@ -2517,8 +2544,7 @@ fn end_peek(id: MonId, cx: &mut App) {
     // under the pointer, before its windows could be seen (the user, 2026-12-20: "in a game I press Win, point at the dock to see an
     // app's windows; I click the dock and it closes by itself half a second later").
     let islands = d.geo.as_ref().map(|g| g.islands);
-    let ours_open = super::app_menu::is_open(cx) || super::island_menu::is_open(cx) || super::sys_menu::is_open(cx) || super::hover_preview::is_shown(cx);
-    if keep_peek(cursor_px(), islands.as_ref(), ours_open) {
+    if keep_peek(cursor_px(), islands.as_ref(), ours_open(cx)) {
         let Some(host) = host_mut(cx) else { return };
         let Some(d) = host.dock_mut(id) else { return };
         d.peek_until = Some(now + PEEK_FOR);
@@ -2668,6 +2694,7 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     // (no island watches the app's theme: the dock is drawn again when it follows the theme or just stopped)
     let repaint = host.prefs.app_theme || new.app_theme || host.prefs.text_color != new.text_color;
     rf_win::dock::layout::set_radius(new.radius as f32);
+    rf_win::dock::layout::set_edge_gap(new.edge_gap as f32);
     // (before the middle islands give their widths again: `ch.apps`)
     super::thin::set_window_titles(new.window_titles);
     super::look::set_follows_app_theme(new.app_theme);
@@ -3080,7 +3107,6 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         secondary_watch: None,
         autohide_watch: None,
         last_primary: rf_win::dock::primary_monitor(),
-        hide_in_force: false,
     };
     // the first styling, placing, region and glass, from the message loop (the windows exist now but are still being set up). Each glass
     // is told where it is in its window now, before it starts: it never covers the whole window, not even for a frame.
@@ -3321,6 +3347,16 @@ mod tests {
         assert!(!super::hidden_for_fullscreen(false, Some(until), now), "nothing full-screen in front: shown either way");
     }
 
+    /// A full-screen program that comes in front while auto-hide slides the dock away lets the slide finish; a slide that brings the
+    /// dock up is stopped as before, and there is nothing to finish when no slide runs.
+    #[test]
+    fn a_slide_away_is_not_cut_short() {
+        assert!(super::slide_ends_hidden(true, true), "sliding away: it hides the islands at its end");
+        assert!(!super::slide_ends_hidden(true, false), "sliding up: stopped, the islands are hidden at once");
+        assert!(!super::slide_ends_hidden(false, true), "already away, no slide");
+        assert!(!super::slide_ends_hidden(false, false));
+    }
+
     /// A dock brought up over a game stays up while the pointer is on it or its menu or preview is open, and goes when the pointer
     /// has left: a click on the dock leaves the game in front, and the dock went down under the pointer half a second later.
     #[test]
@@ -3371,7 +3407,31 @@ mod tests {
     }
 
     fn prefs(reserve: bool, city: &str) -> Prefs {
-        Prefs { reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, magnify: crate::settings::DockMagnify::Full, text_color: None, pins_main_only: false }
+        Prefs { reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, magnify: crate::settings::DockMagnify::Full, text_color: None, pins_main_only: false }
+    }
+
+    fn monitor(rect: Rect, work: Rect) -> rf_win::dock::MonitorInfo {
+        rf_win::dock::MonitorInfo { handle: 0, rect, work, dpi: 96 }
+    }
+
+    /// The band a secondary dock keeps is put back into its area whether or not our hide of Explorer's taskbar is in force: a shown
+    /// taskbar does not mean the band is not ours (issue 2191).
+    #[test]
+    fn a_second_monitors_dock_stands_inside_the_band_it_kept() {
+        // Explorer's taskbar shown on that monitor too: its 48 px strip and, above it, the dock's 80 px band; the dock stands above
+        // the band it kept (nothing is put back by mistake)
+        let both = monitor(Rect::new(1920, 0, 3840, 1080), Rect::new(1920, 0, 3840, 952));
+        assert_eq!(super::secondary_area(both, DockEdge::Bottom, &[80]).1, both.work);
+        // the taskbar on the primary monitor only (a Windows setting): the second monitor's work area is the monitor less the dock's
+        // band, and the islands stand on its bottom edge inside it - they did not while a shown taskbar made the bands be ignored
+        let other = monitor(Rect::new(1920, 0, 3840, 1080), Rect::new(1920, 0, 3840, 1000));
+        assert_eq!(super::secondary_area(other, DockEdge::Bottom, &[80]).1, other.rect);
+        // one monitor: no secondary dock, no band told, the work area as it is
+        let alone = monitor(Rect::new(0, 0, 1920, 1080), Rect::new(0, 0, 1920, 1032));
+        assert_eq!(super::secondary_area(alone, DockEdge::Bottom, &[]).1, alone.work);
+        // the dock at the right edge: the band is put back on that axis
+        let right = monitor(Rect::new(1920, 0, 3840, 1080), Rect::new(1920, 0, 3792, 1080));
+        assert_eq!(super::secondary_area(right, DockEdge::Right, &[48]).1, right.rect);
     }
 
     #[test]

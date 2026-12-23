@@ -292,6 +292,7 @@ impl rarchive::Sink for DiskSink<'_> {
             }
         };
         if let Some(t) = o.mtime {
+            timeconv::set_created(&file, t);
             let _ = file.set_modified(t);
         }
         drop(file);

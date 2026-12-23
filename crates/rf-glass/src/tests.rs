@@ -922,6 +922,26 @@ mod capture_backends {
         assert!(ex.extras().is_empty());
     }
 
+    /// A window in both `attached` and `extras` (like DownloadsWindow) keeps its visibility from
+    /// `measure_all`: `poll_extras` must not flip it back to visible while minimised or cloaked, or
+    /// the restore transition will not bump the exclusion version (#4147).
+    #[test]
+    fn attached_window_in_extras_keeps_its_visibility_from_measure() {
+        let mut ex = Exclusion::default();
+        ex.set_extras(BTreeSet::from([10]));
+        ex.attach(10);
+        ex.set_visible(10, true);
+        // Minimised or cloaked: `measure_all` marks it hidden.
+        ex.set_visible(10, false);
+        let v = ex.version();
+        // `poll_extras` must not re-mark an attached window as visible or bump the version.
+        ex.poll_extras(|_| WinProbe::Visible);
+        assert_eq!(ex.version(), v);
+        // Restored: `measure_all` marks it visible again and MUST bump so the exclusion list is resent.
+        ex.set_visible(10, true);
+        assert_eq!(ex.version(), v + 1);
+    }
+
     /// A monitor that changed its resolution makes the pool deliver buffers of its old size with the new picture in the content size.
     #[test]
     fn a_frame_of_another_size_than_the_mirror_is_told_apart() {

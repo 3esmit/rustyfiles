@@ -49,7 +49,7 @@ use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplay
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible};
 use windows::core::{HSTRING, IInspectable, Interface, PCWSTR};
 use windows_collections::IIterable;
 
@@ -164,7 +164,7 @@ pub(super) fn probe_window(h: isize) -> WinProbe {
         let mut pid = 0u32;
         if !IsWindow(Some(w)).as_bool() || GetWindowThreadProcessId(w, Some(&mut pid)) == 0 || pid != GetCurrentProcessId() {
             WinProbe::Gone
-        } else if IsWindowVisible(w).as_bool() {
+        } else if IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() {
             WinProbe::Visible
         } else {
             WinProbe::Hidden
@@ -294,11 +294,17 @@ impl Exclusion {
             match probe(h) {
                 WinProbe::Gone => {
                     self.extras.remove(&h);
-                    self.shown.remove(&h);
+                    if !self.attached.contains(&h) {
+                        self.shown.remove(&h);
+                    }
                     self.lazy_removal(h, now);
                 }
-                WinProbe::Hidden => self.set_visible(h, false),
-                WinProbe::Visible => self.set_visible(h, true),
+                // Attached windows (e.g. DownloadsWindow, Properties) are tracked by `measure_all`
+                // with full visibility checks (iconic, cloaked, non-empty client rect); do not let
+                // `poll_extras` overwrite their `shown` bit and suppress the restore bump (#4147).
+                WinProbe::Hidden if !self.attached.contains(&h) => self.set_visible(h, false),
+                WinProbe::Visible if !self.attached.contains(&h) => self.set_visible(h, true),
+                WinProbe::Hidden | WinProbe::Visible => {}
             }
         }
     }

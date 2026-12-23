@@ -1108,11 +1108,16 @@ fn open_output_devices(cx: &mut App) {
 
 impl Render for RightIsland {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // (an island places its clicks, its magnification and its region from its left edge: it is not mirrored for a right-to-left
+        // language, as a dock reads the same both ways; `i18n::set`)
+        window.keep_left_to_right(true);
         let (pal, fallback) = super::host::frame_palette(&self.glass, window);
         // While a panel's glass has grown out of this island (grow_host.rs) the island's own glass is put away and the whole row stays on
         // the panel's glass: the island paints no fill of its own over it (nothing of the row fades, so no frames are asked for).
         let grown = super::grow_host::island_fade(self.mon, Kind::Right, cx);
         let fallback = fallback && grown.is_none();
+        // (the row stands on the panel's glass then, and takes the panel's tone; issue 4160)
+        let pal = if grown.is_some() { super::panel::palette(cx) } else { pal };
         let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
         // every length below is a dock unit (the default size's logical px) times the side islands' size factor
         let k = super::host::side_size_on(self.mon, cx);

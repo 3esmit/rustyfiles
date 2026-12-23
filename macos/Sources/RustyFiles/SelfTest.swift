@@ -38,6 +38,18 @@ enum SelfTest {
               "a sidebar drop can move a section to either end or leave it in place")
 
         do {
+            let fakeLib = root.appendingPathComponent("Library")
+            let cloud = fakeLib.appendingPathComponent("CloudStorage")
+            try fm.createDirectory(at: cloud.appendingPathComponent("GoogleDrive-work"), withIntermediateDirectories: true)
+            try Data().write(to: cloud.appendingPathComponent("stray-deck.pptx"))
+            let places = SidebarView.cloudPlaces(in: fakeLib)
+            check(places.count == 1 && places[0].title == "Google Drive",
+                  "cloudPlaces lists only folders in CloudStorage and skips stray files")
+        } catch {
+            check(false, "cloudPlaces fixture failed: \(error)")
+        }
+
+        do {
             let folder = try Folder.open(path: a.path, column: .name, ascending: true, foldersFirst: true, showHidden: false)
             let tab = BrowserTab(url: a)
             tab.folder = folder
@@ -62,6 +74,24 @@ enum SelfTest {
                   "the loading state clears the held rows")
         } catch {
             check(false, "directory loading regression fixture opens: \(error)")
+        }
+
+        do {
+            let gestureList = FileListController()
+            var tabs: [URL] = []
+            gestureList.onOpenInNewTab = { tabs.append($0) }
+            let listing = try Folder.open(path: a.path, column: .name, ascending: true, foldersFirst: true, showHidden: false)
+            gestureList.show(listing, at: a, selecting: [])
+            let folderRow = listing.rowOf(name: "folder").map(Int.init) ?? -1
+            let fileRow = listing.rowOf(name: "big.bin").map(Int.init) ?? -1
+            check(gestureList.middleClicked(row: folderRow) && tabs.first?.path == a.appendingPathComponent("folder").path,
+                  "Ctrl+double-click takes the middle-click path: a folder opens in a new tab (issue 3256)")
+            check(!gestureList.middleClicked(row: fileRow) && tabs.count == 1,
+                  "Ctrl+double-click on a file opens no tab (issue 3256)")
+            check(!gestureList.middleClicked(row: -1) && tabs.count == 1,
+                  "Ctrl+double-click on empty space opens no tab (issue 3256)")
+        } catch {
+            check(false, "the Ctrl+double-click gesture fixture opens: \(error)")
         }
 
         let permissionList = FileListController()
@@ -98,6 +128,45 @@ enum SelfTest {
         tileItem.tile.hovered = true
         tileItem.prepareForReuse()
         check(!tileItem.tile.hovered && tileItem.tile.hoverPoint == nil, "a reused grid tile forgets the old item's hover")
+
+        // Folder previews in Tiles (issue 3249): the collage the tile gate asks for, and the
+        // signals the gate itself reads (a package, a custom icon) where they live.
+        do {
+            func pngData(_ color: NSColor) -> Data {
+                let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 32, bitsPerSample: 8, samplesPerPixel: 4,
+                                           hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                color.setFill()
+                NSRect(x: 0, y: 0, width: 32, height: 32).fill()
+                NSGraphicsContext.restoreGraphicsState()
+                return rep.representation(using: .png, properties: [:])!
+            }
+            let pics = root.appendingPathComponent("folder-preview")
+            try? fm.createDirectory(at: pics, withIntermediateDirectories: true)
+            try? pngData(.blue).write(to: pics.appendingPathComponent("a.png"))
+            try? pngData(.red).write(to: pics.appendingPathComponent("b.png"))
+            try? "text".write(to: pics.appendingPathComponent("c.txt"), atomically: true, encoding: .utf8)
+            let preview = ThumbnailCache.folderCollage(pics.path, side: 96, scale: 2)
+            check(preview != nil && preview!.width == 192 && preview!.height == 192,
+                  "a folder with pictures gets a preview collage (issue 3249)")
+            let empty = root.appendingPathComponent("folder-preview-empty")
+            try? fm.createDirectory(at: empty, withIntermediateDirectories: true)
+            check(ThumbnailCache.folderCollage(empty.path, side: 96, scale: 2) == nil,
+                  "an empty folder gets no preview and keeps the folder icon (issue 3249)")
+            let plain = root.appendingPathComponent("folder-preview-plain")
+            try? fm.createDirectory(at: plain, withIntermediateDirectories: true)
+            try? "text".write(to: plain.appendingPathComponent("only.txt"), atomically: true, encoding: .utf8)
+            check(ThumbnailCache.folderCollage(plain.path, side: 96, scale: 2) == nil,
+                  "a folder with no picturable children gets no preview (issue 3249)")
+            check(ItemDisplay.isPackageDirectory(named: "Demo.app", extraExtensions: [])
+                    && !ItemDisplay.isPackageDirectory(named: "Demo", extraExtensions: []),
+                  "a package is detected as one, so its tile keeps the package icon (issue 3249)")
+            let icon = NSImage(size: NSSize(width: 32, height: 32), flipped: false) { r in NSColor.systemPink.setFill(); r.fill(); return true }
+            let set = NSWorkspace.shared.setIcon(icon, forFile: pics.path, options: [])
+            check(set && ItemDisplay.hasOwnIcon(pics.path),
+                  "a folder with an icon of its own is detected, so its tile keeps that icon (issue 3249)")
+        }
 
         var crc = CRC32()
         crc.update(Data("123456789".utf8))
@@ -400,7 +469,7 @@ enum SelfTest {
                             ArchiveDrag.current = nil
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 check(fm.fileExists(atPath: d.appendingPathComponent("inner/note.txt").path), "a folder dragged out of an archive arrives whole")
-                                unreadable(root) { links(root) { inside(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { finish(root) } } } } } } } } } }
+                                unreadable(root) { links(root) { inside(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { finish(root) } } } } } } } } } } }
                             }
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -831,6 +900,121 @@ enum SelfTest {
                 if let value { d.set(value, forKey: key) } else { d.removeObject(forKey: key) }
             }
             wheelTest()
+        }
+    }
+
+    /// 22. HyperSearch (discussion 3314): what it asks Spotlight for, what it keeps of the answer
+    /// and in which order, and the panel's keys. Spotlight does not index the scratch folder, so
+    /// the rows are given to the panel here, and no real query runs.
+    private static func hyperSearch(_ root: URL, then done: @escaping () -> Void) {
+        // a copy that never had the switch touched has it off, and no second shortcut
+        check(UserDefaults.standard.object(forKey: "hyperSearch") != nil || (!AppSettings.hyperSearch && !GlobalHotKey.holds(.search)),
+              "HyperSearch and its shortcut are off until they are switched on")
+        check(GlobalHotKey.searchChoices.contains { $0.id == AppSettings.hyperSearchHotKey } && AppSettings.hyperSearchHotKey != AppSettings.globalHotKey,
+              "HyperSearch's shortcut is not the one that opens a window")
+
+        let condition = HyperSearchMatch.predicate("rep*rt \"q\" back\\slash why?")
+        func found(_ name: String) -> Bool { condition?.evaluate(with: ["kMDItemFSName": name]) ?? false }
+        check(HyperSearchMatch.predicate("  ") == nil && HyperSearchMatch.predicate("one") != nil
+                && found("My REP*RT \"q\" back\\slash why?.txt") && !found("My report \"q\" back\\slash why?.txt")
+                && !found("rep*rt \"q\" back\\slash whyX.txt") && !found("rep*rt back\\slash why?"),
+              "HyperSearch asks for every typed word in the name, with * ? \" and \\ as themselves")
+        check(HyperSearchMatch.named("It's a Résumé.pdf", ["resume", "it's"]) && !HyperSearchMatch.named("items.txt", ["it's"]),
+              "a name that only has the pieces of a typed word is not a result")
+
+        let home = "/Users/someone"
+        func kept(_ path: String) -> Bool { HyperSearchMatch.keeps(path, home: home) { $0.hasSuffix(".photoslibrary") || $0.hasSuffix(".app") } }
+        check(kept(home + "/Documents/report.pdf") && kept(home + "/Documents/Library/report.pdf") && kept("/Volumes/Disk/report.pdf")
+                && kept(home + "/Library/Mobile Documents/com~apple~CloudDocs/report.pdf") && kept(home + "/Library/CloudStorage/Dropbox/report.pdf")
+                && kept(home + "/Library/Mobile Documents/com~apple~Keynote/Documents/report.key") && kept(home + "/Pictures/Photos.photoslibrary"),
+              "HyperSearch keeps the user's files, the cloud folders in the Library included")
+        check(!kept(home + "/Library/Caches/report.pdf") && !kept("/Library/Logs/report.log") && !kept("/System/Library/report.plist")
+                && !kept("/usr/share/report") && !kept(home + "/.config/report.toml") && !kept(home + "/code/.git/report")
+                && !kept(home + "/Pictures/Photos.photoslibrary/report.db") && !kept("/Applications/Report.app")
+                && !kept("/Applications/Report.app/Contents/report.txt") && !kept(home + "/Library/Mobile Documents/com~apple~Keynote/Documents")
+                && !kept(home + "/code/node_modules/jest/report.js") && !kept(home + "/code/node_modules") && !kept(home + "/Library"),
+              "HyperSearch leaves out the Library and system folders, hidden items, the inside of packages, downloaded code and apps")
+
+        let order = HyperSearchMatch.merge(
+            [], with: [home + "/a/b/report.pdf", home + "/my preport.pdf", home + "/annual report.pdf", home + "/report.pdf", home + "/Library/report.pdf", home + "/notes.txt"],
+            words: ["report"], home: home) { _ in false }
+        check(order.map(\.path) == [home + "/report.pdf", home + "/a/b/report.pdf", home + "/annual report.pdf", home + "/my preport.pdf"],
+              "HyperSearch lists a name that starts with the word first, then a word's start, then the nearer item of two alike")
+        check(HyperSearchMatch.merge([], with: [home + "/a/reports", home + "/b/report.md"], words: ["report"], home: home) { _ in false }.first?.path == home + "/b/report.md",
+              "a file's extension does not put it behind a longer name in HyperSearch")
+        check(HyperSearchMatch.merge([], with: [home + "/Pictures/shots/docking", home + "/code/docs", home + "/Documents", home + "/code/doc.js"], words: ["doc"], home: home) { _ in false }
+                .map(\.path) == [home + "/Documents", home + "/code/doc.js", home + "/code/docs", home + "/Pictures/shots/docking"],
+              "a few typed letters find the folder near the top of the disk before the ones inside projects")
+        check(HyperSearchMatch.merge([], with: (0..<200).map { home + "/report \($0).txt" }, words: ["report"], home: home) { _ in false }.count == HyperSearchMatch.kept,
+              "HyperSearch keeps the best results only")
+
+        // apps (discussion 3314: "plus apps")
+        let apps = root.appendingPathComponent("apps").path
+        for folder in ["Zen.app", "Utilities/Term.app", "Big.app/Contents/Helper.app", ".hidden/Old.app", "Chrome Apps.localized/Docs.app"] {
+            try? FileManager.default.createDirectory(atPath: apps + "/" + folder, withIntermediateDirectories: true)
+        }
+        FileManager.default.createFile(atPath: apps + "/notes.txt", contents: Data("1".utf8))
+        check(Set(HyperSearchApps.scan([apps]).keys) == [apps + "/Zen.app", apps + "/Utilities/Term.app", apps + "/Big.app", apps + "/Chrome Apps.localized/Docs.app"],
+              "HyperSearch lists the apps in the app folders and the folders inside them, not inside an app or a hidden folder")
+        let installed = HyperSearchApps.all(home: NSHomeDirectory())
+        check(installed["/System/Applications/Calculator.app"] != nil && installed["/System/Library/CoreServices/Finder.app"] != nil
+                && !installed.keys.contains { $0.hasPrefix("/System/Library/CoreServices/Finder.app/") || $0.contains("/Library/Application Support/") },
+              "HyperSearch knows this Mac's apps and Finder, and not the helpers inside apps")
+        let mixed = HyperSearchMatch.merge(
+            [], with: [home + "/notes.txt", home + "/Downloads"], apps: ["/System/Applications/Notes.app", "/Applications/Shadow Do.app"],
+            words: ["no"], home: home, appName: { $0.hasSuffix("Notes.app") ? "Bilješke" : (($0 as NSString).lastPathComponent as NSString).deletingPathExtension }) { $0.hasSuffix(".app") }
+        check(mixed.map(\.path) == ["/System/Applications/Notes.app", home + "/notes.txt"] && mixed.first?.name == "Bilješke" && mixed.first?.isApp == true,
+              "HyperSearch lists an app before a file that has the words as well, under the name macOS shows")
+        check(HyperSearchMatch.merge([], with: [home + "/Documents"], apps: ["/Applications/Shadowdo.app"], words: ["do"], home: home) { $0.hasSuffix(".app") }
+                .map(\.path) == [home + "/Documents", "/Applications/Shadowdo.app"],
+              "a name that starts with the words comes before an app that only has them inside a word")
+        check(HyperSearchMatch.merge([], with: [home + "/settings.gradle.kts", home + "/settings"], apps: ["/System/Applications/System Settings.app"],
+                                     words: ["settings"], home: home) { $0.hasSuffix(".app") }.first?.path == "/System/Applications/System Settings.app",
+              "an app with a word of its name starting with the typed word comes before the files")
+
+        let dir = root.appendingPathComponent("hyper")
+        let folder = dir.appendingPathComponent("Found Folder"), file = dir.appendingPathComponent("found.txt")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: file.path, contents: Data("1".utf8))
+        let tool = dir.appendingPathComponent("Tool.app")
+        try? FileManager.default.createDirectory(at: tool, withIntermediateDirectories: true)
+        let toolRow = HyperSearchRow(tool.path, name: "Tool")
+        check(toolRow?.isFolder == false && toolRow?.name == "Tool" && HyperSearchRow(file.path)?.name == "found.txt",
+              "an app in HyperSearch is started, not opened as a folder, and shows the name macOS shows")
+        func waitUntil(_ ready: @escaping () -> Bool, then next: @escaping (Bool) -> Void) {
+            let deadline = Date().addingTimeInterval(5)
+            func poll() {
+                if ready() { return next(true) }
+                if Date() >= deadline { return next(false) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { MainActor.assumeIsolated { poll() } }
+            }
+            poll()
+        }
+        let before = AppDelegate.shared.controllers
+        func shows(_ url: URL) -> Bool { AppDelegate.shared.controllers.contains { $0.current.standardizedFileURL == url.standardizedFileURL } }
+
+        HyperSearch.show()
+        HyperSearch.demoRows([folder, file])
+        let open = HyperSearch.isOpen
+        HyperSearch.demoKey(#selector(NSResponder.cancelOperation(_:)))
+        check(open && !HyperSearch.isOpen, "Esc closes HyperSearch")
+
+        // Return on the first row, the folder
+        HyperSearch.show()
+        HyperSearch.demoRows([folder, file])
+        HyperSearch.demoKey(#selector(NSResponder.insertNewline(_:)))
+        waitUntil({ shows(folder) }) { ok in
+            check(ok && !HyperSearch.isOpen, "Return on a folder in HyperSearch opens it in rustyfiles")
+            // ⌘Return on the second row, the file: its folder
+            HyperSearch.show()
+            HyperSearch.demoRows([folder, file])
+            HyperSearch.demoKey(#selector(NSResponder.moveDown(_:)))
+            HyperSearch.demoKey(#selector(NSResponder.insertNewline(_:)), reveal: true)
+            waitUntil({ shows(dir) }) { ok in
+                check(ok && !HyperSearch.isOpen, "⌘Return in HyperSearch shows the item's folder in rustyfiles")
+                for wc in AppDelegate.shared.controllers where !before.contains(where: { $0 === wc }) { wc.close() }
+                done()
+            }
         }
     }
 }

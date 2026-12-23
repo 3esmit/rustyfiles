@@ -60,21 +60,21 @@
     {
       "id": "hypersnip",
       "name": "hypersnip",
-      "version": "0.1.8",
+      "version": "0.1.9",
       "license": "MIT",
       "by": "rustyfiles",
       "experimental": true,
       "source": "https://github.com/gelenmedya/hypersnip",
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.1.8/hypersnip-0.1.8-x64.zip",
-          "sha256": "332254c7ddf2eb5c94264bb0297e1429025737ccd9273c54a5bd7eccd05ea5b8",
-          "size": 13115953
+          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.1.9/hypersnip-0.1.9-x64.zip",
+          "sha256": "4b3018876b2b62a1a18d0612c995bca2d67757251afbcbb1bfab914cc5e6a917",
+          "size": 13132281
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.1.8/hypersnip-0.1.8-arm64.zip",
-          "sha256": "fc7ef65e92ff94130472ecf34dc407ab3d3bcfe29ae005cfcaf2e9e780fff648",
-          "size": 12428636
+          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.1.9/hypersnip-0.1.9-arm64.zip",
+          "sha256": "42b64df5143b8a2304f872b36318a1d5e3b911a7ece2a88eaed0044b589dbc53",
+          "size": 12446481
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/hypersnip/main/assets/hypersnip-256.png",
@@ -85,21 +85,21 @@
     {
       "id": "inalterm",
       "name": "inalterm",
-      "version": "0.1.7",
+      "version": "0.1.8",
       "license": "MIT",
       "by": "rustyfiles",
       "source": "https://github.com/gelenmedya/inalterm",
       "experimental": true,
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.1.7/inalterm-0.1.7-x64.zip",
-          "sha256": "9a444ecd8548e32051881497135f03d42beb66b849a86e5ecc2aff08ee548c06",
-          "size": 16665109
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.1.8/inalterm-0.1.8-x64.zip",
+          "sha256": "41d9a829aaa46cf444e4943ba7f54358f1712e6b7ff391d89c7bb9fe5208a655",
+          "size": 16986362
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.1.7/inalterm-0.1.7-arm64.zip",
-          "sha256": "a04d8bdb707f0fd9621d666347a9106e9a1449977875c07de7348f75b1485107",
-          "size": 15769084
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.1.8/inalterm-0.1.8-arm64.zip",
+          "sha256": "71dc77263cfd9a9d071954ecfeda2912c9b9b9317a2c41b7d223c1183abb95dd",
+          "size": 16067783
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/inalterm/main/crates/inalterm/assets/icon.svg"
@@ -145,6 +145,54 @@
       "summary": "A tone control for all of Windows: bass, treble, width and a parametric curve, with its own audio engine",
       "description": "Bass, treble, stereo width and as many bands on a fully parametric curve as you like, for everything Windows plays. Its own audio engine, written from scratch in Rust, runs inside Windows' audio path, so it adds no latency, and a change of tone crossfades without a click. Corrections for about 6,000 headphones (AutoEq) and 1,100 loudspeakers (spinorama.org) by name, by-ear tests for speakers and rooms, undo, and an MCP server for AI assistants. Works with Equalizer APO too, if you use it.",
       "usage": "Open it with the Open button, then press \"Install rustyeq's engine\": Windows asks for administrator rights, and its sound stops for a moment while the audio service restarts. The engine menu (the dot in rustyeq's header) installs it on other outputs or removes it. The store updates this copy."
+    },
+    {
+      "id": "rustyisland",
+      "name": "rustyisland",
+      "version": "0.3.5",
+      "license": "MIT",
+      "by": "community",
+      "author": "CHEYCKIT",
+      "experimental": true,
+      "source": "https://github.com/CHEYCKIT/rustyisland",
+      "icon": "https://raw.githubusercontent.com/CHEYCKIT/rustyisland/main/assets/rustyisland.svg",
+      "files": {
+        "x64": {
+          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v0.3.5/rustyisland-0.3.5-x64.zip",
+          "sha256": "0a2c1957375ba0fbff2450fbe3477e7905b04beaba7de7f874579c9d3e2a650d",
+          "size": 6619917
+        }
+      },
+      "summary": "A notch at the top of the screen: Windows notifications, music controls and a clipboard history",
+      "description": "A notch or pill at the top edge of the screen that opens when you hover it. Windows toasts appear in it, what is playing shows with play/pause, previous, next and a progress bar, and the clipboard history lives there with pins (click an entry to copy it again). It hides while a program is full screen, and optionally while a window is maximized. The clipboard history stays in memory unless you turn on keeping it, and copies that password managers mark as sensitive are never recorded. Nothing leaves the PC.",
+      "usage": "Install it, then Open it. Hover the top edge of the screen. To avoid seeing each notification twice, turn off Windows' own banners: Settings > System > Notifications. Windows asks once to let it read notifications. Settings are in %APPDATA%\\rustyisland\\settings.toml."
+    },
+    {
+      "id": "rfquickshare",
+      "name": "Quick Share",
+      "version": "0.5.0",
+      "license": "GPL-3.0-only",
+      "by": "community",
+      "author": "ilryz",
+      "experimental": true,
+      "source": "https://github.com/ilryz/rfquickshare",
+      "files": {
+        "x64": {
+          "url": "https://github.com/ilryz/rfquickshare/releases/download/v0.5.0/rfquickshare-0.5.0-x64-ci.zip",
+          "sha256": "a214f03770f6872503616c4e9f9134fee74f9726d1e0454d9db31d85598dec1b",
+          "size": 10310736
+        }
+      },
+      "summary": "Share files, folders and clipboard text with nearby Android devices on Windows 11 x64.",
+      "description": "Quick Share uses Bluetooth and mDNS to find nearby devices. Searching or receiving opens a TCP listening port, so Windows Firewall may ask you to allow access. For faster transfers, Quick Share may turn on Windows Mobile Hotspot or join your phone's Wi-Fi network. Folders become ZIP files. Receive for ten minutes or until you switch it off. Approve each incoming transfer. This experimental client is based on rquickshare. Tested locally on Windows 11 x64. Physical Android compatibility is unverified. Both programs are unsigned.",
+      "usage": "Open the panel and drop files or folders onto it, then select a nearby device. To receive, check the destination and duration in settings, switch on receiving and compare codes. Close the panel to keep receiving in the background. Stop receiving and finish transfers before updating.",
+      "icon": "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/icon.svg",
+      "screenshots": [
+        "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/panel.png",
+        "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/light.png",
+        "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/options.png",
+        "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/send.png"
+      ]
     }
   ]
 }

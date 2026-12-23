@@ -879,19 +879,14 @@ fn open_level(
         ..Default::default()
     };
     let r = cx.open_window_sync(opts, move |w, cx| {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(h) = w.window_handle() {
-            if let RawWindowHandle::Win32(h) = h.as_raw() {
-                if opaque && os_corners {
-                    rf_win::window::set_rounded_no_border(h.hwnd.get());
-                }
-                rf_win::window::set_dark_mode(h.hwnd.get(), dark);
-                crate::glass::keep_out_of_capture(h.hwnd.get());
-                // A submenu never takes the focus, and Windows draws an inactive window's Acrylic flat grey.
-                if !focus {
-                    rf_win::window::look_active(h.hwnd.get());
-                }
-            }
+        let hwnd = theme::style_popup(w, cx, dark, liquid);
+        if opaque && os_corners {
+            rf_win::window::set_rounded_no_border(hwnd);
+        }
+        crate::glass::keep_out_of_capture(hwnd);
+        // A submenu never takes the focus, and Windows draws an inactive window's Acrylic flat grey.
+        if !focus {
+            rf_win::window::look_active(hwnd);
         }
         cx.new(|cx| LevelView::new(view, level, liquid.then_some(dark), opaque, w, cx))
     });

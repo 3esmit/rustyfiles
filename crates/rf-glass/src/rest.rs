@@ -37,11 +37,13 @@ pub(super) const HOLD: Duration = Duration::from_millis(400);
 pub(super) const BEHIND_QUIET_WAIT_MS: u32 = 100;
 
 /// The quiet wait for a frame: `base` (what the engine waits when nothing is in front or not), or `BEHIND_QUIET_WAIT_MS` when this is
-/// a capture session, some glass is seen and none is in front, and no glass window of another process of ours was seen at the last
-/// scan. Such a window is looked for once a turn (`crossproc.rs`, `SCAN_EVERY`) and the two processes must notice each other well
-/// inside `crossproc::HOLD`, so while one exists the turn stays as short as the scan clock.
-pub(super) fn quiet_wait_ms(base: u32, session: bool, none_in_front: bool, foreign_seen: bool) -> u32 {
-    if session && none_in_front && !foreign_seen { base.max(BEHIND_QUIET_WAIT_MS) } else { base }
+/// a capture session, some glass is seen and none is in front. A glass window of another process of ours is looked for once a turn
+/// (`crossproc.rs`, `SCAN_EVERY`, the same 100 ms) and the two processes must notice each other well inside `crossproc::HOLD`:
+/// a scan and a turn together are at most 200 ms, so the longer wait stands whether or not such a window was seen. While it did
+/// not, the main window, the dock and DirectLook each kept the engine turning 20 times a second on a static desktop, forever,
+/// because each of them always sees another process's glass.
+pub(super) fn quiet_wait_ms(base: u32, session: bool, none_in_front: bool) -> u32 {
+    if session && none_in_front { base.max(BEHIND_QUIET_WAIT_MS) } else { base }
 }
 
 /// How long a window that is not worked for (hidden, minimised, covered, frozen) keeps its backdrop pyramid before it is given back.
@@ -287,12 +289,11 @@ mod tests {
     }
 
     #[test]
-    fn the_quiet_wait_is_longer_only_for_a_session_with_glass_seen_and_none_in_front_and_no_other_process_near() {
-        assert_eq!(quiet_wait_ms(50, true, true, false), BEHIND_QUIET_WAIT_MS);
-        assert_eq!(quiet_wait_ms(50, true, false, false), 50, "something is in front");
-        assert_eq!(quiet_wait_ms(50, false, true, false), 50, "Desktop Duplication's wait cannot be cut short by a command");
-        assert_eq!(quiet_wait_ms(50, true, true, true), 50, "a glass window of another process is looked for once a turn");
-        assert_eq!(quiet_wait_ms(250, true, true, false), 250, "never shorter than the wait it replaces");
+    fn the_quiet_wait_is_longer_only_for_a_session_with_glass_seen_and_none_in_front() {
+        assert_eq!(quiet_wait_ms(50, true, true), BEHIND_QUIET_WAIT_MS);
+        assert_eq!(quiet_wait_ms(50, true, false), 50, "something is in front");
+        assert_eq!(quiet_wait_ms(50, false, true), 50, "Desktop Duplication's wait cannot be cut short by a command");
+        assert_eq!(quiet_wait_ms(250, true, true), 250, "never shorter than the wait it replaces");
     }
 
     #[test]

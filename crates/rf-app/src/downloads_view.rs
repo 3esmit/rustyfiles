@@ -731,7 +731,11 @@ impl Render for DownloadsWindow {
 /// HyperDownload's own window (the page's button); one at a time: a second ask brings the first forward.
 pub fn open_window(cx: &mut App) {
     if let Some(h) = cx.try_global::<OpenWindow>().and_then(|w| w.0)
-        && h.update(cx, |_, window, _| window.activate_window()).is_ok()
+        && h.update(cx, |w, window, _| {
+            window.activate_window();
+            w.glass.notify_shown();
+        })
+        .is_ok()
     {
         return;
     }

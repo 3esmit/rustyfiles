@@ -54,6 +54,12 @@ pub struct SearchStats {
 // the matching itself is shared with the Linux build, which has no FindFirstFileExW to walk with
 mod matcher;
 pub(crate) use matcher::Matcher;
+
+/// Match recent paths by the same filename rules as indexed results.
+pub fn name_matcher(pattern: &str) -> impl Fn(&str) -> bool + use<> {
+    let matcher = Matcher::new(pattern);
+    move |name| matcher.is_match(name)
+}
 #[cfg(test)]
 use matcher::{fold, glob_match};
 
@@ -295,6 +301,18 @@ mod tests {
         assert!(Matcher::new("ÖĞRENCİ").is_match("ogrenci.xlsx"));
         assert!(Matcher::new("*cocuk*").is_match("Çocuk.jpg"));
         assert!(!Matcher::new("sarki").is_match("saray.txt"));
+    }
+
+    #[test]
+    fn arabic_names_are_found_without_hamza() {
+        let root = tree("ar");
+        for f in ["d/أحمد.txt", "d/تقرير ٢٠٢٦.txt"] {
+            std::fs::write(root.join(f), b"x").unwrap();
+        }
+        assert_eq!(run(&root, "احمد", 100).0, vec!["أحمد.txt"]);
+        assert_eq!(run(&root, "تقرير 2026", 100).0, vec!["تقرير ٢٠٢٦.txt"]);
+        assert_eq!(run(&root, "اح*.txt", 100).0, vec!["أحمد.txt"]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

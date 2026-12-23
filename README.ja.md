@@ -6,6 +6,7 @@
   <a href="README.de.md">Deutsch</a> ·
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
+  <a href="README.ar.md">العربية</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a>
@@ -329,7 +330,7 @@ scoop bucket add rustyfiles https://github.com/gelenmedya/scoop-rustyfiles
 scoop install rustyfiles/rustyfiles
 ```
 
-**ポータブル版または ARM64 版:** ポータブルの zip と ARM64 版インストーラー（`rustyfiles-win-arm64-Setup.exe`）が [Releases](https://github.com/gelenmedya/rustyfiles/releases) ページにあります。Windows 11 が必要です（Windows 10 では未検証）。Linux 版は main で進行中で、Linux 向けのダウンロードはまだありません。
+**ポータブル版または ARM64 版:** ポータブルの zip と ARM64 版インストーラー（`rustyfiles-win-arm64-Setup.exe`）が [Releases](https://github.com/gelenmedya/rustyfiles/releases) ページにあります。Windows 11 を推奨します。Windows 10 でも動作しますが、テストは少なめで、Mica など Windows 11 の一部の見た目は無地になります。1.3.2 から、実験的な Linux パッケージ（.deb、.rpm、AppImage、x86-64 と ARM 向け）も同じページにあります。
 
 **rustyfiles でフォルダーと <kbd>Win</kbd>+<kbd>E</kbd>:** 設定 › 詳細設定 › 既定のファイルマネージャーとして設定 をオンにします。いつでもオフにできます。
 

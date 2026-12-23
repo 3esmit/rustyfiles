@@ -9,7 +9,8 @@
 //! the rubber band) but the user's window keeps the foreground while the button is down, so starting a marquee or a drag never takes
 //! the keyboard from the program they were typing in. A completed background click does activate the cover, from the view on mouse-up:
 //! Explorer focuses its desktop on click, and Ctrl+A, Delete and F2 need that focus. Doing it on release keeps the keyboard with the
-//! other program for the whole gesture; the activation itself is a call in the view, not a decision here.
+//! other program for the whole gesture; the activation itself is a call in the view, not a decision here. A right press has no such
+//! gesture, so the view activates the cover before it opens the background menu.
 
 use crate::desktop::geom::Rect;
 

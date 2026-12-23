@@ -36,6 +36,7 @@ use crate::settings_nav::Sub;
 /// - `quick_setup_clicked`: the setup suggestions a hand already clicked.
 /// - `seasonal_notice`, `seasonal_strip_seen`: the seasons whose notice was already answered or sent.
 /// - `tip_answered_ms`, `tips_done`, `tips_waiting`: the tips already shown or answered.
+/// - `whats_new_seen`: the version whose "What's new" page was already decided on; resetting it would show the page again.
 /// - `dock_one_switch`: set once a build with the one switch has read the file; the parts it held off are `migrate`'s business.
 /// - `parts_unnamed_in_old_file`: serde-skipped, the migration's working set; never in the file to begin with.
 const KEEP_ALWAYS: &[&str] = &[
@@ -44,7 +45,7 @@ const KEEP_ALWAYS: &[&str] = &[
     "donate_never", "donate_next_ms", "donate_seen", "first_start_ms", "live_wallpaper_notice_due", 
     "live_wallpaper_offered", "parts_unnamed_in_old_file", "quick_setup_clicked", 
     "seasonal_notice", "seasonal_strip_seen", "star_asked", "starts", "tip_answered_ms", 
-    "tips_done", "tips_waiting", 
+    "tips_done", "tips_waiting", "whats_new_seen", 
     "seasonal_reset_done",
 ];
 
@@ -69,7 +70,7 @@ const ONLY_RESET_ALL: &[&str] = &[
 
     "dock_hide_places", "drive_place_icons", "drive_places", "explorer_sidebar_width", 
     "hd_pinned_top", "own_thumbnails", "restore_session", "sidebar_bin_in_list", 
-    "accent_active_tab", "accent_address_bar", "accent_commandbar", "archive_choices", "details_name_only", "dialog_placement", "dock_backdrop_hide_maximized", "dock_bar_app_theme", "dock_hyperisland", "dock_icon_shadow", "dock_keep_thin_on_hover", "dock_language_hint", "dock_left_centre", "dock_left_centre_space", "dock_reveal_delay", "dock_show_task_manager", "dock_start_app_overview", "dock_start_icon", "dock_tray_all_icons", "dock_volume_mixer", "dock_win_search", "dock_window_titles", "double_click_closes_tab", "folder_animations", "folder_size_on_hover", "heatmap_style", "hg_flat_maximized", "home_drives_list", "new_tabs_beside", "paste_image_format", "preview_autoplay_video", "preview_compare", "preview_narrow_mode", "quicklook_path", "seasonal_decor_no_dock", "shell_volume_keys", "sidebar_groups_on", "sidebar_recent", "snip_sound", "space_seer", "usb_stop_hotkey", "usb_stop_hotkey_keys", "vertical_tabs", "vertical_tabs_collapsed", "vertical_tabs_width",
+    "accent_active_tab", "accent_address_bar", "accent_commandbar", "archive_choices", "details_name_only", "dialog_placement", "dock_backdrop_hide_maximized", "dock_bar_app_theme", "dock_hyperisland", "dock_icon_shadow", "dock_keep_thin_on_hover", "dock_middle_low", "dock_language_hint", "dock_left_centre", "dock_left_centre_space", "dock_reveal_delay", "dock_show_task_manager", "dock_start_app_overview", "dock_start_icon", "dock_tray_all_icons", "dock_volume_mixer", "dock_win_search", "dock_window_titles", "double_click_closes_tab", "folder_animations", "folder_size_on_hover", "heatmap_style", "hg_flat_maximized", "home_drives_list", "new_tabs_beside", "paste_image_format", "preview_autoplay_video", "preview_compare", "preview_narrow_mode", "quicklook_path", "shell_volume_keys", "sidebar_groups_on", "sidebar_recent", "snip_sound", "space_seer", "usb_stop_hotkey", "usb_stop_hotkey_keys", "vertical_tabs", "vertical_tabs_collapsed", "vertical_tabs_width",
 ];
 
 /// The fields drawn on a sub-page: resetting that page puts exactly these back to their defaults.
@@ -186,7 +187,7 @@ const FIELD_NAMES: &[&str] = &[
     "keybindings", "dialog_folders", "dialog_last_folders", "dialog_windows_apps", "window", 
     "window_display", "date_format", "startup", "startup_pages", "focus_new_tab", "reuse_existing_tab", "new_tab_opens", 
     "new_tab_folder", "last_tab_close", "tab_close_buttons", "tabs_reach_top", "menu_side_buttons", 
-    "menu_show_all", "new_tab_address", "backspace_to_parent", "tc_keys", "tc_confirm_ops", "this_pc_opens_home", "ctrl_number_tabs", 
+    "menu_show_all", "new_tab_address", "backspace_to_parent", "tc_keys", "tc_confirm_ops", "tc_arrows_unmark", "this_pc_opens_home", "ctrl_number_tabs", 
     "ctrl_9_last_tab", "pages_in_new_tab", "item_hover_details", "launch_in_new_window", "reuse_window_on_launch", 
     "sessions_in_this_window", "dual_pane_new_tabs", "reveal_single_pane", "dual_pane_close", 
     "dual_pane_vertical", "dual_pane_paths", "pane_nav_buttons", "dual_pane_tab_titles", "dual_pane_tab_card", "dual_pane_split", "menu",
@@ -198,7 +199,7 @@ const FIELD_NAMES: &[&str] = &[
     "tile_size_line", "video_badge", "video_badge_corner", "thumb_app_badge", "backdrop", 
     "solid_cleartype", "tint", "background_image", "background_opacity", "hg_frost", "hg_tint", 
     "hg_refraction", "hg_saturation", "hg_surface", "hg_freeze_behind", "font", "text_percent", 
-    "seasonal_decor", "seasonal_notice", "seasonal_strip_seen", "show_toolbar", "show_statusbar", 
+    "seasonal_decor", "seasonal_desktop_snow", "seasonal_snow_density", "seasonal_snow_amount", "seasonal_snow_size", "seasonal_snow_speed", "seasonal_snow_sway", "seasonal_notice", "seasonal_strip_seen", "show_toolbar", "show_statusbar", 
     "statusbar_media_duration", "sync_layout", "default_sort", "default_sort_desc", "default_sort_then", 
     "default_group", "folders_first", "files_first", "columns", "show_system_files", 
     "show_dot_files", "show_thumbnails", "list_thumbnails", "windows_placeholder_icons", 
@@ -234,11 +235,11 @@ const FIELD_NAMES: &[&str] = &[
     "dock_adaptive_tone", "dock_performance", "dock_show_desktop", "dock_hypertask", "hypertask_key", "hypersnip_snip", 
     "dock_clock_seconds", "dock_clock_hide_date", "dock_battery_level", "dock_labels", "dock_text_color", "dock_pins_left", "dock_apps_left", 
     "dock_hide_places", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_running_divider", "dock_recent_apps", 
-    "dock_switcher_hover_selects", "dock_app_badges", "dock_lively", "dock_lock_icons", 
+    "dock_switcher_hover_selects", "dock_switcher_leave_grave", "dock_app_badges", "dock_attention_bounce", "dock_lively", "dock_lock_icons", 
     "dock_corner_radius", "dock_preview_size", "dock_ignored_apps", "dock_search", 
     "dock_search_hypersearch", "dock_tray_compact", "dock_tray_two_rows", "dock_scroll_volume", "dock_scroll_volume_overall", 
     "dock_magnify", "dock_hover_previews", "dock_preview_middle_close", "dock_app_menu", 
-    "dock_gap_menu", "dock_thin_when_maximized", "dock_compact_when_thin", "dock_window_title_size", "dock_pins_main_only", 
+    "dock_gap_menu", "dock_edge_gap", "dock_thin_when_maximized", "dock_compact_when_thin", "dock_window_title_size", "dock_pins_main_only", 
     "dock_start_recommended", "dock_power_skip_confirmation", "dock_start_grow", "dock_start_size", "dock_size", "dock_all_monitors", "shell_clip_panel", 
     "dock_apps_where", "shell_desktop_cover", "shell_win_key", "shell_own_switcher", 
     "shell_tray_host", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", 
@@ -247,8 +248,8 @@ const FIELD_NAMES: &[&str] = &[
     "desktop_icon_control_panel", "desktop_show_icons", "desktop_corner_radius", 
     "desktop_live_wallpaper", "live_wallpaper_offered", "live_wallpaper_notice_due", 
     "desktop_copy_windows", "ferry_enabled", "ferry_visibility", "ferry_name", "ferry_inbox", 
-    "hd_downloads", "ferry_auto_accept_trusted", 
-    "accent_active_tab", "accent_address_bar", "accent_commandbar", "archive_choices", "cursor_blur", "cursor_blur_hide", "cursor_blur_length", "cursor_blur_opacity", "cursor_blur_speed", "cursor_shake", "details_name_only", "dialog_placement", "dock_backdrop_hide_maximized", "dock_bar_app_theme", "dock_hyperisland", "dock_icon_shadow", "dock_keep_thin_on_hover", "dock_language_hint", "dock_left_centre", "dock_left_centre_space", "dock_reveal_delay", "dock_show_task_manager", "dock_start_app_overview", "dock_start_icon", "dock_tray_all_icons", "dock_volume_mixer", "dock_win_search", "dock_window_titles", "double_click_closes_tab", "folder_animations", "folder_size_on_hover", "heatmap_style", "hg_flat_maximized", "home_drives_list", "new_tabs_beside", "paste_image_format", "preview_autoplay_video", "preview_compare", "preview_narrow_mode", "quicklook_path", "seasonal_decor_no_dock", "seasonal_reset_done", "shell_volume_keys", "sidebar_groups_on", "sidebar_recent", "snip_sound", "space_seer", "usb_stop_hotkey", "usb_stop_hotkey_keys", "vertical_tabs", "vertical_tabs_collapsed", "vertical_tabs_width",
+    "hd_downloads", "ferry_auto_accept_trusted", "show_whats_new", "whats_new_seen", 
+    "accent_active_tab", "accent_address_bar", "accent_commandbar", "archive_choices", "cursor_blur", "cursor_blur_hide", "cursor_blur_length", "cursor_blur_opacity", "cursor_blur_speed", "cursor_shake", "details_name_only", "dialog_placement", "dock_backdrop_hide_maximized", "dock_bar_app_theme", "dock_hyperisland", "dock_icon_shadow", "dock_keep_thin_on_hover", "dock_middle_low", "dock_language_hint", "dock_left_centre", "dock_left_centre_space", "dock_reveal_delay", "dock_show_task_manager", "dock_start_app_overview", "dock_start_icon", "dock_tray_all_icons", "dock_volume_mixer", "dock_win_search", "dock_window_titles", "double_click_closes_tab", "folder_animations", "folder_size_on_hover", "heatmap_style", "hg_flat_maximized", "home_drives_list", "new_tabs_beside", "paste_image_format", "preview_autoplay_video", "preview_compare", "preview_narrow_mode", "quicklook_path", "seasonal_decor_no_dock", "seasonal_reset_done", "shell_volume_keys", "sidebar_groups_on", "sidebar_recent", "snip_sound", "space_seer", "usb_stop_hotkey", "usb_stop_hotkey_keys", "vertical_tabs", "vertical_tabs_collapsed", "vertical_tabs_width",
 ];
 
 /// The fields each sub-page draws (see the module doc). Fields drawn on no page are in [`ONLY_RESET_ALL`] (reset by the
@@ -259,7 +260,7 @@ const FIELDS_ON: &[(Sub, &[&str])] = &[
     (Sub::GeneralStartup, &["quick_setup_closed", "run_in_background", "startup", "startup_pages", "tips_off"]),
     (Sub::GeneralOps, &["notify_long_ops", "sound_long_ops", "status_clear_hours", "transfer_progress"]),
     (Sub::GeneralBackup, &[]),
-    (Sub::GeneralSeasonal, &["seasonal_decor"]),
+    (Sub::GeneralSeasonal, &["seasonal_decor", "seasonal_decor_no_dock", "seasonal_desktop_snow", "seasonal_snow_density", "seasonal_snow_amount", "seasonal_snow_size", "seasonal_snow_speed", "seasonal_snow_sway"]),
     (Sub::AppearanceTheme, &["accent_color", "app_icon", "backdrop", "background_image", "background_opacity", "font", "hg_freeze_behind", "hg_frost", "hg_refraction", "hg_saturation", "hg_surface", "hg_tint", "icon_theme", "icon_theme_pack", "menu_material", "solid_cleartype", "text_percent", "theme", "theme_folder", "tint"]),
     (Sub::AppearanceWindow, &["animations", "compact_menus", "compact_window", "explorer_metrics", "scrollbar_always", "show_scrollbar", "show_statusbar", "statusbar_media_duration", "windows_file_explorer_theme"]),
     (Sub::AppearanceBars, &["bookmarks_bar", "bookmarks_bar_tab_height", "bookmarks_live_drag", "command_bar_height", "commandbar_on_home", "commandbar_on_home_explorer_look", "commandbar_over_list", "show_toolbar", "toolbar_accent_icons", "toolbar_commands", "toolbar_extra", "toolbar_hidden", "toolbar_icon_size", "toolbar_look", "toolbar_order", "toolbar_right_order", "toolbar_windows_icons"]),
@@ -269,7 +270,7 @@ const FIELDS_ON: &[(Sub, &[&str])] = &[
     (Sub::TwinPane, &["dual_pane_close", "dual_pane_new_tabs", "dual_pane_paths", "pane_nav_buttons", "dual_pane_split", "dual_pane_tab_card", "dual_pane_tab_titles", "dual_pane_vertical", "reveal_single_pane"]),
     (Sub::FilesView, &["alternating_rows", "columns", "compact_items", "files_first", "heatmap", "hide_shortcut_arrows", "hide_shortcut_extensions", "list_columns_first", "list_item_width", "list_thumbnails", "parent_row", "show_checkboxes", "show_dot_files", "show_extensions", "show_hidden", "show_overlays", "show_system_files", "show_thumbnails", "thumb_app_badge", "tile_name_lines", "tile_size_line", "video_badge", "video_badge_corner", "windows_placeholder_icons", "windows_preview_icons"]),
     (Sub::FilesLayout, &["columns", "ctrl_wheel_layouts", "ctrl_wheel_scrolls", "pinch_zoom", "default_grid_size", "default_group", "default_row_size", "default_sort", "default_sort_desc", "default_sort_then", "default_view", "files_first", "folders_first", "list_columns_first", "list_item_width", "sync_layout"]),
-    (Sub::FilesBehaviour, &["address_commands", "address_real_names", "backspace_to_parent", "double_click_up", "filter_arrow_navigation", "item_hover_details", "open_folders_in_new_tab", "row_selection_box", "select_on_hover", "select_previous_on_up", "show_hidden", "single_click", "tc_keys", "tc_confirm_ops", "this_pc_opens_home", "type_to_filter", "type_to_search"]),
+    (Sub::FilesBehaviour, &["address_commands", "address_real_names", "backspace_to_parent", "double_click_up", "filter_arrow_navigation", "item_hover_details", "open_folders_in_new_tab", "row_selection_box", "select_on_hover", "select_previous_on_up", "show_hidden", "single_click", "tc_keys", "tc_confirm_ops", "tc_arrows_unmark", "this_pc_opens_home", "type_to_filter", "type_to_search"]),
     (Sub::FilesDelete, &["confirm_delete", "delete_to_bin", "fast_recycle", "fix_name_characters", "rename_new_item", "rename_several_in_place", "warn_extension_change"]),
     (Sub::FilesCopy, &["copy_disk_kinds", "copy_speed_limit", "copy_verify", "fast_file_ops", "plain_drag", "spring_folders", "wsl_drop_zone"]),
     (Sub::FilesArchives, &["archive_remember_passwords", "archives_open_in", "browse_archives", "convert_defaults", "extract_taken", "open_after_extract", "quick_compress", "quick_extract"]),
@@ -285,9 +286,9 @@ const FIELDS_ON: &[(Sub, &[&str])] = &[
     (Sub::HyperMouse, &["cursor_blur", "cursor_blur_hide", "cursor_blur_length", "cursor_blur_opacity", "cursor_blur_speed", "cursor_shake"]),
     (Sub::HyperSearch, &["quick_search", "quick_search_bookmarks", "quick_search_file_limit", "quick_search_keys", "quick_search_recent", "web_search"]),
     (Sub::FileSearch, &["index_clouds", "index_drives", "index_excluded", "index_hard_drives", "name_index", "search_index"]),
-    (Sub::DockGeneral, &["dock_adaptive_tone", "dock_all_monitors", "dock_apps_left", "dock_autohide", "dock_autohide_delay", "dock_autohide_slide", "dock_autohide_windows", "dock_backdrop_always", "dock_corner_radius", "dock_enabled", "dock_gap_menu", "dock_hypertask", "dock_labels", "dock_text_color", "dock_lively", "dock_lock_icons", "dock_magnify", "dock_maximized_backdrop", "dock_minimize_flight", "dock_opaque", "dock_performance", "dock_pins_left", "dock_position", "dock_preview_size", "dock_reserve", "dock_scroll_volume", "dock_scroll_volume_overall", "dock_show_desktop", "dock_side_same", "dock_side_size", "dock_side_tall", "dock_size", "dock_start_grow", "dock_switcher_hover_selects", "dock_tray_compact", "dock_tray_two_rows", "dock_weather_location", "shell_desktop_cover", "shell_hide_taskbar", "shell_own_switcher", "shell_taskbar_fully_hidden", "shell_tray_host", "shell_win_key"]),
+    (Sub::DockGeneral, &["dock_adaptive_tone", "dock_all_monitors", "dock_apps_left", "dock_autohide", "dock_autohide_delay", "dock_autohide_slide", "dock_autohide_windows", "dock_backdrop_always", "dock_corner_radius", "dock_edge_gap", "dock_enabled", "dock_gap_menu", "dock_hypertask", "dock_labels", "dock_text_color", "dock_lively", "dock_lock_icons", "dock_magnify", "dock_maximized_backdrop", "dock_minimize_flight", "dock_opaque", "dock_performance", "dock_pins_left", "dock_position", "dock_preview_size", "dock_reserve", "dock_scroll_volume", "dock_scroll_volume_overall", "dock_show_desktop", "dock_side_same", "dock_side_size", "dock_side_tall", "dock_size", "dock_start_grow", "dock_switcher_hover_selects", "dock_switcher_leave_grave", "dock_tray_compact", "dock_tray_two_rows", "dock_weather_location", "shell_desktop_cover", "shell_hide_taskbar", "shell_own_switcher", "shell_taskbar_fully_hidden", "shell_tray_host", "shell_win_key"]),
     (Sub::DockLeft, &["dock_own_start", "dock_power_skip_confirmation", "dock_search", "dock_search_hypersearch", "dock_start_main_only", "dock_start_recommended", "dock_start_size", "dock_weather_location", "shell_clip_panel"]),
-    (Sub::DockMiddle, &["dock_app_badges", "dock_app_menu", "dock_apps_where", "dock_compact_when_thin", "dock_hide_downloads", "dock_hide_recycle_bin", "dock_hover_previews", "dock_ignored_apps", "dock_pins_main_only", "dock_preview_middle_close", "dock_recent_apps", "dock_running_divider", "dock_thin_when_maximized", "dock_window_title_size"]),
+    (Sub::DockMiddle, &["dock_app_badges", "dock_app_menu", "dock_apps_where", "dock_attention_bounce", "dock_compact_when_thin", "dock_hide_downloads", "dock_hide_recycle_bin", "dock_hover_previews", "dock_ignored_apps", "dock_middle_low", "dock_pins_main_only", "dock_preview_middle_close", "dock_recent_apps", "dock_running_divider", "dock_thin_when_maximized", "dock_window_title_size"]),
     (Sub::DockRight, &["dock_battery_level", "dock_calendar_url", "dock_cc_hidden", "dock_clock_hide_date", "dock_clock_seconds", "dock_own_calendar", "dock_own_control_centre", "dock_own_notifications", "dock_status_hidden", "dock_status_order", "dock_volume_preview_sound", "dock_volume_right_click_menu"]),
     (Sub::Desktop, &["desktop_copy_windows", "desktop_corner_radius", "desktop_icon_control_panel", "desktop_icon_network", "desktop_icon_recycle_bin", "desktop_icon_this_pc", "desktop_icon_user_files", "desktop_live_wallpaper", "desktop_show_icons", "shell_desktop_cover"]),
     (Sub::Integration, &["catch_explorer_windows", "dialog_windows_apps", "picker_see_through", "picker_sidebar_rail"]),
@@ -302,7 +303,7 @@ const FIELDS_ON: &[(Sub, &[&str])] = &[
     (Sub::Developer, &["git_integration", "git_path", "ide_button", "ide_path", "state_api", "terminal_path", "terminal_profile", "terminal_arguments", "text_editor_path"]),
     (Sub::Diagnostics, &[]),
     (Sub::Speed, &[]),
-    (Sub::About, &["auto_update", "beta_updates"]),
+    (Sub::About, &["auto_update", "beta_updates", "show_whats_new"]),
 ];
 
 #[cfg(test)]

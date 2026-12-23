@@ -99,8 +99,10 @@ pub fn style_is_task(has_owner: bool, ex_style: u32) -> bool {
 /// caption reports no size while it is minimized, and an untitled game window that minimizes itself when it loses focus (fullscreen
 /// games do) left the dock's running apps although Windows' taskbar kept it (issue 60: "the app's icon and its running indicator
 /// disappear from the Dock" as soon as focus moves elsewhere, "janela sem título", an untitled window).
-pub fn is_helper(title: &str, width: i32, height: i32, minimized: bool) -> bool {
-    !minimized && (crate::switcher::rules::is_speck(width, height) || title.is_empty() && (width <= 0 || height <= 0))
+/// A window that was seen at a real size before (`seen_real`) and is a speck now is that window shrunk, not a helper (issue 4520: a
+/// game in exclusive full screen shrinks to 1 x 1 when it loses focus, and left the Dock).
+pub fn is_helper(title: &str, width: i32, height: i32, minimized: bool, seen_real: bool) -> bool {
+    !minimized && (crate::switcher::rules::is_speck(width, height) && !seen_real || title.is_empty() && (width <= 0 || height <= 0))
 }
 
 fn cloaked(h: HWND) -> bool {
@@ -194,7 +196,8 @@ fn task_of(h: HWND) -> Option<Task> {
         GetWindowThreadProcessId(h, Some(&mut pid));
         let title = title(h);
         let minimized = IsIconic(h).as_bool();
-        if is_helper(&title, r.right - r.left, r.bottom - r.top, minimized) {
+        let seen_real = crate::switcher::rules::seen_at_real_size(h.0 as isize, r.right - r.left, r.bottom - r.top);
+        if is_helper(&title, r.right - r.left, r.bottom - r.top, minimized, seen_real) {
             return None;
         }
         let (app_id, relaunch) = identity_of(h);
@@ -563,16 +566,18 @@ mod helper_tests {
 
     #[test]
     fn a_minimized_untitled_window_stays_a_task() {
-        assert!(is_helper("", 0, 0, false), "an untitled window of no size: a helper");
-        assert!(!is_helper("", 0, 0, true), "the same window minimized (an untitled game that lost focus): a task");
-        assert!(!is_helper("", 800, 600, false) && !is_helper("Notes", 0, 0, false));
+        assert!(is_helper("", 0, 0, false, false), "an untitled window of no size: a helper");
+        assert!(!is_helper("", 0, 0, true, false), "the same window minimized (an untitled game that lost focus): a task");
+        assert!(!is_helper("", 800, 600, false, false) && !is_helper("Notes", 0, 0, false, false));
     }
 
     #[test]
     fn a_shown_window_of_a_few_pixels_is_a_helper_even_with_a_title() {
-        assert!(is_helper("Raycast", 2, 2, false), "Raycast's background window");
-        assert!(!is_helper("Raycast", 750, 475, false), "its real window");
-        assert!(!is_helper("Game", 2, 2, true), "a minimized window's size is not its own");
+        assert!(is_helper("Raycast", 2, 2, false, false), "Raycast's background window");
+        assert!(!is_helper("Raycast", 750, 475, false, false), "its real window");
+        assert!(!is_helper("Game", 2, 2, true, false), "a minimized window's size is not its own");
+        // issue 4520: League of Legends shrinks its full-screen window to 1 x 1 when it loses focus, without minimizing
+        assert!(!is_helper("League of Legends (TM) Client", 1, 1, false, true), "a real window that shrank stays a task");
     }
 }
 

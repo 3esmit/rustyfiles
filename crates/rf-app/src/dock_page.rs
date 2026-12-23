@@ -445,6 +445,16 @@ pub(crate) fn entries() -> Vec<Entry> {
             Control::Switch(|s| s.dock_gap_menu, |s, v| s.dock_gap_menu = v),
         ),
         e(
+            "dock-edge-gap",
+            "dock_edge_gap",
+            General,
+            dock,
+            L::MoveVertical,
+            t!("Distance from the screen edge"),
+            Some(t!("How far the dock floats from the edge it stands at. At 0 it stands flush with the edge, so a pointer thrown to the very edge lands on the dock. The room kept for maximised windows follows it.")),
+            Control::Pick(|s| s.dock_edge_gap, |s, v| s.dock_edge_gap = v, edge_gap_choices),
+        ),
+        e(
             "dock-hypertask",
             "dock_hypertask",
             General,
@@ -470,7 +480,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             General,
             dock,
             L::PanelLeft,
-            if crate::settings::dock_on_right() { t!("Çalışmayan sabit uygulamalar üstte") } else { t!("Çalışmayan sabit uygulamalar solda") },
+            if crate::settings::dock_on_side() { t!("Çalışmayan sabit uygulamalar üstte") } else { t!("Çalışmayan sabit uygulamalar solda") },
             Some(t!("Sabitlenmiş ama açık olmayan uygulamalar sol adada başlatıcı olarak durur; ortadaki adada yalnızca çalışan uygulamalar olur.")),
             Control::Switch(|s| s.dock_pins_left, |s, v| s.dock_pins_left = v),
         ),
@@ -633,6 +643,17 @@ pub(crate) fn entries() -> Vec<Entry> {
             t!("Alt+Tab'da fare kartı seçsin"),
             Some(t!("Alt+Tab açıkken fareyle üzerine gelinen kart seçilir ve Alt bırakılınca o pencereye geçilir. Kapalıyken fare kartı yalnızca aydınlatır, seçim tuşlarda kalır.")),
             Control::Switch(|s| s.dock_switcher_hover_selects, |s, v| s.dock_switcher_hover_selects = v),
+        ),
+        // (issue 4712: Alt+` taken by the switcher kept it from a program's or another tool's own shortcut)
+        e(
+            "dock-switcher-leave-grave",
+            "dock_switcher_leave_grave",
+            General,
+            dock,
+            L::Keyboard,
+            t!("Alt+` diğer programlara kalsın"),
+            Some(t!("Açıkken Alt+` (Tab'ın üstündeki tuş) yalnızca öndeki uygulamanın pencerelerini gösteren değiştiriciyi açmaz: tuş öndeki programa ve diğer kısayollara gider. Alt+Tab değişmez.")),
+            Control::Switch(|s| s.dock_switcher_leave_grave, |s, v| s.dock_switcher_leave_grave = v),
         ),
         e(
             "dock-switcher-glass",
@@ -820,6 +841,16 @@ pub(crate) fn entries() -> Vec<Entry> {
             Control::Switch(|s| s.dock_thin_when_maximized, |s, v| s.dock_thin_when_maximized = v),
         ),
         e(
+            "dock-middle-low",
+            "dock_middle_low",
+            Middle,
+            dock,
+            L::PanelBottom,
+            t!("Orta ada yan adalar kadar alçak olsun"),
+            Some(t!("Orta ada her zaman sol ve sağ ada kadar alçak çizilir ve fare üzerine gelince büyümez; Dock'un ayırdığı yer de incelir. Simge büyütme ayarı etkilenmez.")),
+            Control::Switch(|s| s.dock_middle_low, |s, v| s.dock_middle_low = v),
+        ),
+        e(
             "dock-keep-thin-hover",
             "dock_keep_thin_on_hover",
             Middle,
@@ -935,10 +966,19 @@ pub(crate) fn entries() -> Vec<Entry> {
             Middle,
             dock,
             L::Bell,
-            // (English until the maintainer gives the Turkish)
             t!("Show the badges apps put on their taskbar buttons"),
             Some(t!("A chat's unread count, for example, shows on its icon in the dock. Needs the tray icons; an app that was already running shows its badge after it is restarted.")),
             Control::Switch(|s| s.dock_app_badges, |s, v| s.dock_app_badges = v),
+        ),
+        e(
+            "dock-attention-bounce",
+            "dock_attention_bounce",
+            Middle,
+            dock,
+            L::Bell,
+            t!("Dikkat isteyen uygulamanın simgesi zıplasın"),
+            Some(t!("Bir pencere yanıp söndüğünde (örneğin yeni bir mesajda) uygulamasının simgesi, ona geçene kadar en çok on saniye Dock'ta zıplar. Animasyonlar açık olmalı.")),
+            Control::Switch(|s| s.dock_attention_bounce, |s, v| s.dock_attention_bounce = v),
         ),
         e(
             "dock-ignored-apps",
@@ -1391,6 +1431,10 @@ fn reveal_delay_choices() -> Vec<(u8, String)> {
     vec![(0, t!("Hemen").into()), (15, "150 ms".into()), (30, "300 ms".into()), (50, "500 ms".into())]
 }
 
+fn edge_gap_choices() -> Vec<(u8, String)> {
+    vec![(0, t!("Flush").into()), (2, "2 px".into()), (4, t!("Varsayılan").into()), (8, "8 px".into()), (12, "12 px".into()), (16, "16 px".into())]
+}
+
 fn radius_choices() -> Vec<(u8, String)> {
     vec![(0, t!("Köşeli").into()), (8, t!("Az yuvarlak").into()), (16, t!("Yuvarlak").into()), (24, t!("Varsayılan").into()), (32, t!("Çok yuvarlak").into())]
 }
@@ -1661,7 +1705,7 @@ mod tests {
     /// so a setting added later without a place on the page fails here instead of being lost again.
     fn struct_fields() -> HashSet<String> {
         let overrides: Vec<&str> = Part::ALL.iter().map(|p| p.field()).collect();
-        include_str!("settings.rs")
+        include_str!("../../rf-settings/src/lib.rs")
             .lines()
             .filter_map(|l| {
                 let rest = l.trim_start().strip_prefix("pub ")?;
@@ -1745,9 +1789,9 @@ mod tests {
         assert_eq!(secs, Section::ALL.to_vec(), "an empty section would be a heading with nothing under it");
         // the sections hold what the page promises
         let ids = |sec: Section| g.iter().find(|(s, _)| *s == sec).map(|(_, v)| v.iter().map(|e| e.field).collect::<Vec<_>>()).unwrap();
-        assert_eq!(ids(Section::General), ["dock_enabled", "dock_reserve", "dock_backdrop_always", "dock_maximized_backdrop", "dock_backdrop_hide_maximized", "dock_bar_app_theme", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_position", "dock_size", "dock_side_tall", "dock_autohide", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_fullscreen_ignored_apps", "dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance", "dock_show_desktop", "dock_gap_menu", "dock_hypertask", "dock_tray_compact", "dock_pins_left", "dock_apps_left", "dock_left_centre", "dock_left_centre_space", "dock_labels", "dock_text_color", "dock_tray_two_rows", "dock_tray_all_icons", "dock_all_monitors", "dock_magnify", "dock_lively", "dock_lock_icons", "dock_corner_radius", "dock_preview_size", "dock_scroll_volume", "dock_scroll_volume_overall", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_start_grow"]);
+        assert_eq!(ids(Section::General), ["dock_enabled", "dock_reserve", "dock_backdrop_always", "dock_maximized_backdrop", "dock_backdrop_hide_maximized", "dock_bar_app_theme", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_position", "dock_size", "dock_side_tall", "dock_autohide", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_fullscreen_ignored_apps", "dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance", "dock_show_desktop", "dock_gap_menu", "dock_edge_gap", "dock_hypertask", "dock_tray_compact", "dock_pins_left", "dock_apps_left", "dock_left_centre", "dock_left_centre_space", "dock_labels", "dock_text_color", "dock_tray_two_rows", "dock_tray_all_icons", "dock_all_monitors", "dock_magnify", "dock_lively", "dock_lock_icons", "dock_corner_radius", "dock_preview_size", "dock_scroll_volume", "dock_scroll_volume_overall", "dock_switcher_hover_selects", "dock_switcher_leave_grave", "dock_switcher_glass", "dock_start_grow"]);
         assert_eq!(ids(Section::Left), ["dock_own_start", "dock_start_icon", "dock_start_main_only", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "dock_search", "dock_search_hypersearch", "dock_win_search", "shell_clip_panel", "dock_weather_city"]);
-        assert_eq!(ids(Section::Middle), ["dock_hyperisland", "dock_hover_previews", "dock_preview_middle_close", "dock_app_menu", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_compact_when_thin", "dock_window_titles", "dock_window_title_size", "dock_apps_where", "dock_pins_main_only", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_running_divider", "dock_recent_apps", "dock_app_badges", "dock_ignored_apps"]);
+        assert_eq!(ids(Section::Middle), ["dock_hyperisland", "dock_hover_previews", "dock_preview_middle_close", "dock_app_menu", "dock_thin_when_maximized", "dock_middle_low", "dock_keep_thin_on_hover", "dock_compact_when_thin", "dock_window_titles", "dock_window_title_size", "dock_apps_where", "dock_pins_main_only", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_running_divider", "dock_recent_apps", "dock_app_badges", "dock_attention_bounce", "dock_ignored_apps"]);
         assert_eq!(ids(Section::Right), ["dock_own_control_centre", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_own_calendar", "dock_calendar_url", "dock_own_notifications", "dock_battery_level", "dock_clock_seconds", "dock_clock_hide_date", "dock_language_hint"]);
     }
 

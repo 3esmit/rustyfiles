@@ -224,6 +224,7 @@ pub mod ctxmenu {
         Custom(u32),
         OpenLocation(PathBuf),
         NewFolder,
+        NewFile(PathBuf),
     }
 
     #[derive(Clone)]
@@ -478,6 +479,9 @@ pub mod dock {
         #[derive(Debug, Clone, Copy, Default)]
         pub struct Rect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
         impl Rect {
+            pub fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
+                Self { left, top, right, bottom }
+            }
             pub fn from_xywh(x: i32, y: i32, w: i32, h: i32) -> Self {
                 Self { left: x, top: y, right: x + w, bottom: y + h }
             }
@@ -486,6 +490,8 @@ pub mod dock {
             }
         }
         pub fn set_radius(_r: f32) {}
+        pub fn set_edge_gap(_g: f32) {}
+        pub fn margin_bottom() -> f32 { 4.0 }
     }
     pub mod magnify {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -530,6 +536,7 @@ pub mod dock {
         pub const DEFAULT: &[&str] = &[];
     }
     pub mod fullscreen {
+        pub fn on_monitor(_monitor: super::layout::Rect) -> bool { false }
         pub fn set_ignored_apps(_list: &str) {}
         pub fn is_capture_overlay(_hwnd: isize) -> bool { false }
         pub fn is_capture_window(_hwnd: isize) -> bool { false }
@@ -667,6 +674,7 @@ pub mod glass {
     pub fn state(_hwnd: isize) -> GlassState { GlassState::Off }
     pub fn attach(_hwnd: isize, _dark: bool) -> bool { false }
     pub fn detach(_hwnd: isize) {}
+    pub fn set_opening(_hwnd: isize, _on: bool) {}
     pub fn set_dark(_hwnd: isize, _dark: bool) {}
     pub fn set_look(_look: LookParams) {}
     pub fn set_freezable(_hwnd: isize, _on: bool) {}
@@ -938,6 +946,7 @@ pub mod preview_host {
     pub fn hide() {}
     pub fn release_paths(_paths: &[std::path::PathBuf], _limit: std::time::Duration) -> bool { true }
     pub fn detach_for_hide() {}
+    pub fn hide_for_owner(_hwnd: isize) {}
     pub fn detach_from(_hwnd: isize) {}
     pub fn set_media_events(_cb: impl Fn(MediaEvent) + Send + 'static) {}
     pub fn media_play(_hwnd: isize, _path: &Path, _rect: Option<[i32; 4]>) {}
@@ -958,6 +967,7 @@ pub mod propcols {
     use rf_core::propcols::{PropCell, PropKind};
 
     pub const COMMENT: &str = "System.Comment";
+    pub const LINK_TARGET: &str = "System.Link.TargetParsingPath";
 
     #[derive(Debug, Clone)]
     pub struct PropInfo {
@@ -1439,6 +1449,7 @@ pub mod tray {
     pub fn show(_labels: Labels) {}
     pub fn hide() {}
     pub fn set_icon_file(_file: Option<&str>) {}
+    pub fn set_icon_resource(_id: u16) {}
     pub fn notify(title: &str, body: &str) {
         let _ = std::process::Command::new("notify-send").args(["--app-name=RustyFiles", title, body]).spawn();
     }

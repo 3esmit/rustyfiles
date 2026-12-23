@@ -6,6 +6,7 @@
   <a href="README.de.md">Deutsch</a> ·
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
+  <a href="README.ar.md">العربية</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <b>Русский</b> ·
   <a href="README.tr.md">Türkçe</a>
@@ -404,8 +405,8 @@ scoop install rustyfiles/rustyfiles
 ```
 
 **Портативная версия или ARM64:** портативный zip и установщик ARM64 (`rustyfiles-win-arm64-Setup.exe`) есть на странице
-[Releases](https://github.com/gelenmedya/rustyfiles/releases). Требуется Windows 11 (Windows 10 не проверялась).
-Порт для Linux в работе в main; загрузки для Linux пока нет.
+[Releases](https://github.com/gelenmedya/rustyfiles/releases). Рекомендуется Windows 11; rustyfiles работает и в Windows 10, но там он проверяется меньше, а некоторые эффекты Windows 11 (например, Mica) выглядят проще.
+С версии 1.3.2 на той же странице есть экспериментальные пакеты для Linux (.deb, .rpm и AppImage, для x86-64 и ARM).
 
 **Папки и <kbd>Win</kbd>+<kbd>E</kbd> в rustyfiles:** включите Параметры › Дополнительно › Сделать файловым менеджером
 по умолчанию. Это можно отключить в любой момент.

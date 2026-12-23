@@ -61,18 +61,19 @@ macro_rules! prop {
 
 /// How often the engine looks at the other processes' windows while some glass is seen. A new window of another process is left out
 /// of the capture at most this long (plus the engine's own turn, and one send of the list) after it showed. The turn is at most the
-/// quiet wait of 50 ms while a glass window of another process is known; when none was seen at the last scan and no glass is in front
-/// it may be `rest::BEHIND_QUIET_WAIT_MS` (100 ms, `rest::quiet_wait_ms`): the first such window is then noticed up to about 150 ms
-/// after it showed, still well inside `HOLD`.
-pub(super) const SCAN_EVERY: Duration = Duration::from_millis(50);
+/// quiet wait of 100 ms while no glass is in front (`rest::BEHIND_QUIET_WAIT_MS`, `rest::quiet_wait_ms`), whether or not a glass
+/// window of another process is known: such a window is then noticed up to about 200 ms after it showed, still inside `HOLD`.
+/// This was 50 ms, which kept every glass process (the main window, the dock, DirectLook) turning and walking the top-level
+/// windows 20 times a second on a static desktop for as long as another process's glass existed, which in this app is always.
+pub(super) const SCAN_EVERY: Duration = Duration::from_millis(100);
 
 /// How long a window that no longer has to be left out stays in the list. Two processes scan on their own clocks, so after a window
 /// went to the front, the process that now has to START leaving the other out learns it up to one scan (plus a turn and a send) after
 /// the process that now has to STOP does. If the stopping one let go at once, both pictures would hold each other for that time (the
 /// very loop this file prevents, a flash on every change of the z order). Letting go only after this long makes the order the safe
 /// one: both leave each other out for a moment (a window shows what is behind both, as inside one process), never neither. It is far
-/// more than the latency of a start (`SCAN_EVERY` + the engine's turn, 50 ms, or 100 ms before the first foreign window is known,
-/// + a send of a few ms); a test steps both clocks through it, with a latency up to 100 ms.
+/// more than the latency of a start (`SCAN_EVERY` + the engine's turn, 100 ms, + a send of a few ms); a test steps both clocks
+/// through it, with a latency up to 100 ms.
 pub(super) const HOLD: Duration = Duration::from_millis(250);
 
 /// Marks a window as one that has glass (`true`) or takes the mark off. Cheap, from any thread; a handle that is not a window of this
@@ -566,8 +567,8 @@ mod tests {
     #[test]
     fn without_the_hold_a_change_of_the_order_makes_a_loop_in_some_phases() {
         let mut worst = 0;
-        for phase_q in (0..50).step_by(5) {
-            for phase_p in (0..50).step_by(5) {
+        for phase_q in (0..100).step_by(5) {
+            for phase_p in (0..100).step_by(5) {
                 worst = worst.max(both_include_ms(Duration::ZERO, phase_p, phase_q, 5, true));
             }
         }
@@ -580,8 +581,8 @@ mod tests {
     fn with_the_hold_the_two_pictures_never_hold_each_other() {
         for p_goes_back in [true, false] {
             for latency in [0, 5, 40, 100] {
-                for phase_q in (0..50).step_by(3) {
-                    for phase_p in (0..50).step_by(3) {
+                for phase_q in (0..100).step_by(3) {
+                    for phase_p in (0..100).step_by(3) {
                         assert_eq!(both_include_ms(HOLD, phase_p, phase_q, latency, p_goes_back), 0, "phases {phase_p}/{phase_q}, latency {latency} ms, p_goes_back {p_goes_back}");
                     }
                 }

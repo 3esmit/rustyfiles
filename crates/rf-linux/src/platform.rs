@@ -4426,7 +4426,7 @@ pub mod recycle {
 
     #[derive(Debug, Clone, Default)]
     pub struct Restored {
-        pub done: usize,
+        pub done: Vec<(PathBuf, PathBuf)>,
         pub gone: usize,
         pub taken: Vec<(PathBuf, PathBuf)>,
     }
@@ -4637,7 +4637,7 @@ pub mod recycle {
                 None => crate::fileops::rename_no_replace(bin, orig).map(|()| orig.clone()),
             };
             match r {
-                Ok(_) => out.done += 1,
+                Ok(dest) => out.done.push((dest, bin.clone())),
                 Err(e) => {
                     log::warn!("restore {}: {e}", orig.display());
                     out.taken.push((orig.clone(), bin.clone()));
@@ -4779,7 +4779,7 @@ pub mod recycle {
             let dest = trash.trash(std::slice::from_ref(&f)).pop().unwrap().1.unwrap();
             assert!(!f.exists() && dest.exists());
             let r = restore_moved_into(Some(&trash), &[(f.clone(), dest.clone())], &|| false);
-            assert_eq!((r.done, r.gone, r.taken.len()), (1, 0, 0));
+            assert_eq!((r.done.len(), r.gone, r.taken.len()), (1, 0, 0));
             assert_eq!(std::fs::read(&f).unwrap(), b"hello");
             assert!(!dest.exists());
             assert!(trash.list().unwrap().is_empty(), "the .trashinfo record goes too");
@@ -4795,7 +4795,7 @@ pub mod recycle {
             let dest = trash.trash(std::slice::from_ref(&f)).pop().unwrap().1.unwrap();
             std::fs::write(&f, b"new").unwrap();
             let r = restore_moved_into(Some(&trash), &[(f.clone(), dest.clone())], &|| false);
-            assert_eq!((r.done, r.taken.len()), (0, 1));
+            assert_eq!((r.done.len(), r.taken.len()), (0, 1));
             assert_eq!(std::fs::read(&f).unwrap(), b"new", "the file there is not written over");
             assert_eq!(std::fs::read(&dest).unwrap(), b"old");
             let _ = std::fs::remove_dir_all(&d);
@@ -4806,7 +4806,7 @@ pub mod recycle {
             let d = scratch("undo-gone");
             let gone = d.join("Trash/files/notes.txt");
             let r = restore_moved_into(None, &[(d.join("notes.txt"), gone)], &|| false);
-            assert_eq!((r.done, r.gone, r.taken.len()), (0, 1, 0));
+            assert_eq!((r.done.len(), r.gone, r.taken.len()), (0, 1, 0));
             let _ = std::fs::remove_dir_all(&d);
         }
     }
@@ -5432,6 +5432,9 @@ pub mod thumbs {
     pub fn has_provider(ext: &str) -> bool { crate::thumbnails::has_provider(ext) }
     pub fn stand_in(_is_dir: bool, _ext: &str) -> PathBuf { PathBuf::new() }
     pub fn keep_gdiplus_alive() {}
+    // (Windows keeps a program's old icon after it is replaced; nothing of the kind is kept here)
+    pub fn refresh_pictures_of(_dir: &Path) {}
+    pub fn has_own_picture(_name: &str) -> bool { false }
     pub fn folder_has_own_icon(_attrs: u32) -> bool { false }
     pub fn has_unique_icon(_ext: &str) -> bool { false }
     pub fn picture_only(path: &Path, size: u32) -> Option<Bgra> { crate::thumbnails::thumbnail(path, size) }
@@ -5733,6 +5736,8 @@ pub mod wide {
 
 pub mod window {
     pub fn hide(_hwnd: isize) {}
+    // (no window queue to look into: a close is never seen as pending, PR 3709)
+    pub fn close_pending(_hwnd: isize) -> bool { false }
     pub fn set_topmost(_hwnd: isize, _on: bool) -> anyhow::Result<()> { Ok(()) }
     pub fn is_topmost(_hwnd: isize) -> bool { false }
     pub fn app_in_front() -> bool { true }

@@ -288,14 +288,30 @@ fn pack(text: &str, seps: &[char], time: bool, room: f32) -> Vec<VerticalLine> {
 
 /// The vertical clock's lines for `lines` in a column `room` dock units wide (issue 1932): the time above the date, each broken
 /// at its own separators so nothing wraps mid-token. `10:35:27 am` / `11/12/2026` in a 64-wide column is `10:35:27`, `am`, `11/12`,
-/// `2026`; in a 40-wide one it is `10:35`, `27 am`, `11/12`, `2026` (the pieces pack back together where they fit).
+/// `2026`; in a 40-wide one it is `10:35`, `27 am`, `11/12`, `2026` (the pieces pack back together where they fit). A column too
+/// narrow for even the two-line groups would shatter a text into one token per line (`3`, `32`, `AM`, `12`, `18`, `2026`); there
+/// (issue 3672) the text is packed again at the readable floor instead, which rejoins the pieces into the compact lines a
+/// shrunken font then fits whole (`3:32`, `AM`, `12/18`, `2026`).
 pub fn vertical_lines(lines: &ClockLines, room: f32) -> Vec<VerticalLine> {
-    let mut out = pack(&lines.time, &[' ', ':', '.'], true, room);
+    let mut out = recompacted(&lines.time, &[' ', ':', '.'], true, room);
     // (a clock without its date, `dock_clock_hide_date`, is the time's lines alone)
     if !lines.date.is_empty() {
-        out.extend(pack(&lines.date, &[' ', '/', '.', '-'], false, room));
+        out.extend(recompacted(&lines.date, &[' ', '/', '.', '-'], false, room));
     }
     out
+}
+
+/// One text's vertical lines: the full-size pack, unless it shatters the text into more than the clock's two-line groups and
+/// packing at [`CLOCK_VERT_MIN_SCALE`] rejoins it into fewer — the shrunken font draws those whole, where the full-size one
+/// would wrap them mid-token (issue 3672).
+fn recompacted(text: &str, seps: &[char], time: bool, room: f32) -> Vec<VerticalLine> {
+    let at_full = pack(text, seps, time, room);
+    if at_full.len() <= 2 {
+        return at_full;
+    }
+    // the floor-scaled pack: the same room measured in the shrunken font's wider-per-column characters
+    let at_floor = pack(text, seps, time, room / CLOCK_VERT_MIN_SCALE);
+    if at_floor.len() < at_full.len() { at_floor } else { at_full }
 }
 
 /// The share of the horizontal clock's font sizes the vertical clock is drawn at in a column `room` wide: 1 when every packed
@@ -827,6 +843,32 @@ mod tests {
         // 11 narrow characters and two a whole 12 px em wide, plus the padding
         assert!((clock_width(&zh) - (11.0 * CLOCK_CHAR + 2.0 * CLOCK_DATE_SIZE + CLOCK_PAD)).abs() < 0.01);
         assert!(super::wide('周') && super::wide('한') && super::wide('ア') && !super::wide('9') && !super::wide('ş'));
+    }
+
+    /// Issue 3672: a column too narrow for the two-line groups no longer shatters the clock into one token per line; the text
+    /// packs again at the readable floor into the compact lines (`3:32` / `AM`, `12/18` / `2026`) that the shrunken font then
+    /// draws whole, and the computed scale keeps every line inside the column.
+    #[test]
+    fn a_narrow_column_packs_the_shattered_clock_compact_again() {
+        let us = ClockLines { time: "3:32 AM".into(), date: "12/18/2026".into() };
+        // the default 48-thick island leaves 24 units of room: the full-size pack is one token per line
+        let room = vertical_room(48.0);
+        assert_eq!(room, 24.0);
+        let lines = vertical_lines(&us, room);
+        assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["3:32", "AM", "12/18", "2026"], "{lines:?}");
+        // the font shrinks just enough for the widest line, never past the floor, and no line then wraps
+        let scale = vertical_scale(&us, room);
+        assert!(scale >= CLOCK_VERT_MIN_SCALE && scale < 1.0, "{scale}");
+        for l in &lines {
+            let w = l.text.chars().count() as f32 * if l.time { CLOCK_TIME_CHAR } else { CLOCK_CHAR };
+            assert!(w * scale <= room + 0.01, "{l:?} at {scale}");
+        }
+        // the height follows the compact lines at that scale
+        let want = (2.0 * CLOCK_TIME_LINE + 2.0 * CLOCK_DATE_LINE) * scale;
+        assert!((vertical_height(&us, room) - want).abs() < 0.01);
+        // where even the floor cannot rejoin anything (an unseparated pattern), the pack is as it was
+        let plain = ClockLines { time: "140507".into(), date: "20261112".into() };
+        assert_eq!(vertical_lines(&plain, 24.0).len(), 2);
     }
 
     /// A clock without its date is the time's lines alone, on the right edge too, and keeps the width it had with the date (the

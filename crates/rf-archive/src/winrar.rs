@@ -151,8 +151,9 @@ fn exit_message(code: i32) -> &'static str {
 
 /// Creates a RAR archive with WinRAR's `Rar.exe`. `level` 0-9 maps to `-m0`..`-m5`. Never
 /// overwrites `dest` ("Dosya zaten var"). `cancelled` is polled every ~100 ms; on cancel the
-/// child is killed, the partial `dest` deleted and [`Cancelled`] returned. Progress is coarse
-/// (start and end only). Fails with "WinRAR bulunamadı" when WinRAR is not installed.
+/// child is killed, the partial `dest` deleted and [`Cancelled`] returned. While the child
+/// works the progress follows the size of the archive on disk (issue 4437). Fails with
+/// "WinRAR bulunamadı" when WinRAR is not installed.
 pub fn compress_rar(
     sources: &[PathBuf],
     dest: &Path,
@@ -163,6 +164,17 @@ pub fn compress_rar(
 ) -> Result<CompressStats> {
     let exe = rar_exe().context(crate::tr::tr("WinRAR bulunamadı"))?;
     run_rar(&exe, sources, dest, level, password, progress, cancelled)
+}
+
+/// How far a running RAR creation reads as done: the archive bytes written so far. The child
+/// tool reports no progress of its own here so the growing archive is the only measure there
+/// is (issue 4437). It never reads as the whole total before the child has finished since the
+/// archive can pass the total with its own headers, and it never steps back.
+fn progress_done(archive_len: u64, total: u64, previous: u64) -> u64 {
+    if total == 0 {
+        return 0;
+    }
+    archive_len.min(total - 1).max(previous)
 }
 
 fn run_rar(
@@ -210,7 +222,16 @@ fn run_rar(
         }
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Ok(None) => {
+                // The card stood at nothing until the end because only the start and the end
+                // were reported (issue 4437). The archive grows while the child writes it so
+                // its size on disk is reported as the work goes on.
+                if let Ok(m) = std::fs::metadata(dest) {
+                    ctx.done = progress_done(m.len(), total, ctx.done);
+                    ctx.emit(false);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
             Err(e) => {
                 let _ = child.kill();
                 let _ = std::fs::remove_file(dest);
@@ -254,6 +275,15 @@ mod tests {
         assert_eq!(method(99), 5);
         assert_eq!(method(1), 1);
         assert_eq!(method(0), 0);
+    }
+
+    #[test]
+    fn progress_follows_the_archive_without_claiming_the_end() {
+        assert_eq!(progress_done(0, 1000, 0), 0);
+        assert_eq!(progress_done(400, 1000, 0), 400);
+        assert_eq!(progress_done(1500, 1000, 400), 999, "headers can push the archive past the total");
+        assert_eq!(progress_done(300, 1000, 400), 400, "the reading never steps back");
+        assert_eq!(progress_done(10, 0, 0), 0);
     }
 
     #[test]

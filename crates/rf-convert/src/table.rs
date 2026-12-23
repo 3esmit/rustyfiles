@@ -363,11 +363,11 @@ fn excel_date(dt: &calamine::ExcelDateTime) -> Cell {
     Cell::Date(Stamp { year, month, day, hour, minute, second, time })
 }
 
-/// The rows of a CSV or TSV file. Text as `text::decode_text` reads it, or as Windows-1254 (the Turkish ANSI Excel used to write)
-/// when it is no UTF-8; the separator is `forced` or guessed from the first lines (`;` `,` tab `|`); an Excel `sep=;` first line is
+/// The rows of a CSV or TSV file, its text as `text::decode_text` reads it (Windows-1254, the Turkish ANSI Excel used to write,
+/// when it is no UTF-8); the separator is `forced` or guessed from the first lines (`;` `,` tab `|`); an Excel `sep=;` first line is
 /// honoured and dropped.
 pub fn parse_csv(bytes: &[u8], forced: Option<char>) -> Result<Vec<Vec<Cell>>> {
-    let text = decode_table_text(bytes);
+    let text = crate::text::decode_text(bytes);
     let mut text = text.as_str();
     let mut sep = forced;
     if let Some(rest) = text.strip_prefix("sep=") {
@@ -393,33 +393,6 @@ pub fn parse_csv(bytes: &[u8], forced: Option<char>) -> Result<Vec<Vec<Cell>>> {
 /// A quoted field is text: `"007"`, `"2024-05-01"` were quoted by someone who meant text; an empty `""` stays empty.
 fn quoted_cell(f: &str) -> Cell {
     if f.is_empty() { Cell::Empty } else { Cell::Text(f.to_string()) }
-}
-
-fn decode_table_text(bytes: &[u8]) -> String {
-    let utf8_ok = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) || std::str::from_utf8(bytes).is_ok();
-    if utf8_ok {
-        return crate::text::decode_text(bytes);
-    }
-    // not UTF-8: the Turkish ANSI page (Windows-1254). Besides the Turkish letters it differs from Latin-1 in 0x80-0x9F: the euro
-    // sign, curly quotes and dashes there, not control characters; the seven codes it leaves free stay as they are
-    const HIGH: [char; 32] = [
-        '\u{20AC}', '\u{81}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}',
-        '\u{2039}', '\u{0152}', '\u{8D}', '\u{8E}', '\u{8F}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}',
-        '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{9D}', '\u{9E}', '\u{0178}',
-    ];
-    bytes
-        .iter()
-        .map(|&b| match b {
-            0x80..=0x9F => HIGH[usize::from(b - 0x80)],
-            0xD0 => 'Ğ',
-            0xDD => 'İ',
-            0xDE => 'Ş',
-            0xF0 => 'ğ',
-            0xFD => 'ı',
-            0xFE => 'ş',
-            b => b as char,
-        })
-        .collect()
 }
 
 /// The separator the first lines use most, evenly: the one with the highest count that is the same in the first lines.

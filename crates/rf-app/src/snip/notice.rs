@@ -110,8 +110,15 @@ impl NoticeView {
         let timer = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(200)).await;
-                // (a reading holds the notice like a save: its answer is shown on it)
-                let Ok(over) = this.update(cx, |t, _| plan::notice_expired(t.started.elapsed().as_millis() as u64, t.hovered, t.saving || t.reading())) else { break };
+                // (a reading holds the notice like a save: its answer is shown on it. The toolkit's hover can stay on when the notice
+                // comes up under a pointer that then leaves without a move over it, and the notice then stayed for good: Discord,
+                // 2026-12-19/20, the fix hypersnip 0.1.3 got; so the pointer's place is asked as well)
+                let Ok(over) = this.update(cx, |t, _| {
+                    let hovered = t.hovered && rf_win::snip::place::cursor_over(t.hwnd);
+                    plan::notice_expired(t.started.elapsed().as_millis() as u64, hovered, t.saving || t.reading())
+                }) else {
+                    break;
+                };
                 if over {
                     cx.update(super::close_notice);
                     break;

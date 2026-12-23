@@ -8,6 +8,7 @@
 //! HyperDownload is not downloading anything. An update stops the running add-on first and starts it again after ([`install_blocking`]),
 //! so the new version is the one that runs.
 
+use crate::settings::SettingsExt as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1563,13 +1564,16 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     // an add-on someone else makes: said plainly before it is installed (the list pins its file, but what is in it is its maker's)
     if info.maker() == addons::Maker::Community {
         body = body.child(
+            // (`min_w_0`: without it the text's own width is the row's least width, and the line ran out of the card instead of
+            // wrapping; the user's screenshot, 2026-12-21)
             h_flex()
+                .w_full()
                 .gap_2()
                 .items_start()
                 .text_xs()
                 .text_color(p.text_secondary)
-                .child(Icon::new(L::ShieldAlert).size(px(13.)).text_color(p.text_tertiary))
-                .child(div().flex_1().child(t!("Bu eklentiyi rustyfiles değil, yazarı yapıyor. İndirilen dosya listedeki sürümle karşılaştırılır; ama eklenti her program gibi sizin yetkilerinizle çalışır. Yalnızca yazarına güveniyorsanız kurun."))),
+                .child(Icon::new(L::ShieldAlert).size(px(13.)).text_color(p.text_tertiary).flex_shrink_0())
+                .child(div().flex_1().min_w_0().child(t!("Bu eklentiyi rustyfiles değil, yazarı yapıyor. İndirilen dosya listedeki sürümle karşılaştırılır; ama eklenti her program gibi sizin yetkilerinizle çalışır. Yalnızca yazarına güveniyorsanız kurun."))),
         );
     }
     body = body.child(meta).child(div().pt_1().child(footer));

@@ -282,6 +282,13 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
                 Ok(answer) => answer,
                 Err(why) => {
                     log::warn!("thumbnail: the shell gave no answer for {} ({why:?})", path.display());
+                    // a common picture still gets its thumbnail from our own decoders: left to the icon, every picture
+                    // asked after a stuck provider showed none, while the preview pane drew the same file
+                    if is_common_picture(path)
+                        && let Some(b) = crate::look::decode::own_picture_thumbnail(path, size)
+                    {
+                        return Ok(b);
+                    }
                     Err(anyhow::anyhow!("the shell thumbnail did not answer: {why:?}"))
                 }
             }
@@ -666,8 +673,47 @@ fn urgent_image(path: &Path, size: u32, kind: Kind) -> Option<Bgra> {
 /// 1.5 s after the shell host had started. Read back from a file, an icon costs well under a millisecond. A shortcut's icon can
 /// change while the shortcut file does not (its program was updated), so an icon served from the file is made again once the
 /// workers have nothing else to do (`REFRESH`), and the file then holds the new one: a changed icon is late by one start at most.
+/// The folders refreshed (F5) since the start: the pictures of their programs and shortcuts are made again, not read back.
+static REFRESHED: Mutex<Option<std::collections::HashSet<PathBuf>>> = Mutex::new(None);
+
+/// F5 in `dir`. A program or a shortcut replaced by another of the same name can keep its old icon twice over: in our kept
+/// pictures and in Windows' own icon cache.
+pub fn refresh_pictures_of(dir: &Path) {
+    REFRESHED.lock().get_or_insert_with(Default::default).insert(dir.to_path_buf());
+}
+
+/// Whether `name` is a file whose picture is its own (a program, an icon, a shortcut).
+pub fn has_own_picture(name: &str) -> bool {
+    Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|e| ["exe", "ico", "lnk", "url", "msi"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// The picture of a refreshed program or shortcut: Windows is told the file changed, and a program's icon is read from the
+/// file itself.
+fn remade(req: &Request) -> Option<Arc<Bgra>> {
+    use windows::Win32::UI::Shell::{SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT, SHCNF_PATHW, SHChangeNotify};
+    let w = crate::wide::wide(&req.path);
+    unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(w.as_ptr().cast()), None) };
+    let ext = req.path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let from_file = (ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("ico"))
+        .then(|| crate::dock::icons::extract_resource(&req.path, 0, req.size))
+        .flatten();
+    let made = from_file.or_else(|| get_image(&req.path, req.size, req.kind).ok())?;
+    let made = Arc::new(fit_to(made, kept_px(req.size, req.fit)));
+    let kind = if matches!(req.kind, Kind::Icon) { 4 } else { 1 };
+    if let Some((store, key)) = crate::thumb_disk::key_for(&req.path, req.size, req.fit.unwrap_or(0), kind) {
+        crate::thumb_disk::put_later(store, key, made.clone());
+    }
+    Some(made)
+}
+
 fn make_or_read(req: &Request) -> Option<Arc<Bgra>> {
     let make = || get_image(&req.path, req.size, req.kind).ok().map(|b| Arc::new(fit_to(b, kept_px(req.size, req.fit))));
+    if !matches!(req.kind, Kind::ThumbnailOnly)
+        && req.path.to_str().is_some_and(has_own_picture)
+        && req.path.parent().is_some_and(|d| REFRESHED.lock().as_ref().is_some_and(|r| r.contains(d)))
+    {
+        return remade(req);
+    }
     let kind = match req.kind {
         Kind::Thumbnail => 1,
         Kind::ThumbnailOnly => 2,

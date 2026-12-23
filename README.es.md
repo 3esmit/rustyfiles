@@ -6,6 +6,7 @@
   <a href="README.de.md">Deutsch</a> ·
   <b>Español</b> ·
   <a href="README.fr.md">Français</a> ·
+  <a href="README.ar.md">العربية</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a>
@@ -412,8 +413,9 @@ scoop install rustyfiles/rustyfiles
 ```
 
 **Portátil o ARM64:** un zip portátil y un instalador ARM64 (`rustyfiles-win-arm64-Setup.exe`) están
-en la página de [Versiones](https://github.com/gelenmedya/rustyfiles/releases). Se requiere Windows 11
-(Windows 10 no está probado). Hay un port a Linux en curso en main; todavía no hay descarga para Linux.
+en la página de [Versiones](https://github.com/gelenmedya/rustyfiles/releases). Se recomienda Windows 11;
+rustyfiles también funciona en Windows 10, donde se prueba menos y algunos efectos de Windows 11 (como Mica) se ven lisos.
+Desde 1.3.2 hay paquetes experimentales para Linux (.deb, .rpm y AppImage, para x86-64 y ARM) en la misma página.
 
 **Carpetas y <kbd>Win</kbd>+<kbd>E</kbd> en rustyfiles:** activa Configuración › Avanzado › Establecer como
 gestor de archivos predeterminado. Puedes desactivarlo en cualquier momento.

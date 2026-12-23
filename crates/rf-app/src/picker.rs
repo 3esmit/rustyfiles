@@ -182,6 +182,7 @@ fn use_windows_dialog(ws: &mut Workspace, window: &mut Window, cx: &mut Context<
         });
     }
     s.answer(Response { ok: false, paths: Vec::new(), filter_index: s.filter_ix.get(), windows: true });
+    Workspace::hide_window(window);
     Workspace::release_preview_host(window);
     window.remove_window();
 }
@@ -768,7 +769,7 @@ fn raise_off_thread(hwnd: isize) {
 
 /// The selected entries of the current folder, with whether each is a folder.
 fn selection(ws: &Workspace, cx: &App) -> Vec<(PathBuf, bool)> {
-    ws.active_view().read(cx).selection_with_kind()
+    ws.active_view().read(cx).picker_selection_with_kind(cx)
 }
 
 fn names_text(paths: &[PathBuf]) -> String {
@@ -985,12 +986,14 @@ fn finish(ws: &mut Workspace, paths: Vec<PathBuf>, window: &mut Window, cx: &mut
         }
         s.answer(Response { ok: true, paths: paths.iter().map(|p| p.to_string_lossy().into_owned()).collect(), filter_index: s.filter_ix.get(), windows: false });
     }
+    Workspace::hide_window(window);
     Workspace::release_preview_host(window);
     window.remove_window();
 }
 
 pub(crate) fn cancel(ws: &mut Workspace, window: &mut Window) {
     answer_cancel(ws);
+    Workspace::hide_window(window);
     Workspace::release_preview_host(window);
     window.remove_window();
 }

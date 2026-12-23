@@ -706,7 +706,7 @@ impl PropsView {
                 })
                 .detach();
             }
-            let (tx, mut rx) = futures::channel::mpsc::unbounded::<(Totals, [Option<bool>; 7])>();
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<(Totals, [Option<bool>; 7], bool)>();
             std::thread::Builder::new()
                 .name("rf-props".into())
                 .spawn(move || {
@@ -714,6 +714,7 @@ impl PropsView {
                     let mut t = Totals::default();
                     let mut acc = [None; 7];
                     let mut first_file = true;
+                    let mut blocked = false;
                     for (i, p) in paths.iter().enumerate() {
                         if cancel.load(Ordering::Relaxed) {
                             return;
@@ -740,21 +741,25 @@ impl PropsView {
                                 _ => Some(None),
                             };
                             first_file = false;
+                            if !blocked && rf_win::fileinfo::zone_blocked(p) {
+                                blocked = true;
+                            }
                         }
-                        let _ = tx.unbounded_send((t.clone(), acc));
+                        let _ = tx.unbounded_send((t.clone(), acc, blocked));
                     }
                     t.done = true;
-                    let _ = tx.unbounded_send((t, acc));
+                    let _ = tx.unbounded_send((t, acc, blocked));
                 })
                 .ok();
             cx.spawn(async move |this, cx| {
                 use futures::StreamExt;
                 let mut first = true;
-                while let Some((t, acc)) = rx.next().await {
+                while let Some((t, acc, blocked)) = rx.next().await {
                     let done = t.done;
                     let ok = this
                         .update(cx, |v, cx| {
                             v.totals = Some(t);
+                            v.blocked = blocked;
                             if first || done {
                                 v.attrs = attrs_from(acc);
                             }
@@ -974,7 +979,11 @@ impl PropsView {
                 }
             }
             if unblock {
-                rf_win::fileinfo::unblock(&paths[0]).map_err(|e| named(&paths[0], &e))?;
+                for p in &paths {
+                    if !p.is_dir() {
+                        rf_win::fileinfo::unblock(p).map_err(|e| named(p, &e))?;
+                    }
+                }
             }
             for p in &paths {
                 let tree = recurse && p.is_dir();
@@ -1346,7 +1355,8 @@ impl PropsView {
 
     fn render_attrs(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let a = self.attrs;
-        let dir = self.is_dir() || self.paths.iter().any(|p| p.is_dir());
+        // (what the background reads found: asking the disk here, on every frame, froze the app on a network drive that does not answer)
+        let dir = self.is_dir() || self.totals.as_ref().is_some_and(|t| t.sel_dirs > 0);
         let flag = |id: &'static str, label: &'static str, f: Flag, pick: fn(&mut Attrs) -> &mut Flag, cx: &mut Context<Self>| {
             check_row(p, id, label, f.now, cx.listener(move |v, _, _, cx| {
                 pick(&mut v.attrs).toggle();
@@ -1419,6 +1429,7 @@ impl PropsView {
             DriveKind::Optical => t!("CD/DVD sürücüsü"),
             _ => t!("Yerel Disk"),
         };
+        let cloud_mount = crate::places::is_google_drive_mount(d);
         let used = d.total.saturating_sub(d.free);
         let frac = d.used_fraction().clamp(0.0, 1.0);
         let bytes = |n: u64| crate::preview::size_and_bytes(n);
@@ -1445,7 +1456,9 @@ impl PropsView {
                 },
             ],
         )];
-        out.push(card(
+        out.push(if cloud_mount {
+            card(p, vec![div().py(px(7.)).text_sm().text_color(p.text_secondary).child(t!("Bulut kotası için Google One’a bakın")).into_any_element()])
+        } else { card(
             p,
             vec![
                 h_flex().gap_3().py(px(7.)).text_sm().items_center().child(swatch(used_color)).child(div().w(px(120.)).text_color(p.text_secondary).child(t!("Kullanılan alan"))).child(bytes(used)).into_any_element(),
@@ -1469,8 +1482,8 @@ impl PropsView {
                     .child(div().pb_1().text_xs().text_color(p.text_secondary).child(format!("{} {}", t!("Dolu:"), crate::i18n::pct(frac * 100.0))))
                     .into_any_element(),
             ],
-        ));
-        if d.kind != DriveKind::Network && d.kind != DriveKind::Optical {
+        ) });
+        if !cloud_mount && d.kind != DriveKind::Network && d.kind != DriveKind::Optical {
             let letter = d.letter;
             out.push(
                 link_button(p, "cleanup", L::Eraser, t!("Disk Temizleme…"))

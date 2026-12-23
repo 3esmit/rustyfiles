@@ -1,6 +1,6 @@
 //! Small top-level window helpers that GPUI does not expose.
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
     WS_EX_TOPMOST,
@@ -163,6 +163,68 @@ pub fn set_dark_mode(hwnd: isize, dark: bool) {
     }
 }
 
+/// On Windows 10 the caption left on a GPUI popup gives it a native frame around the surface the menu and its glass draw in
+/// (issue 4333). Make the existing client rectangle the whole window, keeping the popup's activation and stacking rules.
+/// Call on the owning thread outside the GPUI update, as changing the frame can dispatch window messages synchronously.
+pub fn fit_popup_frame(hwnd: isize, radius_dip: u32) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::Shell::SetWindowSubclass;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetClientRect, SPI_SETNONCLIENTMETRICS, SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_NOZORDER,
+        SendMessageW, SetWindowLongPtrW, WM_SETTINGCHANGE, WS_CAPTION, WS_EX_WINDOWEDGE, WS_POPUP,
+    };
+    let h = HWND(hwnd as *mut _);
+    unsafe {
+        let mut client = RECT::default();
+        let mut origin = POINT::default();
+        GetClientRect(h, &mut client)?;
+        ClientToScreen(h, &mut origin).ok()?;
+        let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(h, GWL_STYLE, ((style & !WS_CAPTION.0) | WS_POPUP.0) as isize);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, (ex & !WS_EX_WINDOWEDGE.0) as isize);
+        // GPUI caches the frame insets for window.resize(). Ask just this window to read them back from its new styles.
+        SendMessageW(h, WM_SETTINGCHANGE, Some(WPARAM(SPI_SETNONCLIENTMETRICS.0 as usize)), None);
+        SetWindowPos(h, None, origin.x, origin.y, client.right, client.bottom, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER)?;
+        SetWindowSubclass(h, Some(popup_proc), 1, radius_dip as usize).ok()?;
+        round_popup(h, radius_dip);
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn popup_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, radius: usize) -> LRESULT {
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_DPICHANGED, WM_NCDESTROY, WM_SIZE};
+    unsafe {
+        if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(h, Some(popup_proc), id);
+        } else if matches!(msg, WM_SIZE | WM_DPICHANGED) {
+            round_popup(h, radius as u32);
+        }
+        DefSubclassProc(h, msg, wp, lp)
+    }
+}
+
+fn round_popup(h: HWND, radius_dip: u32) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    unsafe {
+        let mut r = RECT::default();
+        if GetClientRect(h, &mut r).is_err() || r.right <= 0 || r.bottom <= 0 {
+            return;
+        }
+        let diameter = ((radius_dip * GetDpiForWindow(h) + 48) / 96 * 2) as i32;
+        // The same region clips the content, the glass behind it and the pointer. Windows owns it on success.
+        let region = CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, diameter, diameter);
+        if !region.is_invalid() && SetWindowRgn(h, Some(region), false) == 0 {
+            let _ = DeleteObject(region.into());
+        }
+    }
+}
+
 /// Draws an inactive window as if it were active, its Mica or Acrylic included: Windows draws an inactive window's material
 /// flat grey.
 pub fn look_active(hwnd: isize) {
@@ -298,6 +360,19 @@ pub fn hand_foreground(owner: isize) -> (isize, bool) {
         }
         (top.0 as isize, SetForegroundWindow(top).as_bool())
     }
+}
+
+/// Whether a WM_CLOSE for `hwnd` is waiting in its thread's queue (the window is about to go). Only the thread that owns the window
+/// can look into its queue: call it from the UI thread.
+pub fn close_pending(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW, WM_CLOSE};
+    if hwnd == 0 {
+        return false;
+    }
+    let mut msg = MSG::default();
+    // SAFETY: a look into the queue of a window of this thread; nothing is removed.
+    unsafe { PeekMessageW(&mut msg, Some(HWND(hwnd as *mut _)), WM_CLOSE, WM_CLOSE, PM_NOREMOVE) }.as_bool()
 }
 
 pub fn reveal_workspace(hwnd: isize) {
@@ -567,9 +642,135 @@ pub fn root_window_at_screen_excluding(x: i32, y: i32, skip: isize) -> isize {
 
 /// Takes a window off the screen at once; it stays alive. For a window that is closing: what is still done before it is destroyed
 /// must not leave it standing there as if the click had not been taken (issue 3699, see `Workspace`'s should-close callback).
+///
+/// Uses `SetWindowPos` with `SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE` rather than `ShowWindow(SW_HIDE)`: hiding a maximized
+/// window with `ShowWindow(SW_HIDE)` synchronously dispatches `WM_SIZE` and `WM_MOVE` back into GPUI's window procedure while
+/// `on_window_should_close` still holds the mutable `App` borrow, logging `RefCell already borrowed` errors on every close
+/// (issues 4446 and 4470).
 pub fn hide(hwnd: isize) {
-    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{SWP_HIDEWINDOW, SWP_NOOWNERZORDER, SWP_NOZORDER};
     unsafe {
-        let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
+        let _ = SetWindowPos(
+            HWND(hwnd as *mut _),
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn popup_frame_follows_the_client_without_changing_activation() {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::{ClientToScreen, CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetClientRect, GetWindowLongPtrW, GetWindowRect, GWL_EXSTYLE, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE, WS_CAPTION, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_EX_TOPMOST,
+    };
+    use windows::core::w;
+    unsafe {
+        for activation in [WINDOW_EX_STYLE(0), WS_EX_NOACTIVATE] {
+            let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_WINDOWEDGE | activation;
+            let h = CreateWindowExW(ex, w!("STATIC"), w!(""), WS_CAPTION | WS_CLIPSIBLINGS, 80, 80, 525, 240, None, None, None, None).unwrap();
+            let mut origin = POINT::default();
+            let mut client = RECT::default();
+            GetClientRect(h, &mut client).unwrap();
+            ClientToScreen(h, &mut origin).ok().unwrap();
+            fit_popup_frame(h.0 as isize, 4).unwrap();
+            let mask = WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+            assert_eq!(GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & mask.0, ex.0 & mask.0);
+            for (width, height) in [(client.right, client.bottom), (612, 480), (320, 120)] {
+                if (width, height) != (client.right, client.bottom) {
+                    SetWindowPos(h, None, 0, 0, width, height, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER).unwrap();
+                }
+                let mut outer = RECT::default();
+                GetWindowRect(h, &mut outer).unwrap();
+                assert_eq!((outer.left, outer.top), (origin.x, origin.y));
+                assert_eq!((outer.right - outer.left, outer.bottom - outer.top), (width, height));
+                assert_eq!(crate::dock::panel::frame_insets(h.0 as isize), [0; 4]);
+                let region = CreateRectRgn(0, 0, 0, 0);
+                GetWindowRgn(h, region);
+                assert!(!PtInRegion(region, 0, 0).as_bool());
+                assert!(PtInRegion(region, width - 1, height / 2).as_bool());
+                assert!(PtInRegion(region, width / 2, height - 1).as_bool());
+                assert!(!PtInRegion(region, width, height / 2).as_bool());
+                let _ = DeleteObject(region.into());
+            }
+            DestroyWindow(h).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod hide_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindowVisible, RegisterClassW, SW_MAXIMIZE, SW_SHOWNA,
+        ShowWindow, WINDOW_EX_STYLE, WM_MOVE, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+    use windows::core::w;
+
+    static MOVES: AtomicUsize = AtomicUsize::new(0);
+    static SIZES: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if msg == WM_MOVE {
+            MOVES.fetch_add(1, Ordering::SeqCst);
+        } else if msg == WM_SIZE {
+            SIZES.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    #[test]
+    fn hide_takes_a_window_off_screen_without_sending_move_or_size() {
+        let inst = unsafe { GetModuleHandleW(None) }.unwrap();
+        let class = w!("rustyfiles-hide-test-win");
+        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst.into(), lpszClassName: class, ..Default::default() };
+        unsafe { RegisterClassW(&wc) };
+
+        for show_cmd in [SW_SHOWNA, SW_MAXIMIZE] {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    w!(""),
+                    WS_OVERLAPPEDWINDOW,
+                    80,
+                    80,
+                    320,
+                    240,
+                    None,
+                    None,
+                    Some(inst.into()),
+                    None,
+                )
+            }
+            .unwrap();
+            unsafe {
+                let _ = ShowWindow(hwnd, show_cmd);
+            }
+            assert!(unsafe { IsWindowVisible(hwnd) }.as_bool());
+
+            MOVES.store(0, Ordering::SeqCst);
+            SIZES.store(0, Ordering::SeqCst);
+            super::hide(hwnd.0 as isize);
+            let moves = MOVES.load(Ordering::SeqCst);
+            let sizes = SIZES.load(Ordering::SeqCst);
+            let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            assert!(!visible, "window must be hidden immediately");
+            assert_eq!((moves, sizes), (0, 0), "hide must not synchronously dispatch WM_MOVE or WM_SIZE");
+        }
     }
 }

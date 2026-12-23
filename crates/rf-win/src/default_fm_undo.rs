@@ -82,7 +82,50 @@ pub fn backup_key(classes_root: &str) -> String {
     format!(r"{}\rustyfiles\FolderHandlerBackup", software_root(classes_root))
 }
 
+/// The program a command line starts: the quoted first part, or up to the first space; `%VARIABLES%` in it are expanded.
+pub fn program_of(command: &str) -> Option<std::path::PathBuf> {
+    let c = command.trim();
+    let p = match c.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?,
+        None => c.split(' ').next()?,
+    };
+    (!p.is_empty()).then(|| expand_vars(p).into())
+}
+
+/// `%NAME%` replaced by the environment variable's value; a name with no value is left as it is. Std only (see the module).
+fn expand_vars(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('%') {
+        let Some(len) = rest[start + 1..].find('%') else { break };
+        let name = &rest[start + 1..start + 1 + len];
+        out.push_str(&rest[..start]);
+        match std::env::var(name) {
+            Ok(v) if !name.is_empty() => out.push_str(&v),
+            _ => out.push_str(&rest[start..start + len + 2]),
+        }
+        rest = &rest[start + len + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether the program a saved folder command starts is still there. A command whose program is not a full path (`explorer.exe`)
+/// cannot be told and counts as there.
+pub fn command_still_works(command: &str) -> bool {
+    match program_of(command) {
+        Some(p) if p.is_absolute() => p.exists(),
+        Some(_) => true,
+        None => false,
+    }
+}
+
 /// Puts back what [`take_over_folders`] replaced (nothing when it never ran).
+///
+/// Only a handler whose program is still on the disk is put back. The other file manager is often uninstalled while ours stands in
+/// its place, and its values put back then made Windows start a program that is gone for every folder: Explorer's windows failed
+/// and the user had to edit the registry (issue 4454). With the program gone, our values go and Windows' own folder handling takes
+/// over, as when there was nothing to give back.
 pub fn give_back_folders(classes_root: &str) {
     let Ok(backup) = CURRENT_USER.open(backup_key(classes_root)) else { return };
     // (each class that was taken over, `Directory` and `Drive`: see `HANDLER_CLASSES`)
@@ -90,7 +133,11 @@ pub fn give_back_folders(classes_root: &str) {
         if backup.get_string(saved_name).is_err() {
             continue;
         }
-        let (default, open) = (backup.get_string(default_name).unwrap_or_default(), backup.get_string(open_name).unwrap_or_default());
+        let (mut default, mut open) = (backup.get_string(default_name).unwrap_or_default(), backup.get_string(open_name).unwrap_or_default());
+        if !open.is_empty() && !command_still_works(&open) {
+            // (the default verb was that program's choice too: Windows' own takes over with it)
+            (default, open) = (String::new(), String::new());
+        }
         if let Ok(base) = CURRENT_USER.create(classes_root) {
             if open.is_empty() {
                 let _ = base.remove_tree(format!(r"{class}\shell\open"));

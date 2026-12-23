@@ -1,5 +1,8 @@
 // App icon: id 1 is what GPUI loads for its windows (platform.rs load_icon).
 1 ICON "assets/rustyfiles.ico"
+// DirectLook's icon (a magnifier with the bolt): DirectLook runs in this program (`--directlook`) and its tray icon must tell apart
+// from rustyfiles' at a glance (Discord, 2026-11-23), so it loads this one (rf_win::tray::set_icon_resource).
+2 ICON "assets/directlook.ico"
 
 // The name Windows shows (Open with, Default apps, Task Manager).
 1 VERSIONINFO

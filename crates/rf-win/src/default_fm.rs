@@ -127,15 +127,6 @@ pub struct OtherHandler {
     pub program_exists: bool,
 }
 
-/// The program a command line starts: the quoted first part, or up to the first space.
-fn program_of(command: &str) -> Option<std::path::PathBuf> {
-    let c = command.trim();
-    let p = match c.strip_prefix('"') {
-        Some(rest) => rest.split('"').next()?,
-        None => c.split(' ').next()?,
-    };
-    (!p.is_empty()).then(|| p.into())
-}
 
 /// The verb `<class>\shell` opens with for this user (its default value, else `open`) and that verb's command, when the user's own
 /// classes have one that is not ours.
@@ -245,6 +236,9 @@ pub fn open_place_in_explorer(arg: &str) -> bool {
         ..Default::default()
     };
     crate::shell::ensure_com();
+    // This process is windowless and ends at once. Without the handover Explorer cannot take the foreground and Control Panel
+    // opens behind the window in front (issue 4557). The value is ASFW_ANY so whichever process shows the window may come forward.
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX) };
     // SAFETY: the strings outlive the call; `info` is set up as the API asks.
     unsafe { ShellExecuteExW(&mut info) }.is_ok()
 }
@@ -300,14 +294,18 @@ mod tests {
         let base = CURRENT_USER.create(&root).unwrap();
         assert_eq!(other_folder_handler(&root), None, "nothing there");
         base.create(r"Directory\shell").unwrap().set_string("", "open").unwrap();
-        base.create(r"Directory\shell\open\command").unwrap().set_string("", r#""E:\apps\fpilot\FPilot.exe" "%1""#).unwrap();
+        // (a program that is on the disk; one that is gone is not given back, see the test after these)
+        // (not this test's own exe: its path holds "rustyfiles", which counts as ours)
+        let exe = std::path::PathBuf::from(std::env::var("WINDIR").unwrap()).join(r"System32\cmd.exe");
+        let theirs = format!(r#""{}" "%1""#, exe.display());
+        base.create(r"Directory\shell\open\command").unwrap().set_string("", &theirs).unwrap();
         let h = other_folder_handler(&root).unwrap();
-        assert_eq!(h.program, Some(std::path::PathBuf::from(r"E:\apps\fpilot\FPilot.exe")));
+        assert_eq!(h.program, Some(exe.clone()));
         take_over_folders(r"C:\x\rustyfiles.exe", &root).unwrap();
         assert_eq!(other_folder_handler(&root), None, "ours now");
         take_over_folders(r"C:\x\rustyfiles.exe", &root).unwrap();
         disable(&root).unwrap();
-        assert_eq!(other_folder_handler(&root).map(|h| h.command), Some(r#""E:\apps\fpilot\FPilot.exe" "%1""#.to_string()), "the first program's own command back");
+        assert_eq!(other_folder_handler(&root).map(|h| h.command), Some(theirs), "the first program's own command back");
         let _ = CURRENT_USER.remove_tree(root.trim_end_matches(r"\Classes"));
     }
 
@@ -323,17 +321,50 @@ mod tests {
         disable(&root).unwrap();
         // the leftover: Directory is ours already, Drive still names the other program
         base.create(r"Drive\shell").unwrap().set_string("", "open").unwrap();
-        base.create(r"Drive\shell\open\command").unwrap().set_string("", r#""C:\Program Files\File Pilot\FPilot.exe" "%1""#).unwrap();
+        // (not this test's own exe: its path holds "rustyfiles", which counts as ours)
+        let exe = std::path::PathBuf::from(std::env::var("WINDIR").unwrap()).join(r"System32\cmd.exe");
+        let theirs = format!(r#""{}" "%1""#, exe.display());
+        base.create(r"Drive\shell\open\command").unwrap().set_string("", &theirs).unwrap();
         base.create(r"Directory\shell\open\command").unwrap().set_string("", r#""C:\x\rustyfiles.exe" "%1""#).unwrap();
         let h = other_folder_handler(&root).expect("the drive's handler is seen");
-        assert_eq!(h.program, Some(std::path::PathBuf::from(r"C:\Program Files\File Pilot\FPilot.exe")));
+        assert_eq!(h.program, Some(exe.clone()));
         take_over_folders(r"C:\x\rustyfiles.exe", &root).unwrap();
         assert_eq!(other_folder_handler(&root), None, "ours now");
         assert_eq!(verb_command(&root, r"Drive\shell\open").as_deref(), Some(r#""C:\x\rustyfiles.exe" "%1""#));
         take_over_folders(r"C:\x\rustyfiles.exe", &root).unwrap();
         disable(&root).unwrap();
-        assert_eq!(verb_command(&root, r"Drive\shell\open").as_deref(), Some(r#""C:\Program Files\File Pilot\FPilot.exe" "%1""#), "the other program's own command back");
+        assert_eq!(verb_command(&root, r"Drive\shell\open").as_deref(), Some(theirs.as_str()), "the other program's own command back");
         let _ = CURRENT_USER.remove_tree(root.trim_end_matches(r"\Classes"));
+    }
+
+    /// Issue 4454: the other file manager was uninstalled while ours stood in its place. Its saved command names a program that is
+    /// gone; putting it back made every folder start that program, so nothing is put back and Windows' own handling takes over.
+    #[test]
+    fn a_folder_handler_whose_program_is_gone_is_not_given_back() {
+        let root = format!(r"Software\rustyfiles-test-gone-{}\Classes", std::process::id());
+        let base = CURRENT_USER.create(&root).unwrap();
+        base.create(r"Directory\shell").unwrap().set_string("", "openinfp").unwrap();
+        base.create(r"Directory\shell\openinfp\command").unwrap().set_string("", r#""Z:\uninstalled\FPilot.exe" "%1""#).unwrap();
+        base.create(r"Directory\shell\open\command").unwrap().set_string("", r#""Z:\uninstalled\FPilot.exe" "%1""#).unwrap();
+        take_over_folders(r"C:\x\rustyfiles.exe", &root).unwrap();
+        disable(&root).unwrap();
+        assert!(verb_command(&root, r"Directory\shell\open").is_none(), "no command naming the removed program");
+        let default = CURRENT_USER.open(format!(r"{root}\Directory\shell")).and_then(|k| k.get_string("")).unwrap_or_default();
+        assert!(default.is_empty(), "nor its default verb: {default:?}");
+        let _ = CURRENT_USER.remove_tree(root.trim_end_matches(r"\Classes"));
+    }
+
+    #[test]
+    fn a_saved_command_works_only_while_its_program_is_there() {
+        let exe = std::env::current_exe().unwrap();
+        assert!(command_still_works(&format!(r#""{}" "%1""#, exe.display())));
+        assert!(!command_still_works(r#""Z:\uninstalled\FPilot.exe" "%1""#));
+        assert!(!command_still_works(r"Z:\uninstalled\FPilot.exe %1"));
+        assert!(command_still_works("explorer.exe %1"), "not a full path: cannot be told, kept");
+        assert!(!command_still_works(""));
+        // %VARIABLES% are expanded first
+        let windir = std::env::var("WINDIR").unwrap();
+        assert!(command_still_works(r#""%WINDIR%\explorer.exe" "%1""#), "{windir}");
     }
 
     use super::*;
