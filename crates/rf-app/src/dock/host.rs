@@ -109,6 +109,7 @@ pub struct Prefs {
     pub apps_left: bool,
     /// The bottom dock's left island right before the apps, the two centred together, with the space between them (issue 971).
     pub left_centre: Option<u8>,
+    pub integrated_start: Option<bool>,
     /// The side islands are as tall as the middle one.
     pub side_tall: bool,
     /// When true, side islands follow `size`; when false, they use `side_size`.
@@ -167,7 +168,8 @@ impl Prefs {
             pins_left: s.dock_pins_left,
             pins_main_only: s.dock_pins_main_only,
             apps_left: s.dock_apps_left,
-            left_centre: s.dock_left_centre.then_some(s.dock_left_centre_space),
+            integrated_start: s.integrated_start(),
+            left_centre: (s.dock_left_centre && s.integrated_start().is_none()).then_some(s.dock_left_centre_space),
             side_tall: s.dock_side_tall,
             side_same: s.dock_side_same,
             side_size: s.dock_side_size,
@@ -238,9 +240,9 @@ pub fn changes(old: &Prefs, new: &Prefs) -> Changes {
         city: old.city != new.city || old.location != new.location,
         size: old.size != new.size || old.position != new.position,
         monitors: old.all_monitors != new.all_monitors,
-        apps: old.apps_where != new.apps_where || old.pins_left != new.pins_left || old.pins_main_only != new.pins_main_only || old.window_titles != new.window_titles,
+        apps: old.integrated_start != new.integrated_start || old.start_main_only != new.start_main_only || old.apps_where != new.apps_where || old.pins_left != new.pins_left || old.pins_main_only != new.pins_main_only || old.window_titles != new.window_titles,
         // (a new corner radius: the islands' windows take new regions and their glass new corners, as when their height changes)
-        side: old.side_tall != new.side_tall || old.radius != new.radius || old.edge_gap != new.edge_gap || old.position != new.position || old.apps_left != new.apps_left || old.left_centre != new.left_centre,
+        side: old.integrated_start != new.integrated_start || old.side_tall != new.side_tall || old.radius != new.radius || old.edge_gap != new.edge_gap || old.position != new.position || old.apps_left != new.apps_left || old.left_centre != new.left_centre,
         side_size: old.side_same != new.side_same || old.side_size != new.side_size,
         status: old.status != new.status || old.position != new.position,
         search: old.search != new.search || old.start_main_only != new.start_main_only || old.position != new.position,
@@ -578,7 +580,7 @@ pub(crate) fn secondary_dock_monitors(cx: &App) -> Vec<String> {
 
 /// Start and search stand in the middle with the apps ("Start and search in the middle"): on a horizontal Dock with the apps centred.
 pub fn start_in_middle(cx: &App) -> bool {
-    cx.try_global::<Host>().is_some_and(|h| h.prefs.left_centre.is_some() && !h.prefs.apps_left && !h.prefs.position.is_vertical())
+    cx.try_global::<Host>().is_some_and(|h| (h.prefs.integrated_start.is_some() || h.prefs.left_centre.is_some()) && !h.prefs.apps_left && (h.prefs.position == DockEdge::Bottom || h.prefs.position == DockEdge::Left))
 }
 
 /// Inner edge of a glass rectangle, where upright pop-ups open.
@@ -765,6 +767,19 @@ pub fn is_island_window(hwnd: isize, cx: &App) -> bool {
 /// The middle island's view of the dock on this monitor.
 pub(super) fn middle_island_on(mon: MonId, cx: &App) -> Option<Entity<MiddleIsland>> {
     cx.try_global::<Host>()?.dock(mon)?.middle.clone()
+}
+
+/// The actual Start target, including magnification, in screen coordinates.
+pub(super) fn integrated_start_rect(cx: &App) -> Option<Rect> {
+    let host = cx.try_global::<Host>()?;
+    host.prefs.integrated_start?;
+    let dock = host.active_dock();
+    let geo = dock.geo?;
+    let [x, y, w, h] = dock.middle.as_ref()?.read(cx).start_box()?;
+    let win = geo.placement(Kind::Middle).window;
+    let left = win.left + (x * geo.unit).round() as i32;
+    let top = win.top + (y * geo.unit).round() as i32;
+    Some(Rect { left, top, right: left + (w * geo.unit).round() as i32, bottom: top + (h * geo.unit).round() as i32 })
 }
 
 /// Every dock's middle island (the thin dock, a new size and the settings tell them all).
@@ -1037,6 +1052,7 @@ pub fn set_side_squeeze(mon: MonId, sq: &Squeeze, cx: &mut App) {
     let edge = host.prefs.position;
     // (a vertical dock's side islands are columns as wide as the middle island at rest and keep that width while the dock is thin:
     // the date needs it, see `size_pref::band_thickness_for`)
+    let joined = host.prefs.integrated_start.is_some();
     let tall = host.prefs.side_tall && !edge.is_vertical();
     let Some(dock) = host.dock_mut(mon) else { return };
     let Some(geo) = dock.geo else { return };
@@ -1051,7 +1067,7 @@ pub fn set_side_squeeze(mon: MonId, sq: &Squeeze, cx: &mut App) {
         .filter(|p| p.kind != Kind::Middle)
         .map(|p| {
             let pl = geo.placement(p.kind);
-            (p.hwnd, p.glass.clone(), lowered_on_edge(pl.glass_in_window(), drop, edge), side_parts(&pl, geo.side_unit, drop, edge))
+            (p.hwnd, p.glass.clone(), lowered_on_edge(pl.glass_in_window(), drop, edge), if joined && p.kind == Kind::Left { Vec::new() } else { side_parts(&pl, geo.side_unit, drop, edge) })
         })
         .collect();
     let (left, right) = (dock.left.clone(), dock.right.clone());
@@ -1089,6 +1105,7 @@ pub fn request_layout(cx: &mut App) {
     let Some(host) = host_mut(cx) else { return };
     let edge = host.prefs.position;
     // (a vertical dock's side columns are not lowered: see `set_side_squeeze`)
+    let joined = host.prefs.integrated_start.is_some();
     let tall = host.prefs.side_tall && !edge.is_vertical();
     let mut jobs: Vec<Job> = Vec::new();
     for (id, sq) in squeezes {
@@ -1106,10 +1123,13 @@ pub fn request_layout(cx: &mut App) {
             for p in &dock.placed {
                 let pl = geo.placement(p.kind);
                 let own = p.kind != Kind::Middle;
+                if p.kind == Kind::Left && joined {
+                    p.glass.borrow_mut().set_hidden(joined);
+                }
                 if own {
                     p.glass.borrow_mut().set_shape(lowered_on_edge(pl.glass_in_window(), drop, edge));
                 }
-                jobs.push(Job { hwnd: p.hwnd, window: pl.window, parts: own.then(|| side_parts(&pl, geo.side_unit, drop, edge)) });
+                jobs.push(Job { hwnd: p.hwnd, window: pl.window, parts: own.then(|| if joined && p.kind == Kind::Left { Vec::new() } else { side_parts(&pl, geo.side_unit, drop, edge) }) });
             }
             dock.region = None;
         }
@@ -1820,7 +1840,7 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
     }
     REOPEN_TRIES.store(0, std::sync::atomic::Ordering::Relaxed);
     log::info!("dock: a dock on {} ({}x{} at {} %)", d.name, d.info.rect.width(), d.info.rect.height(), d.info.dpi * 100 / 96);
-    let setup = setup_jobs(&dock, &geo);
+    let setup = setup_jobs(&dock, &geo, cx.global::<Settings>().integrated_start().is_some());
     if let Some(h) = host_mut(cx) {
         h.next_id += 1;
         h.docks.push(dock);
@@ -1889,14 +1909,15 @@ struct Setup {
     unit: f32,
 }
 
-fn setup_jobs(dock: &Dock, geo: &Geo) -> Vec<Setup> {
+fn setup_jobs(dock: &Dock, geo: &Geo, joined: bool) -> Vec<Setup> {
     dock.placed
         .iter()
         .map(|p| {
             let pl = geo.placement(p.kind);
             let unit = if p.kind == Kind::Middle { geo.unit } else { geo.side_unit };
+            if joined && p.kind == Kind::Left { p.glass.borrow_mut().set_hidden(true); }
             p.glass.borrow_mut().set_shape(pl.glass_in_window());
-            Setup { job: Job { hwnd: p.hwnd, window: pl.window, parts: Some(rest_parts(&pl, unit)) }, glass: p.glass.clone(), unit }
+            Setup { job: Job { hwnd: p.hwnd, window: pl.window, parts: Some(if joined && p.kind == Kind::Left { Vec::new() } else { rest_parts(&pl, unit) }) }, glass: p.glass.clone(), unit }
         })
         .collect()
 }
@@ -2598,6 +2619,12 @@ pub fn switch_stops(was_on: bool, now_on: bool) -> bool {
 
 /// What a reload read: `None` is a file that could not be read or understood right now - the dock keeps what it has and looks again
 /// when the file changes next.
+pub(super) fn apply_start_layout(cx: &mut App) {
+    let fresh = cx.global::<Settings>().clone();
+    let stamp = cx.try_global::<Host>().and_then(|h| h.settings_stamp);
+    apply_reloaded(Some(fresh), stamp, cx);
+}
+
 fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut App) {
     let fresh = fresh.map(|mut s| {
         super::parts::hold_on_as_shell(&mut s);
@@ -2723,6 +2750,17 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         && let Some(left) = left
     {
         left.update(cx, |v, cx| v.set_weather_source(&new.city, new.location, cx));
+    }
+    if ch.side && new.integrated_start.is_none() {
+        if let Some(h) = cx.try_global::<Host>() {
+            for d in &h.docks {
+                for p in &d.placed {
+                    if p.kind == Kind::Left && super::grow_host::island_fade(d.id, Kind::Left, cx).is_none() {
+                        p.glass.borrow_mut().set_hidden(false);
+                    }
+                }
+            }
+        }
     }
     if ch.search {
         // every monitor's left island is drawn again and tells its new width
@@ -3085,7 +3123,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     };
     // the first styling, placing, region and glass, from the message loop (the windows exist now but are still being set up). Each glass
     // is told where it is in its window now, before it starts: it never covers the whole window, not even for a frame.
-    let setup = setup_jobs(host.home(), &geo);
+    let setup = setup_jobs(host.home(), &geo, host.prefs.integrated_start.is_some());
     cx.set_global(host);
     // the views were drawn once with the margins assumed before the layout was known
     cx.refresh_windows();
@@ -3382,7 +3420,7 @@ mod tests {
     }
 
     fn prefs(reserve: bool, city: &str) -> Prefs {
-        Prefs { reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, magnify: crate::settings::DockMagnify::Full, text_color: None, pins_main_only: false }
+        Prefs { reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, integrated_start: None, side_tall: false, side_same: true, side_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, magnify: crate::settings::DockMagnify::Full, text_color: None, pins_main_only: false }
     }
 
     #[test]

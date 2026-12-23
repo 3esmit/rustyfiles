@@ -519,7 +519,7 @@ fn pointer_probe(me: Entity<LeftIsland>, bounds: Bounds<Pixels>, window: &mut Wi
 
 /// Whether a click is a primary activation (a left mouse click, a key, or a touch that was not held): GPUI's `on_click`
 /// delivers non-left mouse clicks too, so controls that also handle a right click must ignore them (issue 3470).
-fn is_left_click(ev: &ClickEvent) -> bool {
+pub(super) fn is_left_click(ev: &ClickEvent) -> bool {
     match ev {
         ClickEvent::Mouse(click) => click.down.button == MouseButton::Left && click.up.button == MouseButton::Left,
         ClickEvent::Keyboard(_) => true,
