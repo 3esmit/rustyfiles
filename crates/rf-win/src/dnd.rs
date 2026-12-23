@@ -37,29 +37,56 @@ pub(crate) fn parse(path: &Path) -> anyhow::Result<Pidl> {
     Ok(Pidl(pidl))
 }
 
-/// Shell data object for items that share one parent folder.
+/// Shell data object for `items` (from one folder or across several).
 ///
-/// The folder is bound once and each item is parsed by its name inside it. Parsing each full path from the desktop down
-/// (`SHParseDisplayName`) took 1.5 ms an item: 30 s for 20,000 files (issue 674: 38,000 pictures froze the window for seconds and
-/// the drag never began, the button was let go before it was ready). Where an item can't be parsed by its name (a shell namespace
-/// that only knows full paths), its full path is parsed as before.
+/// When all items share one parent folder, the folder is bound once and each item is parsed by its name inside it. Parsing each full
+/// path from the desktop down (`SHParseDisplayName`) took 1.5 ms an item: 30 s for 20,000 files (issue 674: 38,000 pictures froze the
+/// window for seconds and the drag never began, the button was let go before it was ready). Where an item can't be parsed by its name
+/// (a shell namespace that only knows full paths), its full path is parsed as before.
+///
+/// When items come from different folders (such as Recent items on Home or search results), each unique parent folder is bound once
+/// and each item is parsed by its name inside it and combined with `ILCombine` (falling back to full-path `SHParseDisplayName` only
+/// when needed). The resulting absolute PIDLs are passed to `SHCreateShellItemArrayFromIDLists` and bound to `BHID_DataObject` so
+/// none of them are silently dropped.
 pub fn data_object(items: &[PathBuf]) -> anyhow::Result<IDataObject> {
-    use windows::Win32::UI::Shell::{IShellFolder, SHGetDesktopFolder};
+    use windows::Win32::UI::Shell::{BHID_DataObject, ILCombine, IShellFolder, IShellItemArray, SHCreateShellItemArrayFromIDLists, SHGetDesktopFolder};
     anyhow::ensure!(!items.is_empty(), "no items");
     let parent = items[0].parent().ok_or_else(|| anyhow::anyhow!("no parent"))?;
+    if items.iter().any(|p| p.parent() != Some(parent)) {
+        let desktop = unsafe { SHGetDesktopFolder().ok() };
+        let mut parents: std::collections::HashMap<&Path, (Pidl, Option<IShellFolder>)> = std::collections::HashMap::new();
+        let mut kept: Vec<Pidl> = Vec::with_capacity(items.len());
+        for p in items {
+            let pidl = if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
+                let (parent_pidl, sf) = match parents.entry(dir) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let parent_pidl = parse(dir)?;
+                        let sf = desktop.as_ref().and_then(|d| unsafe { d.BindToObject(parent_pidl.0, None) }.ok());
+                        e.insert((parent_pidl, sf))
+                    }
+                };
+                if let Some(child) = sf.as_ref().and_then(|s| parse_child_pidl(s, name)) {
+                    let combined = unsafe { ILCombine(Some(parent_pidl.0), Some(child.0)) };
+                    if !combined.is_null() { Pidl(combined) } else { parse(p)? }
+                } else {
+                    parse(p)?
+                }
+            } else {
+                parse(p)?
+            };
+            kept.push(pidl);
+        }
+        let pidls: Vec<*const ITEMIDLIST> = kept.iter().map(|p| p.0 as *const _).collect();
+        let array: IShellItemArray = unsafe { SHCreateShellItemArrayFromIDLists(&pidls)? };
+        return Ok(unsafe { array.BindToHandler(None, &BHID_DataObject)? });
+    }
     let folder = parse(parent)?;
-    // Same-folder items only (child pidls are relative to `folder`).
-    let items: Vec<&PathBuf> = items.iter().filter(|p| p.parent() == Some(parent)).collect();
     let shell_folder: Option<IShellFolder> = unsafe { SHGetDesktopFolder().and_then(|d| d.BindToObject(folder.0, None)).ok() };
     // (each kept whole: relative ones are the child itself, full ones give their last part)
     let mut kept: Vec<(Pidl, bool)> = Vec::with_capacity(items.len());
-    for p in &items {
-        let by_name = shell_folder.as_ref().zip(p.file_name()).and_then(|(sf, name)| {
-            let w: Vec<u16> = name.to_string_lossy().encode_utf16().chain(Some(0)).collect();
-            let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
-            unsafe { sf.ParseDisplayName(HWND::default(), None, PCWSTR(w.as_ptr()), None, &mut child, std::ptr::null_mut()) }.ok()?;
-            (!child.is_null()).then_some(Pidl(child))
-        });
+    for p in items {
+        let by_name = shell_folder.as_ref().zip(p.file_name()).and_then(|(sf, name)| parse_child_pidl(sf, name));
         kept.push(match by_name {
             Some(c) => (c, true),
             None => (parse(p)?, false),
@@ -67,6 +94,13 @@ pub fn data_object(items: &[PathBuf]) -> anyhow::Result<IDataObject> {
     }
     let children: Vec<*const ITEMIDLIST> = kept.iter().map(|(p, relative)| if *relative { p.0 as *const _ } else { unsafe { ILFindLastID(p.0) as *const _ } }).collect();
     Ok(unsafe { SHCreateDataObject(Some(folder.0), Some(&children), None)? })
+}
+
+fn parse_child_pidl(sf: &windows::Win32::UI::Shell::IShellFolder, name: &std::ffi::OsStr) -> Option<Pidl> {
+    let w: Vec<u16> = name.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+    let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
+    unsafe { sf.ParseDisplayName(HWND::default(), None, PCWSTR(w.as_ptr()), None, &mut child, std::ptr::null_mut()) }.ok()?;
+    (!child.is_null()).then_some(Pidl(child))
 }
 
 /// Runs a modal OLE drag on the calling thread (must be the drag thread, see `sta::run_drag`).
@@ -86,6 +120,25 @@ pub fn drag_out_copy_only(owner: HWND, ui_thread: u32, items: &[PathBuf]) -> any
     // (the drop is handled a moment after the loop ends: the paths stay marked for that, then they are let go)
     mark_copy_only(items, AFTER_DRAG);
     r
+}
+
+/// Capture the physical button so a later press on the other button cannot start a delayed drag.
+pub fn held_drag_button() -> Option<u16> {
+    [VK_LBUTTON.0, VK_RBUTTON.0].into_iter().find(|&key| drag_button_down(key))
+}
+
+pub fn drag_button_down(key: u16) -> bool {
+    (unsafe { GetAsyncKeyState(key as i32) } as u16 & 0x8000) != 0
+}
+
+/// A shortcut to a temporary download would break when the copy expires.
+pub fn drag_downloads(owner: HWND, ui_thread: u32, items: &[PathBuf], button: u16) -> anyhow::Result<DROPEFFECT> {
+    let data = data_object(items)?;
+    if !drag_button_down(button) { return Ok(DROPEFFECT(0)); }
+    mark_copy_only(items, DRAG_LIMIT);
+    let result = drag_data(owner, ui_thread, data, DROPEFFECT_COPY);
+    mark_copy_only(items, AFTER_DRAG);
+    result
 }
 
 /// Runs a modal OLE drag immediately while `ready` extracts the files on a background thread.
@@ -319,6 +372,9 @@ pub(crate) fn drag_data(owner: HWND, ui_thread: u32, data: IDataObject, allowed:
         if took < 60 {
             log::warn!("drag: Windows ended it after {took} ms ({r:?}); the thread's input was {}", if attached { "joined to the window's" } else { "NOT joined to the window's" });
         }
+        if let Ok(effect) = &r {
+            front_to_drop_target(*effect);
+        }
         if attached {
             let _ = AttachThreadInput(me, ui_thread, false);
         }
@@ -449,6 +505,90 @@ fn put_away_drag_images(serial: u32) {
     });
 }
 
+static SAID_FRONT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a finished drag hands the foreground to the window it was dropped on. Pure.
+///
+/// Only for a drop that was taken (`effect` not none) on another program's window. The desktop and the taskbar are left alone:
+/// dropping a file on them is not a move into them, and Explorer does not bring them forward either.
+fn hands_foreground(effect: u32, target_pid: u32, me: u32, class: &str) -> bool {
+    const SHELL: [&str; 4] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
+    effect != 0 && target_pid != 0 && target_pid != me && !SHELL.iter().any(|c| c.eq_ignore_ascii_case(class))
+}
+
+/// Brings the window under the pointer forward after a drop on another program.
+///
+/// WHY. A program that takes a drop usually brings itself forward in its drop handler (`SetForegroundWindow`), but Windows lets only
+/// the process that got the last input do that, and the release that ended the drag went to us: the drag loop holds the mouse. So
+/// the call was refused and the focus stayed in rustyfiles after dropping a file into a player, a browser or an editor. We are the
+/// foreground process while the drag ends, so we may hand the foreground on ourselves. Runs before the drag thread leaves the
+/// window's input, while that is still so.
+fn front_to_drop_target(effect: DROPEFFECT) {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, SetForegroundWindow, WS_EX_TRANSPARENT,
+    };
+    struct Hit {
+        at: POINT,
+        found: HWND,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
+        unsafe {
+            let hit = &mut *(lp.0 as *mut Hit);
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || crate::tasklist::cloaked(hwnd) {
+                return TRUE;
+            }
+            // (the drag picture and other click-through windows are not what the drop landed on)
+            if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0 {
+                return TRUE;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_err() || hit.at.x < r.left || hit.at.x >= r.right || hit.at.y < r.top || hit.at.y >= r.bottom {
+                return TRUE;
+            }
+            if class_of(hwnd) == "SysDragImage" {
+                return TRUE;
+            }
+            hit.found = hwnd;
+            BOOL(0)
+        }
+    }
+    unsafe {
+        let mut at = POINT::default();
+        if GetCursorPos(&mut at).is_err() {
+            return;
+        }
+        // (top-level windows from the front to the back: the first one under the pointer is the one dropped on)
+        let mut hit = Hit { at, found: HWND::default() };
+        let _ = EnumWindows(Some(each), LPARAM(&mut hit as *mut Hit as isize));
+        if hit.found.is_invalid() {
+            return;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hit.found, Some(&mut pid));
+        if !hands_foreground(effect.0, pid, GetCurrentProcessId(), &class_of(hit.found)) {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        if fg_pid == pid {
+            return; // it came forward by itself
+        }
+        let ok = SetForegroundWindow(hit.found).as_bool();
+        // (said once a run: it shows whether the drop target really stays behind on this PC, and whether handing it on works)
+        if !SAID_FRONT.swap(true, Ordering::Relaxed) {
+            log::warn!("drag: the window dropped on did not come forward by itself; brought forward: {ok} (said once a run)");
+        }
+    }
+}
+
+fn class_of(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
 /// Hides the visible drag pictures (`SysDragImage` windows) of this process; returns how many it hid.
 pub fn hide_drag_images() -> usize {
     unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
@@ -527,6 +667,17 @@ pub fn is_invalid_drop_as(sources: &[PathBuf], dest_dir: &Path, kind: Transfer) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_taken_drop_on_another_program_brings_it_forward() {
+        assert!(hands_foreground(DROPEFFECT_COPY.0, 42, 7, "Chrome_WidgetWin_1"));
+        assert!(!hands_foreground(0, 42, 7, "Chrome_WidgetWin_1"), "refused or cancelled drop");
+        assert!(!hands_foreground(DROPEFFECT_MOVE.0, 7, 7, "GPUI::Window"), "our own window");
+        assert!(!hands_foreground(DROPEFFECT_COPY.0, 0, 7, "X"), "unknown process");
+        for shell in ["Progman", "WorkerW", "Shell_TrayWnd", "shell_secondarytraywnd"] {
+            assert!(!hands_foreground(DROPEFFECT_COPY.0, 42, 7, shell), "{shell}");
+        }
+    }
 
     #[test]
     fn transfer_rules() {
@@ -621,6 +772,72 @@ mod tests {
         crate::shell::ensure_com();
         assert!(data_object(&[d.join("a.txt")]).is_ok());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn builds_cross_folder_data_object() {
+        let root = std::env::temp_dir().join(format!("rf-dnd-cross-{}", std::process::id()));
+        let d1 = root.join("sub1");
+        let d2 = root.join("sub2");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        let f1 = d1.join("first.txt");
+        let f2 = d2.join("second.txt");
+        let f3 = d1.join("third.txt");
+        std::fs::write(&f1, b"1").unwrap();
+        std::fs::write(&f2, b"2").unwrap();
+        std::fs::write(&f3, b"3").unwrap();
+
+        let (f1_c, f2_c, f3_c) = (f1.clone(), f2.clone(), f3.clone());
+        let got = std::thread::spawn(move || {
+            use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+            use windows::Win32::System::Ole::{CF_HDROP, ReleaseStgMedium};
+            use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            assert!(hr.is_ok(), "CoInitializeEx failed: {hr:?}");
+            let res = (|| -> anyhow::Result<Vec<PathBuf>> {
+                let obj = data_object(&[f1_c, f2_c, f3_c])?;
+                let fmt = FORMATETC {
+                    cfFormat: CF_HDROP.0,
+                    ptd: std::ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                };
+                let mut medium = unsafe { obj.GetData(&fmt)? };
+                let hdrop = HDROP(unsafe { medium.u.hGlobal }.0);
+                let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+                let mut paths = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    let need = unsafe { DragQueryFileW(hdrop, i, None) } as usize;
+                    let mut buf = vec![0u16; need + 1];
+                    let len = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) } as usize;
+                    paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+                }
+                unsafe { ReleaseStgMedium(&mut medium) };
+                Ok(paths)
+            })();
+            unsafe { CoUninitialize() };
+            res
+        })
+        .join()
+        .unwrap();
+
+        let paths = got.expect("cross-folder data_object GetData(CF_HDROP)");
+        // Canonicalize before removing the temp folder because std::env::temp_dir() may use
+        // an 8.3 short name (e.g. RUNNER~1) while DragQueryFileW returns the long name.
+        let norm = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let got_norm: Vec<PathBuf> = paths.iter().map(|p| norm(p)).collect();
+        let f1_norm = norm(&f1);
+        let f2_norm = norm(&f2);
+        let f3_norm = norm(&f3);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got_norm.len(), 3, "expected 3 files in CF_HDROP, got {paths:?}");
+        assert!(got_norm.contains(&f1_norm), "missing {f1_norm:?} in {got_norm:?}");
+        assert!(got_norm.contains(&f2_norm), "missing {f2_norm:?} in {got_norm:?}");
+        assert!(got_norm.contains(&f3_norm), "missing {f3_norm:?} in {got_norm:?}");
     }
 
     #[test]

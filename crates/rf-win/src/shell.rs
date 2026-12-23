@@ -273,6 +273,40 @@ fn has_class(ext: &str) -> bool {
     r.is_ok() && buf[0] != 0
 }
 
+/// Windows' own part behind "Open with" (`OpenWith.exe`), as the registry names it for files of an unknown type.
+const CHOOSER_DELEGATE: &str = "{e44e9428-bdbc-4987-a099-40dc8fd255e7}";
+
+/// Whether the chooser may be asked for through the `openas` verb of `HKCR\Unknown` ([`explorer_chooser`]): on Windows 11, and only
+/// while that verb is still Windows' own. 360 Total Security renames its `DelegateExecute`, and the chooser then never appears
+/// (issue 1147).
+fn windows_chooser(win11: bool, delegate: Option<&str>) -> bool {
+    win11 && delegate.is_some_and(|d| d.eq_ignore_ascii_case(CHOOSER_DELEGATE))
+}
+
+/// The chooser File Explorer shows, with "Always" beside "Just once" (issue 5177). The verb is taken from the `Unknown` class
+/// whatever the file's own type is, so a type without an `openas` verb of its own (`.cmd`, issue 207) gets it too. `owner`: the
+/// window the chooser belongs to (the Properties window's "Change"), or none.
+fn explorer_chooser(path: &Path, owner: Option<windows::Win32::Foundation::HWND>) -> anyhow::Result<()> {
+    use windows::Win32::UI::Shell::SEE_MASK_CLASSNAME;
+    ensure_com();
+    let file = wide(path);
+    let (mon_mask, monitor) = launch_monitor();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: mon_mask | SEE_MASK_CLASSNAME | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: owner.unwrap_or_default(),
+        lpVerb: windows::core::w!("openas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpClass: windows::core::w!("Unknown"),
+        nShow: SW_SHOWNORMAL.0,
+        Anonymous: monitor,
+        ..Default::default()
+    };
+    // SAFETY: info and the path buffer outlive the call
+    unsafe { ShellExecuteExW(&mut info)? };
+    Ok(())
+}
+
 /// Shows the shell's "Open with" chooser for `path`, and opens the file with the app picked there (with "Always" the app becomes the
 /// type's default). Modal: run it on the STA shell thread.
 ///
@@ -281,10 +315,19 @@ fn has_class(ext: &str) -> bool {
 /// still tried when the chooser cannot be shown at all. Cancelling the chooser is not an error.
 ///
 /// OAIF_REGISTER_EXT matches the Properties chooser. Without it the right click chooser hid the Always choice on Windows 10
-/// (issue 2528).
+/// (issue 2528). Windows 11 leaves "Always" out of `SHOpenWithDialog` with any flags, so there File Explorer's own way comes first
+/// ([`explorer_chooser`], which returns once the chooser is up).
 pub fn open_with(path: &Path) -> anyhow::Result<()> {
     use windows::Win32::Foundation::ERROR_CANCELLED;
+    use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
     use windows::Win32::UI::Shell::{OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OAIF_REGISTER_EXT, OPENASINFO, SHOpenWithDialog};
+    let delegate = crate::bench::reg_string(HKEY_CLASSES_ROOT, r"Unknown\shell\openas\command", "DelegateExecute");
+    if windows_chooser(crate::osver::is_win11(), delegate.as_deref()) {
+        match off_ui(|| explorer_chooser(path, None)) {
+            Ok(()) => return Ok(()),
+            Err(e) => log::warn!("open with: File Explorer's chooser could not be shown ({e:#}); trying SHOpenWithDialog"),
+        }
+    }
     ensure_com();
     let file = wide(path);
     let info = OPENASINFO { pcszFile: PCWSTR(file.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT | OAIF_EXEC };
@@ -364,6 +407,19 @@ pub fn is_inalterm(program: &str) -> bool {
 pub fn is_inalterm_selected() -> bool {
     let chosen = &TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).0;
     is_inalterm(chosen)
+}
+
+/// The profile Windows Terminal opens `dir` with; empty for its default one. `profile`, the one chosen in Settings, counts only when
+/// Windows Terminal is the terminal `chosen`; the automatic one opens the default profile.
+///
+/// WHY a folder of a WSL distribution gets that distribution's own profile instead: any other one came up as a Windows shell on
+/// `\\wsl.localhost\...`, where Linux's programs are not there and cmd.exe does not even stay in the folder.
+fn wt_profile_in(dir: &Path, chosen: &str, profile: String) -> String {
+    let profile = if is_windows_terminal(chosen) { profile } else { String::new() };
+    if !chosen.is_empty() && !is_windows_terminal(chosen) {
+        return profile;
+    }
+    crate::wt_profiles::for_wsl_folder(dir, &profile).unwrap_or(profile)
 }
 
 /// `-p <profile>` for Windows Terminal, before its other arguments; nothing for the default profile. (`;` is escaped as in a folder:
@@ -520,8 +576,7 @@ pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
 
 fn open_terminal_here(dir: &Path) -> anyhow::Result<()> {
     let (chosen, profile, custom) = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    // the profile counts only when Windows Terminal is the terminal chosen; the automatic one opens the default profile
-    let profile = if is_windows_terminal(&chosen) { profile } else { String::new() };
+    let profile = wt_profile_in(dir, &chosen, profile);
     let custom = (is_windows_terminal(&chosen) && !custom.is_empty()).then(|| wt_custom_args(&custom, &dir.to_string_lossy(), &wt_default_is_windows_powershell));
     let wt_ps = ps_misreads(&dir.to_string_lossy()) && wt_profile_is_windows_powershell(&profile);
     if !chosen.is_empty() {
@@ -593,7 +648,7 @@ fn wt_start_args(dir: &str, wt_ps: bool) -> Vec<String> {
 const WT_WINDOWS_POWERSHELL: &str = "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}";
 
 /// `defaultProfile` out of the text of Windows Terminal's settings.json (an id, or a profile's name). Pure.
-fn wt_default_profile(settings: &str) -> Option<&str> {
+pub(crate) fn wt_default_profile(settings: &str) -> Option<&str> {
     const KEY: &str = "\"defaultProfile\"";
     let rest = &settings[settings.find(KEY)? + KEY.len()..];
     let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
@@ -731,7 +786,7 @@ fn open_terminal_admin_here(dir: &Path) -> anyhow::Result<()> {
     let declined = |e: &windows::core::Error| e.code().0 as u32 == 0x8007_04C7;
     // the profile or the arguments chosen for Windows Terminal, when Windows Terminal is the terminal chosen
     let (chosen, profile, custom) = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let profile = if is_windows_terminal(&chosen) { profile } else { String::new() };
+    let profile = wt_profile_in(dir, &chosen, profile);
     let custom = (is_windows_terminal(&chosen) && !custom.is_empty()).then(|| command_line(&wt_custom_args(&custom, &dir.to_string_lossy(), &wt_default_is_windows_powershell)));
     // a terminal chosen in Settings that is not Windows Terminal starts as administrator itself (issue 4635); one that
     // is gone falls through to Windows Terminal rather than nothing, as the plain row does
@@ -827,7 +882,17 @@ pub fn notify_updated(dir: &std::path::Path) {
 /// apps (SHOpenWithDialog's remarks; issue 1289): the chooser then also opens the file with the app picked, as "Open with" does.
 /// Modal: run it on the STA shell thread.
 pub fn open_with_dialog(owner: windows::Win32::Foundation::HWND, path: &Path) -> anyhow::Result<()> {
+    use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
     use windows::Win32::UI::Shell::{OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OAIF_REGISTER_EXT, OPENASINFO, SHOpenWithDialog};
+    // Windows 11 leaves "Always" out of SHOpenWithDialog here too, so "Change" only opened the file once and set no default (the
+    // user, 2026-12-23): File Explorer's own chooser first, as in `open_with` (issue 5177)
+    let delegate = crate::bench::reg_string(HKEY_CLASSES_ROOT, r"Unknown\shell\openas\command", "DelegateExecute");
+    if windows_chooser(crate::osver::is_win11(), delegate.as_deref()) {
+        match explorer_chooser(path, Some(owner)) {
+            Ok(()) => return Ok(()),
+            Err(e) => log::warn!("properties: File Explorer's chooser could not be shown ({e:#}); trying SHOpenWithDialog"),
+        }
+    }
     ensure_com();
     let file = wide(path);
     let info = OPENASINFO { pcszFile: PCWSTR(file.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT | OAIF_EXEC };
@@ -1075,6 +1140,17 @@ mod tests {
         assert!(!super::is_app_missing(0x8007_0005));
         let e = anyhow::Error::new(windows::core::Error::from_hresult(windows::core::HRESULT(0x8004_01F5u32 as i32))).context("open");
         assert!(super::app_missing(&e));
+    }
+
+    /// Issue 5177: Windows 11's own chooser (the one with "Always") is used only while its registry entry is Windows' own.
+    #[test]
+    fn windows_own_chooser_is_used_only_while_nothing_replaced_it() {
+        let own = "{e44e9428-bdbc-4987-a099-40dc8fd255e7}";
+        assert!(super::windows_chooser(true, Some(own)));
+        assert!(super::windows_chooser(true, Some(&own.to_uppercase())), "a CLSID is the same in capitals");
+        assert!(!super::windows_chooser(true, None), "360 Total Security renames the value (issue 1147)");
+        assert!(!super::windows_chooser(true, Some("{00000000-0000-0000-0000-000000000000}")), "another program's");
+        assert!(!super::windows_chooser(false, Some(own)), "Windows 10 has \"Always\" in SHOpenWithDialog (issue 2528)");
     }
 
     /// Issue 1147: a type nothing opens is told from one a program (a Store app too) opens, without Windows' fallback.

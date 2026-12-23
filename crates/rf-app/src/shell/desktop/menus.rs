@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use futures::channel::oneshot;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::*;
+use rf_ui::IconName as L;
+use gpui::*;
 use rf_core::desktop::grid::IconSize;
 use rf_core::desktop::items::{ItemId, Origin};
 use rf_core::desktop::store::SortName;
@@ -278,6 +278,8 @@ impl DesktopView {
             has_folder: self.backend.as_ref().and_then(|b| b.target_dir()).is_some(),
             icons_forced_hidden: super::choices::hidden_by_settings(),
             slideshow: self.slideshow_running(),
+            hide_refresh: !cx.global::<crate::settings::Settings>().menu.refresh,
+            hide_terminal: !cx.global::<crate::settings::Settings>().menu.terminal,
         };
         let p = crate::theme::Palette::for_window(window);
         // the chosen one of a group is marked with a dot in front (a check mark is for switches)

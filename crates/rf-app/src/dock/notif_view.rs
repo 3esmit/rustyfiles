@@ -32,10 +32,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::apps::App as AppEntry;
 use rf_win::dock::IconSource;
 use rf_win::dock::clock;
@@ -44,7 +43,6 @@ use rf_win::dock::startapps;
 use rf_win::toasts::listener::{self, Watch};
 use rf_win::toasts::{self, Access, Group, Snapshot, Toast};
 
-use super::backdrop::IslandGlass;
 use super::cc_model::Words;
 use super::icons::{self, IconCache};
 use super::look::Env;
@@ -62,7 +60,6 @@ const ICON: f32 = 22.0;
 const AGE_EVERY: Duration = Duration::from_secs(20);
 
 pub struct NotifView {
-    island: Rc<RefCell<IslandGlass>>,
     hwnd: isize,
     popup: Option<PopupGlass>,
     _watch: Option<Task<()>>,
@@ -110,9 +107,8 @@ enum Gone {
 }
 
 impl NotifView {
-    pub fn new(island: Rc<RefCell<IslandGlass>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         NotifView {
-            island,
             hwnd: crate::look::window::hwnd_of(window),
             popup: None,
             _watch: None,
@@ -468,7 +464,7 @@ impl NotifView {
         let key = format!("n:{app_id}@{px_size}");
         if !app_id.is_empty() {
             if let Some(img) = self.icons.get(&key) {
-                return gpui_kit::img(img).size(px(ICON)).into_any_element();
+                return gpui::img(img).size(px(ICON)).into_any_element();
             }
             if self.icons.start_loading(&key, Instant::now()) {
                 let (k, src) = (key.clone(), IconSource::Packaged(app_id.to_string()));
@@ -617,9 +613,9 @@ impl NotifView {
                     .focus_visible(move |s| s.border_color(ring))
                     .hover(move |s| s.bg(hover))
                     .active(move |s| s.bg(pressed))
-                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Rahatsız etmeyin")).build(w, cx))
+                    .tooltip(|_, cx| rf_ui::tooltip::label(t!("Rahatsız etmeyin"), cx))
                     // only the bell: crossed out while the notifications are muted
-                    .child(Icon::new(if muted { L::BellOff } else { L::Bell }).size(px(16.)))
+                    .child(Icon::new(if muted { L::BellOff } else { L::Bell }).size(icon::MD))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
             )
             .when(show_clear, |d| {
@@ -698,7 +694,7 @@ impl Render for NotifView {
         if !self.shown {
             return div().size_full().into_any_element();
         }
-        let (pal, _) = super::host::frame_palette(&self.island, window);
+        let pal = super::panel::palette(cx);
         let look = Look::of(pal);
         let words = Words::current();
         // The island's glass is growing into this panel (`grow_host.rs`): the motion decides what is seen, the 120 ms easing stays out of it.
@@ -720,7 +716,17 @@ impl Render for NotifView {
         let removable = snap.as_ref().is_some_and(Snapshot::removal_offered);
         let header = self.render_header(&look, removable, cx);
         let content = match &snap {
-            None => div().flex_1().into_any_element(),
+            None => {
+                let secondary = look.pal.text_secondary().hsla();
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .child(Icon::new(L::Bell).size(px(28.)).text_color(secondary))
+                    .child(div().text_sm().text_color(secondary).child(t!("Yükleniyor…")))
+                    .into_any_element()
+            }
             Some(s) if !s.access.may_read() => self.render_message(&look, words, Some(s.access), cx),
             Some(s) if s.toasts.is_empty() => self.render_message(&look, words, None, cx),
             Some(s) => self.render_list(s, removable, &look, words, cx),
