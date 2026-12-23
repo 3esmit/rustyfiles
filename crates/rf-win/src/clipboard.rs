@@ -1,5 +1,6 @@
-//! Explorer-compatible file clipboard: CF_HDROP + "Preferred DropEffect".
+//! Explorer-compatible file clipboard, with native shell data for multi-file copy.
 
+use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
@@ -8,7 +9,8 @@ use windows::Win32::System::DataExchange::{
     OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::Ole::CF_HDROP;
+use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL};
+use windows::Win32::System::Ole::{CF_HDROP, OleSetClipboard, ReleaseStgMedium};
 use windows::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
 use windows::core::w;
 
@@ -66,8 +68,13 @@ pub fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
-/// Puts files on the clipboard for copy or cut. `owner` must be a real window (any thread).
+/// Puts files on the clipboard for copy or cut. Call on a shell STA with a real owner window.
 pub fn set_files(owner: HWND, paths: &[PathBuf], kind: Transfer) -> anyhow::Result<()> {
+    // CorelDRAW can paste the whole selection from the shell data object. FileNameW only names
+    // one item, so retain the raw file list as a fallback if the shell can't publish the selection.
+    if kind == Transfer::Copy && paths.len() > 1 && copy_shell_selection(paths).is_ok() {
+        return Ok(());
+    }
     let header = DROPFILES {
         pFiles: std::mem::size_of::<DROPFILES>() as u32,
         pt: POINT::default(),
@@ -116,6 +123,34 @@ pub fn set_files(owner: HWND, paths: &[PathBuf], kind: Transfer) -> anyhow::Resu
                 let _ = SetClipboardData(fmt, Some(HANDLE(h3.0)));
             }
         }
+    }
+    Ok(())
+}
+
+fn copy_shell_selection(paths: &[PathBuf]) -> anyhow::Result<()> {
+    let data = crate::dnd::data_object(paths)?;
+    let drop_format = FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    unsafe {
+        data.QueryGetData(&drop_format).ok()?;
+        let effect_format = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        anyhow::ensure!(effect_format != 0, "could not register Preferred DropEffect");
+        let format = FORMATETC { cfFormat: effect_format as u16, ..drop_format };
+        let mut medium = STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: alloc(&(DROPEFFECT_COPY | DROPEFFECT_LINK).to_le_bytes())? },
+            pUnkForRelease: ManuallyDrop::new(None),
+        };
+        if let Err(error) = data.SetData(&format, &medium, true) {
+            ReleaseStgMedium(&mut medium);
+            return Err(error.into());
+        }
+        OleSetClipboard(&data)?;
     }
     Ok(())
 }
