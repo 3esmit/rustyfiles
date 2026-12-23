@@ -8,7 +8,9 @@
 //! keeps the wallpaper's average colour in a file next to its settings, the guard paints the session with it, and the registry value
 //! is set to it while the shell switch is on; the user's own value is kept and written back once the switch is off.
 //!
-//! Only when the wallpaper is a picture: with "Solid colour" chosen in Windows, that value is the desktop itself and is left alone.
+//! Only when the wallpaper is a picture that covers the screen: with "Solid colour" chosen in Windows that value is the desktop
+//! itself, and with a picture set to Fit or Center it is the colour of the bars around the picture (issue 4526: a black chosen for
+//! them came out as the wallpaper's average). Both are left alone, and a value of ours written earlier goes back to the user's.
 
 use std::path::Path;
 
@@ -68,6 +70,21 @@ fn wallpaper_is_a_picture() -> bool {
     windows_registry::CURRENT_USER.open(DESKTOP).ok().and_then(|k| k.get_string("WallPaper").ok()).is_some_and(|w| !w.trim().is_empty())
 }
 
+/// Whether a picture wallpaper of `style` (`WallpaperStyle`) and `tile` (`TileWallpaper`) leaves the screen's colour seen around it:
+/// Fit (6) letterboxes, Center (0, not tiled) shows it all round. Fill (10), Stretch (2), Span (22) and Tile cover the screen. Pure.
+pub fn style_shows_background(style: &str, tile: &str) -> bool {
+    match style.trim() {
+        "6" => true,
+        "0" | "" => tile.trim() != "1",
+        _ => false,
+    }
+}
+
+fn background_shows() -> bool {
+    let Ok(k) = windows_registry::CURRENT_USER.open(DESKTOP) else { return false };
+    style_shows_background(&k.get_string("WallpaperStyle").unwrap_or_default(), &k.get_string("TileWallpaper").unwrap_or_default())
+}
+
 fn registry_value() -> Option<String> {
     windows_registry::CURRENT_USER.open(COLORS).ok()?.get_string("Background").ok()
 }
@@ -80,6 +97,16 @@ fn set_registry_value(v: &str) -> bool {
 /// the registry value, the user's own being kept first (once). Returns whether the registry value was changed.
 pub fn keep(dir: &Path, rgb: (u8, u8, u8)) -> bool {
     let text = format(rgb);
+    if wallpaper_is_a_picture() && background_shows() {
+        // the user's colour is seen around the picture: theirs again if ours was written (before 1.3.3, issue 4526), and the
+        // session is painted with it at sign-in
+        if give_back(dir) {
+            log::info!("desktop: the wallpaper leaves the background colour seen around it; the user's own colour is back");
+        }
+        let theirs = registry_value().and_then(|v| parse(&v)).unwrap_or(rgb);
+        let _ = std::fs::write(dir.join(COLOUR_FILE), format(theirs));
+        return false;
+    }
     let _ = std::fs::write(dir.join(COLOUR_FILE), &text);
     if !wallpaper_is_a_picture() {
         return false;
@@ -133,5 +160,17 @@ mod tests {
         assert_eq!(average(&[]), None);
         let green = [0u8, 200, 0, 255].repeat(100_000);
         assert_eq!(average(&green), Some((0, 200, 0)));
+    }
+
+    /// Issue 4526: Fit and Center leave the background colour seen around the picture; the styles that cover the screen do not.
+    #[test]
+    fn fit_and_center_show_the_background_colour() {
+        assert!(style_shows_background("6", "0"), "Fit");
+        assert!(style_shows_background("0", "0"), "Center");
+        assert!(style_shows_background("0", ""), "Center, no tile value");
+        assert!(!style_shows_background("0", "1"), "Tile");
+        for covers in ["10", "2", "22"] {
+            assert!(!style_shows_background(covers, "0"), "{covers}");
+        }
     }
 }

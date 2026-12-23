@@ -101,7 +101,7 @@ fn size_of(p: &Path) -> (u64, bool) {
 
 /// [`size_of`] with a folder's subfolders shared among a few threads (20 subfolders of 1,000 files: 4.5 ms on one thread, 2.1 ms
 /// on eight).
-fn size_of_parallel(p: &Path) -> (u64, bool) {
+pub(crate) fn size_of_parallel(p: &Path) -> (u64, bool) {
     let Ok(m) = std::fs::symlink_metadata(p) else { return (0, false) };
     let cloud = online_only(attrs_of(&m));
     if !m.is_dir() || cloud {

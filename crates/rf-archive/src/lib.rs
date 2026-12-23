@@ -45,7 +45,9 @@
 //! * **Existing files are never overwritten** unless [`Options::taken`] says so: a colliding file is auto-renamed to
 //!   `name (2).ext`, `name (3).ext`, ... Directories merge into existing directories.
 //! * Symbolic / hard links inside archives are skipped (counted in [`ExtractStats::skipped`]).
-//! * File modification times are restored; directory times are not.
+//! * File times are restored from the entry time. Directory times are not. The created time
+//!   takes the entry time too since a plain archive entry carries no true created time and
+//!   Windows would otherwise stamp the extraction moment.
 
 mod names;
 mod timeconv;
@@ -1125,6 +1127,7 @@ impl<'a> Extractor<'a> {
             w.flush()?;
             drop(w);
             if let Some(t) = mtime {
+                timeconv::set_created(&file, t);
                 let _ = file.set_modified(t);
             }
             Ok(n)
@@ -3135,6 +3138,9 @@ mod tests {
             };
             assert!(fs::read(&got).unwrap() == *data, "{name}");
             assert_eq!(fs::metadata(&got).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_700_000_000, "{name}");
+            // the created time takes the entry time too (issue 4417)
+            #[cfg(windows)]
+            assert_eq!(fs::metadata(&got).unwrap().created().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_700_000_000, "{name}");
         }
         assert_eq!(fs::read(dest.join("d3/f10.txt")).unwrap(), b"was here");
         assert_eq!(fs::read(dest.join("d1/big.bin")).unwrap(), b"was here");

@@ -39,7 +39,7 @@ pub fn run_once_per_sign_in() {
             return;
         };
         let entries = startup::list();
-        let plan = startup::plan::build(&entries, &startup::session_options());
+        let plan = startup::plan::shell_plan(&entries, startup::session_options(), rf_win::desktop::wallhost::is_running());
         let mut launcher = ShellLauncher::new(&token);
         let mut store = RegistryRunOnce::new(&token);
         // (called after the host's windows exist: the shell counts as ready at once)

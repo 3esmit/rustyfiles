@@ -524,7 +524,7 @@ fn panel_limits(st: &TrayState, cx: &App) -> ts::OvfLimits {
 fn source_rect(src: Source, cx: &App) -> Option<Rect> {
     let st = cx.try_global::<TrayState>()?;
     let (glass, unit) = glass_and_unit(cx)?;
-    let edge = host::dock_edge(cx);
+    let edge = host::dock_edge(cx).upright();
     let axes = |r| rf_win::dock::layout::edge_axes(r, edge);
     let glass = axes(glass);
     match src {
@@ -583,7 +583,7 @@ pub fn report_rects(cx: &App) {
     let Some(st) = cx.try_global::<TrayState>() else { return };
     let Some(snap) = &st.snap else { return };
     let Some((glass, unit)) = glass_and_unit(cx) else { return };
-    let edge = host::dock_edge(cx);
+    let edge = host::dock_edge(cx).upright();
     let axes = |r| rf_win::dock::layout::edge_axes(r, edge);
     let glass = axes(glass);
     let mut rects: Vec<(IconKey, Rect)> = Vec::with_capacity(snap.icons.len());
@@ -733,7 +733,7 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
             .cursor_pointer()
             .when(chevron_hot, |d| d.bg(if target == Some(DropTarget::Chevron) { drop_bg } else { hover_bg }))
             .when(pressed == Some(Source::Chevron), |d| d.bg(press_bg))
-            .child(Icon::new(L::ChevronUp).size(px(14. * k)).text_color(pal.text_secondary().hsla()));
+            .child(Icon::new(if host::dock_edge(cx) == rf_win::dock::layout::DockEdge::Top { L::ChevronDown } else { L::ChevronUp }).size(px(14. * k)).text_color(pal.text_secondary().hsla()));
         row = row.child(wire(chevron, Source::Chevron));
     }
     Some(
@@ -1028,7 +1028,7 @@ fn sync_tip_block(cx: &mut App) {
 fn drop_target_at(cursor: (i32, i32), cx: &App) -> Option<DropTarget> {
     let st = cx.try_global::<TrayState>()?;
     let (glass, unit) = glass_and_unit(cx)?;
-    let edge = host::dock_edge(cx);
+    let edge = host::dock_edge(cx).upright();
     if edge.is_vertical() {
         if overflow_rect(cx).is_some_and(|r| r.contains(cursor.0, cursor.1)) {
             return Some(ts::drop_target(&Geometry { glass: Rect::new(0, 0, 0, 0), scale: unit, visible: st.lay.visible.len(), chevron: false, overflow: overflow_rect(cx) }, cursor));

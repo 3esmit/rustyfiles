@@ -11,7 +11,7 @@ use rf_win::sysstatus::bluetooth::{BluetoothSnapshot, Power};
 use rf_win::sysstatus::inuse::InUse;
 use rf_win::sysstatus::toggles::PowerMode;
 use rf_win::sysstatus::media::{MediaSession, Timeline};
-use rf_win::sysstatus::network::{DnsOwner, Link, NetworkGlyph, NetworkSnapshot, Reach, dns_owner, router_page, wifi_steps};
+use rf_win::sysstatus::network::{DnsOwner, Link, NetworkGlyph, NetworkSnapshot, Reach, SIGN_IN_PAGE, dns_owner, router_page, wifi_steps};
 use rf_win::sysstatus::power::BatterySnapshot;
 use rf_win::sysstatus::wifi::{Listing, WifiSnapshot};
 
@@ -557,6 +557,9 @@ pub struct QuickState {
     pub awake: bool,
     /// `None`: Windows tells no power mode here, and there is no such button.
     pub power: Option<PowerMode>,
+    /// Windows' energy saver (battery saver before it) is on. It holds the power mode at best power efficiency: a mode asked for
+    /// then is taken and at once undone, and Windows' own Settings do not let the mode be changed while it is on.
+    pub saver: bool,
 }
 
 impl Quick {
@@ -601,11 +604,22 @@ impl Quick {
         }
     }
 
+    /// The page a press opens now: [`Quick::page`], and for the power mode, while energy saver holds it, Windows' page of energy
+    /// saver, where it is turned off. (Before, the press asked for the next mode, Windows put efficiency back, and the button
+    /// seemed to do nothing.)
+    pub fn page_at(self, s: &QuickState) -> Option<&'static str> {
+        match self {
+            Quick::Power if s.saver => Some("ms-settings:batterysaver"),
+            _ => self.page(),
+        }
+    }
+
     pub fn icon(self, s: &QuickState) -> L {
         match self {
             Quick::Dark => L::Moon,
             Quick::Awake => L::Coffee,
             Quick::Power => match s.power {
+                _ if s.saver => L::Leaf,
                 Some(PowerMode::Efficiency) => L::Leaf,
                 Some(PowerMode::Performance) => L::Zap,
                 _ => L::Gauge,
@@ -623,7 +637,7 @@ impl Quick {
         match self {
             Quick::Dark => s.dark,
             Quick::Awake => s.awake,
-            Quick::Power => s.power.is_some_and(|m| m != PowerMode::Balanced),
+            Quick::Power => s.saver || s.power.is_some_and(|m| m != PowerMode::Balanced),
             _ => false,
         }
     }
@@ -631,6 +645,7 @@ impl Quick {
     /// What the button says under the pointer: its name, and for the power mode which one it is at.
     pub fn tip(self, s: &QuickState, w: Words) -> &'static str {
         match (self, s.power) {
+            (Quick::Power, _) if s.saver => (w.tr)("Güç modu: enerji tasarrufu açık"),
             (Quick::Power, Some(PowerMode::Efficiency)) => (w.tr)("Güç modu: en iyi verimlilik"),
             (Quick::Power, Some(PowerMode::Performance)) => (w.tr)("Güç modu: en iyi performans"),
             (Quick::Power, _) => (w.tr)("Güç modu: dengeli"),
@@ -719,18 +734,28 @@ pub fn signal_word(bars: u8, w: Words) -> &'static str {
     }
 }
 
+/// What a connection that is there says of how far it reaches: connected, a sign-in wanted first (Windows' "Action needed"), or
+/// no internet.
+pub fn reach_word(reach: Reach, w: Words) -> &'static str {
+    match reach {
+        Reach::Internet => (w.tr)("Bağlı"),
+        Reach::SignIn => (w.tr)("Eylem gerekiyor"),
+        Reach::Local | Reach::None => (w.tr)("İnternet yok"),
+    }
+}
+
 pub fn network_text(s: &NetworkSnapshot, w: Words) -> TileText {
     let tr = w.tr;
     let t = |title: String, subtitle: String, active: bool| TileText { title, subtitle, active };
     match &s.link {
         Link::Disconnected => t(tr("Ağ").into(), tr("Bağlı değil").into(), false),
-        Link::Ethernet => t("Ethernet".into(), if s.reach == Reach::Internet { tr("Bağlı") } else { tr("İnternet yok") }.into(), true),
+        Link::Ethernet => t("Ethernet".into(), reach_word(s.reach, w).into(), true),
         Link::WiFi { name, bars } => {
             let title = if name.trim().is_empty() { "Wi-Fi".to_string() } else { name.clone() };
-            let state = if s.reach == Reach::Internet { signal_word(*bars, w) } else { tr("İnternet yok") };
+            let state = if s.reach == Reach::Internet { signal_word(*bars, w) } else { reach_word(s.reach, w) };
             t(title, format!("Wi-Fi · {state}"), true)
         }
-        Link::Cellular => t(tr("Hücresel").into(), if s.reach == Reach::Internet { tr("Bağlı") } else { tr("İnternet yok") }.into(), true),
+        Link::Cellular => t(tr("Hücresel").into(), reach_word(s.reach, w).into(), true),
         Link::Other => t(tr("Ağ").into(), tr("Bağlı").into(), true),
     }
 }
@@ -744,8 +769,7 @@ pub fn wired_text(enabled: bool, net: Option<&NetworkSnapshot>, w: Words) -> Til
         return t(tr("Kapalı"), false);
     }
     match net.map(|n| (&n.link, n.reach)) {
-        Some((Link::Ethernet, Reach::Internet)) => t(tr("Bağlı"), true),
-        Some((Link::Ethernet, _)) => t(tr("İnternet yok"), true),
+        Some((Link::Ethernet, reach)) => t(reach_word(reach, w), true),
         _ => t(tr("Bağlı değil"), true),
     }
 }
@@ -848,10 +872,11 @@ pub fn network_rows(s: &NetworkSnapshot, w: Words) -> Vec<NetRow> {
     let row = |name: &'static str, value: String, open: Option<String>| NetRow { name: tr(name).to_string(), value, open };
     let state = match (&s.link, s.reach) {
         (Link::Disconnected, _) => tr("Bağlı değil"),
-        (_, Reach::Internet) => tr("Bağlı"),
-        _ => tr("İnternet yok"),
+        (_, reach) => reach_word(reach, w),
     };
-    let mut rows = vec![row("Durum", state.to_string(), None)];
+    // (a network that wants a sign-in: its state is the way to the sign-in page, as Windows' "Open browser" is)
+    let sign_in = (s.link != Link::Disconnected && s.reach == Reach::SignIn).then(|| SIGN_IN_PAGE.to_string());
+    let mut rows = vec![row("Durum", state.to_string(), sign_in)];
     if let Some(a) = s.address.as_ref().filter(|a| !a.trim().is_empty()) {
         rows.push(row("IP adresi", a.clone(), None));
     }
@@ -995,6 +1020,78 @@ pub enum BatteryTone {
     Charging,
     Low,
     Critical,
+}
+
+/// The battery button with `dock_battery_block` on, drawn as Samsung's One UI 7 draws its status bar battery: a rounded block whose
+/// background fills from the left as far as the level, with the number in it and before the number a small picture of the state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatteryBlock {
+    /// How far the background is filled, 0..=1.
+    pub fill: f32,
+    /// The number in it ("85"), without the percent sign as on the phone; empty when Windows does not know the level.
+    pub number: String,
+    /// A bolt while it charges, an exclamation mark (`L::TriangleAlert`, drawn as a bare "!") when it is all but empty, a leaf with
+    /// battery saver.
+    pub glyph: Option<L>,
+    /// The fill's colour: the text's, green while it charges, orange and red as it runs low.
+    pub tone: BatteryTone,
+}
+
+pub fn battery_block(s: &BatterySnapshot) -> BatteryBlock {
+    let tone = battery_tone(s);
+    BatteryBlock {
+        fill: s.percent.map_or(0.0, |p| f32::from(p.min(100)) / 100.0),
+        number: s.percent.map(|p| p.to_string()).unwrap_or_default(),
+        // (the block shows no symbol, so the bolt is its picture too; and with the red fill only a sliver wide, the "!" is what
+        // says the battery is all but empty, as the plain symbol's warning battery does. It wins over battery saver's leaf, which
+        // Windows turns on by itself at 20 % and so would always be there by then.)
+        glyph: if s.charging {
+            Some(L::Zap)
+        } else if tone == BatteryTone::Critical {
+            Some(L::TriangleAlert)
+        } else {
+            s.saver.then_some(L::Leaf)
+        },
+        tone,
+    }
+}
+
+/// The outline of the battery block's fill: the block's rounded rectangle (`w` by `h`, corners `r`) cut off at `fill_w` from its
+/// left. A plain bar rounded on its left only follows the block's corners while it is at least a corner wide; at a few percent it
+/// is narrower than the corner, and its square ends stuck out over the block's rounded edge. Points clockwise from the top left
+/// corner's curve, in the block's own coordinates; empty when nothing is filled.
+pub fn battery_fill_outline(w: f32, h: f32, r: f32, fill_w: f32) -> Vec<(f32, f32)> {
+    if fill_w <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return Vec::new();
+    }
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    // the rounded rectangle, each corner a quarter circle of a few straight pieces (at 5 px no one sees the facets)
+    const STEPS: usize = 6;
+    let corners = [(w - r, r, -90.0f32), (w - r, h - r, 0.0), (r, h - r, 90.0), (r, r, 180.0)];
+    let mut shape = Vec::with_capacity(4 * (STEPS + 1));
+    for (cx, cy, start) in corners {
+        for i in 0..=STEPS {
+            let a = (start + 90.0 * i as f32 / STEPS as f32).to_radians();
+            shape.push((cx + r * a.cos(), cy + r * a.sin()));
+        }
+    }
+    if fill_w >= w {
+        return shape;
+    }
+    // keep what lies left of `fill_w` (the shape is convex, so one cut along a single line is the whole clip)
+    let mut out = Vec::with_capacity(shape.len() + 2);
+    for i in 0..shape.len() {
+        let (a, b) = (shape[i], shape[(i + 1) % shape.len()]);
+        let (a_in, b_in) = (a.0 <= fill_w, b.0 <= fill_w);
+        if a_in {
+            out.push(a);
+        }
+        if a_in != b_in {
+            let t = (fill_w - a.0) / (b.0 - a.0);
+            out.push((fill_w, a.1 + t * (b.1 - a.1)));
+        }
+    }
+    out
 }
 
 /// The battery's tone, from its last reading. 25 % and 15 % are where the orange and the red start.
@@ -1396,6 +1493,10 @@ mod tests {
         assert_eq!(pairs(&eth, EN), [pair("Status", "Connected"), pair("IP address", "192.168.1.20")]);
         assert_eq!(network_rows(&net(Link::Ethernet, Reach::Local), EN)[0].value, "No internet");
         assert_eq!(network_rows(&net(Link::Disconnected, Reach::None), TR)[0].value, "Bağlı değil");
+        // a network that wants a sign-in: the state says so and is the way to the sign-in page
+        let portal = network_rows(&net(Link::WiFi { name: "Train".into(), bars: 4 }, Reach::SignIn), EN);
+        assert_eq!((portal[0].value.as_str(), portal[0].open.as_deref()), ("Action needed", Some(SIGN_IN_PAGE)));
+        assert_eq!(network_rows(&net(Link::Ethernet, Reach::Local), EN)[0].open, None);
         // the modem (a click opens its own pages), whose the name servers are, the speed
         eth.gateway = Some("192.168.1.1".into());
         eth.dns = vec!["fe80::1".into(), "1.1.1.1".into(), "1.0.0.1".into(), "192.168.1.1".into()];
@@ -1516,7 +1617,7 @@ mod tests {
     #[test]
     fn the_quick_buttons_are_the_ones_not_hidden_and_say_what_they_are_at() {
         let none = |_: &str| false;
-        let state = QuickState { dark: true, awake: false, power: Some(PowerMode::Balanced) };
+        let state = QuickState { dark: true, awake: false, power: Some(PowerMode::Balanced), saver: false };
         assert_eq!(quick_buttons(&none, &state), Quick::ALL);
         // no power mode told by Windows: no such button
         let no_power = QuickState { power: None, ..state };
@@ -1528,7 +1629,7 @@ mod tests {
         assert!(quick_buttons(&|k| k == "quick", &state).is_empty());
         // lit, symbol and words
         assert!(Quick::Dark.lit(&state) && !Quick::Awake.lit(&state) && !Quick::Power.lit(&state) && !Quick::Cast.lit(&state));
-        let fast = QuickState { power: Some(PowerMode::Performance), awake: true, dark: false };
+        let fast = QuickState { power: Some(PowerMode::Performance), awake: true, dark: false, saver: false };
         assert!(Quick::Power.lit(&fast) && Quick::Awake.lit(&fast) && !Quick::Dark.lit(&fast));
         assert_eq!([Quick::Power.icon(&state), Quick::Power.icon(&fast), Quick::Power.icon(&QuickState { power: Some(PowerMode::Efficiency), ..state })], [L::Gauge, L::Zap, L::Leaf]);
         assert_eq!(Quick::Power.tip(&state, TR), "Güç modu: dengeli");
@@ -1543,6 +1644,16 @@ mod tests {
         }
         assert_eq!(Quick::ALL.iter().filter(|q| q.page().is_some()).count(), 4);
         assert_eq!(Quick::NightLight.page(), Some("ms-settings:nightlight"));
+        // energy saver holds the power mode: the button says so and opens energy saver's page instead of asking for a mode Windows
+        // would undo; the other buttons are not touched by it
+        let held = QuickState { saver: true, ..state };
+        assert_eq!((Quick::Power.icon(&held), Quick::Power.lit(&held)), (L::Leaf, true));
+        assert_eq!(Quick::Power.tip(&held, EN), "Power mode: energy saver is on");
+        assert_eq!(Quick::Power.page_at(&held), Some("ms-settings:batterysaver"));
+        assert_eq!(Quick::Power.page_at(&state), None, "without energy saver a press switches the mode itself");
+        for q in Quick::ALL.into_iter().filter(|q| *q != Quick::Power) {
+            assert_eq!(q.page_at(&held), q.page(), "{q:?}");
+        }
         // the parts that can be hidden have names in both languages too
         for part in PARTS {
             assert!(!part_name(part, TR).is_empty() && !part_name(part, EN).is_empty(), "{part}");
@@ -1656,6 +1767,11 @@ mod tests {
         assert_eq!(network_text(&net(Link::Ethernet, Reach::Local), EN).subtitle, "No internet");
         assert_eq!(network_text(&net(Link::Cellular, Reach::Internet), EN).title, "Mobile data");
         assert_eq!(network_text(&net(Link::Other, Reach::Internet), TR).subtitle, "Bağlı");
+        // a train's Wi-Fi before its sign-in page: Windows' "Action needed", not a strength that reads as connected
+        let train = net(Link::WiFi { name: "Train".into(), bars: 4 }, Reach::SignIn);
+        assert_eq!(network_text(&train, TR).subtitle, "Wi-Fi · Eylem gerekiyor");
+        assert_eq!(network_text(&train, EN).subtitle, "Wi-Fi · Action needed");
+        assert_eq!(wired_text(true, Some(&net(Link::Ethernet, Reach::SignIn)), EN).subtitle, "Action needed");
     }
 
     #[test]
@@ -1671,6 +1787,48 @@ mod tests {
         assert!(!bluetooth_text(&bt(Power::Disabled, &[]), TR).active);
         // a radio that is off lists nobody even if a stale name were there
         assert_eq!(bluetooth_text(&bt(Power::Off, &["Kulaklık"]), TR).subtitle, "Kapalı");
+    }
+
+    #[test]
+    fn the_battery_blocks_fill_stays_inside_its_rounded_corners() {
+        let (w, h, r) = (32.0f32, 16.0f32, 5.0f32);
+        // whether the rounded block covers a point
+        let inside = |x: f32, y: f32| {
+            let (cx, cy) = (x.clamp(r, w - r), y.clamp(r, h - r));
+            (x - cx).powi(2) + (y - cy).powi(2) <= r * r + 0.01
+        };
+        for fill_w in [0.5, 2.9, 3.5, 5.0, 12.0, 31.0, 32.0] {
+            let pts = battery_fill_outline(w, h, r, fill_w);
+            assert!(pts.len() >= 3, "{fill_w}: a shape");
+            for &(x, y) in &pts {
+                assert!(inside(x, y), "{fill_w}: ({x}, {y}) is outside the block");
+                assert!(x <= fill_w + 0.001, "{fill_w}: ({x}, {y}) is past the level");
+            }
+        }
+        // 9 %: a sliver, starting lower than the block's top where the corner curves away
+        let sliver = battery_fill_outline(w, h, r, 32.0 * 0.09);
+        let top = sliver.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+        assert!(top > 0.5, "the sliver starts below the block's top ({top})");
+        assert!(battery_fill_outline(w, h, r, 0.0).is_empty());
+    }
+
+    #[test]
+    fn the_battery_block_fills_to_the_level_and_says_the_state_before_the_number() {
+        let full = battery_block(&bat(Some(80), false, true, false));
+        assert_eq!(full, BatteryBlock { fill: 0.8, number: "80".into(), glyph: None, tone: BatteryTone::Plain });
+        let charging = battery_block(&bat(Some(45), true, true, false));
+        assert_eq!((charging.glyph, charging.tone), (Some(L::Zap), BatteryTone::Charging));
+        let low = battery_block(&bat(Some(12), false, false, false));
+        assert_eq!((low.glyph, low.tone, low.number.as_str()), (Some(L::TriangleAlert), BatteryTone::Critical, "12"));
+        assert_eq!(battery_block(&bat(Some(30), false, false, true)).glyph, Some(L::Leaf));
+        // all but empty with battery saver on (Windows turns it on by itself): the "!" and not the leaf
+        assert_eq!(battery_block(&bat(Some(9), false, false, true)).glyph, Some(L::TriangleAlert));
+        // low but not yet red keeps the leaf
+        assert_eq!(battery_block(&bat(Some(20), false, false, true)).glyph, Some(L::Leaf));
+        // charging at a low level is the bolt
+        assert_eq!(battery_block(&bat(Some(11), true, true, false)).glyph, Some(L::Zap));
+        let unknown = battery_block(&bat(None, false, true, false));
+        assert_eq!((unknown.fill, unknown.number.as_str()), (0.0, ""));
     }
 
     #[test]
@@ -1693,7 +1851,7 @@ mod tests {
         assert_eq!(sound_device_text(&s, TR), "Hoparlör");
         assert_eq!(sound_device_text(&AudioSnapshot { available: true, ..Default::default() }, TR), "Ses aygıtı");
         assert_eq!(sound_device_text(&AudioSnapshot { available: true, ..Default::default() }, EN), "Sound device");
-        let m = MediaSession { app: "Spotify".into(), title: "Şarkı".into(), artist: "Sanatçı".into(), playing: true, can_previous: true, can_next: true, can_toggle: true, artwork: None };
+        let m = MediaSession { app: "Spotify".into(), title: "Şarkı".into(), artist: "Sanatçı".into(), playing: true, can_previous: true, can_next: true, can_toggle: true, can_seek: true, artwork: None };
         assert_eq!(media_lines(&m, TR), ("Spotify".into(), "Şarkı".into(), "Sanatçı".into()));
         let untitled = MediaSession { title: " ".into(), artist: "x".into(), ..m.clone() };
         assert_eq!(media_lines(&untitled, TR), ("Spotify".into(), "Spotify".into(), String::new()));
@@ -1802,8 +1960,9 @@ mod tests {
     fn every_turkish_text_the_model_uses_has_an_english_pair() {
         // (tr_en panics on a missing pair; this walks every state)
         for link in [Link::Disconnected, Link::Ethernet, Link::WiFi { name: "a".into(), bars: 4 }, Link::Cellular, Link::Other] {
-            for reach in [Reach::None, Reach::Local, Reach::Internet] {
+            for reach in [Reach::None, Reach::Local, Reach::SignIn, Reach::Internet] {
                 let _ = network_text(&net(link.clone(), reach), EN);
+                let _ = network_rows(&net(link.clone(), reach), EN);
             }
         }
         for p in [Power::Off, Power::On, Power::Disabled] {
@@ -1816,7 +1975,7 @@ mod tests {
             let _ = signal_word(bars, EN);
         }
         let _ = sound_device_text(&AudioSnapshot::default(), EN);
-        let _ = media_lines(&MediaSession { app: String::new(), title: String::new(), artist: String::new(), playing: false, can_previous: false, can_next: false, can_toggle: false, artwork: None }, EN);
+        let _ = media_lines(&MediaSession { app: String::new(), title: String::new(), artist: String::new(), playing: false, can_previous: false, can_next: false, can_toggle: false, can_seek: false, artwork: None }, EN);
     }
 }
 

@@ -369,6 +369,15 @@ extension SettingsContent {
 
     static func advancedRows() -> [SettingsRow] {
         let login = SMAppService.mainApp.status == .enabled
+        // (made here and not in the list below: the list is long, and each card in it makes the compiler's work on it longer)
+        let barLook = SettingsRow.card(
+            title: String(localized: "Bar look"),
+            detail: String(localized: "HyperSearch becomes a narrow bar with round corners that opens in the upper part of the screen."), icon: "sparkles",
+            control: .toggle(get: { AppSettings.hyperSearchBar }, set: { AppSettings.hyperSearchBar = $0 }))
+        let barPosition = SettingsRow.card(
+            title: String(localized: "Bar position"),
+            detail: String(localized: "Drag the bar by its icon. A double click on the icon puts it back in its own place."), icon: "layout-panel-top",
+            control: .buttons([(String(localized: "Reset"), { AppSettings.hyperSearchBarMoved = .zero })]))
         return [
             .section(String(localized: "Starting and closing")),
             .card(
@@ -398,8 +407,23 @@ extension SettingsContent {
                 title: String(localized: "Shortcut that opens rustyfiles from any app"),
                 detail: String(localized: "Like Win+E on Windows: a new window at Home, whatever app is in front."), icon: "keyboard",
                 control: .choice(
-                    options: [("", String(localized: "None"))] + GlobalHotKey.choices.map { ($0.id, $0.title) },
+                    // the key HyperSearch holds is not offered here, nor this one there
+                    options: [("", String(localized: "None"))]
+                        + GlobalHotKey.choices.filter { !AppSettings.hyperSearch || $0.id != AppSettings.hyperSearchHotKey }.map { ($0.id, $0.title) },
                     get: { AppSettings.globalHotKey }, set: { AppSettings.globalHotKey = $0 })),
+            .card(
+                title: "HyperSearch",
+                detail: String(localized: "A search field over whatever app is in front: it finds apps, files and folders by name. Return opens the item or starts the app, ⌘Return shows it in its folder."),
+                icon: "search",
+                control: .toggle(get: { AppSettings.hyperSearch }, set: { AppSettings.hyperSearch = $0 })),
+            .card(
+                title: String(localized: "Shortcut that opens HyperSearch"),
+                detail: String(localized: "It works from any app while rustyfiles is running."), icon: "keyboard",
+                control: .choice(
+                    options: GlobalHotKey.searchChoices.filter { $0.id != AppSettings.globalHotKey }.map { ($0.id, $0.title) },
+                    get: { AppSettings.hyperSearchHotKey }, set: { AppSettings.hyperSearchHotKey = $0 })),
+            barLook,
+            barPosition,
             .card(
                 title: String(localized: "Open disks when they're connected"),
                 detail: String(localized: "A USB stick, a card or a disk image opens in a tab, as Finder does."), icon: "hard-drive",
@@ -459,7 +483,7 @@ extension SettingsContent {
                 control: .toggle(get: { AppSettings.scriptState }, set: { AppSettings.scriptState = $0 })),
             .section(String(localized: "Settings and files")),
             .card(
-                title: String(localized: "Settings file"), detail: nil, icon: "file-cog",
+                title: String(localized: "Settings file"), detail: String(localized: "Export all settings to a file, or import them from one."), icon: "file-cog",
                 control: .buttons([
                     (String(localized: "Export…"), { SettingsFile.export() }),
                     (String(localized: "Import…"), { SettingsFile.importFile() }),

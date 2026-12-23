@@ -61,12 +61,22 @@ impl SortSpec {
         if self.key == key {
             Self { dir: self.dir.flip(), ..self }
         } else {
-            let dir = match key {
-                SortKey::Modified | SortKey::Created | SortKey::Size => SortDir::Desc,
-                _ => SortDir::Asc,
-            };
-            Self { key, dir, ..self }
+            self.with_key(key)
         }
+    }
+
+    /// Choosing `key` from the Sort menu: the same key stays as it is, a new key starts in its natural direction, as a header
+    /// click does (issue 4521: the menu kept the old direction, so "Date modified" after a sort by name came oldest first, and a
+    /// second trip to the menu was needed for the newest first that File Explorer gives).
+    pub fn with_key(self, key: SortKey) -> Self {
+        if self.key == key {
+            return self;
+        }
+        let dir = match key {
+            SortKey::Modified | SortKey::Created | SortKey::Size => SortDir::Desc,
+            _ => SortDir::Asc,
+        };
+        Self { key, dir, ..self }
     }
 
     /// Folders before files (or the reverse), when the spec asks; `None` = decided by the key.
@@ -196,6 +206,16 @@ impl SortSpec {
 
     /// Sorts indices into `entries` (we sort indices, not entries, so re-sorting is cheap).
     pub fn sort_indices(&self, entries: &[Entry], idx: &mut [u32]) {
+        // Directory listings often arrive in name order. For a large listing, checking that
+        // order avoids building a key for every name when there is nothing to rearrange.
+        if self.key == SortKey::Name
+            && idx.len() >= 20_000
+            // A change at the end is common after a listing is updated.
+            && self.compare(&entries[idx[idx.len() - 2] as usize], &entries[idx[idx.len() - 1] as usize]) != Ordering::Greater
+            && idx.windows(2).all(|w| self.compare(&entries[w[0] as usize], &entries[w[1] as usize]) != Ordering::Greater)
+        {
+            return;
+        }
         if !self.names_decide() {
             idx.sort_unstable_by(|&x, &y| self.compare(&entries[x as usize], &entries[y as usize]));
             return;
@@ -974,6 +994,25 @@ mod tests {
     }
 
     #[test]
+    fn large_name_sorts_keep_the_requested_order() {
+        let entries: Vec<Entry> = (0..25_000)
+            .map(|i| e(&format!("item {i}"), if i < 100 { EntryKind::Dir } else { EntryKind::File }, 0, 0))
+            .collect();
+        for dir in [SortDir::Asc, SortDir::Desc] {
+            let spec = SortSpec { dir, ..SortSpec::default() };
+            let mut indices: Vec<u32> = (0..entries.len() as u32).collect();
+            spec.sort_indices(&entries, &mut indices);
+            let sorted = indices.clone();
+            spec.sort_indices(&entries, &mut indices);
+            assert_eq!(indices, sorted);
+            indices.reverse();
+            spec.sort_indices(&entries, &mut indices);
+            assert!(indices.windows(2).all(|w| spec.compare(&entries[w[0] as usize], &entries[w[1] as usize]) != Ordering::Greater));
+            assert_eq!(indices, sorted);
+        }
+    }
+
+    #[test]
     fn signs_stand_before_digits_and_digits_before_letters() {
         let mut v = vec!["2_test.txt", "a.txt", "1_test.txt", "_test.txt", "~x", "[x]", "9"];
         v.sort_by(|a, b| natural_cmp(a, b));
@@ -1147,6 +1186,20 @@ mod tests {
         assert_eq!(idx, vec![1, 2, 0]);
         let s = s.toggled(SortKey::Size);
         assert_eq!(s.dir, SortDir::Asc);
+    }
+
+    /// Issue 4521: the Sort menu starts a new key in its natural direction (dates and size newest or biggest first, as File
+    /// Explorer does) and leaves the sort alone when the key it already has is chosen.
+    #[test]
+    fn the_sort_menu_starts_a_date_newest_first() {
+        let by_name = SortSpec::default();
+        assert_eq!(by_name.with_key(SortKey::Modified).dir, SortDir::Desc);
+        assert_eq!(by_name.with_key(SortKey::Created).dir, SortDir::Desc);
+        assert_eq!(by_name.with_key(SortKey::Size).dir, SortDir::Desc);
+        let newest = by_name.with_key(SortKey::Modified);
+        assert_eq!(newest.with_key(SortKey::Type).dir, SortDir::Asc);
+        let oldest = SortSpec { dir: SortDir::Asc, ..newest };
+        assert_eq!(oldest.with_key(SortKey::Modified), oldest, "the same key: as it is");
     }
 
     /// Issues 1919 and 1924: an apostrophe stays inside the word, so "Life's" is not "Life'S",

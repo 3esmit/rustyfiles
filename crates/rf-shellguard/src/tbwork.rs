@@ -42,6 +42,12 @@ impl DockEdge {
         matches!(self, DockEdge::Left | DockEdge::Right)
     }
 
+    /// The edge whose axes an island's own CONTENT is laid out in. A row reads from left to right on the top edge as on the bottom one,
+    /// and a column's cells stand from left to right on the left edge as on the right one: the content is turned, never mirrored.
+    pub fn upright(self) -> DockEdge {
+        if self.is_vertical() { DockEdge::Right } else { DockEdge::Bottom }
+    }
+
     /// The margin index (`Rect` margins are [left, top, right, bottom]) that grows when a side island's glass is lowered by a thin
     /// dock towards the screen's interior: the edge opposite the dock's own edge.
     pub fn inward_margin(self) -> usize {

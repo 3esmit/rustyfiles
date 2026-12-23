@@ -9,10 +9,6 @@ publish.workspace = true
 name = "rustyfiles"
 path = "src/main.rs"
 
-[[bin]]
-name = "directlook"
-path = "src/bin/directlook.rs"
-
 [dependencies]
 # the speed test asks rustyfiles.com for a short result link (already in the tree through velopack)
 # socks-proxy: a SOCKS5 proxy in ALL_PROXY is used, not refused (issue 1243: the update check failed with "Connection refused"). The
@@ -24,6 +20,8 @@ path = "src/bin/directlook.rs"
 ureq = { version = "~3.5", features = ["socks-proxy", "win-system-proxy"] }
 sha2.workspace = true
 rf-core.workspace = true
+rf-i18n.workspace = true
+rf-settings.workspace = true
 # the Open/Save dialog request types (the DLL itself is a separate build output)
 rf-dialog = { path = "../rf-dialog" }
 rf-archive.workspace = true
@@ -58,7 +56,7 @@ unicode-segmentation = "1"
 rf-win.workspace = true
 rf-elevate = { path = "../rf-elevate" }
 # installer and auto-update (GitHub Releases)
-velopack = "=1.2.161"
+velopack = { version = "=1.2.161", features = ["public-utils"] }
 
 # rf-gpui's Windows layer: the program's own entry points into it (drag and drop effects, smooth wheel, frame light/dark)
 gpui_platform_windows = "=0.3.0"
@@ -69,6 +67,8 @@ windows.workspace = true
 rf-linux.workspace = true
 
 [dev-dependencies]
+# each test thread keeps its own language (tests switch languages in parallel)
+rf-i18n = { workspace = true, features = ["test-threads"] }
 png = "0.18"
 flate2.workspace = true
 memchr = "2"

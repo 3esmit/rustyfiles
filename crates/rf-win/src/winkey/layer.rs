@@ -374,7 +374,12 @@ impl KeyLayer {
     }
 
     fn chord_step(&mut self, k: &RawKey, stand_down: bool, log_only: bool) -> bool {
-        let input = translate(k.vk, k.scan, k.flags, k.down, k.mods);
+        let mut input = translate(k.vk, k.scan, k.flags, k.down, k.mods);
+        // Alt+` left to the program in front (a setting, issue 4712): its press opens nothing and is not swallowed. Only the press of a
+        // closed chord: a release still follows its press (rule 2), and an open switcher still steps with the key.
+        if k.down && input.key == Key::Grave && !self.chord.is_open() && self.shared.grave_left() {
+            input.key = Key::Other;
+        }
         if !k.down {
             // A release always goes through the chord, whatever the layer's state: it is swallowed exactly when its press was.
             let r = self.chord.feed(input);
@@ -388,6 +393,19 @@ impl KeyLayer {
                 self.post_effect(e);
             }
             return r.swallow;
+        }
+        // If Alt is down (LLKHF_ALTDOWN) on a Tab press while no chord is open and the hook never saw Alt go down,
+        // Alt+Tab started in a window our hook could not see (such as an elevated app under UIPI), so Windows' own
+        // switcher is already open. Give the rest of this hold to Windows until Alt is released (issue 4128).
+        if !self.chord.is_open()
+            && !self.held.lalt
+            && !self.held.ralt
+            && input.key == Key::Tab
+            && k.flags & LLKHF_ALTDOWN != 0
+            && !input.injected
+        {
+            self.given_up = true;
+            return false;
         }
         if self.shared.alt_on() && !stand_down && !self.given_up {
             let r = self.chord.feed(input);
@@ -821,6 +839,7 @@ mod tests {
     fn the_layer_comes_back_when_the_heartbeat_does() {
         let mut r = rig();
         r.clock.set(10_000 + STALE_AFTER_MS + 1);
+        r.alt_down();
         assert!(!r.tab_down());
         r.tab_up();
         r.shared.beat(false);
@@ -929,6 +948,24 @@ mod tests {
         // after Alt is let go the next Alt+Tab is ours again
         r.alt_down();
         assert!(r.tab_down());
+    }
+
+    #[test]
+    fn alt_tab_started_behind_uipi_gives_the_hold_to_windows_until_alt_is_released() {
+        let mut r = rig();
+        // Alt down and the first Tab were hidden by UIPI (elevated foreground window); Windows' own Alt+Tab opened
+        // and took focus, so the hook sees the second Tab with LLKHF_ALTDOWN while neither Alt key is tracked as held.
+        assert!(!r.tab_down(), "second Tab passes to Windows' switcher");
+        assert!(!r.tab_up());
+        assert!(!r.tab_down(), "further Tabs in the same hold also pass");
+        assert!(!r.tab_up());
+        assert_eq!(r.posted(), vec![], "our switcher is never opened");
+        assert_eq!(r.mask.sent(), 0);
+        // once Alt is released, the next ordinary Alt+Tab is ours again
+        assert!(!r.alt_up());
+        r.alt_down();
+        assert!(r.tab_down());
+        assert!(matches!(r.posted().as_slice(), [Posted::Chord { effect: Effect::Open { .. }, .. }]));
     }
 
     #[test]
@@ -1883,6 +1920,42 @@ mod tests {
 
     fn open_panel(r: &Rig) {
         r.shared.set_clip_open(true, r.clock.now_ms() + 100_000);
+    }
+
+    // ---------------------------------------------------------------- Alt+` left to the program in front (issue 4712)
+
+    #[test]
+    fn alt_grave_passes_and_opens_nothing_while_it_is_left_to_the_program_in_front() {
+        let mut r = rig();
+        r.shared.set_grave_left(true);
+        r.alt_down();
+        assert!(!r.key(GRAVE, SCAN_GRAVE, true, true), "the press reaches the program in front");
+        assert!(!r.key(GRAVE, SCAN_GRAVE, false, true), "and so does its release");
+        r.alt_up();
+        assert_eq!(r.posted(), vec![], "no switcher opened");
+        assert_eq!(r.mask.sent(), 0, "nothing was swallowed, so Alt needs no mask");
+    }
+
+    #[test]
+    fn alt_grave_opens_the_switcher_for_the_front_app_while_the_setting_is_off() {
+        let mut r = rig();
+        r.alt_down();
+        assert!(r.key(GRAVE, SCAN_GRAVE, true, true));
+        assert!(r.key(GRAVE, SCAN_GRAVE, false, true), "its release follows its press");
+        assert!(matches!(r.posted().as_slice(), [Posted::Chord { effect: Effect::Open { scope: Scope::ThisApp, .. }, .. }]));
+    }
+
+    #[test]
+    fn the_key_above_tab_still_steps_a_switcher_alt_tab_opened_while_alt_grave_is_left() {
+        let mut r = rig();
+        r.shared.set_grave_left(true);
+        r.alt_down();
+        assert!(r.tab_down());
+        r.tab_up();
+        assert!(r.key(GRAVE, SCAN_GRAVE, true, true), "inside the open switcher the key still steps");
+        assert!(r.key(GRAVE, SCAN_GRAVE, false, true));
+        let effects: Vec<Effect> = r.posted().into_iter().filter_map(|p| match p { Posted::Chord { effect, .. } => Some(effect), _ => None }).collect();
+        assert!(matches!(effects.as_slice(), [Effect::Open { scope: Scope::AllWindows, .. }, Effect::Step { backwards: false }]), "{effects:?}");
     }
 
     // ---------------------------------------------------------------- Ctrl+Shift+Esc

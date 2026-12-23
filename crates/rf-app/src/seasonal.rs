@@ -10,7 +10,7 @@
 
 use gpui_kit::*;
 
-use crate::settings::Settings;
+use crate::settings::{Settings, SnowConfig};
 
 /// A season of decorations: its first and its last day (year, month, day), both included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +43,12 @@ pub fn on(cx: &App) -> bool {
 /// Whether the Dock is decorated by these settings: the decorations are on and not kept off the Dock (`seasonal_decor_no_dock`).
 pub fn dock_decorated(s: &Settings) -> bool {
     s.seasonal_decor && !s.seasonal_decor_no_dock
+}
+
+/// Whether snow falls over the desktop now: its own switch is on and a season holds today. Apart from [`on`]: the resting
+/// decorations can stay off while the falling snow is on, and the other way round.
+pub fn desktop_snow_on(cx: &App) -> bool {
+    cx.try_global::<Settings>().is_some_and(|s| s.seasonal_desktop_snow) && season_now().is_some()
 }
 
 /// [`on`] for the Dock and its Start menu: the snow and the frost there can be turned off on their own, while the windows keep theirs.
@@ -249,6 +255,79 @@ fn stroke(points: &[Point<Pixels>], width: f32) -> Option<Path> {
     b.build().ok()
 }
 
+
+// ------------------------------------------------------------------------------------------------ snow falling over the desktop
+
+/// One flake at one moment: place (logical px in the desktop), radius and strength (0 to 1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Flake {
+    pub x: f32,
+    pub y: f32,
+    pub r: f32,
+    pub a: f32,
+}
+
+/// The flakes over a `w` x `h` desktop at `t` seconds, plain Rust and no shader: each flake's path is worked out from its
+/// number alone (a fixed hash, as the frost's grains are), so nothing is kept between frames and nothing is allocated but
+/// the list itself. Bigger flakes are nearer: they fall faster, sway wider and show stronger. The count follows the area
+/// (the amount names the count on 1920x1080) and never passes 320 on one desktop, however big the monitor or the amount.
+pub fn flakes(w: f32, h: f32, snow: SnowConfig, t: f32) -> Vec<Flake> {
+    if w < 8.0 || h < 8.0 {
+        return Vec::new();
+    }
+    let snow = snow.clamped();
+    let count = ((f32::from(snow.amount) * (w * h) / (1920.0 * 1080.0)).round() as usize).clamp(12, 320);
+    (0..count)
+        .map(|i| {
+            // a fixed sequence per flake (xorshift on its number): the same flake keeps its size and its lane
+            let mut seed = 0x9E37_79B9u32 ^ (i as u32).wrapping_mul(0x85EB_CA6B);
+            let mut next = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed % 10_000) as f32 / 10_000.0
+            };
+            let lane = next();
+            let start = next();
+            let depth = next();
+            let phase = next() * std::f32::consts::TAU;
+            let r = (1.5 + depth * 3.5) * f32::from(snow.size) / 100.0;
+            let fall = (26.0 + depth * 46.0) * f32::from(snow.speed) / 100.0;
+            // wrapped over a little more than the height, so a flake leaves at the bottom before it is back at the top
+            let y = (start * (h + 24.0) + fall * t).rem_euclid(h + 24.0) - 12.0;
+            let sway = (t * (0.35 + depth * 0.4) + phase).sin() * (6.0 + depth * 14.0) * f32::from(snow.sway) / 100.0;
+            let drift = t * 4.0;
+            let x = (lane * (w + 40.0) + sway + drift).rem_euclid(w + 40.0) - 20.0;
+            Flake { x, y, r, a: 0.45 + depth * 0.50 }
+        })
+        .collect()
+}
+
+/// The falling snow as one canvas over the wallpaper (the desktop puts it under its icons): white discs with a soft edge
+/// faked by a second, larger, fainter disc, no picture and no texture of its own. It takes no clicks.
+pub fn falling_snow(snow: SnowConfig, t: f32) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let (ox, oy) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+            let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            for f in flakes(w, h, snow, t) {
+                let mut disc = |r: f32, a: f32| {
+                    let b = Bounds::new(point(px(ox + f.x - r), px(oy + f.y - r)), size(px(r * 2.0), px(r * 2.0)));
+                    window.paint_quad(gpui_kit::fill(b, hsla(205. / 360., 0.25, 0.99, a)).corner_radii(px(r)));
+                };
+                disc(f.r * 1.9, f.a * 0.16);
+                disc(f.r, f.a);
+            }
+        },
+    )
+    .absolute()
+    .left(px(0.))
+    .top(px(0.))
+    .size_full()
+    .into_any_element()
+}
+
 // ------------------------------------------------------------------------------------------------ ice on the search fields
 
 /// Frost on a search field, as rime sits on a cold pane (crystals and cracks were tried first and read as damage): a pale icy sheet from each
@@ -346,7 +425,8 @@ fn in_field(x: f32, y: f32, w: f32, h: f32, top: f32, bottom: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Season, snow_outline};
+    use super::{Season, flakes, snow_outline};
+    use crate::settings::SnowConfig;
 
     #[test]
     fn the_dock_can_be_left_undecorated_while_the_windows_keep_their_frost() {
@@ -363,6 +443,54 @@ mod tests {
         assert!(!super::dock_decorated(&s));
         s.seasonal_decor_no_dock = false;
         assert!(!super::dock_decorated(&s));
+    }
+
+    #[test]
+    fn the_falling_snow_falls_wraps_and_stays_in_bounds() {
+        let (w, h) = (1920.0, 1080.0);
+        let snow = SnowConfig::default();
+        let now = flakes(w, h, snow, 10.0);
+        assert_eq!(now.len(), 180, "the amount names the count on 1920x1080");
+        assert_eq!(flakes(w, h, SnowConfig { amount: 60, ..snow }, 10.0).len(), 60);
+        assert_eq!(flakes(w, h, SnowConfig { amount: 320, ..snow }, 10.0).len(), 320);
+        assert!(flakes(7680.0, 4320.0, SnowConfig { amount: 320, ..snow }, 0.0).len() <= 320, "capped on a huge monitor");
+        assert!(flakes(4.0, 1080.0, snow, 0.0).is_empty());
+        for f in &now {
+            assert!(f.x >= -20.0 && f.x <= w + 20.0 && f.y >= -12.0 && f.y <= h + 12.0, "{f:?}");
+            assert!(f.r >= 1.5 && f.r <= 5.0 && (0.45..=0.95).contains(&f.a), "{f:?}");
+        }
+        // a second later every flake is lower, or has wrapped to the top; sizes and strengths do not change
+        let later = flakes(w, h, snow, 11.0);
+        for (a, b) in now.iter().zip(&later) {
+            assert_eq!(a.r, b.r);
+            assert!(b.y > a.y || b.y < 80.0, "fell or wrapped: {a:?} -> {b:?}");
+        }
+        // the same moment is the same snow (no randomness between frames)
+        assert_eq!(now, flakes(w, h, snow, 10.0));
+    }
+
+    #[test]
+    fn the_snow_sliders_change_size_speed_and_sway_and_are_cut_to_their_ranges() {
+        let (w, h) = (1920.0, 1080.0);
+        let snow = SnowConfig::default();
+        // size: every radius scales with the setting
+        let big = flakes(w, h, SnowConfig { size: 200, ..snow }, 10.0);
+        for (a, b) in flakes(w, h, snow, 10.0).iter().zip(&big) {
+            assert!((b.r - a.r * 2.0).abs() < 0.001, "{a:?} -> {b:?}");
+        }
+        // speed: at double speed a flake is where the shipped snow is at double the time
+        let fast = flakes(w, h, SnowConfig { speed: 200, sway: 0, ..snow }, 10.0);
+        let slow = flakes(w, h, SnowConfig { sway: 0, ..snow }, 20.0);
+        for (a, b) in fast.iter().zip(&slow) {
+            assert!((a.y - b.y).abs() < 0.01, "{a:?} -> {b:?}");
+        }
+        // a hand-edited file past every range is cut back, never drawn as asked
+        let wild = SnowConfig { amount: 10_000, size: 10_000, speed: 10_000, sway: 10_000 };
+        assert_eq!(wild.clamped(), SnowConfig { amount: 320, size: 200, speed: 250, sway: 200 });
+        assert_eq!(flakes(w, h, wild, 0.0).len(), 320);
+        assert!(flakes(w, h, wild, 0.0).iter().all(|f| f.r <= 10.0));
+        let none = SnowConfig { amount: 0, size: 0, speed: 0, sway: 0 };
+        assert_eq!(none.clamped(), SnowConfig { amount: 20, size: 50, speed: 25, sway: 0 });
     }
 
     #[test]

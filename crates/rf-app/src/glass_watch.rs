@@ -135,6 +135,22 @@ fn flat_panel_fill(dark: bool, fallback: bool, flat: bool) -> gpui_kit::Hsla {
     c
 }
 
+/// How long a popup whose glass is still starting goes without its plain fill (issue 2147). The engine draws its first frame some
+/// 25 ms after the window is attached, and the watch that tells the view comes every 50 ms: the plain fill was the first thing seen
+/// on every opening (the Start panel opened dark and flat, then turned to glass). Only a glass that is still not running after this
+/// long gets the plain fill, as one that failed does at once.
+pub const STARTING_CLEAR_MS: u64 = 250;
+
+/// Whether a popup paints its plain fill: not over a running glass, not while its glass is starting (for [`STARTING_CLEAR_MS`]),
+/// always when the glass failed or was never attached. Pure.
+pub fn popup_plain(phase: Phase, starting_ms: u64) -> bool {
+    match phase {
+        Phase::Running => false,
+        Phase::Starting => starting_ms >= STARTING_CLEAR_MS,
+        Phase::Failed { .. } => true,
+    }
+}
+
 /// The glass behind one popup window (menu level, dropdown list, flyout). Lives in the popup's view: dropping it, or [`release`],
 /// takes the glass off the window.
 ///
@@ -248,6 +264,7 @@ impl PopupGlass {
                 _ => "the glass engine did not accept the window".into(),
             };
             log::warn!("popup glass: {why}");
+            crate::glass::note_failure(&why);
             rf_win::glass::detach(hwnd); // clears the failed entry
             g.machine.attach_failed(0);
             g.gave_up = true;
@@ -255,9 +272,9 @@ impl PopupGlass {
         g
     }
 
-    /// True while the popup has to paint its plain fill (the glass is starting, failed or never was).
+    /// True while the popup has to paint its plain fill (the glass failed or never was, or has been starting for too long).
     pub fn fallback(&self) -> bool {
-        self.machine.fallback()
+        popup_plain(self.machine.phase, self.started.elapsed().as_millis() as u64)
     }
 
     /// Nothing more to watch (the glass failed for good).
@@ -275,18 +292,19 @@ impl PopupGlass {
         if self.gave_up || !self.attached {
             return false;
         }
-        let before = self.machine.fallback();
+        let before = self.fallback();
         let now_ms = self.started.elapsed().as_millis() as u64;
         match self.machine.observe(&rf_win::glass::state(self.hwnd), now_ms) {
             Act::GiveUp(why) => {
                 log::warn!("popup glass: giving up, the popup keeps its own fill: {why}");
+                crate::glass::note_failure(&why);
                 self.release_glass();
                 self.gave_up = true;
             }
             // (a popup never waits for a retry: it has given up above, for good)
             Act::Retry | Act::Nothing => {}
         }
-        before != self.machine.fallback()
+        before != self.fallback()
     }
 
     fn release_glass(&mut self) {
@@ -336,6 +354,14 @@ pub struct WindowGlass {
 }
 
 impl WindowGlass {
+    /// Tells the glass engine that this window was just brought back to view, so its capture
+    /// exclusion is resent before the next frame (#2780, #4147).
+    pub fn notify_shown(&self) {
+        if self.attached && self.hwnd != 0 {
+            rf_win::glass::shown(self.hwnd);
+        }
+    }
+
     /// One look from the view's render. `want`: the window should have glass (`theme::window_glass`); `base`: the material the window
     /// has without it (what it opened with). Starts the glass, follows the theme, takes it off when no longer wanted.
     pub fn sync<T: 'static>(
@@ -434,6 +460,7 @@ impl WindowGlass {
 
     fn give_up<T: 'static>(&mut self, why: String, window: &mut Window, cx: &mut Context<T>) {
         log::warn!("window glass: giving up on this window, its own material is used: {why}");
+        crate::glass::note_failure(&why);
         self.stop(window);
         self.failed = true;
         cx.notify();
@@ -604,5 +631,16 @@ mod tests {
     #[test]
     fn a_popup_looks_quickly_until_the_glass_runs() {
         assert!(poll_every(false) < poll_every(true));
+    }
+
+    /// Issue 2147: a popup opens without its plain fill while its glass starts, and gets the fill only when the glass failed or has
+    /// not come in a quarter of a second.
+    #[test]
+    fn a_starting_glass_does_not_show_the_plain_fill_first() {
+        assert!(!popup_plain(Phase::Starting, 0), "the first frames of an opening");
+        assert!(!popup_plain(Phase::Starting, STARTING_CLEAR_MS - 1));
+        assert!(popup_plain(Phase::Starting, STARTING_CLEAR_MS), "a glass that does not come");
+        assert!(!popup_plain(Phase::Running, 10_000));
+        assert!(popup_plain(Phase::Failed { at_ms: 0 }, 0), "a failed glass: the fill at once");
     }
 }

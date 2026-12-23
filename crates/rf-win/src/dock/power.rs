@@ -144,6 +144,35 @@ fn enable_shutdown_privilege() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether sleep here is Modern Standby: the PC has S0 low power idle (`aoac`) and none of the classic states S1 to S3 (`classic`).
+/// `SetSuspendState` asks for a classic state and is refused on such a PC. Issue 4201.
+fn sleeps_by_modern_standby(aoac: bool, classic: [bool; 3]) -> bool {
+    aoac && !classic.contains(&true)
+}
+
+/// [`sleeps_by_modern_standby`] of this PC. Read-only; false when Windows does not say.
+fn modern_standby_only() -> bool {
+    use windows::Win32::System::Power::{GetPwrCapabilities, SYSTEM_POWER_CAPABILITIES};
+    let mut caps = SYSTEM_POWER_CAPABILITIES::default();
+    (unsafe { GetPwrCapabilities(&mut caps) }) && sleeps_by_modern_standby(caps.AoAc, [caps.SystemS1, caps.SystemS2, caps.SystemS3])
+}
+
+/// Puts a Modern Standby PC to sleep: there, switching the display off is what starts standby. The request goes to a hidden window of
+/// our own (its default procedure carries it out), not to every window on the desktop, where one that hangs would hold it up.
+fn enter_modern_standby() -> anyhow::Result<()> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SC_MONITORPOWER, SendMessageW, WM_SYSCOMMAND, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
+    // the release of the Enter that chose Sleep is input too, and would switch the display straight back on
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    unsafe {
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, None, None)?;
+        // 2: off (1 is low power, -1 is on)
+        SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_MONITORPOWER as usize)), Some(LPARAM(2)));
+        let _ = DestroyWindow(hwnd);
+    }
+    Ok(())
+}
+
 /// Makes the call. ONLY from the user's click (see the module docs); never from a test or a probe. Blocks briefly: a worker thread.
 pub fn perform(action: Action) -> anyhow::Result<()> {
     use windows::Win32::System::Power::SetSuspendState;
@@ -152,6 +181,7 @@ pub fn perform(action: Action) -> anyhow::Result<()> {
     let planned = SHUTDOWN_REASON(0x8000_0000);
     match action {
         Action::Lock => unsafe { LockWorkStation()? },
+        Action::Sleep if modern_standby_only() => enter_modern_standby()?,
         Action::Sleep => {
             enable_shutdown_privilege()?;
             anyhow::ensure!(unsafe { SetSuspendState(false, false, false) }, "the system refused to sleep");
@@ -294,6 +324,15 @@ mod tests {
         assert!(!Action::Hibernate.needs_confirmation(), "Windows' own Hibernate does not ask either");
         // read-only
         eprintln!("hibernate offered here: {}", hibernate_offered());
+    }
+
+    /// Issue 4201: `SetSuspendState` is refused where S0 low power idle is the only kind of sleep.
+    #[test]
+    fn sleep_is_modern_standby_only_where_no_classic_state_is_there() {
+        assert!(sleeps_by_modern_standby(true, [false, false, false]));
+        assert!(!sleeps_by_modern_standby(true, [false, false, true]), "a classic state is there: SetSuspendState takes it");
+        assert!(!sleeps_by_modern_standby(false, [false, false, true]));
+        assert!(!sleeps_by_modern_standby(false, [false, false, false]), "no sleep at all: the refusal is shown");
     }
 
     /// Read-only: the name Windows shows for the user.

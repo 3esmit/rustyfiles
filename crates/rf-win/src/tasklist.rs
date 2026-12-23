@@ -14,8 +14,9 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_PARENT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetDesktopWindow, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumWindows, GA_PARENT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetDesktopWindow, GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_ALPHA, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -88,19 +89,45 @@ impl Task {
 
 /// The style rules alone (testable without windows): owner, extended style.
 pub fn style_is_task(has_owner: bool, ex_style: u32) -> bool {
-    let app = ex_style & WS_EX_APPWINDOW.0 != 0;
-    if app {
+    let tool = ex_style & WS_EX_TOOLWINDOW.0 != 0;
+    let no_activate = ex_style & WS_EX_NOACTIVATE.0 != 0;
+    // A toast banner carries both of these. It is an overlay that never takes focus, so it
+    // gets no button even when it also carries WS_EX_APPWINDOW (issue 5025).
+    if tool && no_activate {
+        return false;
+    }
+    if ex_style & WS_EX_APPWINDOW.0 != 0 {
         return true;
     }
-    !has_owner && ex_style & WS_EX_TOOLWINDOW.0 == 0 && ex_style & WS_EX_NOACTIVATE.0 == 0
+    !has_owner && !tool && !no_activate
+}
+
+/// True when a layered window is held at alpha zero so nothing of it can be seen. The Explorer catcher veils a caught window this
+/// way while it reads it (issue 4982: the veiled window flashed an Explorer icon in the Dock for about 0.7 s). The Dock listing runs
+/// in its own process so it cannot ask the catcher which windows it holds. It reads the window itself instead. A window nobody can
+/// see gets no Dock button. Once it is given back at full alpha it is a task again.
+pub fn see_through(ex_style: u32, alpha_flags: u32, alpha: u8) -> bool {
+    ex_style & WS_EX_LAYERED.0 != 0 && alpha_flags & LWA_ALPHA.0 != 0 && alpha == 0
+}
+
+/// Whether this window stands fully see through right now (see [`see_through`]).
+fn fully_see_through(h: HWND, ex_style: u32) -> bool {
+    if ex_style & WS_EX_LAYERED.0 == 0 {
+        return false;
+    }
+    let mut alpha: u8 = 255;
+    let mut flags = LWA_ALPHA;
+    unsafe { GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags)) }.is_ok() && see_through(ex_style, flags.0, alpha)
 }
 
 /// An untitled window of no size is a helper, not a button (Explorer skips them too). A MINIMIZED one is not: a window without a
 /// caption reports no size while it is minimized, and an untitled game window that minimizes itself when it loses focus (fullscreen
 /// games do) left the dock's running apps although Windows' taskbar kept it (issue 60: "the app's icon and its running indicator
 /// disappear from the Dock" as soon as focus moves elsewhere, "janela sem título", an untitled window).
-pub fn is_helper(title: &str, width: i32, height: i32, minimized: bool) -> bool {
-    !minimized && (crate::switcher::rules::is_speck(width, height) || title.is_empty() && (width <= 0 || height <= 0))
+/// A window that was seen at a real size before (`seen_real`) and is a speck now is that window shrunk, not a helper (issue 4520: a
+/// game in exclusive full screen shrinks to 1 x 1 when it loses focus, and left the Dock).
+pub fn is_helper(title: &str, width: i32, height: i32, minimized: bool, seen_real: bool) -> bool {
+    !minimized && (crate::switcher::rules::is_speck(width, height) && !seen_real || title.is_empty() && (width <= 0 || height <= 0))
 }
 
 fn cloaked(h: HWND) -> bool {
@@ -185,7 +212,7 @@ fn task_of(h: HWND) -> Option<Task> {
         }
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
         let has_owner = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
-        if !style_is_task(has_owner, ex) || cloaked(h) {
+        if !style_is_task(has_owner, ex) || cloaked(h) || fully_see_through(h, ex) {
             return None;
         }
         let mut r = RECT::default();
@@ -194,7 +221,8 @@ fn task_of(h: HWND) -> Option<Task> {
         GetWindowThreadProcessId(h, Some(&mut pid));
         let title = title(h);
         let minimized = IsIconic(h).as_bool();
-        if is_helper(&title, r.right - r.left, r.bottom - r.top, minimized) {
+        let seen_real = crate::switcher::rules::seen_at_real_size(h.0 as isize, r.right - r.left, r.bottom - r.top);
+        if is_helper(&title, r.right - r.left, r.bottom - r.top, minimized, seen_real) {
             return None;
         }
         let (app_id, relaunch) = identity_of(h);
@@ -217,7 +245,7 @@ pub fn processes_with_task_windows(exe: &std::path::Path) -> Vec<u32> {
             }
             let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
             let has_owner = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
-            if !style_is_task(has_owner, ex) || cloaked(h) {
+            if !style_is_task(has_owner, ex) || cloaked(h) || fully_see_through(h, ex) {
                 return BOOL(1);
             }
             let mut r = RECT::default();
@@ -441,6 +469,7 @@ mod tests {
         assert!(style_is_task(true, app), "APPWINDOW forces a button, even owned");
         assert!(style_is_task(false, tool | app), "APPWINDOW wins over TOOLWINDOW");
         assert!(!style_is_task(false, WS_EX_NOACTIVATE.0));
+        assert!(!style_is_task(false, tool | WS_EX_NOACTIVATE.0 | app), "a toast banner gets no button");
     }
 
     #[test]
@@ -559,20 +588,34 @@ mod tests {
 
 #[cfg(test)]
 mod helper_tests {
-    use super::is_helper;
+    use super::{is_helper, see_through};
 
     #[test]
     fn a_minimized_untitled_window_stays_a_task() {
-        assert!(is_helper("", 0, 0, false), "an untitled window of no size: a helper");
-        assert!(!is_helper("", 0, 0, true), "the same window minimized (an untitled game that lost focus): a task");
-        assert!(!is_helper("", 800, 600, false) && !is_helper("Notes", 0, 0, false));
+        assert!(is_helper("", 0, 0, false, false), "an untitled window of no size: a helper");
+        assert!(!is_helper("", 0, 0, true, false), "the same window minimized (an untitled game that lost focus): a task");
+        assert!(!is_helper("", 800, 600, false, false) && !is_helper("Notes", 0, 0, false, false));
+    }
+
+    #[test]
+    fn a_fully_see_through_window_is_no_task() {
+        // issue 4982: the Explorer catcher holds a caught window at alpha zero while it reads it
+        let layered = super::WS_EX_LAYERED.0;
+        let alpha_flag = super::LWA_ALPHA.0;
+        assert!(see_through(layered, alpha_flag, 0), "held at alpha zero: nothing of it can be seen");
+        assert!(!see_through(layered, alpha_flag, 255), "given back at full alpha: a task again");
+        assert!(!see_through(layered, alpha_flag, 1), "nearly clear is still shown");
+        assert!(!see_through(0, alpha_flag, 0), "not layered: the alpha is not held this way");
+        assert!(!see_through(layered, 0, 0), "no alpha flag: the alpha value means nothing");
     }
 
     #[test]
     fn a_shown_window_of_a_few_pixels_is_a_helper_even_with_a_title() {
-        assert!(is_helper("Raycast", 2, 2, false), "Raycast's background window");
-        assert!(!is_helper("Raycast", 750, 475, false), "its real window");
-        assert!(!is_helper("Game", 2, 2, true), "a minimized window's size is not its own");
+        assert!(is_helper("Raycast", 2, 2, false, false), "Raycast's background window");
+        assert!(!is_helper("Raycast", 750, 475, false, false), "its real window");
+        assert!(!is_helper("Game", 2, 2, true, false), "a minimized window's size is not its own");
+        // issue 4520: League of Legends shrinks its full-screen window to 1 x 1 when it loses focus, without minimizing
+        assert!(!is_helper("League of Legends (TM) Client", 1, 1, false, true), "a real window that shrank stays a task");
     }
 }
 

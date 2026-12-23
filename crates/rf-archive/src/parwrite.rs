@@ -15,7 +15,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
-use super::unique_path;
+use super::{timeconv, unique_path};
 
 /// Files up to this size go to the pool (bigger ones are streamed by the caller).
 pub(crate) const SMALL: u64 = 4 << 20;
@@ -87,6 +87,7 @@ pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, m
     let res = file.write_all(data).with_context(|| crate::tr::tr("Yazılamadı: {path}").replace("{path}", &target.display().to_string()));
     if res.is_ok() {
         if let Some(t) = mtime {
+            timeconv::set_created(&file, t);
             let _ = file.set_modified(t);
         }
     }

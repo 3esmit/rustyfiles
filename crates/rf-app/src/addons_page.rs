@@ -8,6 +8,7 @@
 //! HyperDownload is not downloading anything. An update stops the running add-on first and starts it again after ([`install_blocking`]),
 //! so the new version is the one that runs.
 
+use crate::settings::SettingsExt as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -718,9 +719,26 @@ fn install(info: AddonInfo, cx: &mut App) {
 /// stayed and the button only showed an error under the card. The add-on is asked to end (HyperDownload's own shutdown call, which
 /// saves its list), and whatever still runs from its folder a moment later is ended.
 fn remove(id: String, cx: &mut App) {
+    // the add-on's own undoing, when its list entry names one (an argument, never a command line)
+    let undo = state(cx)
+        .manifest
+        .as_ref()
+        .and_then(|m| m.as_ref().ok())
+        .and_then(|m| m.addons.iter().find(|a| a.id == id))
+        .and_then(|a| a.uninstall.clone())
+        .filter(|a| a.starts_with("--") && !a.contains(char::is_whitespace));
     let task = cx.background_spawn({
         let id = id.clone();
         async move {
+            // (it may end the running copy itself, and saves what it has; it is not waited on for more than 5 s)
+            if let (Some(arg), Some(exe)) = (&undo, addons::program(&id))
+                && let Ok(mut child) = std::process::Command::new(&exe).arg(arg).spawn()
+            {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
             if id == crate::hyperdownload::ID {
                 crate::hyperdownload::unregister_host();
                 if let Some(rpc) = crate::hyperdownload::running() {
@@ -1563,13 +1581,16 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     // an add-on someone else makes: said plainly before it is installed (the list pins its file, but what is in it is its maker's)
     if info.maker() == addons::Maker::Community {
         body = body.child(
+            // (`min_w_0`: without it the text's own width is the row's least width, and the line ran out of the card instead of
+            // wrapping; the user's screenshot, 2026-12-21)
             h_flex()
+                .w_full()
                 .gap_2()
                 .items_start()
                 .text_xs()
                 .text_color(p.text_secondary)
-                .child(Icon::new(L::ShieldAlert).size(px(13.)).text_color(p.text_tertiary))
-                .child(div().flex_1().child(t!("Bu eklentiyi rustyfiles değil, yazarı yapıyor. İndirilen dosya listedeki sürümle karşılaştırılır; ama eklenti her program gibi sizin yetkilerinizle çalışır. Yalnızca yazarına güveniyorsanız kurun."))),
+                .child(Icon::new(L::ShieldAlert).size(px(13.)).text_color(p.text_tertiary).flex_shrink_0())
+                .child(div().flex_1().min_w_0().child(t!("Bu eklentiyi rustyfiles değil, yazarı yapıyor. İndirilen dosya listedeki sürümle karşılaştırılır; ama eklenti her program gibi sizin yetkilerinizle çalışır. Yalnızca yazarına güveniyorsanız kurun."))),
         );
     }
     body = body.child(meta).child(div().pt_1().child(footer));

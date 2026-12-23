@@ -20,7 +20,7 @@ use super::drop::{self, Accepts, DropAction, Effect, Over, Where, Why};
 use super::menupoint::Via;
 use super::policy::Refusal;
 use super::select::{Dir, Mods, rect_of};
-use super::view::{Band, DesktopView, Drag, Press};
+use super::view::{Band, BandFade, DesktopView, Drag, Press};
 use super::{ExtendEnd, ExtendHome, ExtendLeft, ExtendRight, IconsLarge, IconsMedium, IconsSmall};
 use crate::actions::*;
 
@@ -232,6 +232,7 @@ impl DesktopView {
         self.menu_at.clear();
         self.typing.reset();
         self.band = None;
+        self.band_fade = None;
         self.drag = None;
         self.press = None;
         if self.renaming.is_some() {
@@ -294,6 +295,7 @@ impl DesktopView {
         self.label_hit = false;
         self.press = None;
         self.band = None;
+        self.band_fade = None;
         self.drag = None;
         window.focus(&self.focus, cx);
         if self.renaming.is_some() {
@@ -329,15 +331,25 @@ impl DesktopView {
         if !additive {
             self.sel.clear();
         }
+        self.band_fade = None;
         let pt = self.map.to_canvas(f32::from(ev.position.x), f32::from(ev.position.y));
         self.band = Some(Band { start: pt, cur: pt, base: self.sel.selected.clone(), additive });
         cx.notify();
     }
 
     pub(super) fn on_background_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The press did not activate the cover (see activation.rs). There is no marquee or drag to wait for with this button: as in
+        // Explorer the desktop comes forward with its menu, so the menu and what it starts (Paste, New) act here and not in the
+        // program that had the keyboard.
+        if let Some(hwnd) = self.cover.filter(|h| *h != 0)
+            && !rf_win::window::is_foreground(hwnd)
+        {
+            rf_win::desktop::cover::activate(hwnd);
+        }
         window.focus(&self.focus, cx);
         self.press = None;
         self.band = None;
+        self.band_fade = None;
         self.drag = None;
         if self.renaming.is_some() {
             self.commit_rename(window, cx);
@@ -424,7 +436,7 @@ impl DesktopView {
             self.say(crate::t!("Dosyalar salt okunur önizlemeden sürüklenip çıkarılamaz"), cx);
             return;
         }
-        let paths = self.paths_of(&d.ids);
+        let paths = self.paths_of(&crate::ops::from_grabbed(d.ids, Some(&d.grabbed)));
         if paths.is_empty() {
             return;
         }
@@ -447,7 +459,12 @@ impl DesktopView {
     }
 
     pub(super) fn on_pointer_up(&mut self, _ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.band.take().is_some() {
+        if let Some(b) = self.band.take() {
+            // the band fades out where it was let go, as KDE Plasma's does, unless animations are off: then it is gone at once
+            let r = rect_of(b.start, b.cur);
+            if crate::settings::animations() && (r.width() >= 3 || r.height() >= 3) {
+                self.band_fade = Some(BandFade { rect: r, started: std::time::Instant::now() });
+            }
             self.drag = None;
             self.press = None;
             // The press deliberately did not activate the cover (see activation.rs), so a marquee or drag does not take the keyboard

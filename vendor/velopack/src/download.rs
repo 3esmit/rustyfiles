@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -129,6 +130,18 @@ fn server_message(body: &str) -> Option<String> {
 }
 
 fn get_download_agent(options: Option<&HttpOptions>) -> Result<ureq::Agent, Error> {
+    // rustyfiles (issue 3752): a check downloads the release feed of every release, one after another. Building a new
+    // agent here for each of them paid for a new TLS handshake every time; one agent for the process keeps its
+    // connection pool, and clones of an agent share that pool.
+    static SHARED: OnceLock<ureq::Agent> = OnceLock::new();
+    let timeout_ms = options.map(|o| o.TimeoutMilliseconds).unwrap_or(0);
+    if timeout_ms == 0 {
+        return Ok(SHARED.get_or_init(|| build_download_agent(0)).clone());
+    }
+    Ok(build_download_agent(timeout_ms))
+}
+
+fn build_download_agent(timeout_ms: u64) -> ureq::Agent {
     // let tls_builder = native_tls::TlsConnector::builder();
     // let tls_connector = tls_builder.build()?;
     // Ok(ureq::AgentBuilder::new().tls_connector(tls_connector.into()).build())
@@ -137,11 +150,10 @@ fn get_download_agent(options: Option<&HttpOptions>) -> Result<ureq::Agent, Erro
     let mut config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build());
-    let timeout_ms = options.map(|o| o.TimeoutMilliseconds).unwrap_or(0);
     if timeout_ms > 0 {
         config = config.timeout_global(Some(Duration::from_millis(timeout_ms)));
     }
-    Ok(config.build().into())
+    config.build().into()
 }
 
 #[test]

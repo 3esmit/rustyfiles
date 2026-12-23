@@ -88,7 +88,6 @@ enum Switch {
 use rf_win::sysstatus::toggles::{self, PowerMode};
 use rf_win::sysstatus::wifi::{self, Listing, WifiSnapshot};
 
-use super::backdrop::IslandGlass;
 use super::cc_model::{self, Area, Detail, Quick, QuickState, Section, Shown, Swap, Tile, Unfold, Words};
 use super::icons::{self, IconCache};
 use super::look::{Env, Palette};
@@ -193,7 +192,6 @@ impl Render for Ghost {
 }
 
 pub struct CcView {
-    island: Rc<RefCell<IslandGlass>>,
     hwnd: isize,
     popup: Option<PopupGlass>,
     _watch: Option<Task<()>>,
@@ -302,7 +300,7 @@ pub fn ask_detail(detail: Detail, cx: &mut App) {
 }
 
 impl CcView {
-    pub fn new(island: Rc<RefCell<IslandGlass>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // the sound and the network change under the open panel (the keyboard's volume keys, a cable pulled): redraw
         let mut subs = vec![cx.observe_global::<SysState>(|this, cx| {
             if !this.dragging_speaker(cx) {
@@ -322,7 +320,6 @@ impl CcView {
             }
         }));
         CcView {
-            island,
             hwnd: crate::look::window::hwnd_of(window),
             popup: None,
             _watch: None,
@@ -473,7 +470,7 @@ impl CcView {
     }
 
     fn quick_state(&self) -> QuickState {
-        QuickState { dark: self.dark, awake: toggles::is_awake(), power: self.power }
+        QuickState { dark: self.dark, awake: toggles::is_awake(), power: self.power, saver: self.battery.is_some_and(|b| b.saver) }
     }
 
     /// The quick buttons the row shows now (`cc_model::quick_buttons`).
@@ -620,7 +617,7 @@ impl CcView {
 
     /// The window is on the screen: the glass goes on, the keyboard goes to the panel.
     pub fn on_shown(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.popup.is_none() && self.shown {
+        if self.shown && self.popup.as_ref().is_none_or(|g| g.done()) {
             // an island growing into this panel: its glass is a shape in the window that the growth moves (grow_host.rs)
             self.popup = Some(match super::grow_host::shape_for_attach(PanelId::CONTROL_CENTRE, cx) {
                 Some((shape, radius)) => PopupGlass::start_dock_panel_shaped(self.hwnd, dark, shape, radius),
@@ -798,7 +795,11 @@ impl CcView {
             return;
         }
         let Some(n) = self.wifi.as_ref().and_then(|w| w.networks.iter().find(|n| n.ssid == ssid)).cloned() else { return };
-        if n.connected {
+        if n.connected && wants_sign_in(cx) {
+            // a train's or a hotel's network before its sign-in: the press is for its sign-in page, as in Windows' own list (it
+            // disconnected, and the row then said only "Saved")
+            self.open_link(network::SIGN_IN_PAGE.to_string(), cx);
+        } else if n.connected {
             self.joining = None;
             self.wifi_asking = None;
             wifi::disconnect();
@@ -1069,6 +1070,11 @@ impl CcView {
             }
             Quick::Awake => toggles::set_awake(!toggles::is_awake()),
             Quick::Power => {
+                // (energy saver holds the mode: its page, where it is turned off, instead of a mode Windows would put back at once)
+                if let Some(page) = q.page_at(&self.quick_state()) {
+                    self.open_settings(page, cx);
+                    return;
+                }
                 if let Some(next) = self.power.map(toggles::next_mode)
                     && toggles::set_power_mode(next)
                 {
@@ -2013,9 +2019,13 @@ impl CcView {
             }
             RadioPower::On if w.networks.is_empty() => rows.push(self.detail_line(t!("Ağlar aranıyor…"), look)),
             RadioPower::On => {
+                let sign_in = wants_sign_in(cx);
                 for (i, n) in w.networks.iter().enumerate() {
                     let joining = self.joining.as_ref().is_some_and(|(s, at)| *s == n.ssid && at.elapsed() < JOIN_WAIT);
-                    let note = if n.connected {
+                    let portal = n.connected && sign_in;
+                    let note = if portal {
+                        Some(t!("Eylem gerekiyor"))
+                    } else if n.connected {
                         Some(t!("Bağlı"))
                     } else if joining {
                         Some(t!("Bağlanıyor…"))
@@ -2026,7 +2036,9 @@ impl CcView {
                     };
                     let ssid = n.ssid.clone();
                     let click: RowClick = Rc::new(move |this, window, cx| this.choose_network(&ssid, window, cx));
-                    rows.push(self.detail_row(("cc-wifi-net", i), Some(cc_model::signal_icon(n.bars)), n.ssid.clone(), note.map(str::to_string), n.needs_password().then_some(L::Lock), look, Some(click), cx));
+                    // (the mark at the right: a way out to the browser for a network that wants a sign-in, else the lock of one with a password)
+                    let mark = if portal { Some(L::ExternalLink) } else { n.needs_password().then_some(L::Lock) };
+                    rows.push(self.detail_row(("cc-wifi-net", i), Some(cc_model::signal_icon(n.bars)), n.ssid.clone(), note.map(str::to_string), mark, look, Some(click), cx));
                     // the network whose password is asked for: the field, right under its row
                     if self.wifi_asking.as_deref() == Some(n.ssid.as_str()) {
                         rows.extend(self.wifi_password_row(look, cx));
@@ -2354,6 +2366,11 @@ pub(crate) fn art_image(a: &Artwork) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
+/// The Wi-Fi in use wants a sign-in on its own page before it lets anything through (`Reach::SignIn`).
+fn wants_sign_in(cx: &App) -> bool {
+    sysstate::network(cx).is_some_and(|n| matches!(n.link, Link::WiFi { .. }) && n.reach == network::Reach::SignIn)
+}
+
 /// Opens a Windows page (`ms-settings:...`) through the shell, on the one shell thread and from a thread that may wait for it.
 fn open_uri(uri: &'static str) {
     std::thread::spawn(move || {
@@ -2370,7 +2387,7 @@ impl Render for CcView {
         if !self.shown {
             return div().size_full().into_any_element();
         }
-        let (pal, _) = super::host::frame_palette(&self.island, window);
+        let pal = super::panel::palette(cx);
         let dark = pal.mix < 0.5;
         // the app's own palette for the tone: its accent (lifted on dark, as everywhere in the app) and the text colour that goes on it
         let theme = if super::look::follows_app_theme() {
