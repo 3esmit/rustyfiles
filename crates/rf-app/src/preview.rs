@@ -92,8 +92,7 @@ pub struct Preview {
     player: Option<PlayerUi>,
     /// The file whose playback was last stopped part way, where (seconds) and its length: Play on it goes on from there (`left_at`).
     resume: Option<(PathBuf, f64, f64)>,
-    /// The last picture shown: it stays briefly while the next file of the same kind loads, so arrowing through photos or videos
-    /// doesn't flash a type icon.
+    /// Briefly keep a poster while the next video loads, but never show another photo under the new name.
     last_thumb: Option<std::sync::Arc<RenderImage>>,
     /// An item inside an archive and its extracted copy (thumbnails come from the copy).
     archive_copy: Option<(PathBuf, PathBuf)>,
@@ -282,11 +281,14 @@ fn pane_ask_px(e: &Entry, want: u32) -> u32 {
     if icons::has_own_icon(e) { want.min(256) } else { want }
 }
 
-/// Whether the picture of the file shown may stand in, for a moment, for the next file's: between two files of one kind only
-/// (photo to photo, video to video), as it always did there. Across kinds a video's picture stood over a document (issue 3667).
+/// Keep the same-kind hold (issue 3667), except when changing photos: the name and properties
+/// can already belong to the next photo while its pixels are still loading.
 fn hold_between_same_kind(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathBuf, Entry)>) -> bool {
     match (shown, next) {
-        (Some((_, a)), Some((_, b))) => icons::category(a) == icons::category(b),
+        (Some((old, a)), Some((new, b))) => {
+            let kind = icons::category(a);
+            kind == icons::category(b) && (kind != Category::Image || old == new)
+        }
         _ => false,
     }
 }
@@ -2167,7 +2169,7 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_stands_in_only_for_the_next_file_of_its_kind() {
+    fn a_video_poster_can_stand_in_but_a_different_photo_cannot() {
         use std::path::PathBuf;
         let file = |name: &str| Some((PathBuf::from(name), Entry::new(name, EntryKind::File, 64, 0, 0, 0)));
         let video = file("clip.mp4");
@@ -2178,7 +2180,10 @@ mod tests {
         assert!(!super::hold_between_same_kind(&photo, &video));
         assert!(!super::hold_between_same_kind(&photo, &pdf));
         assert!(!super::hold_between_same_kind(&photo, &None));
-        assert!(super::hold_between_same_kind(&photo, &file("two.png")));
+        assert!(!super::hold_between_same_kind(&photo, &file("two.png")));
+        assert!(!super::hold_between_same_kind(&photo, &file("two.jpg")));
+        assert!(!super::hold_between_same_kind(&photo, &file("other/one.jpg")));
+        assert!(super::hold_between_same_kind(&photo, &photo));
         assert!(super::hold_between_same_kind(&video, &file("other.mkv")));
     }
 
