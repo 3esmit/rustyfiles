@@ -146,6 +146,13 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // "*jpg": no path can hold it, so it is a search of the open folder (on Home, of every indexed drive), as typed into
+        // the search box, instead of "folder not found" (issue 5247)
+        if !from_completion && self.picker.is_none() && rf_core::addrcmd::is_name_pattern(&text) {
+            self.run_search(text.trim().to_string(), window, cx);
+            cx.notify();
+            return;
+        }
         let Some(loc) = parse_location(&text) else {
             self.focus_active(window, cx);
             cx.notify();
