@@ -201,6 +201,63 @@ fn elevation_of(pid: Option<u32>) -> Option<bool> {
     }
 }
 
+/// Whether the process serving the pipe `h` runs as this account. Pipe names are one namespace for the whole PC, so another account
+/// signed in at the same time could take one of these names first and receive what is sent to it: the folders and arguments of a
+/// start, the Dock's search answers (a private security report, 2026-12-15). The server's token names its account. An elevated
+/// rustyfiles' token may not be readable from a normal process (see [`same_program_runs_elevated`]); then the server must run a
+/// program file from this program's own folder, in this session. What cannot be told is no.
+pub(crate) fn server_is_this_user(h: HANDLE) -> bool {
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows::Win32::Security::TOKEN_QUERY;
+    // SAFETY: plain queries; every handle opened here is closed here
+    unsafe {
+        let mut pid = 0u32;
+        if GetNamedPipeServerProcessId(h, &mut pid).is_err() || pid == 0 {
+            return false;
+        }
+        if pid == GetCurrentProcessId() {
+            return true;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut token = HANDLE::default();
+        let theirs = if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_ok() {
+            let sid = crate::dock::startuser::sid_of_token(token);
+            let _ = CloseHandle(token);
+            sid
+        } else {
+            None
+        };
+        let answer = match (theirs, crate::dock::startuser::current_sid()) {
+            (Some(theirs), Some(mine)) => theirs.eq_ignore_ascii_case(&mine),
+            (None, Some(_)) => {
+                let mut buf = [0u16; 1024];
+                let mut len = buf.len() as u32;
+                let image = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len)
+                    .is_ok()
+                    .then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])));
+                let mut s = u32::MAX;
+                let same_session = ProcessIdToSessionId(pid, &mut s).is_ok() && s == session_id();
+                let folder = |p: &std::path::Path| p.parent().map(|d| d.to_string_lossy().to_lowercase());
+                let same_folder = match (image, std::env::current_exe().ok()) {
+                    (Some(theirs), Some(mine)) => folder(&theirs).is_some() && folder(&theirs) == folder(&mine),
+                    _ => false,
+                };
+                same_session && same_folder
+            }
+            _ => false,
+        };
+        let _ = CloseHandle(process);
+        if !answer {
+            log::warn!("pipe: the process {pid} serving a rustyfiles pipe is not this account's; nothing was sent to it");
+        }
+        answer
+    }
+}
+
 /// Another process of this very program file, in this session, that runs elevated (or whose token this process may not read).
 fn same_program_runs_elevated() -> bool {
     use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
@@ -350,6 +407,10 @@ fn send(pipe: &str, message: &str) -> bool {
                 Err(_) => return false,
             }
         };
+        if !server_is_this_user(h) {
+            let _ = CloseHandle(h);
+            return false;
+        }
         let mut bytes = message.as_bytes().to_vec();
         bytes.push(b'\n');
         let ok = WriteFile(h, Some(&bytes), None, None).is_ok();

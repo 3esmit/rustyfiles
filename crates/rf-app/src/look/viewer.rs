@@ -170,6 +170,8 @@ mod tests {
         assert_eq!(pick(&probe("a.zip", b"PK\x03\x04")).name(), "archive");
         // office files are zips, a database is known by its first bytes; HTML is drawn, not listed
         assert_eq!(pick(&probe("rapor.docx", b"PK\x03\x04")).name(), "document");
+        // (a UYAP document is a zip too: it is read as a document, not listed as an archive)
+        assert_eq!(pick(&probe("dilekce.udf", b"PK\x03\x04")).name(), "document");
         assert_eq!(pick(&probe("tablo.xlsx", b"PK\x03\x04")).name(), "document");
         assert_eq!(pick(&probe("veri.db", b"SQLite format 3\0")).name(), "document");
         assert_eq!(pick(&probe("sayfa.html", b"<!doctype html>")).name(), "document");

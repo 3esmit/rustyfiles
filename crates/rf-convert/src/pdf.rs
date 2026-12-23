@@ -314,7 +314,6 @@ const PH: f32 = 841.89;
 const ML: f32 = 57.0;
 const MT: f32 = 62.0;
 const MB: f32 = 68.0;
-const CONTENT_W: f32 = PW - 2.0 * ML;
 const MAX_PAGES: usize = 5000;
 
 const R: usize = 0;
@@ -383,6 +382,9 @@ struct PageBuf {
 }
 
 struct Gen<'a> {
+    /// The page size in points: A4 portrait, or A4 landscape for a landscape source (issue 4060).
+    pw: f32,
+    ph: f32,
     slots: Vec<Option<Slot<'a>>>,
     pages: Vec<PageBuf>,
     y: f32,
@@ -394,7 +396,7 @@ struct Gen<'a> {
 }
 
 impl<'a> Gen<'a> {
-    fn new(fonts: &'a FontFiles) -> anyhow::Result<Gen<'a>> {
+    fn new(fonts: &'a FontFiles, landscape: bool) -> anyhow::Result<Gen<'a>> {
         let load = |d: &'a [u8]| -> Option<Slot<'a>> {
             let face = ttf_parser::Face::parse(d, 0).ok()?;
             let upem = face.units_per_em() as f32;
@@ -412,7 +414,8 @@ impl<'a> Gen<'a> {
             fonts.symbols.as_deref().and_then(load),
         ];
         ensure!(slots[R].is_some(), "the regular font could not be read");
-        let mut g = Gen { slots, pages: Vec::new(), y: MT, links: Vec::new(), images: Vec::new(), missing: 0, rtl: false, too_long: false };
+        let (pw, ph) = if landscape { (PH, PW) } else { (PW, PH) };
+        let mut g = Gen { pw, ph, slots, pages: Vec::new(), y: MT, links: Vec::new(), images: Vec::new(), missing: 0, rtl: false, too_long: false };
         g.pages.push(PageBuf::default());
         Ok(g)
     }
@@ -594,7 +597,7 @@ impl<'a> Gen<'a> {
     }
 
     fn bottom(&self) -> f32 {
-        PH - MB
+        self.ph - MB
     }
 
     fn ensure(&mut self, h: f32) {
@@ -608,7 +611,7 @@ impl<'a> Gen<'a> {
     }
 
     fn rect(&mut self, x: f32, top: f32, w: f32, h: f32, color: [f32; 3]) {
-        let ops = format!("{} {} {} rg {} {} {} {} re f\n", n(color[0]), n(color[1]), n(color[2]), n(x), n(PH - top - h), n(w), n(h));
+        let ops = format!("{} {} {} rg {} {} {} {} re f\n", n(color[0]), n(color[1]), n(color[2]), n(x), n(self.ph - top - h), n(w), n(h));
         self.page().ops.push_str(&ops);
     }
 
@@ -654,12 +657,14 @@ impl<'a> Gen<'a> {
             let sx = x + dx;
             let sl = self.slots[seg.slot].as_ref().unwrap();
             let (asc, desc) = (sl.asc * seg.size, sl.desc * seg.size);
-            let ops = format!("BT /F{} {} Tf {} {} {} rg 1 0 0 1 {} {} Tm <{hex}> Tj ET\n", seg.slot, n(seg.size), n(seg.color[0]), n(seg.color[1]), n(seg.color[2]), n(sx), n(PH - baseline));
+            let ops = format!("BT /F{} {} Tf {} {} {} rg 1 0 0 1 {} {} Tm <{hex}> Tj ET\n", seg.slot, n(seg.size), n(seg.color[0]), n(seg.color[1]), n(seg.color[2]), n(sx), n(self.ph - baseline));
+            // (read before `page` borrows `self`)
+            let ph = self.ph;
             let page = self.page();
             page.ops.push_str(&ops);
             page.fonts.insert(seg.slot);
             if let Some(link) = seg.link {
-                page.annots.push(([sx, PH - baseline - desc, sx + seg.width, PH - baseline + asc], link));
+                page.annots.push(([sx, ph - baseline - desc, sx + seg.width, ph - baseline + asc], link));
                 self.rect(sx, baseline + 1.2, seg.width, 0.6, seg.color);
             }
         }
@@ -880,7 +885,7 @@ impl<'a> Gen<'a> {
         self.bars_rect(top, ih, bars);
         self.images.push(img.clone());
         let idx = self.images.len() - 1;
-        let ops = format!("q {} 0 0 {} {} {} cm /Im{idx} Do Q\n", n(iw), n(ih), n(x), n(PH - top - ih));
+        let ops = format!("q {} 0 0 {} {} {} cm /Im{idx} Do Q\n", n(iw), n(ih), n(x), n(self.ph - top - ih));
         let page = self.page();
         page.ops.push_str(&ops);
         page.images.insert(idx);
@@ -1007,7 +1012,7 @@ impl<'a> Gen<'a> {
                     // (drawn on page i: draw_line writes to the last page, so swap it to the end for a moment)
                     let page = self.pages.remove(i);
                     self.pages.push(page);
-                    self.draw_line(line, (PW - lw) / 2.0, PH - MB + 26.0, 12.0);
+                    self.draw_line(line, (self.pw - lw) / 2.0, self.ph - MB + 26.0, 12.0);
                     let page = self.pages.pop().unwrap();
                     self.pages.insert(i, page);
                 }
@@ -1117,7 +1122,7 @@ impl<'a> Gen<'a> {
             }
             res.push_str(">>");
             let annot_entry = if annots.is_empty() { String::new() } else { format!("/Annots [{annots} ]") };
-            let id = pdf.add(format!("<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {} {}] /Resources {res} /Contents {content} 0 R {annot_entry} >>", n(PW), n(PH)).into_bytes());
+            let id = pdf.add(format!("<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {} {}] /Resources {res} /Contents {content} 0 R {annot_entry} >>", n(self.pw), n(self.ph)).into_bytes());
             page_ids.push(id);
         }
         let kids: String = page_ids.iter().map(|i| format!("{i} 0 R ")).collect();
@@ -1157,8 +1162,9 @@ fn rgba_xobject(pdf: &mut PdfFile, w: u32, h: u32, rgba: &[u8]) -> anyhow::Resul
 
 /// A document as a PDF file's bytes. `notes` gets what the PDF could not keep.
 pub fn document_pdf(doc: &Document, fonts: &FontFiles, notes: &mut Vec<String>) -> anyhow::Result<Vec<u8>> {
-    let mut g = Gen::new(fonts)?;
-    g.blocks(&doc.blocks, ML, CONTENT_W, &[], BLACK, false);
+    let mut g = Gen::new(fonts, doc.landscape)?;
+    let content_w = g.pw - 2.0 * ML;
+    g.blocks(&doc.blocks, ML, content_w, &[], BLACK, false);
     if g.too_long {
         bail!("the document would make more than {MAX_PAGES} pages; split it first");
     }
@@ -1335,6 +1341,20 @@ mod tests {
         assert_eq!(text.matches("/Type /Page ").count(), 2);
         assert!(text.contains("/DCTDecode") && text.contains("/SMask"));
         assert!(text.contains("/MediaBox [0 0 30 15]"));
+    }
+
+    #[test]
+    fn a_landscape_document_is_set_on_landscape_pages() {
+        let Some(f) = fonts() else { return };
+        let doc = Document { blocks: vec![Block::Para(vec![Span::plain("wide")])], landscape: true, ..Document::default() };
+        let mut notes = Vec::new();
+        let pdf = document_pdf(&doc, &f, &mut notes).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/MediaBox [0 0 841.89 595.28]"), "the page is A4 the wide way round");
+        let doc = Document { blocks: vec![Block::Para(vec![Span::plain("tall")])], ..Document::default() };
+        let pdf = document_pdf(&doc, &f, &mut notes).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/MediaBox [0 0 595.28 841.89]"), "a portrait document stays portrait");
     }
 
     #[test]

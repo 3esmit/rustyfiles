@@ -7,6 +7,10 @@
 
 use crate::settings_nav::Sub;
 
+/// The start-at-sign-in switch's title, as `settings_view` draws it on this system.
+const START_WITH_SYSTEM: &str =
+    if cfg!(target_os = "linux") { "Oturum açıldığında rustyfiles'ı aç" } else { "Windows başladığında rustyfiles'ı aç" };
+
 /// The related settings of a sub-page: (the sub-page it is on, its title).
 pub fn related(sub: Sub) -> &'static [(Sub, &'static str)] {
     match sub {
@@ -18,7 +22,7 @@ pub fn related(sub: Sub) -> &'static [(Sub, &'static str)] {
         Sub::FilesSizes => &[(Sub::FileSearch, "Hızlı arama dizini")],
         Sub::AppearanceWindow => &[(Sub::DockGeneral, "Düz arka plan")],
         Sub::DockGeneral => &[(Sub::Desktop, "Masaüstü simgelerini göster")],
-        Sub::Integration => &[(Sub::GeneralStartup, "Windows başladığında rustyfiles'ı aç")],
+        Sub::Integration => &[(Sub::GeneralStartup, START_WITH_SYSTEM)],
         Sub::Tabs => &[(Sub::TwinPane, "Yeni sekmeleri çift bölmeyle aç")],
         Sub::TwinPane => &[(Sub::Tabs, "Yeni sekme şunu açar")],
         _ => &[],

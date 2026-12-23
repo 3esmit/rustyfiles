@@ -107,6 +107,15 @@ pub struct Engines {
     pub copy_big: Option<Versus>,
     /// Extracting a ZIP of 10 000 files: rarchive against Windows' compressed folders.
     pub unzip: Option<Versus>,
+    /// Sending a folder of 10 000 files to the Recycle Bin, our fast Recycle Bin against Windows' engine (as Arke's table measures).
+    #[serde(default)]
+    pub recycle: Option<Versus>,
+    /// Deleting a folder of 10 000 files for good, our parallel delete against Windows' engine.
+    #[serde(default)]
+    pub delete: Option<Versus>,
+    /// Moving 10 000 files into another folder on the same drive, our engine against Windows'.
+    #[serde(default)]
+    pub move_files: Option<Versus>,
     /// Searching the test folders by name (ms, entries looked at).
     pub search_ms: Option<f64>,
     pub search_entries: u64,
@@ -363,6 +372,91 @@ fn our_copy(sources: &[PathBuf], dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn quiet_tracker() -> Arc<rf_win::fileops::Tracker> {
+    Arc::new(rf_win::fileops::Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false))))
+}
+
+/// The bin's own entries of items a test sent to the Recycle Bin: each `$R…` place and the `$I…` record beside it, so the test
+/// takes its items out of the user's bin again (not timed).
+fn bin_leftovers(pairs: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for (_, r) in pairs {
+        out.push(r.clone());
+        if let (Some(dir), Some(name)) = (r.parent(), r.file_name().and_then(|n| n.to_str())) {
+            if let Some(rest) = name.strip_prefix("$R") {
+                out.push(dir.join(format!("$I{rest}")));
+            }
+        }
+    }
+    out
+}
+
+/// Our Recycle Bin exactly as a delete uses it (the fast one; what it would leave to Windows makes the run fail, as it is not ours).
+fn our_recycle(items: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    let t = quiet_tracker();
+    let rest = rf_win::fastrecycle::recycle(items, &t);
+    let left = bin_leftovers(&t.results.lock().unwrap());
+    anyhow::ensure!(rest.is_empty(), "our Recycle Bin left {} item(s) to Windows (not a fixed NTFS drive?)", rest.len());
+    Ok(left)
+}
+
+fn our_delete(items: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    anyhow::ensure!(rf_win::fastdelete::delete_permanent(items, quiet_tracker(), rf_win::fastdelete::threads_for(items))?, "the delete stopped");
+    Ok(Vec::new())
+}
+
+fn our_move(items: &[PathBuf], dest: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    anyhow::ensure!(rf_win::fastcopy::transfer(rf_win::fileops::Transfer::Move, items, dest, quiet_tracker())?, "the move stopped");
+    Ok(Vec::new())
+}
+
+/// [`versus`] for an operation that uses up what it works on (a delete, a move): each run first makes its items in a folder of its
+/// own with `prepare` (not timed), then times the operation on them; whatever the operation returns (the bin's entries) is removed
+/// afterwards, not timed either.
+fn versus_prepared(
+    runs: usize,
+    scratch: &Path,
+    prepare: &dyn Fn(&Path) -> anyhow::Result<Vec<PathBuf>>,
+    ours: &dyn Fn(&[PathBuf], &Path) -> anyhow::Result<Vec<PathBuf>>,
+    windows: &dyn Fn(&[PathBuf], &Path) -> anyhow::Result<Vec<PathBuf>>,
+    cancel: &AtomicBool,
+) -> Versus {
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    let (mut ac, mut bc, mut am, mut bm) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for r in 0..runs {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        for (which, f) in [(0, ours), (1, windows)] {
+            let dir = scratch.join(format!("run {r} {which}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            let items = match std::fs::create_dir_all(&dir).map_err(anyhow::Error::from).and_then(|_| prepare(&dir)) {
+                Ok(items) => items,
+                Err(e) => {
+                    log::warn!("bench: preparing a run failed: {e:#}");
+                    continue;
+                }
+            };
+            match rf_win::bench::measure_in_process(|| f(&items, &dir)) {
+                (Ok(left), cost) => {
+                    [&mut a, &mut b][which].push(cost.ms);
+                    [&mut ac, &mut bc][which].push(cost.cpu_ms);
+                    [&mut am, &mut bm][which].push(cost.extra_mb);
+                    for p in left {
+                        let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+                    }
+                }
+                (Err(e), _) => log::warn!("bench: {} failed: {e:#}", if which == 0 { "ours" } else { "windows" }),
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        if a.iter().chain(&b).any(|&ms| ms > 8000.0) {
+            break;
+        }
+    }
+    Versus { ours_ms: median(a), windows_ms: median(b), ours_cpu_ms: median(ac), windows_cpu_ms: median(bc), ours_mb: median(am), windows_mb: median(bm), ..Default::default() }
+}
+
 fn versus(runs: usize, scratch: &Path, ours: &dyn Fn(&Path) -> anyhow::Result<()>, windows: &dyn Fn(&Path) -> anyhow::Result<()>, cancel: &AtomicBool) -> Versus {
     let (mut a, mut b) = (Vec::new(), Vec::new());
     let (mut ac, mut bc, mut am, mut bm) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -508,7 +602,7 @@ pub fn run(plan: &Plan, progress: &dyn Fn(Progress), cancel: &AtomicBool) -> any
     };
 
     let n_open = plan.open.len() * plan.apps.len() * (RUNS + 1);
-    let n = n_open + if copy_ok { 2 } else { 0 } + if plan.engines { 2 } else { 0 };
+    let n = n_open + if copy_ok { 2 } else { 0 } + if plan.engines { 5 } else { 0 };
     let mut i = 0usize;
     let mut step = |label: String| {
         i += 1;
@@ -611,6 +705,46 @@ pub fn run(plan: &Plan, progress: &dyn Fn(Progress), cancel: &AtomicBool) -> any
             engines.search_entries = s.entries_scanned as u64;
         }
     }
+    // the operations Arke's table also times (Recycle Bin, permanent delete, move on one drive), each on its own fresh copy of the
+    // 10 000 small files, the copy not counted
+    if let (true, false, Some((small, _))) = (plan.engines, cancel.load(Ordering::Relaxed), &copy_src) {
+        let folder = |d: &Path| -> anyhow::Result<Vec<PathBuf>> {
+            our_copy(std::slice::from_ref(small), d)?;
+            Ok(vec![d.join(small.file_name().unwrap_or_default())])
+        };
+        step("Recycle Bin: a folder of 10 000 files".into());
+        let mut v = versus_prepared(2, &scratch, &folder, &|items, _| our_recycle(items), &|items, _| {
+            rf_win::bench::shell_delete_quiet(items, true).map(|pairs| bin_leftovers(&pairs))
+        }, cancel);
+        v.files = 10_000;
+        engines.recycle = Some(v);
+        step("delete for good: a folder of 10 000 files".into());
+        let mut v = versus_prepared(2, &scratch, &folder, &|items, _| our_delete(items), &|items, _| {
+            rf_win::bench::shell_delete_quiet(items, false).map(|_| Vec::new())
+        }, cancel);
+        v.files = 10_000;
+        engines.delete = Some(v);
+        step("move: 10 000 files on the same drive".into());
+        // 10 000 empty files, selected as with Ctrl+A, into a folder beside them (as Arke's table: moving one folder is a single
+        // rename and says nothing)
+        let files = |d: &Path| -> anyhow::Result<Vec<PathBuf>> {
+            let from = d.join("from");
+            std::fs::create_dir_all(&from)?;
+            let mut v = Vec::with_capacity(10_000);
+            for i in 0..10_000u32 {
+                let f = from.join(format!("file {i:05}.txt"));
+                std::fs::File::create(&f)?;
+                v.push(f);
+            }
+            std::fs::create_dir_all(d.join("to"))?;
+            Ok(v)
+        };
+        let mut v = versus_prepared(2, &scratch, &files, &|items, d| our_move(items, &d.join("to")), &|items, d| {
+            rf_win::bench::shell_move_quiet(items, &d.join("to")).map(|_| Vec::new())
+        }, cancel);
+        v.files = 10_000;
+        engines.move_files = Some(v);
+    }
     let _ = std::fs::remove_dir_all(&scratch);
 
     let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
@@ -644,6 +778,16 @@ pub fn last_results() -> Option<Results> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The test takes its own items out of the user's Recycle Bin: each `$R` entry and the `$I` record beside it, nothing else.
+    #[test]
+    fn bin_leftovers_are_the_r_entry_and_its_i_record() {
+        use std::path::PathBuf;
+        let bin = PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1");
+        let pairs = vec![(PathBuf::from(r"C:\x\copy small"), bin.join("$RAB12CD"))];
+        assert_eq!(super::bin_leftovers(&pairs), vec![bin.join("$RAB12CD"), bin.join("$IAB12CD")]);
+        assert!(super::bin_leftovers(&[]).is_empty());
+    }
 
     /// The engine comparison reports what each side cost: a real copy of 300 small files with
     /// our engine and with Windows' (in this process), both measured.

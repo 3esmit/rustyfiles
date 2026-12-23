@@ -2,7 +2,8 @@
 //! `sftp://[user@]host[:port]/path` strings, and inside the app they travel as `PathBuf`s like FTP's, so the backslashes `Path::join`
 //! adds are normalized here. `/~` at the start of the path is the user's home folder on the server.
 //!
-//! Signing in, in this order: the keys of the OpenSSH agent (Windows' own `ssh-agent` service), the keys in `~/.ssh` that have no
+//! Signing in, in this order: the keys of the OpenSSH agent (Windows' own `ssh-agent` service; on Linux the one `SSH_AUTH_SOCK`
+//! names, the desktop's), the keys in `~/.ssh` that have no
 //! passphrase, then a password the user typed for this one connection ([`set_password`]). A password is never written anywhere, and
 //! one in the address is ignored. The server's key is checked against `~/.ssh/known_hosts`: an unknown key stops the connection and
 //! asks the user ([`Question::UnknownKey`], then [`trust`]); a changed one is refused.
@@ -28,6 +29,7 @@ const ASK_FOR_SECS: u64 = 20;
 /// The key files tried from `~/.ssh`, in OpenSSH's order.
 const KEY_FILES: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
 /// Windows' OpenSSH agent.
+#[cfg(windows)]
 const AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,9 +77,9 @@ impl SftpUrl {
         Some(SftpUrl { host: host.to_string(), port, user, path })
     }
 
-    /// The user signed in as: the address's, or the Windows user's name as OpenSSH takes it.
+    /// The user signed in as: the address's, or the login's name as OpenSSH takes it.
     pub fn user_name(&self) -> String {
-        self.user.clone().or_else(|| std::env::var("USERNAME").ok()).unwrap_or_default()
+        self.user.clone().or_else(|| std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).ok()).unwrap_or_default()
     }
 
     /// What one connection is kept and asked about under: `user@host:port`.
@@ -329,7 +331,11 @@ async fn sign_in(handle: &mut client::Handle<Client>, user: &str) -> SignedIn {
         }
     }
     let rsa_hash = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
-    if let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_named_pipe(AGENT_PIPE).await
+    #[cfg(windows)]
+    let agent = russh::keys::agent::client::AgentClient::connect_named_pipe(AGENT_PIPE).await;
+    #[cfg(not(windows))]
+    let agent = russh::keys::agent::client::AgentClient::connect_env().await;
+    if let Ok(mut agent) = agent
         && let Ok(ids) = agent.request_identities().await
     {
         for id in ids {
@@ -420,6 +426,13 @@ fn safe_name(name: &str) -> bool {
 /// An entry as the folder view shows it; names starting with a dot are hidden, as Unix keeps them.
 /// Whether a server's name can be a file's name on this PC as it is. Windows takes `CON`, `NUL`, `COM1`… (with any extension) for
 /// devices, and drops a name's trailing dots and spaces, so `a.` would be written over `a`; such items are left out of a download.
+/// Linux takes every name that stays inside the folder.
+#[cfg(not(windows))]
+pub fn local_name_ok(name: &str) -> bool {
+    safe_name(name)
+}
+
+#[cfg(windows)]
 pub fn local_name_ok(name: &str) -> bool {
     const DEVICES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
     let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
@@ -614,12 +627,12 @@ pub fn new_file(dir_url: &str, name: &str) -> std::io::Result<()> {
 
 /// Downloads the file `url` to `dest`.
 pub fn download(url: &str, dest: &Path) -> std::io::Result<()> {
-    on_server(url, async |sftp, path| fetch(sftp, path, false, dest, 0, &mut Vec::new()).await)
+    on_server(url, async |sftp, path| fetch(sftp, path, false, dest, 0, &mut Vec::new(), &|| false).await)
 }
 
 /// Downloads `url` into the local folder `dest_dir` under its own name: a file, or a folder with all it holds. Returns what was made.
 pub fn download_into(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Result<PathBuf> {
-    download_checked(url, is_dir, dest_dir).map(|f| f.path)
+    download_checked(url, is_dir, dest_dir, &|| false).map(|f| f.path)
 }
 
 /// What [`download_checked`] made, and the server paths inside it that did not come down (#1716).
@@ -631,19 +644,22 @@ pub struct Fetched {
 /// [`download_into`], saying which items inside a folder were left out: a name Windows cannot use as it is, a second name that
 /// differs from one already written only in case (Windows takes them for one file, so the second would be written over the
 /// first), and a link to a folder. A cut deletes on the server only what came down whole. An item whose own name cannot be used,
-/// or that would land on an item already in `dest_dir`, is an error: it is not written under another name.
-pub fn download_checked(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Result<Fetched> {
+/// or that would land on an item already in `dest_dir`, is an error: it is not written under another name. Once `stop` says so the
+/// download ends with `Interrupted`, what came down so far left as it is.
+pub fn download_checked(url: &str, is_dir: bool, dest_dir: &Path, stop: &dyn Fn() -> bool) -> std::io::Result<Fetched> {
     let name = SftpUrl::parse(url).and_then(|u| u.path.rsplit('/').next().map(str::to_string)).unwrap_or_default();
     if !local_name_ok(&name) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, crate::tr::tr("{name}: this name cannot be used on Windows").replace("{name}", &name)));
+        let msg = if cfg!(windows) { "{name}: this name cannot be used on Windows" } else { "invalid name" };
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, crate::tr::tr(msg).replace("{name}", &name)));
     }
     let local = dest_dir.join(&name);
     if local.symlink_metadata().is_ok() {
-        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, crate::tr::tr("{name}: an item of this name is already copied (Windows does not tell names apart by case)").replace("{name}", &name)));
+        let msg = if cfg!(windows) { "{name}: an item of this name is already copied (Windows does not tell names apart by case)" } else { "already exists" };
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, crate::tr::tr(msg).replace("{name}", &name)));
     }
     let left_out = on_server(url, async |sftp, path| {
         let mut left_out = Vec::new();
-        fetch(sftp, path, is_dir, &local, 0, &mut left_out).await.map(|()| left_out)
+        fetch(sftp, path, is_dir, &local, 0, &mut left_out, stop).await.map(|()| left_out)
     })?;
     Ok(Fetched { path: local, left_out })
 }
@@ -651,20 +667,40 @@ pub fn download_checked(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Re
 /// Whether the item `name` of a server's folder is written into the local copy: a name Windows can use as it is, and not one that
 /// differs only in case from a name already written there (`taken`, which it joins).
 fn comes_down(name: &str, taken: &mut std::collections::HashSet<String>) -> bool {
-    local_name_ok(name) && taken.insert(name.to_lowercase())
+    // (Linux tells names apart by case: `File.txt` and `file.txt` are two files there)
+    local_name_ok(name) && taken.insert(if cfg!(windows) { name.to_lowercase() } else { name.to_string() })
 }
 
-async fn fetch(sftp: &SftpSession, path: String, is_dir: bool, local: &Path, depth: u32, left_out: &mut Vec<String>) -> std::io::Result<()> {
+async fn fetch(
+    sftp: &SftpSession,
+    path: String,
+    is_dir: bool,
+    local: &Path,
+    depth: u32,
+    left_out: &mut Vec<String>,
+    stop: &dyn Fn() -> bool,
+) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt;
+    let stopped = || std::io::Error::new(std::io::ErrorKind::Interrupted, "SFTP download stopped");
     if !is_dir {
         let mut from = sftp.open(path.as_str()).await.map_err(|e| sftp_error("SFTP download", &path, e))?;
+        // (its time on the server, for the copy: a copy dated today read as a new file, and sorted by date it was not where it was)
+        let mtime = from.metadata().await.ok().and_then(|m| m.mtime);
         // (inside a folder `create_new`: nothing is written over, so two names Windows takes for one cannot meet in one file; the
         // item itself may replace its own earlier copy, as an opened file does)
         let mut to = if depth == 0 { std::fs::File::create(local)? } else { std::fs::File::create_new(local)? };
         let mut buf = vec![0u8; 256 * 1024];
         loop {
+            if stop() {
+                return Err(stopped());
+            }
             let n = from.read(&mut buf).await.map_err(|e| sftp_error("SFTP download", &path, e))?;
             if n == 0 {
+                if let Some(t) = mtime
+                    && let Err(e) = to.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(u64::from(t)))
+                {
+                    log::debug!("sftp download {path}: its time not kept: {e}");
+                }
                 return Ok(());
             }
             std::io::Write::write_all(&mut to, &buf[..n])?;
@@ -703,7 +739,10 @@ async fn fetch(sftp: &SftpSession, path: String, is_dir: bool, local: &Path, dep
         } else {
             e.file_type().is_dir()
         };
-        Box::pin(fetch(sftp, inner, dir, &local.join(&name), depth + 1, left_out)).await?;
+        if stop() {
+            return Err(stopped());
+        }
+        Box::pin(fetch(sftp, inner, dir, &local.join(&name), depth + 1, left_out, stop)).await?;
     }
     Ok(())
 }
@@ -717,8 +756,20 @@ pub fn upload(local: &Path, dir_url: &str) -> std::io::Result<()> {
 /// Uploads the local file or folder `local` into the remote folder `dir_url` (a folder with all it holds; one that is already
 /// there is written into).
 pub fn upload_tree(local: &Path, dir_url: &str) -> std::io::Result<()> {
-    let name = local_name(local)?;
-    on_server(dir_url, async |sftp, path| put_tree(sftp, local, join(&path, &name), 0).await)
+    upload_tree_as(local, dir_url, &local_name(local)?)
+}
+
+/// [`upload_tree`] under the name `name` (a copy kept beside an item of the same name: "name (2).txt").
+pub fn upload_tree_as(local: &Path, dir_url: &str, name: &str) -> std::io::Result<()> {
+    if !safe_name(name) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("SFTP upload: {name}: not a name in one folder")));
+    }
+    on_server(dir_url, async |sftp, path| put_tree(sftp, local, join(&path, name), 0).await)
+}
+
+/// A file's time as SFTP carries it, whole seconds since 1970 in 32 bits: none for a time before 1970 or past 2106.
+fn unix_secs(t: std::time::SystemTime) -> Option<u32> {
+    t.duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| u32::try_from(d.as_secs()).ok())
 }
 
 fn local_name(local: &Path) -> std::io::Result<String> {
@@ -759,6 +810,13 @@ async fn put(sftp: &SftpSession, local: &Path, remote: String) -> std::io::Resul
         }
         to.write_all(&buf[..n]).await.map_err(|e| sftp_error("SFTP upload", &remote, e))?;
     }
+    // (the file's own time goes up with it, as the server's comes down: a server that refuses it keeps the upload, dated now)
+    if let Some(t) = from.metadata().and_then(|m| m.modified()).ok().and_then(unix_secs) {
+        let times = russh_sftp::protocol::FileAttributes { atime: Some(t), mtime: Some(t), ..Default::default() };
+        if let Err(e) = to.set_metadata(times).await {
+            log::debug!("sftp upload {remote}: its time not kept: {e}");
+        }
+    }
     to.shutdown().await.map_err(|e| sftp_error("SFTP upload", &remote, e))
 }
 
@@ -767,6 +825,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_time_sftp_cannot_carry_is_not_sent() {
+        let at = |s: u64| std::time::UNIX_EPOCH + Duration::from_secs(s);
+        assert_eq!(unix_secs(at(1_600_000_000)), Some(1_600_000_000));
+        assert_eq!(unix_secs(at(u64::from(u32::MAX))), Some(u32::MAX));
+        assert_eq!(unix_secs(at(u64::from(u32::MAX) + 1)), None, "past 2106");
+        assert_eq!(unix_secs(std::time::UNIX_EPOCH - Duration::from_secs(1)), None, "before 1970");
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn a_name_windows_would_read_otherwise_is_not_downloaded_as_it_is() {
         for ok in ["readme.txt", ".profile", "console.log", "COM10", "nul-ish.txt", "a b"] {
             assert!(local_name_ok(ok), "{ok}");
@@ -858,6 +926,19 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn on_linux_every_name_that_stays_in_the_folder_comes_down() {
+        let mut taken = std::collections::HashSet::new();
+        for ok in ["CON", "aux.txt", "trailing.", "what?.txt", "File.txt", "file.txt"] {
+            assert!(comes_down(ok, &mut taken), "{ok}");
+        }
+        for bad in ["", "..", "a/b", "x\0y"] {
+            assert!(!comes_down(bad, &mut taken), "{bad:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn a_folder_comes_down_without_names_windows_takes_for_one() {
         let mut taken = std::collections::HashSet::new();
         assert!(comes_down("File.txt", &mut taken));
@@ -870,17 +951,18 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn an_item_whose_own_name_cannot_come_down_is_an_error_not_another_name() {
         // (refused before any connection: the port is never asked)
         let dest = std::env::temp_dir().join(format!("rf-sftp-names-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dest);
         std::fs::create_dir_all(&dest).unwrap();
         for bad in ["CON", "aux.txt", "trailing."] {
-            let e = download_checked(&format!("sftp://u@127.0.0.1:9/d/{bad}"), false, &dest).err().expect(bad);
+            let e = download_checked(&format!("sftp://u@127.0.0.1:9/d/{bad}"), false, &dest, &|| false).err().expect(bad);
             assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{bad}: {e}");
         }
         std::fs::write(dest.join("File.txt"), b"UPPER").unwrap();
-        let e = download_checked("sftp://u@127.0.0.1:9/d/file.txt", false, &dest).err().expect("a name already there");
+        let e = download_checked("sftp://u@127.0.0.1:9/d/file.txt", false, &dest, &|| false).err().expect("a name already there");
         assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
         assert_eq!(std::fs::read(dest.join("File.txt")).unwrap(), b"UPPER", "the copy already there is not written over");
         assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1, "nothing is made under another name");
@@ -966,6 +1048,9 @@ mod tests {
         std::fs::create_dir_all(local.join("tree/inner")).unwrap();
         let body: Vec<u8> = (0..700_000u32).map(|i| (i * 7) as u8).collect();
         std::fs::write(local.join("big.bin"), &body).unwrap();
+        // (an old time, so a copy that took the time of its writing would show)
+        let then = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        std::fs::File::options().write(true).open(local.join("big.bin")).unwrap().set_modified(then).unwrap();
         std::fs::write(local.join("tree/inner/x.txt"), b"x").unwrap();
         upload(&local.join("big.bin"), &rw).expect("upload");
         upload_tree(&local.join("tree"), &rw).expect("upload a folder");
@@ -973,6 +1058,13 @@ mod tests {
         let back = local.join("back.bin");
         download(&format!("{rw}/big.bin"), &back).expect("download");
         assert_eq!(std::fs::read(&back).unwrap(), body, "the file comes back as it went");
+        let there = list(&rw).unwrap().into_iter().find(|e| e.name.to_string() == "big.bin").unwrap().modified_ms;
+        assert_eq!(there, 1_600_000_000_000, "the upload keeps the file's time");
+        assert_eq!(std::fs::metadata(&back).unwrap().modified().unwrap(), then, "and the download keeps the server's");
+        // a download told to stop (a cut moved on the server by a paste meanwhile) ends at once
+        std::fs::create_dir_all(local.join("stopped")).unwrap();
+        let e = download_checked(&format!("{rw}/big.bin"), false, &local.join("stopped"), &|| true).err().expect("stopped");
+        assert_eq!(e.kind(), std::io::ErrorKind::Interrupted);
         let got = download_into(&format!("{rw}/tree"), true, &local.join("got")).expect("download a folder");
         assert_eq!(std::fs::read(got.join("inner/x.txt")).unwrap(), b"x");
         // New > file: made only where the name is free, never over a file made since the listing (#1716)

@@ -3,11 +3,13 @@
 //! A copy that wasn't installed by Velopack (a dev build, scripts/install.ps1) runs without
 //! updates.
 
+use crate::settings::SettingsExt as _;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use velopack::sources::GithubSource;
+use velopack::sources::{GithubSource, UpdateSource};
+use velopack::{VelopackAsset, VelopackAssetFeed};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
 pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
@@ -60,10 +62,8 @@ pub fn startup() {
     let pending = dismissed.as_ref().and_then(|_| manager()).and_then(|um| um.get_update_pending_restart()).map(|asset| asset.Version);
     VelopackApp::build()
         .set_auto_apply_on_startup(applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_deref(), dismissed.as_deref()))
-        .on_after_install_fast_callback(|_| {
-            after_install_or_update();
-            dialogs_on_by_default();
-        })
+        // (an install registers nothing new by itself: what a new install may take over is asked in its first window, `ask_first_start`)
+        .on_after_install_fast_callback(|_| after_install_or_update())
         .on_after_update_fast_callback(|_| {
             after_install_or_update();
             remember_dialogs_turned_off();
@@ -94,26 +94,15 @@ fn after_install_or_update() {
     }
 }
 
-/// A fresh install turns on rustyfiles' Open/Save dialogs (per user, no admin rights; Settings →
-/// Advanced turns them off). Updates don't, so someone who turned them off keeps them off.
-///
-/// Running Setup again over an installed copy is an update done by hand, and it comes here as an install (issue 3007: the switch
-/// came back on with every such update). What keeps it off is the mark of a switch turned off by hand (`crate::set_file_dialogs`),
-/// not the presence of old settings: an uninstall takes the registration away and leaves no mark, so installing again turns the
-/// dialogs on as a first install does, and so does an install after the portable copy.
-fn dialogs_on_by_default() {
-    if turns_dialogs_on(rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES), crate::file_dialogs_turned_off_by_hand()) {
-        let _ = crate::dialog_registration(crate::DialogReg::Enable);
-    }
-}
-
-/// Whether an install turns the Open/Save dialogs on: when they are off and it was not the user who turned them off.
-fn turns_dialogs_on(already_on: bool, turned_off_by_hand: bool) -> bool {
+/// Whether the first start's question has rustyfiles' Open/Save dialogs ticked: when they are off and it was not the user who
+/// turned them off (the mark of `crate::set_file_dialogs`, issue 3007). Until 1.3.0 an install turned them on by itself in these
+/// cases; see [`ask_first_start`] for why it asks now.
+fn ticks_dialogs(already_on: bool, turned_off_by_hand: bool) -> bool {
     !already_on && !turned_off_by_hand
 }
 
-/// An update of an installed copy that finds the dialogs off: the install had turned them on, so the user turned them off, in a
-/// version that left no mark of that yet. The mark is written now, for the next Setup run by hand (issue 3007).
+/// An update of an installed copy that finds the dialogs off: the user turned them off (or did not take them at the first start's
+/// question), perhaps in a version that left no mark of that yet. The mark is written now (issue 3007).
 fn remember_dialogs_turned_off() {
     if !rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES) {
         crate::mark_file_dialogs_off(true);
@@ -168,6 +157,10 @@ pub enum State {
     Available(String),
     /// Version and percent downloaded.
     Downloading(String, u8),
+    /// The delta packages have arrived and the full package is being built from them: no percent
+    /// of its own, and it can take a minute (issue 3319: the card said "Downloading · 70%" for
+    /// that whole time, so the update looked stuck).
+    Preparing(String),
     /// Downloaded: applied on restart (or at the next start anyway).
     Ready(String),
     Failed(String),
@@ -202,12 +195,19 @@ fn any_important(releases: &[(String, String)], current: &str, target: &str) -> 
     releases.iter().any(|(tag, notes)| version_parts(tag).is_some_and(|v| v > cur && v <= tgt) && notes.contains(IMPORTANT_MARK))
 }
 
+/// The waiting version whose release notes were already read by [`learn_importance`].
+static IMPORTANCE_LEARNED: Mutex<Option<String>> = Mutex::new(None);
+
 /// Reads the latest releases' notes from GitHub and remembers whether the update to `target` is an important one. One request, only
-/// when an update was downloaded; on any failure the update is an ordinary one. Blocking.
+/// when an update was downloaded; on any failure the update is an ordinary one. Blocking. The same waiting version is asked about
+/// once. Every check used to spend one more GitHub call on notes it had already read (issue 3701).
 fn learn_importance(target: &str) {
+    if IMPORTANCE_LEARNED.lock().unwrap_or_else(|p| p.into_inner()).as_deref() == Some(target) {
+        return;
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build().into();
     let api = REPO.replace("https://github.com/", "https://api.github.com/repos/") + "/releases?per_page=15";
-    let releases: Vec<(String, String)> = agent
+    let answer = agent
         .get(api)
         .header("User-Agent", format!("rustyfiles/{}", version()))
         .header("Accept", "application/vnd.github+json")
@@ -216,7 +216,9 @@ fn learn_importance(target: &str) {
         .filter(|r| r.status() == 200)
         .and_then(|mut r| r.body_mut().read_to_string().ok())
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|v| v.as_array().cloned())
+        .and_then(|v| v.as_array().cloned());
+    let learned = answer.is_some();
+    let releases: Vec<(String, String)> = answer
         .unwrap_or_default()
         .into_iter()
         .filter(|r| !r["draft"].as_bool().unwrap_or(false))
@@ -227,6 +229,9 @@ fn learn_importance(target: &str) {
         log::info!("update: {target} is an important update");
     }
     *IMPORTANT.lock().unwrap_or_else(|p| p.into_inner()) = important.then(|| target.to_string());
+    if learned {
+        *IMPORTANCE_LEARNED.lock().unwrap_or_else(|p| p.into_inner()) = Some(target.to_string());
+    }
 }
 static PENDING: Mutex<Option<UpdateInfo>> = Mutex::new(None);
 /// The update a check found and did not download (`State::Available`), for the About page's Download button.
@@ -252,7 +257,7 @@ pub fn ready_since() -> Option<std::time::Instant> {
 
 /// A check or download is running (the About page redraws while this is true).
 pub fn busy() -> bool {
-    matches!(state(), State::Checking | State::Downloading(..))
+    matches!(state(), State::Checking | State::Downloading(..) | State::Preparing(_))
 }
 
 /// `RUSTYFILES_FAKE_UPDATE=1` (test copies): check, download 0→100 % and "ready" without a network,
@@ -274,6 +279,8 @@ fn fake_download() {
         set(State::Downloading("9.9.9".into(), pct));
         sleep(Duration::from_millis(120));
     }
+    set(State::Preparing("9.9.9".into()));
+    sleep(Duration::from_millis(1500));
     // (`RUSTYFILES_FAKE_UPDATE=important`: the look of an important one)
     if std::env::var("RUSTYFILES_FAKE_UPDATE").is_ok_and(|v| v.trim() == "important") {
         *IMPORTANT.lock().unwrap_or_else(|p| p.into_inner()) = Some("9.9.9".into());
@@ -281,12 +288,42 @@ fn fake_download() {
     set(State::Ready("9.9.9".into()));
 }
 
-/// The beta switch of the settings (About page), as the update checks read it: they run off the UI thread and cannot ask the
-/// settings themselves. Set at start and before every check.
-static BETAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The update channel of the settings (About page), as the update checks read it: they run off the UI thread and cannot ask
+/// the settings themselves. Set at start and before every check. Stored as a number: 0 Stable, 1 Canary, 2 Nightly.
+static CHANNEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-pub fn set_beta_updates(on: bool) {
-    BETAS.store(on, std::sync::atomic::Ordering::Relaxed);
+pub fn set_update_channel(channel: crate::settings::UpdateChannel) {
+    use crate::settings::UpdateChannel;
+    let n = match channel { UpdateChannel::Stable => 0, UpdateChannel::Canary => 1, UpdateChannel::Nightly => 2 };
+    CHANNEL.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn update_channel() -> crate::settings::UpdateChannel {
+    use crate::settings::UpdateChannel;
+    match CHANNEL.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => UpdateChannel::Canary,
+        2 => UpdateChannel::Nightly,
+        _ => UpdateChannel::Stable,
+    }
+}
+
+/// The GitHub source with the channel's releases kept and the rest left out. Velopack's source knows only "pre-releases or
+/// not", which cannot tell a beta from a nightly build: without this, a Canary copy would take a nightly build the day one
+/// is published. The feed's assets carry their version, so the channel's rule (`UpdateChannel::accepts`) is applied there.
+struct ChannelSource {
+    inner: GithubSource,
+    channel: crate::settings::UpdateChannel,
+}
+
+impl UpdateSource for ChannelSource {
+    fn get_release_feed(&self, channel: &str, app: &velopack::bundle::Manifest, staged_user_id: &str) -> Result<VelopackAssetFeed, velopack::Error> {
+        let mut feed = self.inner.get_release_feed(channel, app, staged_user_id)?;
+        feed.Assets.retain(|a| self.channel.accepts(&a.Version));
+        Ok(feed)
+    }
+    fn download_release_entry(&self, asset: &VelopackAsset, local_file: &Path, progress_sender: Option<std::sync::mpsc::Sender<i16>>) -> Result<(), velopack::Error> {
+        self.inner.download_release_entry(asset, local_file, progress_sender)
+    }
 }
 
 /// Whether a version is a beta: it has a pre-release part ("0.7.0-beta.1"; build metadata after a plus does not count). Pure.
@@ -294,17 +331,12 @@ pub fn is_beta(version: &str) -> bool {
     version.split('+').next().unwrap_or("").contains('-')
 }
 
-/// Whether a copy looks at GitHub's PRE-RELEASES too. A beta is published as a pre-release, which the update source leaves out
-/// unless it is asked for them, so a copy on an ordinary version with the switch off never sees one and never downloads one. The
-/// switch asks for them; so does a copy that is a beta itself, or whoever installed a beta by hand would stay on it with no way on
-/// until the release. Pure.
-pub fn takes_betas(switch_on: bool, this_version: &str) -> bool {
-    switch_on || is_beta(this_version)
-}
-
 fn manager() -> Option<UpdateManager> {
-    let betas = takes_betas(BETAS.load(std::sync::atomic::Ordering::Relaxed), env!("CARGO_PKG_VERSION"));
-    UpdateManager::new(GithubSource::new(REPO, None, betas), None, None).ok()
+    // a beta or nightly copy follows at least its own channel (`UpdateChannel::effective`); pre-releases are asked for
+    // whenever the channel is not Stable, and the feed is then narrowed to the channel's own releases
+    let channel = update_channel().effective(env!("CARGO_PKG_VERSION"));
+    let prereleases = channel != crate::settings::UpdateChannel::Stable;
+    UpdateManager::new(ChannelSource { inner: GithubSource::new(REPO, None, prereleases), channel }, None, None).ok()
 }
 
 /// This build's version (Velopack's when installed, else the crate's). Read once.
@@ -401,6 +433,24 @@ pub fn newer_than_waiting(target: &str, waiting: &str) -> bool {
     }
 }
 
+/// How long a check waits before it asks GitHub again after GitHub said the rate limit is reached (issue 3701). GitHub counts
+/// the calls of one address together and the allowance comes back over an hour. Asking again at once only spends the next
+/// answer on the same refusal. A plain network failure sets no wait. That one may pass in a moment and the button should
+/// work again at once.
+const RATE_LIMIT_WAIT: Duration = Duration::from_secs(15 * 60);
+static RATE_LIMITED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Whether a failed check was refused for the rate limit and not for the network or anything else. Pure.
+fn is_rate_limit(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("rate limit")
+}
+
+/// The wait still left after a rate limit answer at `limited_at`. Pure.
+fn rate_limit_left(limited_at: Option<std::time::Instant>, now: std::time::Instant) -> Option<Duration> {
+    let left = RATE_LIMIT_WAIT.checked_sub(now.duration_since(limited_at?))?;
+    (!left.is_zero()).then_some(left)
+}
+
 fn check_with(download: bool, quiet: bool) {
     if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
         return fake_check(download);
@@ -429,9 +479,6 @@ fn check_with(download: bool, quiet: bool) {
     // again, and one several releases behind should come up to the newest in one update). Without anything newer, or when the feed
     // cannot be reached, the waiting update stays as it was.
     let waiting = um.get_update_pending_restart();
-    if let Some(ready) = &waiting {
-        learn_importance(&ready.Version);
-    }
     let keep_waiting = |why: &str| match &waiting {
         Some(ready) => {
             log::info!("update: {why}; {} still waits for the restart", ready.Version);
@@ -440,6 +487,16 @@ fn check_with(download: bool, quiet: bool) {
         }
         None => false,
     };
+    if let Some(left) = rate_limit_left(*RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()), std::time::Instant::now()) {
+        let minutes = left.as_secs().div_ceil(60);
+        if !keep_waiting("the GitHub rate limit wait is still running") {
+            set(State::Failed(format!("GitHub rate limit reached. Try again in about {minutes} minutes.")));
+        }
+        return;
+    }
+    if let Some(ready) = &waiting {
+        learn_importance(&ready.Version);
+    }
     if !(quiet && waiting.is_some()) {
         set(State::Checking);
     }
@@ -451,6 +508,7 @@ fn check_with(download: bool, quiet: bool) {
             keep_waiting("nothing newer in the feed");
         }
         Some(Ok(UpdateCheck::UpdateAvailable(mut info))) => {
+            *RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()) = None;
             let deltas: Vec<u64> = info.DeltasToTarget.iter().map(|a| a.Size).collect();
             if !deltas.is_empty() && !deltas_are_the_smaller_download(&deltas, info.TargetFullRelease.Size) {
                 log::info!("update: {} deltas ({:?} bytes) against a full package of {} bytes: taking the full one", deltas.len(), deltas, info.TargetFullRelease.Size);
@@ -466,11 +524,15 @@ fn check_with(download: bool, quiet: bool) {
             fetch(&um, *info);
         }
         Some(Ok(_)) => {
+            *RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()) = None;
             if !keep_waiting("up to date") {
                 set(State::UpToDate)
             }
         }
         Some(Err(e)) => {
+            if is_rate_limit(&e.to_string()) {
+                *RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
+            }
             if !keep_waiting(&format!("the check failed ({e})")) {
                 set(State::Failed(e.to_string()))
             }
@@ -496,6 +558,16 @@ pub fn download_available() {
     }
 }
 
+/// What one progress value from Velopack means for the card: a percent while bytes arrive, and
+/// the preparing state while the delta packages are patched into the full one (issue 3319). Pure.
+fn progress_state(version: &str, pct: i16) -> State {
+    if pct == velopack::PROGRESS_PREPARING {
+        State::Preparing(version.to_string())
+    } else {
+        State::Downloading(version.to_string(), pct.clamp(0, 100) as u8)
+    }
+}
+
 /// Downloads `info` and makes it the update applied at the next start.
 fn fetch(um: &UpdateManager, info: UpdateInfo) {
     let v = info.TargetFullRelease.Version.clone();
@@ -505,7 +577,7 @@ fn fetch(um: &UpdateManager, info: UpdateInfo) {
     let pv = v.clone();
     let progress = std::thread::spawn(move || {
         for pct in rx {
-            set(State::Downloading(pv.clone(), pct.clamp(0, 100) as u8));
+            set(progress_state(&pv, pct));
         }
     });
     let result = um.download_updates(&info, Some(tx));
@@ -513,8 +585,11 @@ fn fetch(um: &UpdateManager, info: UpdateInfo) {
     match result {
         Ok(()) => {
             *PENDING.lock().unwrap() = Some(info);
+            // Ready first: the importance lookup is a network call of its own, and while it ran
+            // the card still said the update was downloading (issue 3319). The callers redraw
+            // once more when this returns, so an important update still gets its louder card.
+            set(State::Ready(v.clone()));
             learn_importance(&v);
-            set(State::Ready(v));
         }
         Err(e) => set(State::Failed(e.to_string())),
     }
@@ -541,11 +616,11 @@ pub fn spawn_checks(cx: &mut gpui_kit::App, changed: impl Fn(&mut gpui_kit::App)
             // a file manager stays open for days: a long gap meant releases waited a day to arrive
             // (GitHub allows 60 unauthenticated calls an hour; this is one call every two hours)
             wait = Duration::from_secs(2 * 3600);
-            let (auto, betas) = cx.update(|cx| {
+            let (auto, channel) = cx.update(|cx| {
                 let s = cx.global::<crate::settings::Settings>();
                 (s.auto_update, s.beta_updates)
             });
-            set_beta_updates(betas);
+            set_update_channel(channel);
             if !auto {
                 continue;
             }
@@ -568,7 +643,19 @@ pub async fn redraw_while_busy(cx: &mut gpui_kit::AsyncApp) {
     cx.update(|cx| cx.refresh_windows());
 }
 
-/// Restarts into the downloaded update. DirectLook is asked to quit first (its exe is replaced).
+/// [`restart_to_update`] as the interface asks for it: every window's open tabs are written first. The restart ends this process
+/// with `exit`, which closes no window, and a session is otherwise saved only when its window closes: after "Restart and update"
+/// the window came back without the folders that were open (issue 3684). Deferred, so that the window whose button was pressed is
+/// not asked for its session while it handles the click.
+pub fn restart_to_update_saving(cx: &mut gpui_kit::App) {
+    cx.defer(|cx| {
+        crate::workspace::save_all_sessions(cx);
+        std::thread::spawn(restart_to_update);
+    });
+}
+
+/// Restarts into the downloaded update. DirectLook is asked to quit first (its exe is replaced). From the interface, call
+/// [`restart_to_update_saving`].
 pub fn restart_to_update() {
     // (inside a package the new version would land in the package's private folder: see `applies_update_at_start`)
     if let Some(package) = rf_win::package::full_name() {
@@ -620,12 +707,29 @@ const DAY_MS: i64 = 24 * 3600 * 1000;
 /// The "buy me a coffee" strip: after two weeks and 40 starts, then again some weeks after each
 /// answer, until turned off. Never on the same day as the star strip.
 pub fn donate_due(s: &crate::settings::Settings) -> bool {
-    let now = chrono::Utc::now().timestamp_millis();
-    if s.donate_never || star_due(s) || s.first_start_ms == 0 || s.starts < 40 {
+    donate_due_at(s, chrono::Utc::now().timestamp_millis())
+}
+
+fn donate_due_at(s: &crate::settings::Settings, now: i64) -> bool {
+    if s.donate_never || star_due(s) || s.first_start_ms == 0 {
         return false;
+    }
+    if s.starts < 40 {
+        return stuck_count_due(s, now);
     }
     let first = s.first_start_ms + 14 * DAY_MS;
     now >= first.max(s.donate_next_ms)
+}
+
+/// An install from before this had a count of starts that stood still while it ran in the background (`count_window_from_none`
+/// has the reason): 2026-12-20, about when that was fixed.
+const COUNT_FIXED_MS: i64 = 1_797_724_800_000;
+
+/// The coffee strip for an install whose count stood still: it runs in the background, is two weeks old, was never shown the strip
+/// and could not reach the 40 starts. It gets the strip once without them (the user, 2026-12-19); after its answer the usual rule
+/// holds, with a count that moves again. An install made after the fix is not one of these.
+fn stuck_count_due(s: &crate::settings::Settings, now: i64) -> bool {
+    s.donate_seen == 0 && s.run_in_background && s.first_start_ms < COUNT_FIXED_MS && now >= s.first_start_ms + 14 * DAY_MS
 }
 
 /// How long the strip stays away after an answer: longer after a coffee than after "later".
@@ -635,12 +739,13 @@ pub fn donate_answered(s: &mut crate::settings::Settings, donated: bool) {
     s.donate_seen = s.donate_seen.saturating_add(1);
 }
 
-/// Counted at each start of the app (not for test copies or a dialog-only start). The very first start of a new install also
-/// makes rustyfiles the file manager (`first_start_defaults`).
+/// Counted at each start of the app that opens a window (not for test copies or a dialog-only start). The very first start of a
+/// new install also asks whether folders open in rustyfiles (`ask_first_start`).
 pub fn count_start(cx: &mut gpui_kit::App) {
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some() {
         return;
     }
+    START_COUNTED.store(true, std::sync::atomic::Ordering::Relaxed);
     let now = chrono::Utc::now().timestamp_millis();
     let first = cx.global::<crate::settings::Settings>().first_start_ms == 0;
     crate::settings::update(cx, |s| {
@@ -650,61 +755,150 @@ pub fn count_start(cx: &mut gpui_kit::App) {
         s.starts = s.starts.saturating_add(1);
     });
     if first {
-        first_start_defaults(cx);
+        FIRST_START_ASK.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-/// Whether the first start takes over folders: not for a portable copy (it leaves the registry alone), not when another file
-/// manager already opens folders for this user (taking that over would be a surprise; Quick setup offers it instead), and not for
-/// the Microsoft Store edition (its policy 10.2.8: Windows settings change only with the user's consent, so there the user turns it
-/// on in Settings or Quick setup).
-fn takes_over_at_first_start(portable: bool, other_handler: bool, packaged: bool) -> bool {
+/// The window of a start that [`count_start`] counted is about to open: its opening is not counted a second time.
+static START_COUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a main window that opens while none is open is one more start. Pure.
+fn window_counts_as_a_start(test_copy: bool, start_just_counted: bool) -> bool {
+    !test_copy && !start_just_counted
+}
+
+/// A main window opens while none was open: one more start, for a copy that waits in the notification area or started at sign-in
+/// with no window. There a window opens with no new process, so `starts` stood still, and the star and coffee strips, which wait
+/// for 30 and 40 starts ([`star_due`], [`donate_due`]), never came. That is nearly everyone since running in the background became
+/// the default (1.2.2): the strips were seen by far fewer people from then on. A window opening beside an open one is not a start,
+/// as a second tab never was.
+pub fn count_window_from_none(cx: &mut gpui_kit::App) {
+    let test_copy = std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some();
+    if !window_counts_as_a_start(test_copy, START_COUNTED.swap(false, std::sync::atomic::Ordering::Relaxed)) {
+        return;
+    }
+    crate::settings::update(cx, |s| s.starts = s.starts.saturating_add(1));
+}
+
+/// Whether the first start asks to take over folders: not for a portable copy (it leaves the registry alone), not when another
+/// file manager already opens folders for this user (taking that over would be a surprise; Quick setup offers it instead), and not
+/// for the Microsoft Store edition (there the user turns it on in Settings or Quick setup).
+fn asks_at_first_start(portable: bool, other_handler: bool, packaged: bool) -> bool {
     !portable && !other_handler && !packaged
 }
 
-/// A new install opens folders in rustyfiles from the start (the user, 2026-12-07: "otherwise why would they download it"):
-/// the default file manager (Win+E, folders on the desktop, other programs' "Show in folder") and the catch of the Explorer windows
-/// other programs open, which closes the gap the registration leaves. Existing installs keep what they chose; Quick setup on Home
-/// offers it. Both are undone by their switches in Settings and by uninstalling.
-fn first_start_defaults(cx: &mut gpui_kit::App) {
+/// Set by the first start of a new install ([`count_start`]) and taken when its first window is up ([`ask_first_start`]).
+static FIRST_START_ASK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A new install asks once, in its first window, whether folders open in rustyfiles: the default file manager (Win+E, folders on
+/// the desktop, the Recycle Bin, other programs' "Show in folder"), the catch of the Explorer windows other programs open, and, as
+/// a tick in the question, rustyfiles in other programs' Open / Save dialogs. "Not now" leaves all of it to Quick setup on Home
+/// and to Settings. Existing installs are not asked and keep what they have.
+///
+/// Up to 1.3.0 both were done with no question: the default file manager at the first start (the user, 2026-12-07: "otherwise why
+/// would they download it") and the dialogs in the install hook (0.3.2). They are writes to the shell's and COM's classes in the
+/// user's registry, and an unsigned installer making them with nobody clicking anything is what a trojan does: the sandboxes on
+/// VirusTotal matched the 1.3.0 Setup with "Registry Persistence Mechanisms in Recycle Bin" and "Bypass UAC Using DelegateExecute",
+/// and Microsoft Defender's cloud named it Trojan:Win32/Malgent and removed it from people's downloads (issues 3698, 3746, 2422).
+/// The same registrations after a Yes in a window are the user's choice, and an automated run never gets there.
+pub fn ask_first_start(cx: &mut gpui_kit::App) {
+    if !FIRST_START_ASK.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let portable = rf_win::portable::data_dir().is_some();
-    cx.spawn(async move |cx| {
-        let taken = cx
-            .background_executor()
-            .spawn(async move {
-                let classes = rf_win::default_fm::CLASSES;
-                let other = rf_win::default_fm::other_folder_handler(classes).is_some_and(|o| o.program_exists);
-                if !takes_over_at_first_start(portable, other, rf_win::package::is_packaged()) {
-                    return false;
-                }
-                let Ok(exe) = std::env::current_exe().map(|e| rf_win::package::launch_path(&e)) else { return false };
-                if let Err(e) = rf_win::default_fm::enable(&exe.display().to_string(), classes) {
-                    log::warn!("first start: default file manager: {e:#}");
-                    return false;
-                }
-                let on = rf_win::default_fm::is_enabled(classes);
-                crate::DEFAULT_FM.store(on, std::sync::atomic::Ordering::Relaxed);
-                on
-            })
-            .await;
-        if taken {
-            log::warn!("first start: rustyfiles is the file manager");
-            let _ = cx.update(|cx| crate::settings::update(cx, |s| s.catch_explorer_windows = true));
+    let asks = cx.background_executor().spawn(async move {
+        // let the window settle first, as the question about an interrupted copy does
+        std::thread::sleep(Duration::from_millis(700));
+        let classes = rf_win::default_fm::CLASSES;
+        let other = rf_win::default_fm::other_folder_handler(classes).is_some_and(|o| o.program_exists);
+        if !asks_at_first_start(portable, other, rf_win::package::is_packaged()) || rf_win::default_fm::is_enabled(classes) {
+            return None;
         }
+        Some(ticks_dialogs(rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES), crate::file_dialogs_turned_off_by_hand()))
+    });
+    cx.spawn(async move |cx| {
+        let Some(dialogs) = asks.await else { return };
+        let _ = cx.update(|cx| {
+            let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) else { return };
+            let _ = w.update(cx, |_, window, cx| first_start_question(dialogs, window, cx));
+        });
     })
     .detach();
 }
 
+
+/// The first question's text. While Smart App Control is on it ends with a line about the Open / Save dialogs: it blocks their
+/// unsigned DLL inside browsers (issue 4165). The tick is left as it is; the user decides.
+fn first_start_message() -> String {
+    let base = crate::t!("Evet derseniz rustyfiles varsayılan dosya yöneticiniz olur: masaüstündeki klasörler, Win+E, Geri Dönüşüm Kutusu ve başka programların \"Klasörde göster\" komutu rustyfiles'ta açılır. İstediğiniz zaman Ayarlar'dan ya da Ana Sayfa'daki Hızlı kurulum'dan değiştirebilirsiniz.").to_string();
+    if rf_win::smart_app_control::is_on() {
+        format!("{base}\n\n{}", crate::t!("Akıllı Uygulama Denetimi açık: \"Aç / Kaydet pencerelerinde rustyfiles\" işaretliyken tarayıcılarda indirmeler engellenebilir (rustyfiles imzalanana kadar)."))
+    } else {
+        base
+    }
+}
+fn first_start_question(dialogs: bool, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    use crate::prompt::{Button, Check, Kind};
+    let tick = std::rc::Rc::new(std::cell::Cell::new(dialogs));
+    let picked = tick.clone();
+    let yes = Button::new(crate::t!("Evet"), Kind::Primary, move |_, _, cx| {
+        log::warn!("first start: the user chose rustyfiles as the file manager (Open / Save dialogs: {})", picked.get());
+        crate::suggest::open_folders_in_rustyfiles(picked.get(), cx);
+        Ok(())
+    });
+    let later = Button::new(crate::t!("Şimdi değil"), Kind::Normal, |_, _, _| Ok(()));
+    let check = Check { label: crate::t!("Aç / Kaydet pencerelerinde rustyfiles").into(), note: "".into(), on: tick };
+    crate::prompt::show_with_checks(
+        crate::t!("Klasörler rustyfiles'ta açılsın mı?"),
+        Some(first_start_message()),
+        Vec::new(),
+        vec![check],
+        vec![yes, later],
+        None,
+        window,
+        cx,
+    );
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DAY_MS, build_stamp, donate_answered, donate_due, is_beta, star_due, takes_betas, takes_over_at_first_start, turns_dialogs_on, within};
+    /// The restart into an update ends the process without closing a window, so the open tabs are saved by the one way in the
+    /// interface has (issue 3684). No button may start the restart by itself again.
+    #[test]
+    fn every_restart_button_saves_the_open_tabs_first() {
+        for (name, src) in [
+            ("settings_view.rs", include_str!("settings_view.rs")),
+            ("status_center.rs", include_str!("status_center.rs")),
+            ("workspace.rs", include_str!("workspace.rs")),
+        ] {
+            assert!(!src.contains("spawn(crate::installer::restart_to_update)"), "{name} restarts without saving the session");
+            assert!(src.contains("restart_to_update_saving(cx)"), "{name}");
+        }
+    }
+
+    use super::{DAY_MS, RATE_LIMIT_WAIT, State, progress_state, build_stamp, donate_answered, donate_due, is_beta, is_rate_limit, rate_limit_left, star_due, newer_than_waiting, asks_at_first_start, ticks_dialogs, window_counts_as_a_start, within};
 
     #[test]
-    fn an_install_turns_the_open_save_dialogs_on_unless_the_user_turned_them_off() {
-        assert!(turns_dialogs_on(false, false), "a first install, and an install after an uninstall or after the portable copy");
-        assert!(!turns_dialogs_on(false, true), "Setup run again by someone who turned them off (issue 3007)");
-        assert!(!turns_dialogs_on(true, false));
-        assert!(!turns_dialogs_on(true, true));
+    fn the_first_question_ticks_the_open_save_dialogs_unless_the_user_turned_them_off() {
+        assert!(ticks_dialogs(false, false), "a first install");
+        assert!(!ticks_dialogs(false, true), "someone who turned them off (issue 3007)");
+        assert!(!ticks_dialogs(true, false));
+        assert!(!ticks_dialogs(true, true));
+    }
+
+    /// Nothing registers rustyfiles in the shell's or COM's classes without a click: not the install hook and not the first start
+    /// (issue 3698: done silently by an unsigned installer, that is what antivirus programs call a trojan).
+    #[test]
+    fn an_install_and_a_first_start_register_nothing_by_themselves() {
+        let src = include_str!("installer.rs");
+        let part = |from: &str, to: &str| {
+            let a = src.find(from).unwrap_or_else(|| panic!("{from}"));
+            &src[a..a + src[a..].find(to).unwrap_or_else(|| panic!("{to}"))]
+        };
+        let hooks = part("pub fn startup()", "fn after_install_or_update()");
+        assert!(!hooks.contains("DialogReg::Enable") && !hooks.contains("default_fm::enable"), "the install hook");
+        let first = part("pub fn count_start(", "fn first_start_question(");
+        assert!(!first.contains("default_fm::enable") && !first.contains("set_file_dialogs") && !first.contains("DialogReg::Enable"), "the first start");
     }
 
     #[test]
@@ -713,13 +907,47 @@ mod tests {
         assert_eq!(build_stamp(&when), "2026.10.26 07:33");
     }
 
-    /// A new install takes over folders, unless it is a portable copy or another file manager opens them already.
+    /// An install whose count of starts stood still in the background gets the coffee strip once without the 40 starts.
     #[test]
-    fn the_first_start_takes_over_folders_only_when_nothing_else_does() {
-        assert!(takes_over_at_first_start(false, false, false));
-        assert!(!takes_over_at_first_start(true, false, false), "a portable copy leaves the registry alone");
-        assert!(!takes_over_at_first_start(false, true, false), "another file manager is kept");
-        assert!(!takes_over_at_first_start(false, false, true), "the Store edition asks first");
+    fn an_install_with_a_stuck_count_gets_the_coffee_strip_once() {
+        let fixed = super::COUNT_FIXED_MS;
+        let mut s = crate::settings::Settings::default();
+        s.star_asked = true;
+        s.run_in_background = true;
+        s.starts = 3;
+        s.first_start_ms = fixed - 20 * DAY_MS;
+        assert!(super::donate_due_at(&s, fixed), "two weeks old, in the background, never shown");
+        assert!(!super::donate_due_at(&s, s.first_start_ms + 13 * DAY_MS), "not two weeks yet");
+        // answered: the usual rule from here (40 starts, and the wait after the answer)
+        s.donate_seen = 1;
+        assert!(!super::donate_due_at(&s, fixed));
+        s.donate_seen = 0;
+        s.run_in_background = false;
+        assert!(!super::donate_due_at(&s, fixed), "its count always moved");
+        s.run_in_background = true;
+        s.first_start_ms = fixed + DAY_MS;
+        assert!(!super::donate_due_at(&s, fixed + 30 * DAY_MS), "installed after the fix: counts as everyone");
+        s.first_start_ms = fixed - 20 * DAY_MS;
+        s.donate_never = true;
+        assert!(!super::donate_due_at(&s, fixed));
+    }
+
+    /// A window that comes up from nothing is a start for the strips' count, except the window of a start already counted and
+    /// anything in a test copy.
+    #[test]
+    fn a_window_from_nothing_is_one_more_start() {
+        assert!(window_counts_as_a_start(false, false), "the tray copy shows its window again");
+        assert!(!window_counts_as_a_start(false, true), "the window of the start count_start counted");
+        assert!(!window_counts_as_a_start(true, false), "a test copy counts nothing");
+    }
+
+    /// A new install asks to take over folders, unless it is a portable copy or another file manager opens them already.
+    #[test]
+    fn the_first_start_asks_about_folders_only_when_nothing_else_opens_them() {
+        assert!(asks_at_first_start(false, false, false));
+        assert!(!asks_at_first_start(true, false, false), "a portable copy leaves the registry alone");
+        assert!(!asks_at_first_start(false, true, false), "another file manager is kept");
+        assert!(!asks_at_first_start(false, false, true), "the Store edition: Settings or Quick setup");
     }
     use std::time::Duration;
 
@@ -737,6 +965,16 @@ mod tests {
         assert!(body.contains("releases.win.json"));
     }
 
+    /// The patch step after a delta download has no percent: the card says the update is being
+    /// prepared instead of standing at the last download percent (issue 3319).
+    #[test]
+    fn the_patch_step_is_preparing_and_not_a_stuck_percent() {
+        assert_eq!(progress_state("1.3.0", velopack::PROGRESS_PREPARING), State::Preparing("1.3.0".into()));
+        assert_eq!(progress_state("1.3.0", 70), State::Downloading("1.3.0".into(), 70));
+        assert_eq!(progress_state("1.3.0", 100), State::Downloading("1.3.0".into(), 100));
+        assert_eq!(progress_state("1.3.0", 140), State::Downloading("1.3.0".into(), 100));
+    }
+
     #[test]
     fn a_beta_is_a_version_with_a_pre_release_part() {
         assert!(is_beta("0.7.0-beta.1"));
@@ -745,6 +983,19 @@ mod tests {
         assert!(!is_beta("0.7.0"));
         assert!(!is_beta("0.7.0+with-a-hyphen-in-the-build-part"));
         assert!(!is_beta(""));
+    }
+
+    #[test]
+    fn a_rate_limit_answer_starts_a_wait_and_a_network_failure_does_not() {
+        assert!(is_rate_limit("http status: 403: API rate limit exceeded"));
+        assert!(is_rate_limit("Rate Limit reached"));
+        assert!(!is_rate_limit("connection reset by peer"));
+        let at = std::time::Instant::now();
+        assert_eq!(rate_limit_left(None, at), None);
+        assert_eq!(rate_limit_left(Some(at), at), Some(RATE_LIMIT_WAIT));
+        assert_eq!(rate_limit_left(Some(at), at + Duration::from_secs(60)), Some(RATE_LIMIT_WAIT - Duration::from_secs(60)));
+        assert_eq!(rate_limit_left(Some(at), at + RATE_LIMIT_WAIT), None);
+        assert_eq!(rate_limit_left(Some(at), at + RATE_LIMIT_WAIT + Duration::from_secs(60)), None);
     }
 
     #[test]
@@ -760,20 +1011,43 @@ mod tests {
     }
 
     #[test]
-    fn an_ordinary_copy_takes_betas_only_when_its_switch_is_on_and_a_beta_always_does() {
-        assert!(!takes_betas(false, "0.6.5"), "the installed copies of today: a beta is never downloaded by itself");
-        assert!(!takes_betas(false, "0.7.0"));
-        assert!(takes_betas(true, "0.7.0"));
-        assert!(takes_betas(false, "0.7.0-beta.1"), "installed by hand: the next betas and then the release");
-        assert!(takes_betas(true, "0.7.0-beta.1"));
-        // the default of the setting is off
-        assert!(!crate::settings::Settings::default().beta_updates);
+    fn channels_take_only_their_own_releases_and_a_test_build_keeps_its_channel() {
+        use crate::settings::UpdateChannel::{Canary, Nightly, Stable};
+        // Stable: full releases only, the installed copies of today never download a test build by themselves
+        assert!(Stable.accepts("1.3.0") && !Stable.accepts("1.3.0-beta.2") && !Stable.accepts("1.4.0-nightly.20261218.abc1234"));
+        // Canary: the betas and the release after them, never a nightly build
+        assert!(Canary.accepts("1.3.0") && Canary.accepts("1.3.0-beta.2") && !Canary.accepts("1.4.0-nightly.20261218.abc1234"));
+        // Nightly: everything, and until nightly builds exist it simply finds the canary and stable ones
+        assert!(Nightly.accepts("1.3.0") && Nightly.accepts("1.3.0-beta.2") && Nightly.accepts("1.4.0-nightly.20261218.abc1234"));
+        // a copy that is a test build follows at least its own channel, whatever the setting says
+        assert_eq!(Stable.effective("1.3.0"), Stable);
+        assert_eq!(Stable.effective("1.3.0-beta.2"), Canary, "installed by hand: the next betas and then the release");
+        assert_eq!(Stable.effective("1.4.0-nightly.20261218.abc1234"), Nightly);
+        assert_eq!(Canary.effective("1.3.0"), Canary);
+        assert_eq!(Nightly.effective("1.3.0"), Nightly);
+        // the old switch migrates: false is Stable, true is Canary, and both save back as the same boolean
+        let old: crate::settings::UpdateChannel = toml::Value::Boolean(true).try_into().unwrap();
+        assert_eq!(old, Canary);
+        let old: crate::settings::UpdateChannel = toml::Value::Boolean(false).try_into().unwrap();
+        assert_eq!(old, Stable);
+        assert_eq!(toml::Value::try_from(Canary).unwrap(), toml::Value::Boolean(true));
+        assert_eq!(toml::Value::try_from(Stable).unwrap(), toml::Value::Boolean(false));
+        assert_eq!(toml::Value::try_from(Nightly).unwrap().as_str(), Some("nightly"));
+        // the default of the setting is Stable
+        assert_eq!(crate::settings::Settings::default().beta_updates, Stable);
+        // version order across channels: a nightly of the next version beats this version's beta and release, and a
+        // channel switch never offers a downgrade because only a strictly newer version is an update
+        assert!(newer_than_waiting("1.4.0-nightly.20261218.abc1234", "1.3.0"));
+        assert!(newer_than_waiting("1.3.0", "1.3.0-beta.2"));
+        assert!(!newer_than_waiting("1.3.0", "1.4.0-nightly.20261218.abc1234"));
     }
 
     #[test]
     fn coffee_strip_now_and_then() {
         let now = chrono::Utc::now().timestamp_millis();
         let mut s = crate::settings::Settings::default();
+        // (a copy that does not run in the background: its count of starts always moved)
+        s.run_in_background = false;
         s.star_asked = true;
         s.first_start_ms = now - 15 * DAY_MS;
         s.starts = 39;

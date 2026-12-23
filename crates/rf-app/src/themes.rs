@@ -2,8 +2,9 @@
 //! step towards themes and icon packs).
 //!
 //! A theme is a folder in `<settings folder>\themes\` (Settings > Appearance > Theme folder picks one):
-//! * `theme.toml`: colours over the built-in palette, in a `[dark]` and a `[light]` table (one is enough), each key a colour of the
+//! * `theme.toml`: optional font family and text size at the top level, and colours over the built-in palette, in a `[dark]` and a `[light]` table (one is enough), each key a colour of the
 //!   palette (`accent`, `text`, `window_bg` ...: [`COLOR_KEYS`]) and each value `#RRGGBB` or `#RRGGBBAA`;
+//! * `fonts/`: optional TrueType or OpenType faces of the selected family.
 //! * `icons\`: pictures (`.png`, `.svg` or `.ico`) for folders (`folder`), for file types by extension (`pdf`, `zip` ...) and for
 //!   every other file (`file`). A program's own icon (an .exe's, a shortcut's) stays unless the theme has a picture for exactly
 //!   its extension.
@@ -19,9 +20,12 @@ use gpui_kit::Hsla;
 
 use crate::theme::Palette;
 
+mod fonts;
+pub use fonts::{personal_fonts, prepare_font};
+
 /// The palette's colours a theme may set, by their names in `theme.toml`.
 pub const COLOR_KEYS: &[&str] = &[
-    "window_bg", "titlebar_bg", "sidebar_bg", "content_bg", "card_bg", "bar_bg", "tile_bg", "tile_hover", "border", "divider", "text",
+    "window_bg", "titlebar_bg", "sidebar_bg", "content_bg", "address_bar_bg", "card_bg", "bar_bg", "tile_bg", "tile_hover", "border", "divider", "text",
     "text_secondary", "text_tertiary", "accent", "accent_text", "hover", "pressed", "selection", "selection_border", "tab_active",
     "danger",
 ];
@@ -33,6 +37,10 @@ pub struct Theme {
     pub name: String,
     dark: Vec<(String, Hsla)>,
     light: Vec<(String, Hsla)>,
+    font: Option<String>,
+    text_percent: Option<u16>,
+    font_started: std::sync::OnceLock<()>,
+    resolved_font: std::sync::OnceLock<Option<String>>,
     /// "folder", "file" or an extension (lower case) -> its picture.
     icons: HashMap<String, PathBuf>,
 }
@@ -53,6 +61,8 @@ pub fn list() -> Vec<String> {
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
+        // (a store install unpacks into `.<id>.<pid>.install` first: one left by a crash is not a theme)
+        .filter(|n| !n.starts_with('.'))
         .collect();
     v.sort_by_key(|s| s.to_lowercase());
     v
@@ -77,14 +87,27 @@ fn current() -> Option<Arc<Theme>> {
     CURRENT.read().ok()?.clone()
 }
 
+/// Resolve once per loaded theme, not on every settings change.
+pub fn font() -> Option<String> {
+    current()?.resolved_font.get()?.clone()
+}
+
+fn match_family(family: &str, names: Vec<String>) -> Option<String> {
+    names.into_iter().find(|name| name.eq_ignore_ascii_case(family))
+}
+
+pub fn text_percent() -> Option<u16> {
+    current()?.text_percent
+}
+
 /// Reads a theme folder. Colours that cannot be read are left out and logged.
 pub fn load(folder: &Path, name: &str) -> Theme {
     let mut t = Theme { name: name.to_string(), ..Default::default() };
     let file = folder.join("theme.toml");
     match std::fs::read(&file) {
         Ok(bytes) => match toml_text(&bytes) {
-            Some(text) => match parse_colors(&text) {
-                Ok((dark, light)) => (t.dark, t.light) = (dark, light),
+            Some(text) => match parse(&text) {
+                Ok(parsed) => t = Theme { name: t.name, ..parsed },
                 Err(e) => log::warn!("theme {name}: theme.toml: {e}"),
             },
             None => log::warn!("theme {name}: theme.toml is not UTF-8 or UTF-16 text; its colours are not used"),
@@ -126,8 +149,19 @@ fn rank(ext: &str) -> usize {
     ICON_EXTS.iter().position(|e| *e == ext).map_or(usize::MAX, |i| [1, 0, 2][i])
 }
 
-/// `[dark]` and `[light]` of a `theme.toml`. Pure.
-pub fn parse_colors(text: &str) -> Result<(Vec<(String, Hsla)>, Vec<(String, Hsla)>), String> {
+impl Theme {
+    #[cfg(test)]
+    pub fn has_both_palettes(&self) -> bool {
+        !self.dark.is_empty() && !self.light.is_empty()
+    }
+
+    pub fn has_overrides(&self) -> bool {
+        !self.dark.is_empty() || !self.light.is_empty() || self.font.is_some() || self.text_percent.is_some()
+    }
+}
+
+/// Invalid overrides are independent: keep the rest of the theme.
+pub fn parse(text: &str) -> Result<Theme, String> {
     let table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
     let part = |key: &str| -> Vec<(String, Hsla)> {
         let Some(toml::Value::Table(t)) = table.get(key) else { return Vec::new() };
@@ -148,7 +182,21 @@ pub fn parse_colors(text: &str) -> Result<(Vec<(String, Hsla)>, Vec<(String, Hsl
             })
             .collect()
     };
-    Ok((part("dark"), part("light")))
+    let font = table.get("font").and_then(|v| {
+        let name = v.as_str().map(str::trim).filter(|s| !s.is_empty() && !s.contains(char::is_control));
+        if name.is_none() {
+            log::warn!("theme: font must be a non-empty family name");
+        }
+        name.map(str::to_owned)
+    });
+    let text_percent = table.get("text_percent").and_then(|v| {
+        let size = v.as_integer().filter(|n| (75..=125).contains(n));
+        if size.is_none() {
+            log::warn!("theme: text_percent must be an integer from 75 to 125");
+        }
+        size.map(|n| n as u16)
+    });
+    Ok(Theme { dark: part("dark"), light: part("light"), font, text_percent, ..Default::default() })
 }
 
 /// `#RRGGBB` or `#RRGGBBAA`. Pure.
@@ -167,7 +215,9 @@ pub fn apply(p: &mut Palette) {
     let Some(t) = current() else { return };
     let set = if p.dark { &t.dark } else { &t.light };
     for (k, c) in set {
-        if let Some(slot) = field(p, k) {
+        if k == "address_bar_bg" {
+            p.address_bar_bg = Some(*c);
+        } else if let Some(slot) = field(p, k) {
             *slot = *c;
         }
     }
@@ -223,6 +273,45 @@ fn pick_icon(icons: &HashMap<String, PathBuf>, is_dir: bool, ext: &str, own_pict
 mod tests {
     use super::*;
 
+    #[test]
+    fn font_and_size_are_independent_of_the_palette() {
+        let t = parse("font = '  Inal Sans  '\ntext_percent = 112\n[dark]\ntext = '#FFFFFF'").unwrap();
+        assert_eq!(t.font.as_deref(), Some("Inal Sans"));
+        assert_eq!(t.text_percent, Some(112));
+        assert_eq!(t.dark.len(), 1);
+        assert!(parse("font = 'Segoe UI'").unwrap().has_overrides());
+        for size in [75, 100, 125] {
+            let t = parse(&format!("text_percent = {size}")).unwrap();
+            assert_eq!(t.text_percent, Some(size));
+            assert!(t.font.is_none() && t.has_overrides());
+        }
+    }
+
+    #[test]
+    fn invalid_type_settings_do_not_discard_valid_overrides() {
+        for size in ["74", "126", "-1", "65536", "100.5", "'112'"] {
+            let t = parse(&format!("font = 'Arial'\ntext_percent = {size}")).unwrap();
+            assert_eq!(t.font.as_deref(), Some("Arial"));
+            assert_eq!(t.text_percent, None);
+        }
+        for font in ["'  '", "false", "42", r#""a\nb""#] {
+            let t = parse(&format!("font = {font}\ntext_percent = 93\n[light]\ntext = '#101010'")).unwrap();
+            assert!(t.font.is_none());
+            assert_eq!(t.text_percent, Some(93));
+            assert_eq!(t.light.len(), 1);
+        }
+        assert!(!parse("font = ''\ntext_percent = 0").unwrap().has_overrides());
+        let plain = parse("[dark]\ntext = '#FFFFFF'").unwrap();
+        assert!(plain.font.is_none() && plain.text_percent.is_none());
+    }
+
+    #[test]
+    fn a_missing_theme_font_leaves_the_personal_font_in_use() {
+        let names = vec![String::from("Segoe UI")];
+        assert_eq!(match_family("segoe ui", names.clone()).as_deref(), Some("Segoe UI"));
+        assert_eq!(match_family("Missing", names), None);
+    }
+
     /// Issue 997: a theme.toml saved as UTF-16 (Windows PowerShell's `>`) or with a UTF-8 byte order mark is read like a plain one.
     #[test]
     fn a_theme_file_in_utf16_or_with_a_byte_order_mark_is_read() {
@@ -238,7 +327,7 @@ accent = \"#4CC3FF\"
         for bytes in [le, be, bom, text.as_bytes().to_vec()] {
             let read = toml_text(&bytes).expect("read");
             assert_eq!(read, text);
-            let (dark, _) = parse_colors(&read).unwrap();
+            let dark = parse(&read).unwrap().dark;
             assert_eq!(dark.len(), 1);
         }
         assert!(toml_text(&[0xC3, 0x28]).is_none(), "bytes that are no text are refused, not read as an empty file");
@@ -246,12 +335,12 @@ accent = \"#4CC3FF\"
 
     #[test]
     fn colours_are_read_by_the_palettes_names() {
-        let (dark, light) = parse_colors("[dark]\naccent = \"#88C0D0\"\nwindow_bg = \"#2E3440CC\"\nnot_a_colour = \"#FFFFFF\"\ntext = \"blue\"\n[light]\naccent = \"#5E81AC\"\n").unwrap();
+        let Theme { dark, light, .. } = parse("[dark]\naccent = \"#88C0D0\"\nwindow_bg = \"#2E3440CC\"\nnot_a_colour = \"#FFFFFF\"\ntext = \"blue\"\n[light]\naccent = \"#5E81AC\"\n").unwrap();
         let keys: Vec<&str> = dark.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, ["accent", "window_bg"], "unknown keys and colours that are no #RRGGBB are left out");
         assert_eq!(light.len(), 1);
         assert!((dark[1].1.a - 0.8).abs() < 0.01, "#RRGGBBAA keeps its alpha");
-        assert!(parse_colors("[dark\n").is_err());
+        assert!(parse("[dark\n").is_err());
     }
 
     #[test]
@@ -263,5 +352,16 @@ accent = \"#4CC3FF\"
         assert_eq!(pick_icon(&icons, false, "txt", false), Some(PathBuf::from("x.svg")), "any other file");
         assert_eq!(pick_icon(&icons, false, "exe", true), None, "a program's own icon stays");
         assert_eq!(pick_icon(&icons, false, "lnk", true), Some(PathBuf::from("lnk.svg")), "unless its extension has a picture");
+    }
+
+    #[test]
+    fn address_bar_bg_parses_and_falls_back_to_content_bg() {
+        let Theme { dark, .. } = parse("[dark]\ncontent_bg = \"#140C1BB3\"\naddress_bar_bg = \"#0C0910\"\n").unwrap();
+        assert!(dark.iter().any(|(k, _)| k == "address_bar_bg"));
+        let mut p = Palette::dark();
+        assert_eq!(p.address_bar_fill(), p.content_bg);
+        let custom = parse_hex("#0C0910").unwrap();
+        p.address_bar_bg = Some(custom);
+        assert_eq!(p.address_bar_fill(), custom);
     }
 }

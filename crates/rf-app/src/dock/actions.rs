@@ -111,11 +111,17 @@ fn gate_ms() -> u64 {
 /// rustyfiles' language and theme; a second start brings its window forward, as with Windows' one. If it cannot be started, Windows'
 /// Task Manager is, so the click is never lost.
 pub fn open_task_manager() {
+    open_task_manager_using(crate::settings::dock_hypertask());
+}
+
+/// [`open_task_manager`] with the choice made by the caller: Ctrl+Shift+Esc (`hypertask_key`) asks for HyperTask whatever the Dock's
+/// own switch says, and still falls back to Windows' Task Manager when the add-on is gone or does not start.
+pub fn open_task_manager_using(hypertask: bool) {
     let go = TASK_MANAGER.lock().map(|mut g| g.begin(gate_ms())).unwrap_or(false);
     if !go {
         return;
     }
-    let addon = if crate::settings::dock_hypertask() { crate::addons::program(HYPERTASK_ADDON) } else { None };
+    let addon = if hypertask { crate::addons::program(HYPERTASK_ADDON) } else { None };
     let addon = addon.map(|path| addon_launch(path, crate::i18n::active().code(), crate::settings::theme_override()));
     rf_win::sta::run(move |_| {
         let started = match addon {
@@ -197,7 +203,7 @@ mod tests {
     #[test]
     fn task_manager_is_started_on_the_shell_thread_and_not_on_a_thread_of_our_own() {
         let src = include_str!("actions.rs");
-        let body = src.split("pub fn open_task_manager()").nth(1).and_then(|rest| rest.split("\n}").next()).expect("the function is there");
+        let body = src.split("pub fn open_task_manager_using(").nth(1).and_then(|rest| rest.split("\n}").next()).expect("the function is there");
         assert!(body.contains("rf_win::sta::run("), "the shell call belongs on the shell thread");
         assert!(!body.contains("thread::spawn"), "a worker that calls the shell becomes an apartment that never pumps");
     }

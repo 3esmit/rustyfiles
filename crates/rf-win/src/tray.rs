@@ -18,8 +18,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MF_SEPARATOR, MF_STRING, MSG,
-    PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow,
+    GetMessageW, GetSystemMetrics, HICON, HWND_NOTOPMOST, HWND_TOPMOST, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
+    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos,
     TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU,
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
@@ -63,6 +64,13 @@ struct Tray {
 static TRAY: OnceLock<Tray> = OnceLock::new();
 /// The icon the user chose for rustyfiles (Settings > Appearance > App icon, issue 1721); empty: the program's own.
 static ICON_FILE: Mutex<String> = Mutex::new(String::new());
+/// The program's icon resource the tray shows when no icon file is set: 1 is rustyfiles', 2 DirectLook's (rf-app rustyfiles.rc).
+static ICON_RESOURCE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
+
+/// Which of the program's icon resources the tray shows (DirectLook, which runs in rustyfiles.exe, shows its own: 2).
+pub fn set_icon_resource(id: u16) {
+    ICON_RESOURCE.store(id, std::sync::atomic::Ordering::Relaxed);
+}
 const WM_CMD: u32 = WM_APP + 21;
 const WM_TRAY: u32 = WM_APP + 22;
 const ICON_ID: u32 = 1;
@@ -153,8 +161,9 @@ fn app_icon() -> HICON {
         }
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let (cx, cy) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
-        // resource id 1 = the app icon (rustyfiles.rc)
-        LoadImageW(Some(hinst.into()), PCWSTR(1 as *const u16), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR)
+        // resource id 1 = the app icon, 2 = DirectLook's (rustyfiles.rc; see `set_icon_resource`)
+        let id = ICON_RESOURCE.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        LoadImageW(Some(hinst.into()), PCWSTR(id as *const u16), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR)
             .map(|h| HICON(h.0))
             .unwrap_or_default()
     }
@@ -317,7 +326,11 @@ fn menu(hwnd: HWND) {
         // dark or light as the app is, like its other Windows menus (the tray icon's menu was always light: Discord, 2026-11-23,
         // "when i right click its light, not dark - despite me having darkmode in win11 and same in rustyfiles")
         crate::menu_theme::apply();
+        // The Dock strip is topmost and this hidden owner is not. A menu opened from a plain owner can land under
+        // that strip with its last item covered. Raise the owner while the menu stands and put it back after.
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, Some(0), hwnd, None);
+        let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         let _ = DestroyMenu(m);
         match id.0 {
             1 => fire(TrayEvent::Open),

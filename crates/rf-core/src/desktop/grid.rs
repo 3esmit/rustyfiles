@@ -75,12 +75,13 @@ impl Spacing {
     /// What Explorer's desktop view reports on Windows 11 with the default settings (measured, see the head of this file).
     pub const WINDOWS_11: Spacing = Spacing { icon: 48, x: 75, y: 99 };
 
-    /// From the view's numbers, which are in pixels of a display at `scale_percent`. `None` for numbers that cannot be a spacing:
-    /// an icon outside 16..=256, a step smaller than the icon or more than 200 past it.
+    /// From the view's numbers. The spacing is in pixels of a display at `scale_percent`. The icon size is already the size at
+    /// 100 %: `GetViewModeAndIconSize` gives the stored size and a 150 % display still says 48 for medium icons (issue 3687).
+    /// `None` for numbers that cannot be a spacing: an icon outside 16..=256 or a step smaller than the icon or more than 200 past it.
     pub fn from_view(spacing: (i32, i32), icon_px: i32, scale_percent: u32) -> Option<Spacing> {
         let pct = scale_percent.max(50) as i64;
         let at_100 = |v: i32| (v as i64 * 100 + pct / 2).div_euclid(pct);
-        let (icon, x, y) = (at_100(icon_px), at_100(spacing.0), at_100(spacing.1));
+        let (icon, x, y) = (icon_px as i64, at_100(spacing.0), at_100(spacing.1));
         let fits = |v: i64| v >= icon && v <= icon + 200;
         ((16..=256).contains(&icon) && fits(x) && fits(y)).then_some(Spacing { icon: icon as u32, x: x as u32, y: y as u32 })
     }
@@ -279,8 +280,10 @@ mod tests {
     #[test]
     fn a_views_numbers_become_a_spacing_at_100_percent_or_are_refused() {
         assert_eq!(Spacing::from_view((75, 99), 48, 100), Some(Spacing::WINDOWS_11));
-        // a view on a 150 % display reports bigger numbers for the same grid
-        assert_eq!(Spacing::from_view((113, 149), 72, 150), Some(Spacing { icon: 48, x: 75, y: 99 }));
+        // a view on a 150 % display reports a bigger spacing for the same grid and the icon size stays the size at 100 % (issue 3687)
+        assert_eq!(Spacing::from_view((113, 149), 48, 150), Some(Spacing { icon: 48, x: 75, y: 99 }));
+        // the numbers measured in issue 3687: spacing 115 by 147 and icon 48 at 150 %
+        assert_eq!(Spacing::from_view((115, 147), 48, 150), Some(Spacing { icon: 48, x: 77, y: 98 }));
         // nonsense is refused: no icon, a step smaller than the icon, a step far past it, negative numbers
         assert_eq!(Spacing::from_view((75, 99), 0, 100), None);
         assert_eq!(Spacing::from_view((40, 99), 48, 100), None);

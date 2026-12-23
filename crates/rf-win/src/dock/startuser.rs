@@ -89,7 +89,7 @@ pub fn current_sid() -> Option<String> {
     }
 }
 
-unsafe fn sid_of_token(token: HANDLE) -> Option<String> {
+pub(crate) unsafe fn sid_of_token(token: HANDLE) -> Option<String> {
     unsafe {
         let mut need = 0u32;
         // (the first call only says how big the answer is)

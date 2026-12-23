@@ -814,6 +814,29 @@ fn id_of(node: u32) -> String {
 /// `usbstop <letter>`: force-stop the USB device behind the drive. Only the disk's parent node whose own id starts with `USB\`
 /// is disabled, so an internal, NVMe or SCSI disk is refused before Windows is asked anything. Answers `ok <device id>` or
 /// `err <code>`.
+/// The user's yes for a USB request, asked by the helper itself: any program of the user can reach the helper's pipe, so a force-stop
+/// (which can cut a write short) or an enable (which can undo an administrator's choice) is never done on the caller's word alone
+/// (a private security report, 2026-12-18). `stop` is a drive letter for a stop, `None` for an enable of `what`.
+fn confirm_usb(stop: Option<char>, what: &str) -> bool {
+    use windows::Win32::Globalization::GetUserDefaultUILanguage;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    };
+    let lang = unsafe { GetUserDefaultUILanguage() } & 0x3FF;
+    let (title, text) = match (lang, stop) {
+        (0x19, Some(l)) => ("rustyfiles — помощник администратора", format!("Принудительно остановить USB-диск {l}:?\n\nФайлы, которые сейчас записываются на него, могут быть потеряны. Если вы этого не просили, нажмите «Нет».")),
+        (0x19, None) => ("rustyfiles — помощник администратора", format!("Снова включить это USB-устройство?\n\n  {what}\n\nЕсли вы этого не просили, нажмите «Нет».")),
+        (0x1F, Some(l)) => ("rustyfiles yönetici yardımcısı", format!("{l}: USB sürücüsü zorla durdurulsun mu?\n\nŞu anda ona yazılan dosyalar kaybolabilir. Bunu siz istemediyseniz Hayır'ı seçin.")),
+        (0x1F, None) => ("rustyfiles yönetici yardımcısı", format!("Bu USB aygıtı yeniden açılsın mı?\n\n  {what}\n\nBunu siz istemediyseniz Hayır'ı seçin.")),
+        (_, Some(l)) => ("rustyfiles administrator helper", format!("Force-stop the USB drive {l}:?\n\nFiles being written to it now can be lost. If you did not ask for this, choose No.")),
+        (_, None) => ("rustyfiles administrator helper", format!("Turn this USB device back on?\n\n  {what}\n\nIf you did not ask for this, choose No.")),
+    };
+    let answer = unsafe {
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND | MB_SYSTEMMODAL)
+    };
+    answer == IDYES
+}
+
 fn serve_usb_stop(pipe: HANDLE, letter: char) {
     let Some(disk) = disk_node(letter) else {
         write_line(pipe, &format!("err {}", CR_NO_SUCH_DEVNODE.0));
@@ -826,6 +849,10 @@ fn serve_usb_stop(pipe: HANDLE, letter: char) {
     let id = id_of(parent);
     if !id.to_ascii_uppercase().starts_with("USB\\") {
         write_line(pipe, &format!("err {}", CR_ACCESS_DENIED.0));
+        return;
+    }
+    if !confirm_usb(Some(letter.to_ascii_uppercase()), &id) {
+        write_line(pipe, "declined");
         return;
     }
     // SAFETY: `parent` is a device node found by Windows' device manager; the flag keeps Windows from showing its own UI
@@ -850,6 +877,10 @@ fn serve_usb_resume(pipe: HANDLE, id: &str) {
     }
     if !id_of(node).to_ascii_uppercase().starts_with("USB\\") {
         write_line(pipe, &format!("err {}", CR_ACCESS_DENIED.0));
+        return;
+    }
+    if !confirm_usb(None, id) {
+        write_line(pipe, "declined");
         return;
     }
     // SAFETY: `node` is a located device node and was checked to be a USB device

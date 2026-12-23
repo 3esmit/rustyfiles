@@ -18,7 +18,7 @@ use windows::UI::Notifications::{NotificationKinds, UserNotification};
 use windows::core::HSTRING;
 
 use super::hint::{db_stamp, log_notice, notifications_dir};
-use super::{Access, Fake, HintTimer, MAX_BODY, MAX_TITLE, PanelWait, REMOVE_ENV, RawAccess, RemoveWatch, Snapshot, Toast, access_of, fake_from_env, fake_toasts, now_unix, panel_wait, removal_enabled, take_turn, unix_from_ticks};
+use super::{Access, Fake, HintTimer, MAX_BODY, MAX_TITLE, PanelWait, REMOVE_ENV, RawAccess, RemoveWatch, Snapshot, Toast, access_of, fake_from_env, fake_toasts, now_unix, panel_wait, readable_count, removal_enabled, take_turn, unix_from_ticks};
 use crate::sysstatus::{Subscription, init_mta};
 use crate::watch::DirWatch;
 
@@ -237,13 +237,19 @@ fn read_toast(n: &UserNotification) -> Option<Toast> {
     let id = n.Id().ok()?;
     // (0 = Windows did not say; the panel shows no age for it)
     let created = n.CreationTime().map(|t| unix_from_ticks(t.UniversalTime)).unwrap_or(0).max(0);
-    let (app_id, mut app) = match n.AppInfo() {
+    // (the package's full name: what a text that came as a reference is looked up in, `restext.rs`; empty for a program without one)
+    let (app_id, mut app, package) = match n.AppInfo() {
         Ok(info) => (
             info.AppUserModelId().map(|s| s.to_string()).unwrap_or_default(),
             info.DisplayInfo().and_then(|d| d.DisplayName()).map(|s| s.to_string()).unwrap_or_default(),
+            info.Package().and_then(|p| p.Id()).and_then(|id| id.FullName()).map(|s| s.to_string()).unwrap_or_default(),
         ),
-        Err(_) => (String::new(), String::new()),
+        Err(_) => (String::new(), String::new(), String::new()),
     };
+    // a name that came as a reference into the app's own texts is looked up; one that nothing answers falls to the name below
+    if super::restext::is_reference(&app) {
+        app = super::restext::real(app, &package).unwrap_or_default();
+    }
     if app.trim().is_empty() {
         app = crate::sysstatus::media::app_name(&app_id);
     }
@@ -254,7 +260,8 @@ fn read_toast(n: &UserNotification) -> Option<Toast> {
         .and_then(|b| b.GetTextElements())
         .map(|elements| {
             let count = elements.Size().unwrap_or(0);
-            (0..count).filter_map(|i| elements.GetAt(i).ok()).filter_map(|t| t.Text().ok()).map(|s| s.to_string()).collect()
+            // (a text that is a reference, `ms-resource:TimerDoneText`, becomes its words; one that nothing answers is left out)
+            (0..count).filter_map(|i| elements.GetAt(i).ok()).filter_map(|t| t.Text().ok()).filter_map(|s| super::restext::real(s.to_string(), &package)).collect()
         })
         .unwrap_or_default();
     // the first text of a toast is its title, the rest is the body
@@ -282,5 +289,8 @@ pub fn count_now() -> Option<(Access, usize)> {
         return Some((access, 0));
     }
     let list = l.GetNotificationsAsync(NotificationKinds::Toast).ok()?.join().ok()?;
-    Some((access, list.Size().ok()? as usize))
+    let n = list.Size().ok()?;
+    // The panel leaves out an item it cannot read or cannot get a number for. The badge counts those same items and no others
+    // so a list the panel shows as empty wears no count (issue 4843). Only the numbers are read here. No text is touched.
+    Some((access, readable_count((0..n).map(|i| list.GetAt(i).ok().and_then(|item| item.Id().ok())))))
 }

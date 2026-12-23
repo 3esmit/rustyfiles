@@ -537,7 +537,7 @@ mod tests {
             vec![
                 bin("OFF", 3, 77),
                 bin("on", 2, 0),
-                bin("Odd", 7, 0),
+                bin("Odd", 5, 0),
                 RegValue { name: "WrongKind".into(), data: RegData::Dword(3) },
             ],
         );

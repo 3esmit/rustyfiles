@@ -6,6 +6,7 @@
   <a href="README.de.md">Deutsch</a> ·
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
+  <a href="README.ar.md">العربية</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <b>Türkçe</b>
@@ -56,7 +57,7 @@
 > "Trojan:Win32/Wacatac.B!ml"). Bu bir yanlış pozitif.** Makine öğrenmesine dayanan bu tahmin, kurulum programının (Velopack)
 > uygulamanın yanına koyduğu küçük başlatıcıyla ilgili. 1.1.6'dan beri bu başlatıcı bizim kendimizinki: bu depodan derleniyor (`crates/rf-launcher`) ve kurulum programında, taşınabilir zip'te
 > ve güncellenen her kopyada var. Her sürümü imzalamak için SignPath Foundation'dan kod imzalama sertifikası beklemeye devam ediyoruz.
-> Dosyalar Microsoft'a bildirildi. Ayrıntılar ve gelişmeler [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200) numaralı başlıkta.
+> Dosyalar Microsoft'a bildirildi. Ayrıntılar ve gelişmeler [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200) numaralı başlıkta. Defender ya da tarayıcınız indirilen dosyayı silerse [SourceForge yansısını](https://sourceforge.net/projects/rustyfiles/) deneyin: birkaç kişi aynı sürümün oradan uyarısız indiğini bildirdi.
 
 > [!IMPORTANT]
 > **rustyfiles'ı yalnızca bu deponun [Releases](https://github.com/gelenmedya/rustyfiles/releases) sayfasından, [rustyfiles.com](https://rustyfiles.com) adresinden (oradan buraya bağlanır), [Scoop bucket](https://github.com/gelenmedya/scoop-rustyfiles) ya da [SourceForge yansısı](https://sourceforge.net/projects/rustyfiles/) üzerinden edinin.**
@@ -380,7 +381,7 @@ gibi kendini günceller.
 
 ## Kurulum
 
-> **rustyfiles'ı yalnızca bu deponun Releases sayfasından, [rustyfiles.com](https://rustyfiles.com) adresinden, winget, Scoop ya da [SourceForge](https://sourceforge.net/projects/rustyfiles/) ile indirin.** rustyfiles.org ve benzeri siteler bizim değil: rustyfiles.org gizli bir kripto para madencisi içeren bir kopya dağıtıyor ([#1204](https://github.com/gelenmedya/rustyfiles/issues/1204)).
+> **rustyfiles'ı yalnızca bu deponun Releases sayfasından, [rustyfiles.com](https://rustyfiles.com) adresinden, Scoop ya da [SourceForge](https://sourceforge.net/projects/rustyfiles/) ile indirin.** rustyfiles.org ve benzeri siteler bizim değil: rustyfiles.org gizli bir kripto para madencisi içeren bir kopya dağıtıyor ([#1204](https://github.com/gelenmedya/rustyfiles/issues/1204)).
 
 **Windows.** [rustyfiles-win-Setup.exe dosyasını indirin](https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-win-Setup.exe)
 (yaklaşık 50 MB) ve açın. Windows, PC'nizi koruduğunu bildiren bir uyarı verirse **Ek bilgi**'ye, sonra **Yine de çalıştır**'a
@@ -403,8 +404,8 @@ scoop install rustyfiles/rustyfiles
 ```
 
 **Taşınabilir veya ARM64:** taşınabilir bir zip ve bir ARM64 kurulum programı (`rustyfiles-win-arm64-Setup.exe`)
-[Releases](https://github.com/gelenmedya/rustyfiles/releases) sayfasındadır. Windows 11 gereklidir (Windows 10 denenmedi).
-Linux portu main'de sürüyor; henüz bir Linux indirmesi yok.
+[Releases](https://github.com/gelenmedya/rustyfiles/releases) sayfasındadır. Windows 11 önerilir; rustyfiles Windows 10'da da çalışır, ama orada daha az denenir ve Mica gibi bazı Windows 11 görünümleri düz görünür.
+1.3.2'den beri aynı sayfada deneysel Linux paketleri de var (.deb, .rpm ve AppImage; x86-64 ve ARM için).
 
 **rustyfiles'ta klasörler ve <kbd>Win</kbd>+<kbd>E</kbd>:** Settings › Advanced › Set as default file manager seçeneğini
 açın. İstediğiniz zaman kapatabilirsiniz.

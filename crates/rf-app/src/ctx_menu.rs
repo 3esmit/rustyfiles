@@ -74,6 +74,19 @@ const PREPARE_AFTER: std::time::Duration = std::time::Duration::from_millis(350)
 /// How long a prepared menu is used for a right click; older, it is built again.
 const PREPARED_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long a right click waits for the shell's items before the menu opens without them (issues 4146, 4058), in steps of
+/// `SHELL_WAIT_STEP`: a slow extension must not hold the menu longer.
+const SHELL_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
+const SHELL_WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(8);
+const SHELL_WAIT_STEPS: u32 = (SHELL_WAIT.as_millis() / SHELL_WAIT_STEP.as_millis()) as u32;
+
+/// A receiver that already holds `v`: what the shell's worker sent, taken out to look at it and handed on to the code that fills the menu.
+fn ready_first(v: MenuFirst) -> oneshot::Receiver<MenuFirst> {
+    let (tx, rx) = oneshot::channel();
+    let _ = tx.send(v);
+    rx
+}
+
 /// What the shell's worker gives for a menu: the classic menu (session, items), Windows 11's packaged commands.
 type MenuFirst = (Result<(u64, Vec<ShellItem>), String>, Vec<Packaged>);
 /// The submenus the worker left for later, filled right after: (`ShellItem::deferred`, items).
@@ -175,20 +188,54 @@ impl FolderView {
         let background = background || items.is_empty();
         let me = cx.entity().downgrade();
         let menu = if background { self.background_menu(&me, &dir, cx) } else { self.items_menu(&me, &dir, &items, cx) };
-        // "Show more options": held back where it came back empty the last time for the same kind of item, so that it does not show
-        // for a moment and go (issue 368); it is added when something comes after all. (Not with the shell's items in the menu
-        // itself: there is no row to hold back.) It is taken out before the menu's window is made: taken out after, the window
-        // opened with its height and then shrank.
-        let more_key = more_kind(background, &items);
-        let inline_more = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
-        let menu_view = if !inline_more && more_was_empty(&more_key) {
-            fluent_menu::show_context_holding(menu, window.mouse_position(), "more", window, cx)
-        } else {
-            fluent_menu::show_context(menu, window.mouse_position(), window, cx)
-        };
-
         // Shell items in the background: QueryContextMenu can take a second with slow extensions.
         let target = if background { ShellTarget::Background(dir.clone()) } else { ShellTarget::Items(items.clone()) };
+        // the shell items are asked for before the menu's window is made, so that the window can wait for them a moment
+        let pkg_items = if background { vec![dir.clone()] } else { items.clone() };
+        let job = match self.prepared_menu.take() {
+            Some(p) if !background && p.key == items && p.at.elapsed() < PREPARED_FOR => p.job,
+            _ => start_menu_job(target, pkg_items, background),
+        };
+        let pos = window.mouse_position();
+        // The menu opens once, with the shell's items in it, when they come within `SHELL_WAIT` (issues 4146, 4058: it opened at
+        // once without them, "Show more options" showed for a moment and then went, or was replaced by the extensions' rows, and
+        // the window changed its size right after it opened). A slow extension does not hold it longer: past the limit it opens
+        // as before and the items join it when they come.
+        let MenuJob { mut first, later, open_with } = job;
+        match first.try_recv() {
+            Ok(None) => {
+                cx.spawn_in(window, async move |this, cx| {
+                    for _ in 0..SHELL_WAIT_STEPS {
+                        cx.background_executor().timer(SHELL_WAIT_STEP).await;
+                        match first.try_recv() {
+                            Ok(None) => continue,
+                            Ok(Some(v)) => first = ready_first(v),
+                            Err(_) => {}
+                        }
+                        break;
+                    }
+                    let job = MenuJob { first, later, open_with };
+                    let _ = this.update_in(cx, |v, window, cx| v.open_context_menu(menu, pos, background, dir, items, job, window, cx));
+                })
+                .detach();
+                return;
+            }
+            Ok(Some(v)) => first = ready_first(v),
+            Err(_) => {}
+        }
+        self.open_context_menu(menu, pos, background, dir, items, MenuJob { first, later, open_with }, window, cx);
+    }
+
+    /// The second half of [`Self::show_context_menu`]: opens `menu` at `pos` and fills it from `job` as the shell's parts come.
+    #[allow(clippy::too_many_arguments)]
+    fn open_context_menu(&mut self, menu: Menu, pos: Point<Pixels>, background: bool, dir: PathBuf, items: Vec<PathBuf>, job: MenuJob, window: &mut Window, cx: &mut Context<Self>) {
+        let me = cx.entity().downgrade();
+        // "Show more options" is held back until the shell's items have come, so that it does not show for a moment and go where
+        // there are none (issue 368), and is added (or, with the shell's items in the menu itself, replaced by them) when something
+        // comes after all. It is taken out before the menu's window is made: taken out after, the window opened with its height and
+        // then shrank (issues 4146, 4058: it was held back only where it had come back empty the last time for the same kind of
+        // item, so the first menu of each kind opened with it and changed size).
+        let menu_view = fluent_menu::show_context_holding(menu, pos, "more", window, cx);
         // The user's own programs for the first selected file's type (Settings > File types): read with their icons
         // on the Open with task below, never on the UI thread (a registry read here would stall the click).
         let send_to = !background && send_to_fits(&items, cx);
@@ -198,16 +245,11 @@ impl FolderView {
         // where commands are hidden one by one, so a command is the same one whatever it is given
         let names = variable_names(&items, &dir);
         // the packaged apps' commands of Windows 11's new menu (issue 107), read on the worker with their icons
-        let pkg_items = if background { vec![dir.clone()] } else { items.clone() };
         // a menu prepared while the pointer rested on these same items is used as it is (Settings › "Prepare the menu ahead"); any
         // other prepared one is dropped
         // Our own "Set as desktop background" stands for one picture: Windows' row of the same name goes then (issue 2007: both were
         // listed). With several pictures it stays, since Windows makes a slideshow of them and ours does not.
         let own_wallpaper = !background && items.len() == 1 && rf_win::fileactions::is_image(&items[0]);
-        let job = match self.prepared_menu.take() {
-            Some(p) if !background && p.key == items && p.at.elapsed() < PREPARED_FOR => p.job,
-            _ => start_menu_job(target, pkg_items, background),
-        };
         let MenuJob { first: rx, later: rx_later, open_with: rx_ow } = job;
         let menu_weak = menu_view.downgrade();
         // "Open with" on its own thread (issue 2115, 2756): it must not wait for the menu job above.
@@ -219,8 +261,9 @@ impl FolderView {
         // background task as the handlers: `programs_for` is a registry read, `get_image` a
         // shell call, and neither may run on the UI executor this coroutine runs on.
         let ow_first = if background { None } else { items.first().cloned() };
+        let others_ext = ow_ext.clone();
         cx.spawn(async move |_, cx| {
-            let (apps, own) = cx
+            let (apps, own, others) = cx
                 .background_spawn(async move {
                     let apps = rx_ow.await.unwrap_or_default();
                     let own: Vec<OwnProgram> = ow_first
@@ -232,12 +275,17 @@ impl FolderView {
                             (program, icon)
                         })
                         .collect();
-                    (apps, own)
+                    // Linux has no chooser to hand "Choose another app" to: its programs are a submenu, read here too
+                    #[cfg(target_os = "linux")]
+                    let others = others_ext.as_deref().map(rf_win::openwith::other_apps).unwrap_or_default();
+                    #[cfg(not(target_os = "linux"))]
+                    let others: Vec<rf_win::openwith::App> = { let _ = others_ext; Vec::new() };
+                    (apps, own, others)
                 })
                 .await;
             let _ = cx.update(|cx| {
                 if let Some(m) = ow_weak.upgrade() {
-                    let pending = open_with_pending(&ow_me, own, ow_ext.clone(), apps, ow_items.clone(), cx);
+                    let pending = open_with_pending(&ow_me, own, ow_ext.clone(), apps, others, ow_items.clone(), cx);
                     m.update(cx, |m, cx| m.set_pending("openwith", pending, cx));
                 }
             });
@@ -301,10 +349,12 @@ impl FolderView {
                     }
                 };
                 let _ = _open_with;
-                let more = with_packaged(packaged, more, &cx.global::<crate::settings::Settings>().menu, &names);
-                if let Pending::Ready(v) = &more {
-                    remember_more(more_key.clone(), v.is_empty());
+                // (inalterm as the terminal: Windows Terminal's packaged "Open in Terminal" goes; our row, named inalterm, stays)
+                let mut packaged = packaged;
+                if rf_win::shell::is_inalterm_selected() {
+                    packaged.retain(|p| !rf_win::pkgverbs::is_windows_terminal_family(&p.family));
                 }
+                let more = with_packaged(packaged, more, &cx.global::<crate::settings::Settings>().menu, &names);
                 let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
                 if let Some(m) = menu_weak.upgrade() {
                     m.update(cx, |m, cx| {
@@ -390,7 +440,7 @@ impl FolderView {
                 Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.folder_properties(cx))).key('r'),
             ];
         }
-        vec![
+        let mut quick = vec![
             Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))).key('t'),
             Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))).key('c'),
             Quick::new(
@@ -404,7 +454,12 @@ impl FolderView {
             Quick::new(L::Share2, t!("Paylaş"), true, act(me, |v, w, cx| v.share(w, cx))),
             Quick::new(L::Trash, t!("Sil  (Del)"), true, act(me, |v, w, cx| v.delete_selected(false, w, cx))).key('d'),
             Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.properties(cx))).key('r'),
-        ]
+        ];
+        // (Share is Windows' share sheet: Linux has none, and the button did nothing there)
+        if cfg!(target_os = "linux") {
+            quick.retain(|q| q.icon != L::Share2);
+        }
+        quick
     }
 
     fn items_menu(&self, me: &Me, dir: &std::path::Path, items: &[PathBuf], cx: &mut Context<Self>) -> Menu {
@@ -458,7 +513,7 @@ impl FolderView {
         let mut open_row = None;
         if mp.open {
             open_row = Some(v.len());
-            v.push(Item::action(t!("Aç"), open_icon, act(me, |v, _, cx| v.open_selected(cx))).hint(crate::keymap_editor::menu_keys("Enter", cx)));
+            v.push(Item::action(t!("Aç"), open_icon, act(me, |v, _, cx| v.open_from_menu(cx))).hint(crate::keymap_editor::menu_keys("Enter", cx)));
         }
         // a shortcut's "Open file location" right under Open, as in Explorer (issue 317): its target's folder, with the target selected
         if items.len() == 1 && !in_archive && items[0].extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
@@ -854,13 +909,14 @@ impl FolderView {
         if single_dir && mp.terminal && can_open_terminal(&target_dir) {
             v.push(Item::Separator);
             let d = target_dir.clone();
-            // "as administrator" is the row's side button, not a row of its own
-            let da = d.clone();
-            v.push(
-                Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone()))
-                    .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+`", cx))
-                    .side(L::ShieldCheck, t!("Terminalde yönetici olarak aç"), true, move |_, _| open_terminal_admin(da.clone())),
-            );
+            v.push(with_admin_terminal(
+                Item::action(terminal_labels().0, icon(L::SquareTerminal), {
+                    let d = d.clone();
+                    move |_, _| open_terminal(d.clone())
+                })
+                .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+`", cx)),
+                &d,
+            ));
         }
         if single_dir && can_open_terminal(&target_dir) && crate::addons::installed(INALTERM).is_some() {
             let d = target_dir.clone();
@@ -984,13 +1040,14 @@ impl FolderView {
         // (the switch under Settings › Context menu takes it out of the background's menu too, issue 2335; the tab's menu keeps it)
         if mp.terminal && can_open_terminal(dir) {
             let d = dir.to_path_buf();
-            // "as administrator" is the row's side button, not a row of its own
-            let da = d.clone();
-            v.push(
-                Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone()))
-                    .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+`", cx))
-                    .side(L::ShieldCheck, t!("Terminalde yönetici olarak aç"), true, move |_, _| open_terminal_admin(da.clone())),
-            );
+            v.push(with_admin_terminal(
+                Item::action(terminal_labels().0, icon(L::SquareTerminal), {
+                    let d = d.clone();
+                    move |_, _| open_terminal(d.clone())
+                })
+                .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+`", cx)),
+                &d,
+            ));
             if crate::addons::installed(INALTERM).is_some() {
                 let d = dir.to_path_buf();
                 v.push(Item::action(t!("inalterm'de aç"), icon(L::SquareTerminal), move |_, _| open_in_inalterm(d.clone())));
@@ -1044,6 +1101,26 @@ impl FolderView {
     }
 }
 
+/// The "Open in terminal" row with "as administrator" as its side button, not a row of its own. Linux has no administrator
+/// terminal to open (`rf_linux::shell::open_terminal_admin` fails), so there the row stands alone.
+fn with_admin_terminal(row: Item, dir: &std::path::Path) -> Item {
+    if cfg!(target_os = "linux") {
+        return row;
+    }
+    let d = dir.to_path_buf();
+    row.side(L::ShieldCheck, terminal_labels().1, true, move |_, _| open_terminal_admin(d.clone()))
+}
+
+/// The terminal rows' names: "Open in inalterm" while inalterm is rustyfiles' terminal (it replaces Windows Terminal's own row in
+/// the menus, user 2026-12-23), else "Open in terminal". (open, as administrator)
+pub(crate) fn terminal_labels() -> (&'static str, &'static str) {
+    #[cfg(windows)]
+    if rf_win::shell::is_inalterm_selected() {
+        return (t!("inalterm'de aç"), t!("inalterm'de yönetici olarak aç"));
+    }
+    (t!("Terminalde aç"), t!("Terminalde yönetici olarak aç"))
+}
+
 /// "Geri al: Silme", or plain "Geri al" when there is nothing to undo.
 /// Moves the rows added since `from` up to row `to`, and `to` past them.
 ///
@@ -1091,8 +1168,7 @@ fn sort_items(me: &Me, sort: rf_core::SortSpec, offers: crate::folder_view::sort
     let (prop_items, by_prop) = props;
     let by = |label: &str, k: SortKey| {
         Item::action(label.to_string(), MenuIcon::None, act(me, move |v, _, cx| {
-            let mut s = v.sort;
-            s.key = k;
+            let s = v.sort.with_key(k);
             v.set_sort_spec(s, cx)
         }))
         .checked(sort.key == k && !by_prop)
@@ -1381,16 +1457,25 @@ impl FolderView {
             BarMenu::View { dual, shelf } => {
                 let mut v = layout_items(&me, self.view_mode, self.grid_style, cx);
                 v.push(Item::Separator);
-                v.push(
-                    Item::action(t!("Gizli öğeleri göster"), icon(L::Eye), act(&me, |v, _, cx| v.toggle_hidden(cx)))
-                        .checked(self.filter.show_hidden)
-                        .hint(crate::keymap_editor::menu_keys("Ctrl+H", cx)),
-                );
-                v.push(
-                    Item::action(t!("Çift panel"), icon(L::Columns2), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleDualPane), cx))
-                        .checked(dual)
-                        .hint("Ctrl+Shift+D"),
-                );
+                // (an item pinned to the command bar is left out here, so it is not offered twice: discussion 2971)
+                let pinned = {
+                    let st = cx.global::<crate::settings::Settings>();
+                    |key: &str| crate::toolbar_layout::view_item_pinned(st.show_toolbar, &st.toolbar_extra, key)
+                };
+                if !pinned("hidden") {
+                    v.push(
+                        Item::action(t!("Gizli öğeleri göster"), icon(L::Eye), act(&me, |v, _, cx| v.toggle_hidden(cx)))
+                            .checked(self.filter.show_hidden)
+                            .hint(crate::keymap_editor::menu_keys("Ctrl+H", cx)),
+                    );
+                }
+                if !pinned("dual") {
+                    v.push(
+                        Item::action(t!("Çift panel"), icon(L::Columns2), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleDualPane), cx))
+                            .checked(dual)
+                            .hint("Ctrl+Shift+D"),
+                    );
+                }
                 if dual {
                     v.push(
                         Item::action(t!("Panelleri karşılaştır"), icon(L::GitCompareArrows), |w, cx| w.dispatch_action(Box::new(crate::actions::ComparePanes), cx))
@@ -1398,7 +1483,9 @@ impl FolderView {
                             .hint("Shift+F2"),
                     );
                 }
-                v.push(Item::action(t!("Raf"), icon(L::Inbox), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleShelf), cx)).checked(shelf));
+                if !pinned("shelf") {
+                    v.push(Item::action(t!("Raf"), icon(L::Inbox), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleShelf), cx)).checked(shelf));
+                }
                 v
             }
         };
@@ -1858,8 +1945,8 @@ fn convert_menu(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec
                 if shift_down() {
                     convert_options_dialog(items.clone(), format, window, cx);
                 } else {
-                    let options = crate::convert_defaults::rows(cx, &format!("picture:{}", format.label()), 4)
-                        .map(|v| convert_options(v[0], v[1], v[2], v[3]))
+                    let options = crate::convert_defaults::rows(cx, &convert_key(format), 4)
+                        .map(|v| convert_options(format, v[0], v[1], v[2], v[3]))
                         .unwrap_or_default();
                     crate::status_center::convert_pictures(cx, items.clone(), format, options);
                 }
@@ -1874,14 +1961,27 @@ fn convert_menu(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec
 /// The qualities and the longest sides the options dialog offers.
 const CONVERT_QUALITIES: [u8; 6] = [60, 75, 85, 90, 95, 100];
 const CONVERT_SIDES: [u32; 5] = [4000, 2560, 1920, 1280, 800];
+/// The sizes an icon file can hold (issue 2947): the dialog offered 4000 px for ICO, which no icon file can mean.
+const CONVERT_ICO_SIDES: [u32; 7] = [256, 128, 64, 48, 32, 24, 16];
+
+/// Where a format's kept dialog rows live. The ICO key is its own: rows kept under the old key name the old
+/// longest sides (4000 and down) and would read as icon sizes at the same places (issue 2947).
+fn convert_key(format: rf_convert::PictureFormat) -> String {
+    if format == rf_convert::PictureFormat::Ico { "picture:ICO:icon".to_string() } else { format!("picture:{}", format.label()) }
+}
+
+/// The longest sides the dialog offers for `format`: an ICO gets only the sizes an icon file can hold.
+fn convert_sides(format: rf_convert::PictureFormat) -> &'static [u32] {
+    if format == rf_convert::PictureFormat::Ico { &CONVERT_ICO_SIDES } else { &CONVERT_SIDES }
+}
 
 /// What the options dialog's two rows stand for: the quality at `quality` (the usual 90 when out of range) and the longest side at
 /// `side` (0: the picture's own size).
-fn convert_options(quality: usize, side: usize, metadata: usize, frames: usize) -> rf_convert::PictureOptions {
+fn convert_options(format: rf_convert::PictureFormat, quality: usize, side: usize, metadata: usize, frames: usize) -> rf_convert::PictureOptions {
     use rf_convert::Metadata;
     rf_convert::PictureOptions {
         quality: CONVERT_QUALITIES.get(quality).copied().unwrap_or(90),
-        max_side: side.checked_sub(1).and_then(|i| CONVERT_SIDES.get(i)).copied(),
+        max_side: side.checked_sub(1).and_then(|i| convert_sides(format).get(i)).copied(),
         metadata: match metadata {
             1 => Metadata::KeepWithoutLocation,
             2 => Metadata::Keep,
@@ -1894,7 +1994,7 @@ fn convert_options(quality: usize, side: usize, metadata: usize, frames: usize) 
 
 #[cfg(test)]
 mod convert_tests {
-    use super::{archive_convert_targets, convert_options};
+    use super::{archive_convert_targets, convert_options, convert_sides};
 
     #[test]
     fn archives_are_offered_the_other_archive_formats() {
@@ -1910,19 +2010,24 @@ mod convert_tests {
 
     #[test]
     fn the_options_rows_stand_for_a_quality_and_a_longest_side() {
-        let plain = convert_options(3, 0, 0, 0);
+        use rf_convert::PictureFormat as F;
+        let plain = convert_options(F::Png, 3, 0, 0, 0);
         assert_eq!((plain.quality, plain.max_side), (90, None), "the rows as the dialog opens: what a plain click does");
         assert_eq!(plain, rf_convert::PictureOptions::default());
-        let small = convert_options(0, 3, 0, 0);
+        let small = convert_options(F::Png, 0, 3, 0, 0);
         assert_eq!((small.quality, small.max_side), (60, Some(1920)));
-        assert_eq!(convert_options(5, 5, 0, 0).max_side, Some(800));
+        assert_eq!(convert_options(F::Png, 5, 5, 0, 0).max_side, Some(800));
+        // an ICO is offered only the sizes an icon file can hold, never 4000 (issue 2947)
+        assert_eq!(convert_sides(F::Ico), [256, 128, 64, 48, 32, 24, 16]);
+        assert_eq!(convert_options(F::Ico, 3, 1, 0, 0).max_side, Some(256));
+        assert_eq!(convert_options(F::Ico, 3, 7, 0, 0).max_side, Some(16));
         // (a row out of range: the usual quality, the picture's own size, no notes)
-        let odd = convert_options(99, 99, 99, 0);
+        let odd = convert_options(F::Png, 99, 99, 99, 0);
         assert_eq!((odd.quality, odd.max_side, odd.metadata), (90, None, rf_convert::Metadata::Remove));
         // the notes and the frames
-        assert_eq!(convert_options(3, 0, 1, 0).metadata, rf_convert::Metadata::KeepWithoutLocation);
-        assert_eq!(convert_options(3, 0, 2, 1).metadata, rf_convert::Metadata::Keep);
-        assert!(convert_options(3, 0, 0, 1).first_frame_only && !convert_options(3, 0, 0, 0).first_frame_only);
+        assert_eq!(convert_options(F::Png, 3, 0, 1, 0).metadata, rf_convert::Metadata::KeepWithoutLocation);
+        assert_eq!(convert_options(F::Png, 3, 0, 2, 1).metadata, rf_convert::Metadata::Keep);
+        assert!(convert_options(F::Png, 3, 0, 0, 1).first_frame_only && !convert_options(F::Png, 3, 0, 0, 0).first_frame_only);
     }
 }
 
@@ -1933,7 +2038,7 @@ fn convert_options_dialog(items: Vec<PathBuf>, format: rf_convert::PictureFormat
     let side = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let metadata = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let frames = std::rc::Rc::new(std::cell::Cell::new(0usize));
-    let key = format!("picture:{}", format.label());
+    let key = convert_key(format);
     let (check, keep, reset) = crate::convert_defaults::prepare(cx, &key, &[&quality, &side, &metadata, &frames]);
     let mut choices = Vec::new();
     if format.lossy() {
@@ -1943,7 +2048,7 @@ fn convert_options_dialog(items: Vec<PathBuf>, format: rf_convert::PictureFormat
     }
     choices.push(Choice {
         label: t!("En uzun kenar").into(),
-        options: std::iter::once(SharedString::from(t!("Asıl boyut"))).chain(CONVERT_SIDES.iter().map(|s| SharedString::from(format!("{s} px")))).collect(),
+        options: std::iter::once(SharedString::from(t!("Asıl boyut"))).chain(convert_sides(format).iter().map(|s| SharedString::from(format!("{s} px")))).collect(),
         selected: side.clone(),
     });
     // the camera's notes, for the formats that can hold them
@@ -1968,7 +2073,7 @@ fn convert_options_dialog(items: Vec<PathBuf>, format: rf_convert::PictureFormat
         if keep.get() {
             crate::convert_defaults::save(cx, &key, &[&quality, &side, &metadata, &frames]);
         }
-        crate::status_center::convert_pictures(cx, items.clone(), format, convert_options(quality.get(), side.get(), metadata.get(), frames.get()));
+        crate::status_center::convert_pictures(cx, items.clone(), format, convert_options(format, quality.get(), side.get(), metadata.get(), frames.get()));
         Ok(())
     });
     let cancel = Button::new(t!("İptal"), Kind::Normal, |_, _, _| Ok(()));
@@ -2012,7 +2117,8 @@ fn extract_menu(items: &[PathBuf]) -> Vec<Item> {
     let named = if items.len() > 1 {
         t!("Her birini kendi klasörüne çıkar").to_string()
     } else {
-        format!("{} {}\\", t!("Klasöre çıkar:"), items.first().map(|i| crate::ops::archive_stem(i)).unwrap_or_default())
+        // the folder's own separator after its name: "archive/" on Linux and macOS, it said "archive\" there
+        format!("{} {}{}", t!("Klasöre çıkar:"), items.first().map(|i| crate::ops::archive_stem(i)).unwrap_or_default(), std::path::MAIN_SEPARATOR)
     };
     let pick = list.clone();
     vec![
@@ -2107,6 +2213,21 @@ pub(crate) fn open_in_inalterm(d: PathBuf) {
 
 /// "Open in Terminal as administrator" (Windows asks for permission). Off the UI thread, as [`open_terminal`].
 pub(crate) fn open_terminal_admin(d: PathBuf) {
+    // inalterm as the terminal chosen: it is the one that starts as administrator (the user, 2026-12-18: the row opened Windows
+    // Terminal whatever was chosen)
+    if rf_win::shell::is_inalterm_selected() && crate::addons::installed(INALTERM).is_some() {
+        let args: Vec<String> = inalterm_args(&d, crate::i18n::active().code(), crate::settings::theme_override()).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        std::thread::spawn(move || {
+            if !can_open_terminal(&d) {
+                return;
+            }
+            let Some(exe) = crate::addons::program(INALTERM) else { return };
+            if let Err(e) = rf_win::shell::run_elevated(&exe, &args, &d) {
+                log::warn!("inalterm (admin): could not start {}: {e:#}", exe.display());
+            }
+        });
+        return;
+    }
     std::thread::spawn(move || {
         if can_open_terminal(&d)
             && let Err(e) = rf_win::shell::open_terminal_admin(&d)
@@ -2116,29 +2237,15 @@ pub(crate) fn open_terminal_admin(d: PathBuf) {
     });
 }
 
-/// The kind of thing a menu is for, as far as "Show more options" goes: the folder's background, or an item by its extension (the
-/// shell's commands for an item depend on its type; a folder and a file without one are one kind here, as the disk is not asked on
-/// the interface's thread). Pure.
-fn more_kind(background: bool, items: &[PathBuf]) -> String {
-    if background {
-        return "<background>".into();
-    }
-    match items {
-        [one] => one.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "<none>".into()),
-        _ => "<several>".into(),
-    }
+/// Whether a click on a terminal button opens the terminal as administrator: Ctrl+Shift held, as Ctrl+Shift+click runs a program
+/// elevated in Explorer (issue 4619). Linux has no administrator terminal to open (see `with_admin_terminal`), so there it never does.
+pub(crate) fn wants_admin_terminal(m: &Modifiers) -> bool {
+    !cfg!(target_os = "linux") && m.control && m.shift
 }
 
-static MORE_EMPTY: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<String, bool>>> =
-    std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
-
-/// Whether "Show more options" came back empty the last time for this kind of item.
-fn more_was_empty(kind: &str) -> bool {
-    MORE_EMPTY.lock().get(kind).copied().unwrap_or(false)
-}
-
-fn remember_more(kind: String, empty: bool) {
-    MORE_EMPTY.lock().insert(kind, empty);
+/// A tab's terminal button: as administrator with Ctrl+Shift held ([`wants_admin_terminal`]), the plain terminal otherwise.
+pub(crate) fn open_terminal_on_click(d: PathBuf, m: &Modifiers) {
+    if wants_admin_terminal(m) { open_terminal_admin(d) } else { open_terminal(d) }
 }
 
 /// "<name> - Kısayol.lnk" next to each item (unique name), like Explorer's "Create shortcut".
@@ -2178,6 +2285,8 @@ struct Packaged {
     icon: Option<rf_win::thumbs::Bgra>,
     enabled: bool,
     sub: Vec<Packaged>,
+    /// The package family it came from.
+    family: String,
 }
 
 /// The packaged commands with their icons (on the shell STA).
@@ -2194,6 +2303,7 @@ fn packaged_commands(shown: Vec<rf_win::pkgverbs::Shown>) -> Vec<Packaged> {
                 icon: s.icon.as_ref().and_then(|spec| rf_win::pkgverbs::load_icon(spec, 32)),
                 enabled: s.enabled,
                 sub: packaged_commands(s.sub),
+                family: s.family,
             }
         })
         .collect()
@@ -2521,6 +2631,18 @@ mod terminal_tests {
         let want: Vec<std::ffi::OsString> = ["--cwd", r"C:\Users\x\a folder", "--theme", "black", "--lang", "ru-RU"].iter().map(Into::into).collect();
         assert_eq!(args, want, "the folder stays one argument, spaces and all");
     }
+
+    #[test]
+    fn only_ctrl_shift_click_opens_the_terminal_as_administrator() {
+        use gpui_kit::Modifiers;
+        let held = |control, shift, alt| Modifiers { control, shift, alt, ..Default::default() };
+        assert_eq!(super::wants_admin_terminal(&held(true, true, false)), !cfg!(target_os = "linux"));
+        assert_eq!(super::wants_admin_terminal(&held(true, true, true)), !cfg!(target_os = "linux"));
+        assert!(!super::wants_admin_terminal(&held(false, false, false)));
+        assert!(!super::wants_admin_terminal(&held(true, false, false)), "Ctrl alone");
+        assert!(!super::wants_admin_terminal(&held(false, true, false)), "Shift alone");
+        assert!(!super::wants_admin_terminal(&held(false, false, true)));
+    }
 }
 
 #[cfg(test)]
@@ -2539,7 +2661,7 @@ mod program_commands_tests {
 
     #[test]
     fn the_menu_lists_the_programs_commands_settings_asks_for() {
-        let new = || vec![Packaged { id: 0, title: "Bandizip".into(), mnemonic: None, icon: None, enabled: true, sub: Vec::new() }];
+        let new = || vec![Packaged { id: 0, title: "Bandizip".into(), mnemonic: None, icon: None, enabled: true, sub: Vec::new(), family: String::new() }];
         let classic = || Pending::Ready(Rc::new(vec![Item::action("&Hashes", MenuIcon::None, |_, _| {}), Item::action("Extract here...", MenuIcon::None, |_, _| {})]));
         let mut prefs = MenuPrefs::default();
         assert_eq!(titles(&with_packaged(new(), classic(), &prefs, &[])), ["Bandizip", "-", "&Hashes", "Extract here..."]);
@@ -2698,7 +2820,8 @@ fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, L)>, it
 /// work. The shell's classic "Open with" (the `openas` submenu) is not used any more: it was a
 /// submenu the shell fills when it opens, at the end of that work, which is what left it on
 /// "Loading…" (issue 2115).
-fn open_with_pending(me: &Me, own: Vec<OwnProgram>, ext: Option<String>, apps: Vec<rf_win::openwith::App>, items: Vec<PathBuf>, cx: &mut App) -> Pending {
+/// `others` (Linux): the programs of "Choose another app", which is then their submenu.
+fn open_with_pending(me: &Me, own: Vec<OwnProgram>, ext: Option<String>, apps: Vec<rf_win::openwith::App>, others: Vec<rf_win::openwith::App>, items: Vec<PathBuf>, cx: &mut App) -> Pending {
     let mut rows: Vec<Item> = own
         .into_iter()
         .map(|(program, picture)| {
@@ -2707,32 +2830,43 @@ fn open_with_pending(me: &Me, own: Vec<OwnProgram>, ext: Option<String>, apps: V
             Item::action(label, picture, act(me, move |v, window, cx| v.open_selection_in(program.clone(), window, cx)))
         })
         .collect();
-    match ext {
+    match &ext {
         Some(ext) => {
             if !apps.is_empty() && !rows.is_empty() {
                 rows.push(Item::Separator);
             }
             for app in &apps {
-                let (ext, name, items) = (ext.clone(), app.name.clone(), items.clone());
-                let picture = app.icon.as_ref().map(|i| fluent_menu::shell_menu_icon(i, cx)).unwrap_or_else(|| icon(L::AppWindow));
-                rows.push(Item::action(app.name.clone(), picture, move |_, cx| {
-                    let (ext, name, items) = (ext.clone(), name.clone(), items.clone());
-                    // an item inside an archive is extracted first (issue 2995)
-                    crate::archive_view::with_real_items(cx, items, move |real| {
-                        rf_win::sta::run(move |_| {
-                            if let Err(e) = rf_win::openwith::invoke(&ext, &name, &real) {
-                                log::warn!("open with {name:?}: {e:#}");
-                            }
-                        });
-                        Ok(())
-                    });
-                }));
+                rows.push(open_with_row(app, ext.clone(), items.clone(), cx));
             }
         }
         None => {}
     }
-    rows.push(Item::action(t!("Başka bir uygulama seç"), icon(L::LayoutGrid), act(me, |v, _, cx| v.open_with(cx))));
+    if let (false, Some(ext)) = (others.is_empty(), ext.as_ref()) {
+        let rows_of_others: Vec<Item> = others.iter().map(|app| open_with_row(app, ext.clone(), items.clone(), cx)).collect();
+        rows.push(Item::sub(t!("Başka bir uygulama seç"), icon(L::LayoutGrid), rows_of_others));
+    } else {
+        rows.push(Item::action(t!("Başka bir uygulama seç"), icon(L::LayoutGrid), act(me, |v, _, cx| v.open_with(cx))));
+    }
     Pending::Ready(Rc::new(rows))
+}
+
+/// One program's row of "Open with": it opens `items` with that program.
+fn open_with_row(app: &rf_win::openwith::App, ext: String, items: Vec<PathBuf>, cx: &mut App) -> Item {
+    // (opened by the handler's identity, never by its name: two programs can share one, issue 3725)
+    let id = app.id.clone();
+    let picture = app.icon.as_ref().map(|i| fluent_menu::shell_menu_icon(i, cx)).unwrap_or_else(|| icon(L::AppWindow));
+    Item::action(app.name.clone(), picture, move |_, cx| {
+        let (ext, id, items) = (ext.clone(), id.clone(), items.clone());
+        // an item inside an archive is extracted first (issue 2995)
+        crate::archive_view::with_real_items(cx, items, move |real| {
+            rf_win::sta::run(move |_| {
+                if let Err(e) = rf_win::openwith::invoke(&ext, &id, &real) {
+                    log::warn!("open with {id:?}: {e:#}");
+                }
+            });
+            Ok(())
+        });
+    })
 }
 
 /// Turns the shell menu into our three lazy lists: "Show more options" (what is left after
@@ -3256,6 +3390,33 @@ mod move_to_tests {
         assert_eq!(got.len(), MOVE_TO_MAX);
         assert_eq!(got.first().map(String::as_str), Some("dir 0"));
         assert_eq!(got.last(), Some(&format!("dir {}", MOVE_TO_MAX - 1)));
+    }
+}
+
+#[cfg(test)]
+mod first_wait_tests {
+    use super::{ready_first, MenuFirst, SHELL_WAIT_STEP, SHELL_WAIT_STEPS};
+    use futures::channel::oneshot;
+
+    /// Issues 4146, 4058: the menu waits for the shell's answer at most `SHELL_WAIT`, and what it took out to look at is still there for
+    /// the code that fills the menu.
+    #[test]
+    fn the_shell_answer_taken_out_is_handed_on() {
+        let mut rx = ready_first((Err("none".into()), Vec::new()));
+        let got = rx.try_recv().expect("open").expect("sent");
+        assert!(got.0.is_err());
+        let mut again = ready_first(got);
+        assert!(matches!(again.try_recv(), Ok(Some(_))));
+        let (tx, mut waiting) = oneshot::channel::<MenuFirst>();
+        assert!(matches!(waiting.try_recv(), Ok(None)));
+        drop(tx);
+        assert!(waiting.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_wait_is_bounded() {
+        assert!(SHELL_WAIT_STEPS >= 10);
+        assert!(SHELL_WAIT_STEP * SHELL_WAIT_STEPS <= std::time::Duration::from_millis(150));
     }
 }
 

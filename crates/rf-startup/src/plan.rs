@@ -239,6 +239,16 @@ fn same_command_key(e: &StartupEntry) -> String {
     }
 }
 
+/// At sign-in only, once the shell has a wallpaper host, let the registered
+/// Wallpaper Engine player start before the ordinary settle and stagger waits.
+/// This changes ordering only: no synthetic entries or elevated CPU priority.
+pub fn shell_plan(entries: &[StartupEntry], mut opts: PlanOptions, wallpaper_ready: bool) -> Plan {
+    if wallpaper_ready {
+        opts.critical_programs.extend(["wallpaper32.exe".into(), "wallpaper64.exe".into()]);
+    }
+    build(entries, &opts)
+}
+
 /// Makes the plan for `entries` (the list in the order `collect` gave it).
 pub fn build(entries: &[StartupEntry], opts: &PlanOptions) -> Plan {
     let critical: Vec<usize> = (0..entries.len()).filter(|&i| is_critical(&entries[i], opts)).collect();
@@ -480,6 +490,22 @@ mod tests {
         assert_eq!(launched_sources(&list, &plan), vec![RunMachine, RunUser, StartupFolderUser]);
         let s = plan.summary();
         assert_eq!((s.launches, s.critical_launches, s.waits_ms), (3, 0, 3_000));
+    }
+
+    #[test]
+    fn wallpaper_priority_requires_a_host_and_respects_startup_policy() {
+        for player in [r"C:\Steam Apps\Wallpaper32.EXE", r"D:\wallpaper64.exe"] {
+            let mut list = vec![e(RunUser, 1, "other", r"C:\other.exe"), e(RunUser, 2, "player", player)];
+            let plan = |entries: &[StartupEntry]| shell_plan(entries, PlanOptions::default(), true);
+            assert_eq!(launches(&list, &shell_plan(&list, PlanOptions::default(), false)), vec![0, 1]);
+            assert_eq!(launches(&list, &plan(&list)), vec![1, 0]);
+            assert!(matches!(plan(&list).steps[0], Step::Launch { entry: 1, critical: true, recheck_running: true, .. }));
+            list[1].running = Running::Yes;
+            assert_eq!(launches(&list, &plan(&list)), vec![0]);
+            list[1].running = Running::No;
+            list[1].approval = Approval::Disabled { since: None };
+            assert_eq!(launches(&list, &plan(&list)), vec![0]);
+        }
     }
 
     #[test]

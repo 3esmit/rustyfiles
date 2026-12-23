@@ -6,6 +6,7 @@
   <a href="README.de.md">Deutsch</a> ·
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
+  <a href="README.ar.md">العربية</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a>
@@ -54,7 +55,7 @@
 
 > [!WARNING]
 > **Microsoft Defender 和部分其他杀毒软件可能会把下载的文件识别为木马（例如 "Trojan:Win32/Wacatac.B!ml"）。这是误报。**
-> 这是基于机器学习的判断，针对的是安装程序（Velopack）放在应用旁边的小型启动器。自 1.1.6 起，这个启动器就是我们自己的，由本仓库构建（`crates/rf-launcher`），位于安装程序、便携版 zip 和每个已更新的副本中。我们仍在等待 SignPath Foundation 的代码签名证书，以便为每个版本签名。相关文件已提交给 Microsoft。详情和进展见 [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200)。
+> 这是基于机器学习的判断，针对的是安装程序（Velopack）放在应用旁边的小型启动器。自 1.1.6 起，这个启动器就是我们自己的，由本仓库构建（`crates/rf-launcher`），位于安装程序、便携版 zip 和每个已更新的副本中。我们仍在等待 SignPath Foundation 的代码签名证书，以便为每个版本签名。相关文件已提交给 Microsoft。详情和进展见 [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200)。如果 Defender 或浏览器删除了下载的文件，可以试试 [SourceForge 镜像](https://sourceforge.net/projects/rustyfiles/)：有多位用户反馈，同一版本从那里下载不会出现警告。
 
 > [!IMPORTANT]
 > **请只从本仓库的 [Releases](https://github.com/gelenmedya/rustyfiles/releases)、[rustyfiles.com](https://rustyfiles.com)（它会链接到这里）、其 [Scoop bucket](https://github.com/gelenmedya/scoop-rustyfiles) 或 [SourceForge 镜像](https://sourceforge.net/projects/rustyfiles/) 获取 rustyfiles。**
@@ -354,7 +355,7 @@ Dock、桌面、HyperSearch 和 DirectLook 目前仍仅在 Windows 上提供，H
 
 ## 安装
 
-> **请只从本仓库的 Releases、[rustyfiles.com](https://rustyfiles.com)、winget、Scoop 或 [SourceForge](https://sourceforge.net/projects/rustyfiles/) 下载 rustyfiles。** rustyfiles.org 等相似网站与我们无关：rustyfiles.org 分发的是带有隐藏挖矿程序的副本（[#1204](https://github.com/gelenmedya/rustyfiles/issues/1204)）。
+> **请只从本仓库的 Releases、[rustyfiles.com](https://rustyfiles.com)、Scoop 或 [SourceForge](https://sourceforge.net/projects/rustyfiles/) 下载 rustyfiles。** rustyfiles.org 等相似网站与我们无关：rustyfiles.org 分发的是带有隐藏挖矿程序的副本（[#1204](https://github.com/gelenmedya/rustyfiles/issues/1204)）。
 
 **Windows。** [下载 rustyfiles-win-Setup.exe](https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-win-Setup.exe)
 （约 50 MB），然后打开它。如果 Windows 提示“Windows 已保护你的电脑”，请点击 **更多信息**，再点击 **仍要运行**：安装程序尚未进行代码签名，
@@ -375,7 +376,7 @@ scoop install rustyfiles/rustyfiles
 ```
 
 **便携版或 ARM64：** 便携版 zip 和 ARM64 安装程序（`rustyfiles-win-arm64-Setup.exe`）可在 [Releases](https://github.com/gelenmedya/rustyfiles/releases) 页面下载。
-需要 Windows 11（Windows 10 未经测试）。Linux 版正在 main 上推进，目前还没有 Linux 下载。
+推荐使用 Windows 11；rustyfiles 也能在 Windows 10 上运行，但在那里测试较少，部分 Windows 11 效果（如 Mica）会显示为纯色。从 1.3.2 起，同一页面还提供实验性的 Linux 软件包（.deb、.rpm 和 AppImage，支持 x86-64 和 ARM）。
 
 **在 rustyfiles 中打开文件夹和 <kbd>Win</kbd>+<kbd>E</kbd>：** 开启 设置 › 高级 › 设为默认文件管理器。你可以随时关闭它。
 

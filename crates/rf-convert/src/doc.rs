@@ -3,7 +3,8 @@
 //! blocks, quotes, tables, rules and pictures) and every target is written from it, so a new pair costs one reader or one writer:
 //!
 //! * TXT, Markdown, HTML → PDF, DOCX (our own PDF writer in `pdf.rs`, our own DOCX writer in `doc_write.rs`);
-//! * DOCX, EPUB, ODT → TXT, Markdown, HTML.
+//! * DOCX, EPUB, ODT → PDF, TXT, Markdown, HTML. The PDF is the document's text set again on A4 pages by our own writer (headings,
+//!   lists, tables, pictures), NOT the pages the word processor would print: [`LAYOUT_NOTE`] says so beside every such result.
 //!
 //! What a pair cannot keep is said, not hidden: [`Converted::notes`] lists it ("3 pictures were left out", "headers and footers are
 //! not carried"), and the interface and the command line show those words beside the result. Page layout of a word-processor file
@@ -68,12 +69,14 @@ impl DocFormat {
     fn targets(self) -> &'static [DocFormat] {
         match self {
             DocFormat::Txt | DocFormat::Md | DocFormat::Html => &[DocFormat::Pdf, DocFormat::Docx],
-            DocFormat::Docx | DocFormat::Epub => &[DocFormat::Txt, DocFormat::Md, DocFormat::Html],
-            DocFormat::Odt => &[DocFormat::Txt, DocFormat::Md, DocFormat::Html],
+            DocFormat::Docx | DocFormat::Epub | DocFormat::Odt => &[DocFormat::Pdf, DocFormat::Txt, DocFormat::Md, DocFormat::Html],
             DocFormat::Pdf => &[],
         }
     }
 }
+
+/// Said beside a PDF made from a word-processor file or a book: it is not a print of the source's pages.
+pub const LAYOUT_NOTE: &str = "the page layout of the source is not kept: the text is set again on A4 pages";
 
 /// The targets of this family for a selection of files with these extensions (lower case, no dot): the ones every file can be turned
 /// into. Nothing when the selection is empty or one of the files is not read by this family.
@@ -144,6 +147,9 @@ pub enum Block {
 pub struct Document {
     pub title: String,
     pub blocks: Vec<Block>,
+    /// The source page was wider than it was tall (a landscape Word or OpenDocument page): a PDF made from it
+    /// is set on landscape A4 pages instead of portrait ones (issue 4060).
+    pub landscape: bool,
     /// What the reader could not keep (said once each, with counts).
     pub notes: Vec<String>,
 }
@@ -214,6 +220,9 @@ pub fn convert_document_file(source: &Path, to: DocFormat) -> anyhow::Result<Con
         .spawn(move || -> anyhow::Result<(Vec<u8>, Vec<String>)> {
             let mut doc = read_document(&from)?;
             let mut notes = std::mem::take(&mut doc.notes);
+            if to == DocFormat::Pdf && is_document_source(&crate::ext_of(&from)) {
+                notes.insert(0, LAYOUT_NOTE.to_string());
+            }
             let bytes = write_document(&doc, to, &mut notes)?;
             Ok((bytes, notes))
         })?
@@ -266,10 +275,10 @@ mod tests {
     #[test]
     fn targets_follow_the_source_and_a_mixed_selection_gets_what_all_share() {
         assert_eq!(document_targets(["md"]), [DocFormat::Pdf, DocFormat::Docx]);
-        assert_eq!(document_targets(["docx"]), [DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
-        assert_eq!(document_targets(["epub", "docx"]), [DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
-        assert_eq!(document_targets(["odt", "epub"]), [DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
-        assert!(document_targets(["md", "docx"]).is_empty(), "nothing both can become");
+        assert_eq!(document_targets(["docx"]), [DocFormat::Pdf, DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
+        assert_eq!(document_targets(["epub", "docx"]), [DocFormat::Pdf, DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
+        assert_eq!(document_targets(["odt", "epub"]), [DocFormat::Pdf, DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
+        assert_eq!(document_targets(["md", "docx"]), [DocFormat::Pdf], "a note and a Word file can both become a PDF");
         assert!(document_targets(["md", "png"]).is_empty());
         assert!(document_targets(Vec::<&str>::new()).is_empty());
     }
@@ -312,10 +321,16 @@ text ![a picture](pic.png) and ![web](https://example.com/x.png)
         assert_eq!(again.files, [dir.join("doc (2).docx")]);
         // a pair that is not offered is an error, and nothing is written for it
         assert!(convert_document_file(&dir.join("doc.md"), DocFormat::Epub).is_err());
-        assert!(convert_document_file(&dir.join("doc.docx"), DocFormat::Pdf).is_err());
+        assert!(convert_document_file(&dir.join("doc.docx"), DocFormat::Docx).is_err());
         if crate::pdf::system_fonts().is_some() {
             let pdf = convert_document_file(&dir.join("doc.md"), DocFormat::Pdf).unwrap();
             assert!(std::fs::read(&pdf.files[0]).unwrap().starts_with(b"%PDF-1.5"));
+            assert!(!pdf.notes.iter().any(|n| n == LAYOUT_NOTE), "a note's own layout is what the PDF has");
+            // a Word file becomes a PDF too (the one made above), with the words that say it is not a print of its pages
+            let from_word = convert_document_file(&dir.join("doc.docx"), DocFormat::Pdf).unwrap();
+            assert_eq!(from_word.files, [dir.join("doc (2).pdf")]);
+            assert!(std::fs::read(&from_word.files[0]).unwrap().starts_with(b"%PDF-1.5"));
+            assert_eq!(from_word.notes.first().map(String::as_str), Some(LAYOUT_NOTE));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

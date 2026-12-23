@@ -6,6 +6,7 @@
   <a href="README.de.md">Deutsch</a> ·
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
+  <a href="README.ar.md">العربية</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a> ·
@@ -52,6 +53,9 @@
   <br>
   <sub>ഒരാൾ മാത്രമാണ് ഇത് വികസിപ്പിക്കുന്നത്. rustyfiles നിങ്ങളുടെ നിത്യജീവിതത്തിലെ ഫയൽ മാനേജറായി മാറുകയാണെങ്കിൽ, ഏതൊരു പിന്തുണയും സഹായകമാണ്.</sub>
 </p>
+
+> [!WARNING]
+> **Microsoft Defender-ഉം മറ്റ് ചില ആന്റിവൈറസ് പ്രോഗ്രാമുകളും ഡൗൺലോഡിനെ ട്രോജൻ എന്ന് കാണിച്ചേക്കാം. ഇത് തെറ്റായ മുന്നറിയിപ്പാണ് (false positive).** Defender അല്ലെങ്കിൽ നിങ്ങളുടെ ബ്രൗസർ ഡൗൺലോഡ് ചെയ്ത ഫയൽ നീക്കം ചെയ്താൽ [SourceForge മിറർ](https://sourceforge.net/projects/rustyfiles/) പരീക്ഷിക്കുക: അതേ റിലീസ് അവിടെ നിന്ന് മുന്നറിയിപ്പില്ലാതെ ഡൗൺലോഡ് ആകുന്നുവെന്ന് പലരും അറിയിച്ചിട്ടുണ്ട്. വിശദാംശങ്ങൾ: [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200).
 
 > [!IMPORTANT]
 > **ഈ റിപ്പോസിറ്ററിയിലെ [Releases](https://github.com/gelenmedya/rustyfiles/releases),
@@ -313,7 +317,7 @@ rustyfiles-ന്റെ സ്വന്തം ഡൗൺലോഡ് മാനേ
 
 ## ഇൻസ്റ്റാളേഷൻ
 
-> **ഈ റിപ്പോസിറ്ററിയിലെ Releases, [rustyfiles.com](https://rustyfiles.com), winget അല്ലെങ്കിൽ Scoop എന്നിവയിൽ നിന്ന് മാത്രം rustyfiles ഡൗൺലോഡ് ചെയ്യുക.** rustyfiles.org ഉം സമാനമായ മറ്റ് സൈറ്റുകളും ഞങ്ങളുടേതല്ല: rustyfiles.org ഒരു ഒളിപ്പിച്ച ക്രിപ്റ്റോകറൻസി മൈനറോടുകൂടിയ ([#1204](https://github.com/gelenmedya/rustyfiles/issues/1204)) ഒരു പകർപ്പാണ് വിതരണം ചെയ്യുന്നത്.
+> **ഈ റിപ്പോസിറ്ററിയിലെ Releases, [rustyfiles.com](https://rustyfiles.com) അല്ലെങ്കിൽ Scoop എന്നിവയിൽ നിന്ന് മാത്രം rustyfiles ഡൗൺലോഡ് ചെയ്യുക.** rustyfiles.org ഉം സമാനമായ മറ്റ് സൈറ്റുകളും ഞങ്ങളുടേതല്ല: rustyfiles.org ഒരു ഒളിപ്പിച്ച ക്രിപ്റ്റോകറൻസി മൈനറോടുകൂടിയ ([#1204](https://github.com/gelenmedya/rustyfiles/issues/1204)) ഒരു പകർപ്പാണ് വിതരണം ചെയ്യുന്നത്.
 
 **Windows.** [rustyfiles-win-Setup.exe ഡൗൺലോഡ് ചെയ്യുക](https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-win-Setup.exe)
 (ഏകദേശം 50 MB) എന്നിട്ട് അത് തുറക്കുക. Windows «Windows protected your PC» എന്ന് പറയുകയാണെങ്കിൽ, **More info** ക്ലിക്ക് ചെയ്ത് തുടർന്ന് **Run anyway** ക്ലിക്ക് ചെയ്യുക: ഇൻസ്റ്റാളറിന് ഇതുവരെ കോഡ് സൈനിംഗ് ഇല്ല, ഓരോ പതിപ്പും [VirusTotal](https://www.virustotal.com)-ൽ പരിശോധിക്കുന്നുണ്ട് (റിപ്പോർട്ടുകൾ റിലീസ് നോട്ടുകളുടെ അവസാനം ലിങ്ക് ചെയ്തിട്ടുണ്ട്). rustyfiles സ്വയം തുറക്കുകയും നിങ്ങളുടെ സ്റ്റാർട്ട് മെനുവിൽ ദൃശ്യമാകുകയും ചെയ്യുന്നു. അഡ്മിനിസ്ട്രേറ്റർ പാസ്‌വേഡ് ആവശ്യമില്ല; അപ്‌ഡേറ്റുകൾ പശ്ചാത്തലത്തിൽ നിശബ്ദമായി ഇൻസ്റ്റാൾ ചെയ്യപ്പെടുന്നു.
@@ -330,7 +334,7 @@ scoop bucket add rustyfiles https://github.com/gelenmedya/scoop-rustyfiles
 scoop install rustyfiles/rustyfiles
 ```
 
-**പോർട്ടബിൾ അല്ലെങ്കിൽ ARM64:** ഒരു പോർട്ടബിൾ സിപ്പും ഒരു ARM64 ഇൻസ്റ്റാളറും (`rustyfiles-win-arm64-Setup.exe`) [Releases](https://github.com/gelenmedya/rustyfiles/releases) പേജിലുണ്ട്. Windows 11 ആവശ്യമാണ് (Windows 10 പരീക്ഷിച്ചിട്ടില്ല). Linux ആസൂത്രണം ചെയ്തിട്ടുണ്ട്.
+**പോർട്ടബിൾ അല്ലെങ്കിൽ ARM64:** ഒരു പോർട്ടബിൾ സിപ്പും ഒരു ARM64 ഇൻസ്റ്റാളറും (`rustyfiles-win-arm64-Setup.exe`) [Releases](https://github.com/gelenmedya/rustyfiles/releases) പേജിലുണ്ട്. Windows 11 ശുപാർശ ചെയ്യുന്നു; rustyfiles Windows 10-ലും പ്രവർത്തിക്കും, അവിടെ പരീക്ഷണം കുറവാണ്, Mica പോലുള്ള ചില Windows 11 രൂപങ്ങൾ ലളിതമായി കാണിക്കും. 1.3.2 മുതൽ അതേ പേജിൽ പരീക്ഷണാത്മക Linux പാക്കേജുകൾ (.deb, .rpm, AppImage, x86-64-നും ARM-നും) ഉണ്ട്.
 
 **rustyfiles-ൽ ഫോൾഡറുകളും <kbd>Win</kbd>+<kbd>E</kbd>-യും:** ക്രമീകരണങ്ങൾ › വിപുലമായത് › ഡിഫോൾട്ട് ഫയൽ മാനേജറായി സജ്ജമാക്കുക എന്നത് പ്രവർത്തനക്ഷമമാക്കുക. നിങ്ങൾക്ക് എപ്പോൾ വേണമെങ്കിലും ഇത് ഓഫാക്കാം.
 

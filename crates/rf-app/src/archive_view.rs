@@ -97,6 +97,35 @@ pub fn winrar() -> Option<PathBuf> {
 // ---------- passwords (remembered for this session only, never written to disk) ----------
 
 static PASSWORDS: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
+/// Whether encrypted archive passwords stay in memory for the session (issue 3484).
+static REMEMBER_PASSWORDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Updates session password retention; turning it off wipes any passwords kept in memory right away (issue 3484).
+pub fn set_remember_passwords(remember: bool) {
+    REMEMBER_PASSWORDS.store(remember, std::sync::atomic::Ordering::Relaxed);
+    if !remember {
+        clear_passwords();
+    }
+}
+
+pub fn remember_passwords() -> bool {
+    REMEMBER_PASSWORDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn clear_passwords() {
+    if let Some(m) = PASSWORDS.lock().unwrap().as_mut() {
+        m.clear();
+    }
+}
+
+/// Drops the password for `archive` once an operation has read it when session retention is off (issue 3484).
+pub fn forget_if_not_remembered(archive: &Path) {
+    if !remember_passwords() {
+        if let Some(m) = PASSWORDS.lock().unwrap().as_mut() {
+            m.remove(archive);
+        }
+    }
+}
 
 pub fn set_password(archive: &Path, pw: Option<String>) {
     {
@@ -446,7 +475,9 @@ fn listing(archive: &Path) -> anyhow::Result<Listing> {
             }
         }
     }
-    let l: Listing = Arc::new(rf_archive::list_with(archive, &options(archive))?);
+    let opts = options(archive);
+    forget_if_not_remembered(archive);
+    let l: Listing = Arc::new(rf_archive::list_with(archive, &opts)?);
     let mut g = LISTINGS.lock().unwrap();
     let c = g.get_or_insert_with(HashMap::new);
     if c.len() > 32 {
@@ -897,6 +928,11 @@ const LOOK_FOLLOW_MAX: u64 = 64 << 20;
 /// background) and DirectLook gets the real file; `follow` (selection moved) skips big members.
 pub fn look_send(path: PathBuf, size: u64, follow: bool) {
     use crate::look::ipc::{Msg, send};
+    if !follow {
+        // Grant foreground permission synchronously before spawning archive extraction so DirectLook
+        // can still take focus once the preview opens (issue 4445).
+        rf_win::look::win::allow_any_foreground();
+    }
     let msg = move |p: PathBuf| if follow { Msg::Follow(p) } else { Msg::Toggle(p) };
     if path.exists() || split(&path).is_none() {
         send(msg(path), !follow);
@@ -1373,5 +1409,28 @@ mod tests {
         assert!(base.join("middle").join("inner").join("copy.bin").exists());
         assert!(base.join("newest").join("inner").join("copy.bin").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn disabling_password_retention_clears_and_forgets_passwords() {
+        let p = PathBuf::from("secret_test_3484.zip");
+        set_remember_passwords(true);
+        set_password(&p, Some("hunter2".into()));
+        assert_eq!(options(&p).password.as_deref(), Some("hunter2"));
+        forget_if_not_remembered(&p);
+        assert_eq!(options(&p).password.as_deref(), Some("hunter2"), "kept while retention is on");
+
+        // turning retention off wipes any cached password immediately
+        set_remember_passwords(false);
+        assert_eq!(options(&p).password, None);
+
+        // a one-shot password entered for an operation is dropped once consumed
+        set_password(&p, Some("once".into()));
+        assert_eq!(options(&p).password.as_deref(), Some("once"));
+        forget_if_not_remembered(&p);
+        assert_eq!(options(&p).password, None);
+
+        // restore default for other tests in the same process
+        set_remember_passwords(true);
     }
 }

@@ -6,6 +6,7 @@
   <a href="README.de.md">Deutsch</a> ·
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
+  <a href="README.ar.md">العربية</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <b>Русский</b> ·
   <a href="README.tr.md">Türkçe</a>
@@ -57,7 +58,7 @@
 > ложное срабатывание.** Это оценка на основе машинного обучения, и относится она к небольшому загрузчику, который установщик (Velopack)
 > кладёт рядом с приложением. С версии 1.1.6 этот загрузчик наш собственный, собранный из этого репозитория (`crates/rf-launcher`), в установщике, в портативном zip
 > и в каждой обновлённой копии. Для подписи каждого выпуска мы по-прежнему ждём сертификат подписи кода от SignPath Foundation. Файлы отправлены в Microsoft.
-> Подробности и новости в [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200).
+> Подробности и новости в [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200). Если Defender или браузер удаляет загруженный файл, попробуйте [зеркало на SourceForge](https://sourceforge.net/projects/rustyfiles/): несколько человек сообщили, что тот же выпуск скачивается оттуда без предупреждения.
 
 > [!IMPORTANT]
 > **Скачивайте rustyfiles только из [Releases](https://github.com/gelenmedya/rustyfiles/releases) этого репозитория, с [rustyfiles.com](https://rustyfiles.com) (он ведёт сюда), из его [Scoop-корзины](https://github.com/gelenmedya/scoop-rustyfiles) или с [зеркала на SourceForge](https://sourceforge.net/projects/rustyfiles/).**
@@ -381,7 +382,7 @@ rustyfiles ведёт индекс имён локальных дисков и �
 
 ## Установка
 
-> **Скачивайте rustyfiles только из Releases этого репозитория, с [rustyfiles.com](https://rustyfiles.com), через winget, Scoop или с [SourceForge](https://sourceforge.net/projects/rustyfiles/).** rustyfiles.org и другие похожие сайты не наши: rustyfiles.org раздаёт копию со скрытым криптомайнером ([#1204](https://github.com/gelenmedya/rustyfiles/issues/1204)).
+> **Скачивайте rustyfiles только из Releases этого репозитория, с [rustyfiles.com](https://rustyfiles.com), через Scoop или с [SourceForge](https://sourceforge.net/projects/rustyfiles/).** rustyfiles.org и другие похожие сайты не наши: rustyfiles.org раздаёт копию со скрытым криптомайнером ([#1204](https://github.com/gelenmedya/rustyfiles/issues/1204)).
 
 **Windows.** [Скачайте rustyfiles-win-Setup.exe](https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-win-Setup.exe)
 (около 50 МБ) и откройте его. Если Windows пишет «Windows защитила ваш ПК», нажмите **Подробнее**, затем
@@ -404,8 +405,8 @@ scoop install rustyfiles/rustyfiles
 ```
 
 **Портативная версия или ARM64:** портативный zip и установщик ARM64 (`rustyfiles-win-arm64-Setup.exe`) есть на странице
-[Releases](https://github.com/gelenmedya/rustyfiles/releases). Требуется Windows 11 (Windows 10 не проверялась).
-Порт для Linux в работе в main; загрузки для Linux пока нет.
+[Releases](https://github.com/gelenmedya/rustyfiles/releases). Рекомендуется Windows 11; rustyfiles работает и в Windows 10, но там он проверяется меньше, а некоторые эффекты Windows 11 (например, Mica) выглядят проще.
+С версии 1.3.2 на той же странице есть экспериментальные пакеты для Linux (.deb, .rpm и AppImage, для x86-64 и ARM).
 
 **Папки и <kbd>Win</kbd>+<kbd>E</kbd> в rustyfiles:** включите Параметры › Дополнительно › Сделать файловым менеджером
 по умолчанию. Это можно отключить в любой момент.

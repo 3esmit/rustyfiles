@@ -89,14 +89,21 @@ fn decode_codepage(raw: &[u8], cp: u32) -> Option<String> {
     Some(table.decode_string_lossy(raw))
 }
 
-/// Best name for an entry: valid UTF-8 bytes are UTF-8 (flagged or not); anything else is the
-/// legacy OEM code page; `fallback` (the zip crate's own decoding) if that fails too.
+/// Best name for an entry: valid UTF-8 bytes are UTF-8 (flagged or not); a name the reader
+/// already resolved from the Info-ZIP Unicode Path field stays as it is; anything else is the
+/// legacy OEM code page; `fallback` (the reader's own decoding) if that fails too.
 pub fn entry_name<'a>(raw: &[u8], fallback: Cow<'a, str>) -> Cow<'a, str> {
     if raw.is_ascii() {
         return fallback;
     }
     if let Ok(s) = std::str::from_utf8(raw) {
         return Cow::Owned(s.to_string());
+    }
+    // A resolved Unicode Path name is not the code page 437 reading of the header bytes and it
+    // is the archive's own word for the entry, so keep it. The plain 437 reading means no
+    // better name was stored and the header bytes still need the OEM page below (#4346).
+    if decode_codepage(raw, 437).as_deref() != Some(fallback.as_ref()) {
+        return fallback;
     }
     match decode_codepage(raw, legacy_oem_codepage()) {
         Some(s) => Cow::Owned(s),
@@ -114,10 +121,19 @@ mod tests {
         let raw = [0x9E, b'i', b'r', b'k', b'e', b't', b' ', 0x8D, 0xA7, 0x81, 0x9F, 0x94, 0x87];
         assert_eq!(decode_codepage(&raw, 857).as_deref(), Some("Şirket ığüşöç"));
         if legacy_oem_codepage() == 857 {
-            assert_eq!(entry_name(&raw, Cow::Borrowed("?")), "Şirket ığüşöç");
+            // the fallback is the code page 437 reading of the same bytes
+            assert_eq!(entry_name(&raw, Cow::Borrowed("₧irket ìºüƒöç")), "Şirket ığüşöç");
         }
         assert_eq!(entry_name("Şirket".as_bytes(), Cow::Borrowed("?")), "Şirket");
         assert_eq!(entry_name(b"plain.txt", Cow::Borrowed("plain.txt")), "plain.txt");
+    }
+
+    #[test]
+    fn unicode_path_name_is_kept() {
+        // Shift JIS header bytes for a Japanese folder name. The reader resolved the Unicode
+        // Path field into the fallback and that name must not be decoded again as OEM bytes.
+        let raw = [0x83, 0x65, 0x83, 0x58, 0x83, 0x67];
+        assert_eq!(entry_name(&raw, Cow::Borrowed("テスト")), "テスト");
     }
 }
 

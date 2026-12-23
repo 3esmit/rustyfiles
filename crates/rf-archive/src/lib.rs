@@ -45,7 +45,9 @@
 //! * **Existing files are never overwritten** unless [`Options::taken`] says so: a colliding file is auto-renamed to
 //!   `name (2).ext`, `name (3).ext`, ... Directories merge into existing directories.
 //! * Symbolic / hard links inside archives are skipped (counted in [`ExtractStats::skipped`]).
-//! * File modification times are restored; directory times are not.
+//! * File times are restored from the entry time. Directory times are not. The created time
+//!   takes the entry time too since a plain archive entry carries no true created time and
+//!   Windows would otherwise stamp the extraction moment.
 
 mod names;
 mod timeconv;
@@ -54,6 +56,10 @@ mod edit;
 mod iso;
 mod own;
 pub mod tr;
+
+/// Read individual ZIP members when the caller needs to validate a package before
+/// writing any of it. Keep the ZIP implementation shared with the archive browser.
+pub use zip::ZipArchive;
 mod pardeflate;
 mod parwrite;
 mod rar;
@@ -1121,6 +1127,7 @@ impl<'a> Extractor<'a> {
             w.flush()?;
             drop(w);
             if let Some(t) = mtime {
+                timeconv::set_created(&file, t);
                 let _ = file.set_modified(t);
             }
             Ok(n)
@@ -2265,9 +2272,38 @@ impl Seek for Part {
     }
 }
 
+/// The archive file under a 7z writer, refusing to be written to once Cancel was pressed. The LZMA2 encoder keeps several
+/// chunks of 32 MB and more in flight on its threads, so all the sources can be read (the card at 100 %) while the last chunks
+/// are still compressed inside `finish`; the readers' cancel check is never reached again then, and Cancel did nothing until
+/// the end (issue 4195). A refused write ends the encoder at its next finished chunk.
+struct CancelOnWrite<'a> {
+    inner: &'a mut Part,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl Write for CancelOnWrite<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if (self.cancelled)() {
+            return Err(io::Error::other("iptal"));
+        }
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Seek for CancelOnWrite<'_> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
 fn write_7z(items: &[Item], part: &mut Part, level: u32, password: Option<&str>, dict: Option<u64>, ctx: &mut CompressCtx) -> Result<()> {
     use sevenz_rust2::{ArchiveEntry, SourceReader};
-    let mut sw = sevenz_rust2::ArchiveWriter::new(part).map_err(|e| anyhow::Error::new(e).context(crate::tr::tr("7z oluşturulamadı")))?;
+    let cancelled = ctx.cancelled;
+    let out = CancelOnWrite { inner: part, cancelled };
+    let mut sw = sevenz_rust2::ArchiveWriter::new(out).map_err(|e| anyhow::Error::new(e).context(crate::tr::tr("7z oluşturulamadı")))?;
     sw.set_content_methods(sz_content_methods_mt(level, password, true, dict));
     // folders and empty files carry no data
     for item in items.iter().filter(|i| i.is_dir || i.size == 0) {
@@ -2300,7 +2336,12 @@ fn write_7z(items: &[Item], part: &mut Part, level: u32, password: Option<&str>,
         r.map_err(|e| anyhow::Error::new(e).context("7z'ye eklenemedi"))?;
         start = end;
     }
-    sw.finish()?.flush()?;
+    let finished = sw.finish();
+    if cancelled() {
+        cell.borrow_mut().was_cancelled = true;
+        bail!("iptal");
+    }
+    finished?.flush()?;
     Ok(())
 }
 
@@ -3097,9 +3138,55 @@ mod tests {
             };
             assert!(fs::read(&got).unwrap() == *data, "{name}");
             assert_eq!(fs::metadata(&got).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_700_000_000, "{name}");
+            // the created time takes the entry time too (issue 4417)
+            #[cfg(windows)]
+            assert_eq!(fs::metadata(&got).unwrap().created().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_700_000_000, "{name}");
         }
         assert_eq!(fs::read(dest.join("d3/f10.txt")).unwrap(), b"was here");
         assert_eq!(fs::read(dest.join("d1/big.bin")).unwrap(), b"was here");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// Issue 4195: Cancel on a 7z of one file. The cancel is asked for after the first megabyte is read; the
+    /// compression has to end soon after, as cancelled, and leave no archive.
+    #[test]
+    fn a_single_file_7z_stops_soon_after_a_cancel() {
+        let out = tmp("7z-cancel-one");
+        let src = out.join("big.bin");
+        // (not all zeros: the encoder must have real work, as a picture or a video gives it)
+        let mut data = vec![0u8; 64 << 20];
+        let mut x: u32 = 2463534242;
+        for b in data.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        fs::write(&src, &data).unwrap();
+        let read = std::cell::Cell::new(0u64);
+        let begun = std::time::Instant::now();
+        let r = compress(&[src.clone()], &out.join("big.7z"), Format::SevenZ, 5, &mut |p| read.set(p.done_bytes), &|| read.get() > 1 << 20);
+        // (only the early cancel is timed: the late one below reads the whole file first, which takes long on a slow runner)
+        let took = begun.elapsed();
+        // and when every byte was read already: the encoder is still at work on its last chunks (the card shows 100 %)
+        // (the first check after the last byte is the readers' own, at the end of the file: Cancel is pressed after it, as on the card)
+        read.set(0);
+        let checks_after_full = std::cell::Cell::new(0u32);
+        let late_cancel = || {
+            if read.get() < 64 << 20 {
+                return false;
+            }
+            checks_after_full.set(checks_after_full.get() + 1);
+            checks_after_full.get() > 1
+        };
+        let r2 = compress(&[src.clone()], &out.join("late.7z"), Format::SevenZ, 5, &mut |p| read.set(p.done_bytes), &late_cancel);
+        let late = r2.expect_err("a cancel after the last read still ends the compression");
+        assert!(late.downcast_ref::<Cancelled>().is_some(), "{late:#}");
+        assert!(!out.join("late.7z").exists(), "no archive is left");
+        let err = r.expect_err("a cancelled compression ends with an error");
+        assert!(err.downcast_ref::<Cancelled>().is_some() || format!("{err:#}").contains("iptal"), "{err:#}");
+        assert!(took < std::time::Duration::from_secs(10), "the cancel took {took:?}");
+        assert!(!out.join("big.7z").exists(), "no archive is left");
         let _ = fs::remove_dir_all(&out);
     }
 

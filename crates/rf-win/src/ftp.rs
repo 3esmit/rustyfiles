@@ -256,10 +256,19 @@ fn fetch(conn: &Handle, path: &str, is_dir: bool, local: &Path, depth: u32) -> s
 /// Uploads the local file or folder `local` into the remote directory `dir_url` (a folder with all it holds; one that is already
 /// there is written into).
 pub fn upload_tree(local: &Path, dir_url: &str) -> std::io::Result<()> {
-    if !local.is_dir() {
-        return upload(local, dir_url);
-    }
     let name = local.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, crate::tr::tr("dosya adı yok")))?.to_string_lossy().into_owned();
+    upload_tree_as(local, dir_url, &name)
+}
+
+/// [`upload_tree`] under the name `name` (a copy kept beside an item of the same name: "name (2).txt").
+pub fn upload_tree_as(local: &Path, dir_url: &str, name: &str) -> std::io::Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("FTP upload: {name}: not a name in one folder")));
+    }
+    if !local.is_dir() {
+        return upload_as(local, dir_url, name);
+    }
+    let name = name.to_string();
     if let Err(e) = make_dir(dir_url, &name) {
         // (already there: written into; anything else shows when its files fail)
         log::debug!("ftp mkdir {name}: {e}");
@@ -338,10 +347,15 @@ pub fn download(url: &str, dest: &Path) -> std::io::Result<()> {
 
 /// Uploads a local file into the remote directory `dir_url`.
 pub fn upload(local: &Path, dir_url: &str) -> std::io::Result<()> {
-    let u = FtpUrl::parse(dir_url).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, crate::tr::tr("geçersiz FTP adresi")))?;
     let name = local.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, crate::tr::tr("dosya adı yok")))?;
+    upload_as(local, dir_url, &name.to_string_lossy())
+}
+
+/// Uploads a local file into the remote directory `dir_url` under the name `name`.
+fn upload_as(local: &Path, dir_url: &str, name: &str) -> std::io::Result<()> {
+    let u = FtpUrl::parse(dir_url).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, crate::tr::tr("geçersiz FTP adresi")))?;
     let (_s, conn) = connect(&u)?;
-    let remote_path = if u.path == "/" { format!("/{}", name.to_string_lossy()) } else { format!("{}/{}", u.path, name.to_string_lossy()) };
+    let remote_path = if u.path == "/" { format!("/{name}") } else { format!("{}/{name}", u.path) };
     let remote = wide(&remote_path);
     let l = wide(local);
     unsafe { FtpPutFileW(conn.0, PCWSTR(l.as_ptr()), PCWSTR(remote.as_ptr()), FTP_TRANSFER_TYPE_BINARY, None) }

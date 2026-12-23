@@ -18,6 +18,7 @@ zip.workspace = true
 roxmltree = "0.20"
 encoding_rs = "0.8"
 rf-core.workspace = true
+rf-startup.workspace = true
 rf-convert.workspace = true
 # the glass backdrop (rf_win::glass is a re-export of it)
 rf-glass.workspace = true

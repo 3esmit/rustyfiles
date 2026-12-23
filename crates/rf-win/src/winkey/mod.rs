@@ -25,15 +25,16 @@ pub mod layer;
 pub mod machine;
 pub mod mask;
 pub mod queue;
+pub mod remote;
 pub mod service;
 pub mod shared;
 
 pub use layer::KeyLayer;
 pub use machine::{Combo, WinMachine, WinOutcome};
 pub use mask::{MASK_VK, MaskSender, SendInputMask};
-pub use queue::Posted;
+pub use queue::{ClipKey, Posted};
 pub use service::{Beat, Deliver, KeyProbe, KeyService, SystemProbe, Why};
-pub use shared::{Clock, HEARTBEAT_EVERY_MS, STALE_AFTER_MS, Shared, Tracked};
+pub use shared::{CLIP_LEASE_MS, Clock, HEARTBEAT_EVERY_MS, STALE_AFTER_MS, Shared, Tracked};
 
 #[cfg(test)]
 mod scans {

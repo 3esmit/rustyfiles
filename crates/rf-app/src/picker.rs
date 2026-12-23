@@ -182,6 +182,7 @@ fn use_windows_dialog(ws: &mut Workspace, window: &mut Window, cx: &mut Context<
         });
     }
     s.answer(Response { ok: false, paths: Vec::new(), filter_index: s.filter_ix.get(), windows: true });
+    Workspace::hide_window(window);
     Workspace::release_preview_host(window);
     window.remove_window();
 }
@@ -353,6 +354,38 @@ fn uia_place(s: &PickSession, part: rf_win::picker_uia::PickerPart) -> impl Into
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// What pasted text puts into the file name box: its first line that says something, without the quotes "Copy as path" puts
+/// around a path. Pure.
+pub(crate) fn name_from_pasted(text: &str) -> String {
+    text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").trim_matches('"').trim().to_string()
+}
+
+/// Text pasted over the list of an Open/Save window goes into the file name box, which takes the keyboard (issue 3832: a copied
+/// path pasted to choose that file made a "Pasted text ….txt" in the folder instead).
+pub(crate) fn pasted_text(ws: &mut Workspace, text: &str, window: &mut Window, cx: &mut Context<Workspace>) {
+    let Some(s) = ws.picker() else { return };
+    let name = name_from_pasted(text);
+    if name.is_empty() {
+        return;
+    }
+    s.name.update(cx, |st, cx| {
+        st.set_value(name, window, cx);
+        st.focus(window, cx);
+    });
+}
+
+#[cfg(test)]
+mod pasted_text_tests {
+    #[test]
+    fn the_first_line_goes_into_the_name_box_without_its_quotes() {
+        use super::name_from_pasted;
+        assert_eq!(name_from_pasted(r#""C:\Users\me\report final.pdf""#), r"C:\Users\me\report final.pdf");
+        assert_eq!(name_from_pasted("  notes.txt  "), "notes.txt");
+        assert_eq!(name_from_pasted("\r\n\r\nfirst.txt\r\nsecond.txt"), "first.txt");
+        assert_eq!(name_from_pasted("   \n  "), "");
+    }
 }
 
 #[cfg(test)]
@@ -736,7 +769,7 @@ fn raise_off_thread(hwnd: isize) {
 
 /// The selected entries of the current folder, with whether each is a folder.
 fn selection(ws: &Workspace, cx: &App) -> Vec<(PathBuf, bool)> {
-    ws.active_view().read(cx).selection_with_kind()
+    ws.active_view().read(cx).picker_selection_with_kind(cx)
 }
 
 fn names_text(paths: &[PathBuf]) -> String {
@@ -953,12 +986,14 @@ fn finish(ws: &mut Workspace, paths: Vec<PathBuf>, window: &mut Window, cx: &mut
         }
         s.answer(Response { ok: true, paths: paths.iter().map(|p| p.to_string_lossy().into_owned()).collect(), filter_index: s.filter_ix.get(), windows: false });
     }
+    Workspace::hide_window(window);
     Workspace::release_preview_host(window);
     window.remove_window();
 }
 
 pub(crate) fn cancel(ws: &mut Workspace, window: &mut Window) {
     answer_cancel(ws);
+    Workspace::hide_window(window);
     Workspace::release_preview_host(window);
     window.remove_window();
 }

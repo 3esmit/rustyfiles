@@ -22,6 +22,67 @@ pub enum Posted {
     Lost,
     /// A chord of ours (Win+E, Win+D, Win+R, Win+I, Win+Shift+S) was pressed and its key was taken.
     WinCombo(Combo),
+    /// A key of the clipboard panel's list was pressed while it is open and was taken.
+    ClipKey(ClipKey),
+    /// Ctrl+Shift+Esc was pressed while the interface wants it (`Shared::task_manager_on`) and its Esc was taken: open the task manager.
+    TaskManager,
+}
+
+/// The keys the clipboard panel takes while it is open (only pressed with no Ctrl, Alt, Shift or Windows key held).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipKey {
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Enter,
+    Esc,
+    Delete,
+}
+
+impl ClipKey {
+    pub const ALL: [ClipKey; 9] = [
+        ClipKey::Up,
+        ClipKey::Down,
+        ClipKey::Home,
+        ClipKey::End,
+        ClipKey::PageUp,
+        ClipKey::PageDown,
+        ClipKey::Enter,
+        ClipKey::Esc,
+        ClipKey::Delete,
+    ];
+
+    /// The key's place in [`ClipKey::ALL`].
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The virtual-key code of the key.
+    pub const fn vk(self) -> u32 {
+        match self {
+            ClipKey::Up => 0x26,
+            ClipKey::Down => 0x28,
+            ClipKey::Home => 0x24,
+            ClipKey::End => 0x23,
+            ClipKey::PageUp => 0x21,
+            ClipKey::PageDown => 0x22,
+            ClipKey::Enter => 0x0D,
+            ClipKey::Esc => 0x1B,
+            ClipKey::Delete => 0x2E,
+        }
+    }
+
+    pub fn from_vk(vk: u32) -> Option<ClipKey> {
+        ClipKey::ALL.into_iter().find(|k| k.vk() == vk)
+    }
+
+    /// Holding the key repeats the move (a list is walked that way), but never Enter, Esc or Delete.
+    pub const fn repeats(self) -> bool {
+        !matches!(self, ClipKey::Enter | ClipKey::Esc | ClipKey::Delete)
+    }
 }
 
 const CODE_START: u32 = 1;
@@ -41,6 +102,8 @@ const CODE_COMBO_SETTINGS: u32 = 19;
 /// Win+X: the system tools menu.
 const CODE_COMBO_SYSTEM_MENU: u32 = 20;
 const CODE_CHORD: u32 = 0x20;
+/// The clipboard panel's keys: this and the eight after it (above every chord code, which stop below 0x30).
+const CODE_CLIP: u32 = 0x40;
 /// Win+S or Win+Q: the dock's search.
 const CODE_COMBO_SEARCH: u32 = 21;
 // (Win+0, the tenth app: the digits' own codes 6..=14 are full; issue 2701)
@@ -50,6 +113,8 @@ const CODE_COMBO_TASK_VIEW: u32 = 23;
 /// Win+A and Win+N: the dock's control centre and notification panel.
 const CODE_COMBO_CONTROL_CENTRE: u32 = 24;
 const CODE_COMBO_NOTIFICATIONS: u32 = 25;
+/// Ctrl+Shift+Esc: the task manager (below the chord codes, which start at 0x20).
+const CODE_TASK_MANAGER: u32 = 26;
 
 fn effect_code(e: Effect) -> u32 {
     match e {
@@ -101,6 +166,8 @@ impl Posted {
             Posted::WinCombo(Combo::TaskView) => CODE_COMBO_TASK_VIEW,
             Posted::WinCombo(Combo::ControlCentre) => CODE_COMBO_CONTROL_CENTRE,
             Posted::WinCombo(Combo::Notifications) => CODE_COMBO_NOTIFICATIONS,
+            Posted::ClipKey(k) => CODE_CLIP + k.index() as u32,
+            Posted::TaskManager => CODE_TASK_MANAGER,
             Posted::Chord { effect, seq } => (u32::from(seq) << 16) | (CODE_CHORD + effect_code(effect)),
         }
     }
@@ -123,7 +190,9 @@ impl Posted {
             CODE_COMBO_TASK_VIEW => Some(Posted::WinCombo(Combo::TaskView)),
             CODE_COMBO_CONTROL_CENTRE => Some(Posted::WinCombo(Combo::ControlCentre)),
             CODE_COMBO_NOTIFICATIONS => Some(Posted::WinCombo(Combo::Notifications)),
+            CODE_TASK_MANAGER => Some(Posted::TaskManager),
             c @ CODE_COMBO_APP..=14 => Some(Posted::WinCombo(Combo::App((c - CODE_COMBO_APP) as u8))),
+            c @ CODE_CLIP..=0x48 => Some(Posted::ClipKey(ClipKey::ALL[(c - CODE_CLIP) as usize])),
             c if c >= CODE_CHORD => effect_of(c - CODE_CHORD).map(|effect| Posted::Chord { effect, seq: (v >> 16) as u16 }),
             _ => None,
         }
@@ -193,6 +262,22 @@ mod tests {
             assert_eq!(Posted::decode(p.encode()), Some(p));
         }
         assert!(Posted::WinCombo(Combo::App(8)).encode() < CODE_CHORD, "the digits stay below the chords' codes");
+    }
+
+    #[test]
+    fn every_clip_key_survives_the_trip_and_stays_clear_of_the_chord_codes() {
+        for k in ClipKey::ALL {
+            let p = Posted::ClipKey(k);
+            assert_eq!(Posted::decode(p.encode()), Some(p));
+            assert_eq!(ClipKey::from_vk(k.vk()), Some(k));
+        }
+        assert_eq!(ClipKey::from_vk(0x41), None);
+    }
+
+    #[test]
+    fn the_task_manager_post_survives_the_trip_and_stays_clear_of_the_chord_codes() {
+        assert_eq!(Posted::decode(Posted::TaskManager.encode()), Some(Posted::TaskManager));
+        assert!(Posted::TaskManager.encode() < CODE_CHORD);
     }
 
     fn every_effect() -> Vec<Effect> {

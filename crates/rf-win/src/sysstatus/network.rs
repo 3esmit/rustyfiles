@@ -52,7 +52,25 @@ pub enum Reach {
     None,
     /// The local network only (no internet).
     Local,
+    /// A network that wants a sign-in on its own web page first (a train's, a hotel's, a café's): Windows' "constrained" level,
+    /// which it gives exactly for such a portal. Not the internet yet.
+    SignIn,
     Internet,
+}
+
+/// Where the browser is sent to reach a network's sign-in page: Windows' own address for this (what its "Open browser" opens). A
+/// network that wants a sign-in answers any plain web address with its page, and this one is plain HTTP so that it can.
+pub const SIGN_IN_PAGE: &str = "http://www.msftconnecttest.com/redirect";
+
+/// How far a connection reaches, from Windows' level for it.
+pub fn reach_of(level: NetworkConnectivityLevel) -> Reach {
+    match level {
+        NetworkConnectivityLevel::LocalAccess => Reach::Local,
+        // (this was read as the internet: on a train's Wi-Fi the panel said "Connected" and showed no way to the sign-in page)
+        NetworkConnectivityLevel::ConstrainedInternetAccess => Reach::SignIn,
+        NetworkConnectivityLevel::InternetAccess => Reach::Internet,
+        _ => Reach::None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -183,7 +201,7 @@ pub fn glyph(s: &NetworkSnapshot) -> NetworkGlyph {
     }
     match &s.link {
         Link::Disconnected => NetworkGlyph::Off,
-        _ if s.reach == Reach::Local => NetworkGlyph::NoInternet,
+        _ if matches!(s.reach, Reach::Local | Reach::SignIn) => NetworkGlyph::NoInternet,
         Link::Ethernet => NetworkGlyph::Ethernet,
         Link::WiFi { bars, .. } => NetworkGlyph::WiFi(wifi_steps(*bars)),
         Link::Cellular | Link::Other => NetworkGlyph::Other,
@@ -209,6 +227,14 @@ pub fn link_of_iana(iana: u32) -> &'static str {
         243 | 244 => "cellular",
         _ => "other",
     }
+}
+
+/// The real link in a list of connection profiles (each with whether it reaches the internet): Ethernet or Wi-Fi,
+/// never a tunnel and never one that reaches nothing. A link that reaches the internet stands first, so a tunnel on
+/// Wi-Fi is not read as the idle cable beside it. It is the link a tunnel profile stands on (issue 3891).
+pub fn physical_at(links: &[(Link, bool)]) -> Option<usize> {
+    let real = |l: &Link| matches!(l, Link::Ethernet | Link::WiFi { .. });
+    links.iter().position(|(l, internet)| *internet && real(l)).or_else(|| links.iter().position(|(l, _)| real(l)))
 }
 
 // ------------------------------------------------------------------ the thread
@@ -305,13 +331,35 @@ fn read() -> NetworkSnapshot {
     if level == NetworkConnectivityLevel::None {
         return NetworkSnapshot { available: true, ..Default::default() };
     }
-    let reach = if level == NetworkConnectivityLevel::LocalAccess { Reach::Local } else { Reach::Internet };
+    let reach = reach_of(level);
     let route = profile.NetworkAdapter().and_then(|a| a.NetworkAdapterId()).map(|id| route_of(&adapter_name(&id))).unwrap_or_default();
-    NetworkSnapshot { available: true, link: link_of(&profile), reach, address: address_of(&profile), gateway: route.0, dns: route.1, speed_mbps: route.2 }
+    let mut link = link_of(&profile);
+    let mut speed_mbps = route.2;
+    if link == Link::Other {
+        // A tunnel (issue 3891: Cloudflare One) sits on a real link: the tile stands for that link, and the tunnel
+        // adapter's nominal speed (100 Gbps) is not the speed of the link under it. The gateway and the name
+        // servers stay the tunnel profile's own.
+        if let Ok(profiles) = NetworkInformation::GetConnectionProfiles() {
+            let profiles: Vec<ConnectionProfile> = profiles.into_iter().collect();
+            let links: Vec<(Link, bool)> = profiles
+                .iter()
+                .map(|p| {
+                    let level = level_of(p);
+                    let link = if level == NetworkConnectivityLevel::None { Link::Disconnected } else { link_of(p) };
+                    (link, level != NetworkConnectivityLevel::None && level != NetworkConnectivityLevel::LocalAccess)
+                })
+                .collect();
+            if let Some(at) = physical_at(&links) {
+                link = links[at].0.clone();
+                speed_mbps = profiles[at].NetworkAdapter().and_then(|a| a.NetworkAdapterId()).map(|id| route_of(&adapter_name(&id)).2).unwrap_or_default();
+            }
+        }
+    }
+    NetworkSnapshot { available: true, link, reach, address: address_of(&profile), gateway: route.0, dns: route.1, speed_mbps }
 }
 
 /// An address of Windows' table of adapters as text.
-unsafe fn ip_of(a: &SOCKET_ADDRESS) -> Option<std::net::IpAddr> {
+pub(crate) unsafe fn ip_of(a: &SOCKET_ADDRESS) -> Option<std::net::IpAddr> {
     unsafe {
         let sa = a.lpSockaddr.as_ref()?;
         if sa.sa_family == AF_INET && a.iSockaddrLength as usize >= size_of::<SOCKADDR_IN>() {
@@ -523,6 +571,19 @@ mod tests {
         assert_eq!(glyph(&local(Link::WiFi { name: "x".into(), bars: 5 })), NetworkGlyph::NoInternet);
         assert_eq!(glyph(&local(Link::Ethernet)), NetworkGlyph::NoInternet);
         assert_eq!(glyph(&local(Link::Disconnected)), NetworkGlyph::Off);
+        // a network that wants a sign-in first has no internet yet either
+        let sign_in = NetworkSnapshot { reach: Reach::SignIn, ..snap(Link::WiFi { name: "Train".into(), bars: 4 }) };
+        assert_eq!(glyph(&sign_in), NetworkGlyph::NoInternet);
+    }
+
+    #[test]
+    fn windows_levels_become_how_far_the_connection_reaches() {
+        assert_eq!(reach_of(NetworkConnectivityLevel::None), Reach::None);
+        assert_eq!(reach_of(NetworkConnectivityLevel::LocalAccess), Reach::Local);
+        // a train's or a hotel's Wi-Fi before its sign-in page: not "connected"
+        assert_eq!(reach_of(NetworkConnectivityLevel::ConstrainedInternetAccess), Reach::SignIn);
+        assert_eq!(reach_of(NetworkConnectivityLevel::InternetAccess), Reach::Internet);
+        assert!(SIGN_IN_PAGE.starts_with("http://"), "a portal can only answer a plain address");
     }
 
     #[test]
@@ -540,5 +601,18 @@ mod tests {
         assert_eq!(link_of_iana(131), "other");
         assert_eq!(link_of_iana(53), "other");
         assert_eq!(link_of_iana(0), "other");
+    }
+
+    #[test]
+    fn a_tunnel_stands_on_the_first_real_link() {
+        // issue 3891: the internet profile is the tunnel, the Ethernet profile under it is the link the tile stands for
+        assert_eq!(physical_at(&[(Link::Other, true), (Link::Ethernet, true)]), Some(1));
+        assert_eq!(physical_at(&[(Link::Other, true), (Link::WiFi { name: "x".into(), bars: 4 }, true)]), Some(1));
+        assert_eq!(physical_at(&[(Link::Disconnected, false), (Link::Ethernet, false)]), Some(1));
+        // a cable that only reaches the local network does not stand in for the Wi-Fi the tunnel rides on
+        assert_eq!(physical_at(&[(Link::Ethernet, false), (Link::WiFi { name: "x".into(), bars: 4 }, true)]), Some(1));
+        assert_eq!(physical_at(&[(Link::Other, true)]), None);
+        assert_eq!(physical_at(&[(Link::Other, true), (Link::Cellular, true)]), None);
+        assert_eq!(physical_at(&[]), None);
     }
 }

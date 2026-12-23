@@ -20,6 +20,9 @@ use super::queue::{Posted, Queue};
 pub const HEARTBEAT_EVERY_MS: u64 = 250;
 /// A heartbeat older than this means the interface is not there: the layer fails open.
 pub const STALE_AFTER_MS: u64 = 1_000;
+/// How long the clipboard panel's keys stay ours after the last beat or opening: a few beats, so that a stalled interface lets go of
+/// the arrows and Enter by itself.
+pub const CLIP_LEASE_MS: u64 = 1_000;
 
 /// Milliseconds since the layer's clock started. Real, or set by hand in tests.
 pub struct Clock {
@@ -98,8 +101,18 @@ pub struct Shared {
     /// Win+A (bit 0) and Win+N (bit 1) are ours: they open the dock's control centre and notifications instead of Windows' Quick
     /// Settings and notification panel, which Explorer answers beside the dock.
     panels_on: AtomicU8,
+    /// The clipboard panel is open and its keys (arrows, Enter, Esc, Delete) are ours until this clock reading, plus one (0: closed).
+    /// Written by the interface thread only: the open and every beat refresh it, so a stalled interface lets go of the keys by itself.
+    clip_until: AtomicU64,
+    /// Ctrl+Shift+Esc is ours: it opens the HyperTask add-on instead of Windows' Task Manager (a setting, off unless asked for).
+    task_manager_on: AtomicBool,
+    /// Alt+` (the key above Tab) is left to the program in front: it does not open the switcher (a setting, off unless asked for;
+    /// issue 4712). An open switcher still steps with it.
+    grave_left: AtomicBool,
     log_only: AtomicBool,
     fullscreen: AtomicBool,
+    /// A remote-desktop client is in front (issue 4182): Alt+Tab and the Windows key are the remote computer's.
+    remote: AtomicBool,
     /// The clock's reading at the last heartbeat, plus one (0: never stamped).
     heartbeat: AtomicU64,
     /// A [`Reset`] from the interface, packed: `seq << 1 | give_up`; 0: none.
@@ -108,6 +121,8 @@ pub struct Shared {
     open_seq: AtomicU32,
     /// What the hook last saw of the tracked keys that reached the system.
     believed: AtomicU8,
+    /// Set when the interface closes a held chord after seeing Alt up on the keyboard: the callback clears its held Alt flags on its next event.
+    forget_alt: AtomicBool,
     /// The chord is open as a HELD one (the layer believes Alt is down and a switcher is up): written by the callback after each
     /// event, read at the beats, which compare it with the keyboard's own state of Alt.
     chord_held: AtomicBool,
@@ -132,12 +147,17 @@ impl Shared {
             digits_on: AtomicBool::new(false),
             search_on: AtomicBool::new(false),
             panels_on: AtomicU8::new(0),
+            task_manager_on: AtomicBool::new(false),
+            grave_left: AtomicBool::new(false),
+            clip_until: AtomicU64::new(0),
             log_only: AtomicBool::new(log_only),
             fullscreen: AtomicBool::new(false),
+            remote: AtomicBool::new(false),
             heartbeat: AtomicU64::new(0),
             chord_reset: AtomicU32::new(0),
             open_seq: AtomicU32::new(0),
             believed: AtomicU8::new(0),
+            forget_alt: AtomicBool::new(false),
             chord_held: AtomicBool::new(false),
             mask_failed: AtomicU32::new(0),
             hook_events: AtomicU64::new(0),
@@ -175,6 +195,10 @@ impl Shared {
     pub fn beat(&self, fullscreen: bool) {
         self.fullscreen.store(fullscreen, Ordering::Relaxed);
         self.heartbeat.store(self.clock.now_ms().saturating_add(1), Ordering::Release);
+        // (the panel's keys are leased from beat to beat: written by the interface thread only, like the open and the close)
+        if self.clip_until.load(Ordering::Relaxed) != 0 {
+            self.set_clip_open(true, self.clock.now_ms().saturating_add(CLIP_LEASE_MS));
+        }
     }
 
     /// The switcher closed by itself (a card was chosen, Escape, a click, the foreground was lost): the chord of that opening is over.
@@ -193,6 +217,8 @@ impl Shared {
     pub fn close_current_chord(&self) {
         let n = self.open_seq.load(Ordering::Relaxed);
         self.chord_held.store(false, Ordering::Relaxed);
+        self.believed.fetch_and(!2, Ordering::Relaxed);
+        self.forget_alt.store(true, Ordering::Release);
         self.chord_closed(((n & 0xFFFF) as u16).max(1));
     }
 
@@ -268,9 +294,38 @@ impl Shared {
         self.panels_on.load(Ordering::Relaxed) & bit != 0
     }
 
+    pub fn task_manager_on(&self) -> bool {
+        self.task_manager_on.load(Ordering::Relaxed)
+    }
+
+    /// Ctrl+Shift+Esc is to be taken ([`Shared::task_manager_on`]).
+    pub fn set_task_manager(&self, on: bool) {
+        self.task_manager_on.store(on, Ordering::Relaxed);
+    }
+
+    pub fn grave_left(&self) -> bool {
+        self.grave_left.load(Ordering::Relaxed)
+    }
+
+    /// Alt+` is to be left to the program in front ([`Shared::grave_left`]).
+    pub fn set_grave_left(&self, on: bool) {
+        self.grave_left.store(on, Ordering::Relaxed);
+    }
+
     /// Win+A and Win+N are to be taken ([`Shared::panel_on`]).
     pub fn set_panels(&self, control_centre: bool, notifications: bool) {
         self.panels_on.store(u8::from(control_centre) | (u8::from(notifications) << 1), Ordering::Relaxed);
+    }
+
+    /// The clipboard panel is open ([`Shared::clip_open`]); its keys are ours until `until_ms` on the layer's clock. `false` closes it.
+    pub fn set_clip_open(&self, on: bool, until_ms: u64) {
+        self.clip_until.store(if on { until_ms.saturating_add(1) } else { 0 }, Ordering::Release);
+    }
+
+    /// Whether the clipboard panel's keys are ours now: it is open and its deadline has not passed.
+    pub fn clip_open(&self) -> bool {
+        let until = self.clip_until.load(Ordering::Acquire);
+        until != 0 && self.clock.now_ms().saturating_add(1) < until
     }
 
     /// True when the whole layer must pass every key: the heartbeat is stale or was never made (the interface's thread is not
@@ -280,12 +335,25 @@ impl Shared {
         beat == 0 || self.clock.now_ms().saturating_add(1).saturating_sub(beat) > STALE_AFTER_MS
     }
 
-    /// True when the SWITCHER's part must pass every key: [`stale`](Self::stale), or a full-screen program is in front (a game keeps
-    /// Windows' own Alt+Tab, which knows how to take it out of full screen; the host reports one only while Explorer is there to
-    /// run that Alt+Tab, because as the shell Alt+Tab would otherwise show nothing at all). The Windows key does NOT stand down for a full-screen
-    /// program: the user who chose our Start means it in a game too, and the dock brings its Start panel up over the program (`dock::host::peek_over_fullscreen`).
+    /// True when the SWITCHER's part must pass every key: [`stale`](Self::stale), or an exclusive full-screen program is in front.
+    /// The host now reports only exclusive full-screen, where nothing can be drawn over the program, so Windows keeps Alt+Tab there
+    /// (it knows how to take the program out of full screen, and the host reports it only while Explorer is there to run that Alt+Tab,
+    /// because as the shell Alt+Tab would otherwise show nothing at all). Over a borderless full-screen window our switcher opens.
+    /// The Windows key does NOT stand down for a full-screen program: the user who chose our Start means it in a game too, and the
+    /// dock brings its Start panel up over the program (`dock::host::peek_over_fullscreen`).
     pub fn standing_down(&self) -> bool {
-        self.fullscreen.load(Ordering::Relaxed) || self.stale()
+        self.fullscreen.load(Ordering::Relaxed) || self.remote_in_front() || self.stale()
+    }
+
+    /// The interface thread says whether a remote-desktop client is in front (every beat, `winkey::remote`).
+    pub fn set_remote(&self, on: bool) {
+        self.remote.store(on, Ordering::Relaxed);
+    }
+
+    /// A remote-desktop client is in front: the switcher AND the Windows key pass, because the remote session is meant to get them
+    /// (issue 4182).
+    pub fn remote_in_front(&self) -> bool {
+        self.remote.load(Ordering::Relaxed)
     }
 
     /// Posts to the interface and wakes the dispatcher. Never blocks, never allocates.
@@ -309,6 +377,10 @@ impl Shared {
             return None;
         }
         Some(Reset { seq: (v >> 1) as u16, give_up: v & 1 != 0 })
+    }
+
+    pub fn take_forget_alt(&self) -> bool {
+        self.forget_alt.swap(false, Ordering::AcqRel)
     }
 
     pub fn set_chord_held(&self, held: bool) {

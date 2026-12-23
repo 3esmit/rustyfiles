@@ -118,7 +118,14 @@ fn start(name: &str, shell_thread: bool) -> ShellThread {
             }
         })
         .expect("spawn shell thread");
+    // the caller waits here for the thread's OLE set-up and window (a menu asks on the interface thread): a start that takes long
+    // is said, so a reported freeze on a right-click can be matched to it (issue 3523: a dump of the UI thread waiting there)
+    let asked = std::time::Instant::now();
     let hwnd = rx.recv().unwrap_or(0);
+    let took = asked.elapsed();
+    if took >= std::time::Duration::from_millis(200) {
+        log::warn!("sta: starting a shell thread took {} ms (the caller waited for it)", took.as_millis());
+    }
     ShellThread { hwnd, queue: Mutex::new(VecDeque::new()), busy_since: Mutex::new(None) }
 }
 

@@ -21,6 +21,8 @@ pub enum Location {
     DiskUsage(PathBuf),
     /// HyperDownload's page: what is downloading and what was downloaded.
     Downloads,
+    /// The "What's new" page a window shows once after an update (not saved in a session: it is only ever shown once).
+    WhatsNew,
 }
 
 impl Location {
@@ -46,6 +48,8 @@ impl Location {
             }
             // (HyperDownload's page, as a saved session names it)
             "rustyfiles:downloads" => Some(Location::Downloads),
+            // (the Settings page, as a saved session names it)
+            "rustyfiles:settings" => Some(Location::Settings),
             _ => None,
         }
     }
@@ -65,7 +69,7 @@ impl Location {
                 "query" => query = Some(v),
                 "crumb" if root.is_none() => {
                     if let Some(loc) = v.get(..9).filter(|p| p.eq_ignore_ascii_case("location:")).map(|_| &v[9..]) {
-                        root = Some(PathBuf::from(percent_decode(loc)));
+                        root = Some(PathBuf::from(loc));
                     }
                 }
                 _ => {}
@@ -108,7 +112,7 @@ impl Location {
             },
             Location::Search { root, .. } => Some(Location::Path(root.clone())),
             Location::DiskUsage(p) => Some(Location::Path(p.clone())),
-            Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads => {
+            Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads | Location::WhatsNew => {
                 Some(Location::Home)
             }
             Location::Shell { parsing, .. } => Some(shell_parent(parsing)),
@@ -129,6 +133,7 @@ impl Location {
             Location::Shell { name, .. } => name.clone(),
             Location::DiskUsage(p) => crate::tr::tr("Disk kullanımı — {name}").replace("{name}", &display_name(p)),
             Location::Downloads => "HyperDownload".into(),
+            Location::WhatsNew => "Yenilikler".into(),
             Location::Path(p) => display_name(p),
         }
     }
@@ -688,6 +693,11 @@ mod search_ms_tests {
         // plain path, other parameters, a spaced query, the first location wins
         let l = Location::from_search_ms(r#""search-ms:displayname=Ara&crumb=location:D:\İş Klasörü&query=yıl+sonu%20raporu&crumb=location:E:\""#);
         assert_eq!(l, Some(Location::Search { root: PathBuf::from(r"D:\İş Klasörü"), query: "yıl sonu raporu".into() }));
+        // the folder is decoded once: a name holding %20 or + keeps them
+        let l = Location::from_search_ms("search-ms:query=rapor&crumb=location:C%3A%5Cmy%2520folder");
+        assert_eq!(l, Some(Location::Search { root: PathBuf::from(r"C:\my%20folder"), query: "rapor".into() }));
+        let l = Location::from_search_ms("search-ms:query=rapor&crumb=location:C%3A%5Ca%2Bb");
+        assert_eq!(l, Some(Location::Search { root: PathBuf::from(r"C:\a+b"), query: "rapor".into() }));
         // through the launch parser too
         assert!(matches!(Location::from_shell_name("SEARCH-MS:query=x&crumb=location:C:%5C"), Some(Location::Search { .. })));
         // no query or no location: not a search we can show

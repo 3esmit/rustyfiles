@@ -173,12 +173,35 @@ pub fn read_state(path: &Path) -> FileState {
     }
 }
 
+/// The file a save should write: `path` itself, unless it is a symbolic link, in which case the file the link points at
+/// (followed link by link, so a link to a link lands on the real file, and a dangling link lands on the file it names).
+/// Writing the temporary file beside the target and renaming it there keeps the link in place; renaming over the link
+/// itself would replace it with a plain file and silently cut a settings file kept in a dotfiles folder loose from it.
+fn resolved_path(path: &Path) -> std::path::PathBuf {
+    let mut at = path.to_path_buf();
+    for _ in 0..40 {
+        let Ok(meta) = std::fs::symlink_metadata(&at) else { break };
+        if !meta.file_type().is_symlink() {
+            break;
+        }
+        let Ok(target) = std::fs::read_link(&at) else { break };
+        at = if target.is_absolute() {
+            target
+        } else {
+            at.parent().map(|dir| dir.join(&target)).unwrap_or(target)
+        };
+    }
+    at
+}
+
 /// Saves `mine` into the file at `path` by the rule above. Under a lock that all processes of the session share.
 pub fn save_with(path: &Path, baseline: &Table, mine: &Table) -> Saved {
     // cheap exit before any file work: nothing changed
     if changes(baseline, mine).is_empty() {
         return Saved::Nothing;
     }
+    let resolved = resolved_path(path);
+    let path = &resolved;
     let _lock = FileLock::acquire(path);
     let state = read_state(path);
     let unreadable = matches!(state, FileState::Unreadable);
@@ -383,7 +406,7 @@ mod tests {
 
     #[test]
     fn the_real_settings_a_desktop_switch_from_one_writer_and_a_session_from_another() {
-        use crate::settings::Settings;
+        use crate::Settings;
         // the old process holds the defaults; another writer turned the desktop cover on (and a newer build added a key)
         let old_base = Table::try_from(Settings::default()).unwrap();
         let mut file = old_base.clone();
@@ -403,7 +426,7 @@ mod tests {
 
     #[test]
     fn the_real_settings_write_nothing_when_nothing_changed() {
-        use crate::settings::Settings;
+        use crate::Settings;
         let base = Table::try_from(Settings::default()).unwrap();
         let mine = Table::try_from(Settings::default()).unwrap();
         assert!(changes(&base, &mine).is_empty());
@@ -443,6 +466,40 @@ mod tests {
         let kept = std::fs::read_dir(p.parent().unwrap()).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().contains(".bozuk-")).count();
         assert_eq!(kept, 1, "the broken file is kept for repair");
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn saving_through_a_symlink_writes_the_target_and_keeps_the_link() {
+        let p = scratch("symlink");
+        let dir = p.parent().unwrap().to_path_buf();
+        let dotfiles = dir.join("dotfiles");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let target = dotfiles.join("settings.toml");
+        std::fs::write(&target, "a = 1\nb = 1\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &p).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&target, &p).is_err() {
+            // creating a link needs a privilege this account may not have; nothing to try then
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let base = table("a = 1\nb = 1\n");
+        assert_eq!(save_with(&p, &base, &table("a = 1\nb = 2\n")), Saved::Wrote);
+        assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_symlink(), "the link is still a link");
+        assert_eq!(table(&std::fs::read_to_string(&target).unwrap()), table("a = 1\nb = 2\n"), "the file the link points at took the save");
+
+        // a dangling link: the file it names is created, the link stays
+        let dangling = dir.join("dangling.toml");
+        let named = dotfiles.join("named.toml");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&named, &dangling).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&named, &dangling).unwrap();
+        assert_eq!(save_with(&dangling, &base, &table("a = 3\nb = 1\n")), Saved::Wrote);
+        assert!(std::fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink(), "the dangling link is still a link");
+        assert_eq!(table(&std::fs::read_to_string(&named).unwrap()), table("a = 3\nb = 1\n"), "the named file was created with the save");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -63,10 +63,14 @@ pub fn save_png(dir: &Path, png: &[u8], stem: &str, t: &LocalTime) -> std::io::R
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free name"))
 }
 
-/// `Pictures\Screenshots` of the user (the folder Windows' own snips go to). Only the path; it is made by [`save_png`]. Asks the shell
+/// Where snips are saved. Only the path; it is made by [`save_png`]. Asks the shell
 /// for the Pictures folder, so call it from a worker thread.
+///
+/// Windows' own Screenshots folder first, wherever the user moved it: into OneDrive or onto another drive, `Pictures\Screenshots` is
+/// not where Windows' snips go, and our snips went to a folder the user never looked in ("it does not save anywhere", Discord,
+/// 2026-12-20). `Pictures\Screenshots` when Windows names none.
 pub fn screenshots_dir() -> Option<PathBuf> {
-    crate::known::KnownFolder::Pictures.path().map(|p| p.join("Screenshots"))
+    crate::known::screenshots_folder().or_else(|| crate::known::KnownFolder::Pictures.path().map(|p| p.join("Screenshots")))
 }
 
 /// The local time now.

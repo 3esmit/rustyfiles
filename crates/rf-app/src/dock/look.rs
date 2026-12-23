@@ -41,7 +41,6 @@ pub struct Palette {
 
 impl Palette {
     /// A palette at rest in the dark look (`true`) or the light one.
-    #[cfg(test)]
     pub fn of(dark: bool) -> Palette {
         Palette { mix: if dark { 0.0 } else { 1.0 } }
     }
@@ -158,6 +157,25 @@ pub fn set_opacity(v: Option<u8>) {
     OPACITY.store(raw, std::sync::atomic::Ordering::Relaxed);
 }
 
+const TEXT_UNSET: u32 = u32::MAX;
+static TEXT_COLOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(TEXT_UNSET);
+
+/// Settings > Dock > "Text colour": one colour, 0xRRGGBB, for the Dock's text in every look (`None`: the look's own).
+pub fn text_color() -> Option<u32> {
+    let v = TEXT_COLOR.load(std::sync::atomic::Ordering::Relaxed);
+    (v != TEXT_UNSET).then_some(v & 0xFF_FFFF)
+}
+
+pub fn set_text_color(c: Option<u32>) {
+    TEXT_COLOR.store(c.map_or(TEXT_UNSET, |c| c & 0xFF_FFFF), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The chosen text colour, fully opaque, or the look's own. Both the text and the secondary text take it: the user asked for the
+/// whole Dock's text in one colour (the titles of windows behind others and the clock's date are the secondary text).
+fn chosen_or(chosen: Option<u32>, own: impl FnOnce() -> Tint) -> Tint {
+    chosen.map_or_else(own, |rgb| Tint::new(rgb, 1.0))
+}
+
 /// Settings > Dock > "One bar follows the app's theme" is on and the style is One bar: islands and popups take RustyFiles' theme palette.
 pub fn follows_app_theme() -> bool {
     APP_THEME.load(std::sync::atomic::Ordering::Relaxed)
@@ -209,17 +227,21 @@ pub fn fallback_fill(dark: bool) -> Tint {
 }
 
 pub fn text(dark: bool) -> Tint {
-    if follows_app_theme() {
-        return tint_of(app_theme(dark).text);
-    }
-    if dark { Tint::new(0xFFFFFF, 0.94) } else { Tint::new(0x1A1A1A, 0.92) }
+    chosen_or(text_color(), || {
+        if follows_app_theme() {
+            return tint_of(app_theme(dark).text);
+        }
+        if dark { Tint::new(0xFFFFFF, 0.94) } else { Tint::new(0x1A1A1A, 0.92) }
+    })
 }
 
 pub fn text_secondary(dark: bool) -> Tint {
-    if follows_app_theme() {
-        return tint_of(app_theme(dark).text_secondary);
-    }
-    if dark { Tint::new(0xFFFFFF, 0.70) } else { Tint::new(0x000000, 0.62) }
+    chosen_or(text_color(), || {
+        if follows_app_theme() {
+            return tint_of(app_theme(dark).text_secondary);
+        }
+        if dark { Tint::new(0xFFFFFF, 0.70) } else { Tint::new(0x000000, 0.62) }
+    })
 }
 
 /// The search field: white at 10 % on the dark glass, a dark veil of the same weight on the light one (white on light glass would
@@ -333,6 +355,15 @@ pub fn solid_bar_rgb(p: &crate::theme::Palette) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chosen text colour is drawn fully opaque in every look; without one the look's own colour stays, its opacity too.
+    #[test]
+    fn a_chosen_text_colour_wins_and_is_opaque() {
+        let own = Tint::new(0xFFFFFF, 0.70);
+        assert_eq!(chosen_or(Some(0xFFFFFF), || own), Tint::new(0xFFFFFF, 1.0));
+        assert_eq!(chosen_or(Some(0x0078D4), || own), Tint::new(0x0078D4, 1.0));
+        assert_eq!(chosen_or(None, || own), own);
+    }
 
     #[test]
     fn the_fallback_fill_is_the_one_the_design_names() {

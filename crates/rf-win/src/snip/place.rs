@@ -244,6 +244,16 @@ pub fn cursor() -> Option<(i32, i32)> {
     unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) }.ok().map(|()| (p.x, p.y))
 }
 
+/// Whether the pointer is over the window `hwnd` at this moment (both in device pixels of the virtual screen).
+pub fn cursor_over(hwnd: isize) -> bool {
+    let mut r = windows::Win32::Foundation::RECT::default();
+    let h = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut r) }.is_err() {
+        return false;
+    }
+    cursor().is_some_and(|(x, y)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+}
+
 /// Whether Escape is down at this moment, whichever window has the keyboard. It looks at the one key, and only while an overlay is up;
 /// it records nothing.
 pub fn escape_down() -> bool {

@@ -20,7 +20,7 @@ use super::drop::{self, Accepts, DropAction, Effect, Over, Where, Why};
 use super::menupoint::Via;
 use super::policy::Refusal;
 use super::select::{Dir, Mods, rect_of};
-use super::view::{Band, DesktopView, Drag, Press};
+use super::view::{Band, BandFade, DesktopView, Drag, Press};
 use super::{ExtendEnd, ExtendHome, ExtendLeft, ExtendRight, IconsLarge, IconsMedium, IconsSmall};
 use crate::actions::*;
 
@@ -132,6 +132,29 @@ impl DesktopView {
         let m = &ev.keystroke.modifiers;
         // Ctrl+Alt together is AltGr on Windows (Turkish Q: AltGr+Q = @): that is text
         let altgr = m.control && m.alt;
+        // Alt+F4 on the desktop asks how to shut down, as on Explorer's desktop (issue 4166)
+        if self.renaming.is_none() && !ev.is_held && alt_f4(&ev.keystroke.key, m.alt, m.control, m.shift, m.platform) {
+            let explorer = rf_win::desktop::showdesktop::explorer_running();
+            match shutdown_route(explorer) {
+                ShutdownRoute::WindowsBox => {
+                    // (COM, and the call stays in the box until it is answered: a thread of its own)
+                    if let Err(e) = std::thread::Builder::new().name("rf-shutdown-box".into()).spawn(|| {
+                        if let Err(e) = rf_win::dock::power::windows_shutdown_box() {
+                            log::info!("alt+f4: Windows' shut down box did not open: {e}");
+                        }
+                    }) {
+                        log::warn!("alt+f4: the thread did not start: {e}");
+                    }
+                }
+                ShutdownRoute::StartPower => {
+                    if !crate::dock::open_power_menu(cx) {
+                        log::info!("alt+f4: the Start panel could not open");
+                    }
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
         if ((m.control || m.alt) && !altgr) || m.platform || self.renaming.is_some() {
             return;
         }
@@ -188,6 +211,17 @@ impl DesktopView {
 
     pub(super) fn on_tile_down(&mut self, id: &ItemId, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        // (what the slow second click needs to know, read before this press changes it)
+        let on_label = std::mem::take(&mut self.label_hit);
+        let slow = SlowClick {
+            plain: !ev.modifiers.control && !ev.modifiers.shift && !ev.modifiers.alt,
+            clicks: ev.click_count,
+            was_only: self.sel.selected.len() == 1 && self.sel.is_selected(id),
+            on_label,
+            had_focus: self.focus.is_focused(window),
+            was_renaming: self.renaming.is_some(),
+        };
+        self.slow_click = None;
         // an open menu closes on this press at once (a Discord report, 2026-12-10: it sometimes needed a second click): the desktop is
         // never activated by a click, so the menu's own close on losing activation does not run, and its watch of the buttons, a look
         // every 120 ms, misses a short click
@@ -198,6 +232,7 @@ impl DesktopView {
         self.menu_at.clear();
         self.typing.reset();
         self.band = None;
+        self.band_fade = None;
         self.drag = None;
         self.press = None;
         if self.renaming.is_some() {
@@ -213,13 +248,54 @@ impl DesktopView {
         }
         self.sel.press(id, mods, &self.placed);
         self.press = Some(Press { id: id.clone(), at: ev.position });
+        if slow.arms() {
+            self.arm_slow_click(id.clone(), window, cx);
+        }
         cx.notify();
+    }
+
+    /// Renames `id` once the double-click time has passed, unless a second click, a drag or another press came first (Explorer's
+    /// slow second click on a selected icon's name; the file list does the same, `FolderView::arm_slow_click`).
+    fn arm_slow_click(&mut self, id: ItemId, window: &mut Window, cx: &mut Context<Self>) {
+        self.slow_serial += 1;
+        let serial = self.slow_serial;
+        self.slow_click = Some((id.clone(), serial));
+        #[cfg(windows)]
+        let wait = std::time::Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
+        #[cfg(not(windows))]
+        let wait = std::time::Duration::from_millis(500);
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update_in(cx, |v, window, cx| {
+                if v.slow_click.as_ref() != Some(&(id.clone(), serial)) {
+                    return;
+                }
+                v.slow_click = None;
+                // still just this item, the button let go, nothing dragged and no rename open
+                let still = v.sel.selected.len() == 1 && v.sel.is_selected(&id) && v.press.is_none() && v.drag.is_none() && v.renaming.is_none();
+                if !still {
+                    return;
+                }
+                // The press did not bring the desktop to the front (see `on_pointer_up`), and the rename box needs the keyboard: it
+                // does now, as a completed click on the background does.
+                if let Some(hwnd) = v.cover.filter(|h| *h != 0)
+                    && !rf_win::window::is_foreground(hwnd)
+                {
+                    rf_win::desktop::cover::activate(hwnd);
+                }
+                v.begin_rename_of(&id, window, cx);
+            });
+        })
+        .detach();
     }
 
     pub(super) fn on_tile_right(&mut self, id: &ItemId, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        self.slow_click = None;
+        self.label_hit = false;
         self.press = None;
         self.band = None;
+        self.band_fade = None;
         self.drag = None;
         window.focus(&self.focus, cx);
         if self.renaming.is_some() {
@@ -247,6 +323,7 @@ impl DesktopView {
         self.typing.reset();
         self.press = None;
         self.drag = None;
+        self.slow_click = None;
         if self.renaming.is_some() {
             self.commit_rename(window, cx);
         }
@@ -254,15 +331,25 @@ impl DesktopView {
         if !additive {
             self.sel.clear();
         }
+        self.band_fade = None;
         let pt = self.map.to_canvas(f32::from(ev.position.x), f32::from(ev.position.y));
         self.band = Some(Band { start: pt, cur: pt, base: self.sel.selected.clone(), additive });
         cx.notify();
     }
 
     pub(super) fn on_background_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The press did not activate the cover (see activation.rs). There is no marquee or drag to wait for with this button: as in
+        // Explorer the desktop comes forward with its menu, so the menu and what it starts (Paste, New) act here and not in the
+        // program that had the keyboard.
+        if let Some(hwnd) = self.cover.filter(|h| *h != 0)
+            && !rf_win::window::is_foreground(hwnd)
+        {
+            rf_win::desktop::cover::activate(hwnd);
+        }
         window.focus(&self.focus, cx);
         self.press = None;
         self.band = None;
+        self.band_fade = None;
         self.drag = None;
         if self.renaming.is_some() {
             self.commit_rename(window, cx);
@@ -328,6 +415,7 @@ impl DesktopView {
     }
 
     fn begin_drag(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.slow_click = None;
         let Some(press) = self.press.take() else { return };
         let ids: Vec<ItemId> = if self.sel.is_selected(&press.id) { self.sel.selected.iter().cloned().collect() } else { vec![press.id.clone()] };
         if ids.is_empty() {
@@ -348,7 +436,7 @@ impl DesktopView {
             self.say(crate::t!("Dosyalar salt okunur önizlemeden sürüklenip çıkarılamaz"), cx);
             return;
         }
-        let paths = self.paths_of(&d.ids);
+        let paths = self.paths_of(&crate::ops::from_grabbed(d.ids, Some(&d.grabbed)));
         if paths.is_empty() {
             return;
         }
@@ -371,7 +459,12 @@ impl DesktopView {
     }
 
     pub(super) fn on_pointer_up(&mut self, _ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.band.take().is_some() {
+        if let Some(b) = self.band.take() {
+            // the band fades out where it was let go, as KDE Plasma's does, unless animations are off: then it is gone at once
+            let r = rect_of(b.start, b.cur);
+            if crate::settings::animations() && (r.width() >= 3 || r.height() >= 3) {
+                self.band_fade = Some(BandFade { rect: r, started: std::time::Instant::now() });
+            }
             self.drag = None;
             self.press = None;
             // The press deliberately did not activate the cover (see activation.rs), so a marquee or drag does not take the keyboard
@@ -560,5 +653,88 @@ impl DesktopView {
             DropAction::Reject(why) => self.reject(why, cx),
         }
         cx.notify();
+    }
+}
+
+/// What a press on an icon knew when it came, for Explorer's slow second click.
+#[derive(Clone, Copy, Debug)]
+struct SlowClick {
+    /// No Ctrl, Shift or Alt.
+    plain: bool,
+    clicks: usize,
+    /// The item was the only one selected before this press.
+    was_only: bool,
+    /// The press fell on the name, not on the picture.
+    on_label: bool,
+    /// The desktop had the keyboard focus before this press (a click that only brings the focus back renames nothing).
+    had_focus: bool,
+    was_renaming: bool,
+}
+
+impl SlowClick {
+    /// Whether this press may rename once the double-click time passes. Pure.
+    fn arms(self) -> bool {
+        self.plain && self.clicks == 1 && self.was_only && self.on_label && self.had_focus && !self.was_renaming
+    }
+}
+
+#[cfg(test)]
+mod slow_click_tests {
+    use super::SlowClick;
+
+    fn press() -> SlowClick {
+        SlowClick { plain: true, clicks: 1, was_only: true, on_label: true, had_focus: true, was_renaming: false }
+    }
+
+    #[test]
+    fn a_click_on_the_name_of_the_only_selected_icon_arms_the_rename() {
+        assert!(press().arms());
+    }
+
+    #[test]
+    fn anything_else_does_not() {
+        assert!(!SlowClick { clicks: 2, ..press() }.arms(), "a double click opens");
+        assert!(!SlowClick { was_only: false, ..press() }.arms(), "the first click only selects");
+        assert!(!SlowClick { on_label: false, ..press() }.arms(), "a click on the picture does not rename, as in Explorer");
+        assert!(!SlowClick { plain: false, ..press() }.arms(), "Ctrl or Shift changes the selection");
+        assert!(!SlowClick { had_focus: false, ..press() }.arms(), "a click that brings the desktop back only does that");
+        assert!(!SlowClick { was_renaming: true, ..press() }.arms(), "a click that ends a rename does not start another");
+    }
+}
+
+/// Where Alt+F4 on the desktop goes (issue 4166).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ShutdownRoute {
+    /// Explorer is the shell: Windows' own "Shut Down Windows" box, as on Explorer's desktop.
+    WindowsBox,
+    /// No Explorer: the Start panel's power menu (lock, sleep, sign out, restart, shut down).
+    StartPower,
+}
+
+pub(super) fn shutdown_route(explorer_running: bool) -> ShutdownRoute {
+    if explorer_running { ShutdownRoute::WindowsBox } else { ShutdownRoute::StartPower }
+}
+
+/// Whether this key press is plain Alt+F4 (Alt alone: Ctrl+Alt+F4 or Shift+Alt+F4 are other chords, and Win is never part of it).
+pub(super) fn alt_f4(key: &str, alt: bool, control: bool, shift: bool, platform: bool) -> bool {
+    key == "f4" && alt && !control && !shift && !platform
+}
+
+#[cfg(test)]
+mod alt_f4_tests {
+    use super::{ShutdownRoute, alt_f4, shutdown_route};
+
+    #[test]
+    fn only_plain_alt_f4_asks_to_shut_down() {
+        assert!(alt_f4("f4", true, false, false, false));
+        assert!(!alt_f4("f4", false, false, false, false), "F4 alone is the program's");
+        assert!(!alt_f4("f4", true, true, false, false) && !alt_f4("f4", true, false, true, false) && !alt_f4("f4", true, false, false, true));
+        assert!(!alt_f4("f3", true, false, false, false));
+    }
+
+    #[test]
+    fn explorer_shows_windows_box_and_without_it_our_power_menu() {
+        assert_eq!(shutdown_route(true), ShutdownRoute::WindowsBox);
+        assert_eq!(shutdown_route(false), ShutdownRoute::StartPower);
     }
 }

@@ -34,6 +34,9 @@ pub struct FolderLayout {
     pub then: rf_core::SortThen,
     pub sort_property: Option<String>,
     pub group_property: Option<String>,
+    /// The user turned grouping off in the Photos layout: entering Photos must not put the Month
+    /// grouping back on (issue 3848). A file without it reads as false.
+    pub photo_group_off: bool,
 }
 
 /// The shape in the file. `sort` is always a key every build knows; `sort_x` names a newer one.
@@ -60,6 +63,8 @@ struct FolderLayoutFile {
     sort_property: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     group_property: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    photo_group_off: bool,
 }
 
 impl From<FolderLayout> for FolderLayoutFile {
@@ -78,6 +83,7 @@ impl From<FolderLayout> for FolderLayoutFile {
             then: l.then.to_list(),
             sort_property: l.sort_property,
             group_property: l.group_property,
+            photo_group_off: l.photo_group_off,
         }
     }
 }
@@ -97,6 +103,7 @@ impl From<FolderLayoutFile> for FolderLayout {
             group: f.group,
             sort_property: f.sort_property,
             group_property: f.group_property,
+            photo_group_off: f.photo_group_off,
         }
     }
 }
@@ -489,7 +496,21 @@ mod tests {
     use super::{FolderDefault, FolderLayout, WriteJob, apply_order, covering_columns_in, covering_in, default_grid, default_row, put_capped, write_job, write_jobs};
 
     fn layout(sort: SortKey) -> FolderLayout {
-        FolderLayout { view: 0, sort, desc: true, dirs_first: true, files_first: false, row_size: 1, grid_size: 2, group: 0, then: rf_core::SortThen::NONE, sort_property: None, group_property: None }
+        FolderLayout { view: 0, sort, desc: true, dirs_first: true, files_first: false, row_size: 1, grid_size: 2, group: 0, then: rf_core::SortThen::NONE, sort_property: None, group_property: None, photo_group_off: false }
+    }
+
+    #[test]
+    fn grouping_off_in_photos_survives_a_round_trip_and_old_files_read_as_on() {
+        // issue 3848: the choice is in the file, and a file from before it has no such key
+        let mut l = layout(SortKey::Name);
+        l.photo_group_off = true;
+        let text = serde_json::to_string(&l).unwrap();
+        assert!(text.contains("photo_group_off"), "{text}");
+        assert_eq!(serde_json::from_str::<FolderLayout>(&text).unwrap(), l);
+        let old = r#"{"view":5,"sort":"Name","desc":true,"dirs_first":true,"group":0}"#;
+        assert!(!serde_json::from_str::<FolderLayout>(old).unwrap().photo_group_off);
+        let plain = serde_json::to_string(&layout(SortKey::Name)).unwrap();
+        assert!(!plain.contains("photo_group_off"), "{plain}");
     }
 
     #[test]

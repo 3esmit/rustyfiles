@@ -2,27 +2,24 @@ import AppKit
 
 // MARK: - model
 
-/// The Settings pages the Mac version has, in the Windows app's order (settings_view.rs).
-enum SettingsPage: CaseIterable {
-    /// Marked "Experimental" in the page list, as on Windows.
-    var isExperimental: Bool { self == .ferry }
-
-    case general, appearance, layout, files, fileTypes, actions, tags, ferry, addons, advanced, speed, organizer, about
+/// Where a setting lives (rf-app settings_nav.rs): categories in the list on the left, each with
+/// its sub-pages; a category of several shows a card per sub-page, a card opens the sub-page with
+/// the category's name above its title to go back. Seventeen long pages made people look for a
+/// setting where it was not; the Windows app split them on 2026-12-07 and the Mac follows its
+/// order. Its Dock, desktop, DirectLook and search pages have nothing on the Mac.
+enum SettingsCategory: CaseIterable {
+    case general, appearance, tabs, files, contextMenu, input, addons, advanced, about
 
     var title: String {
         switch self {
         case .general: String(localized: "General")
         case .appearance: String(localized: "Appearance")
-        case .layout: String(localized: "Layout")
-        case .files: String(localized: "Files and folders")
-        case .tags: String(localized: "Tags")
-        case .fileTypes: String(localized: "File types")
-        case .actions: String(localized: "Keyboard shortcuts")
-        case .advanced: String(localized: "Advanced")
-        case .speed: String(localized: "Speed test")
-        case .organizer: String(localized: "File organizer")
-        case .ferry: "Ferry"
+        case .tabs: String(localized: "Tabs")
+        case .files: String(localized: "Files")
+        case .contextMenu: String(localized: "Right-click menu")
+        case .input: String(localized: "Keyboard and mouse")
         case .addons: String(localized: "Add-ons")
+        case .advanced: String(localized: "Advanced")
         case .about: String(localized: "About")
         }
     }
@@ -31,19 +28,162 @@ enum SettingsPage: CaseIterable {
         switch self {
         case .general: "settings"
         case .appearance: "palette"
-        case .layout: "layout-grid"
+        case .tabs: "panel-top"
         case .files: "folder"
-        case .tags: "tag"
-        case .fileTypes: "file-type"
-        case .actions: "keyboard"
+        case .contextMenu: "menu"
+        case .input: "keyboard"
+        case .addons: "package"
         case .advanced: "wrench"
-        case .speed: "gauge"
-        case .organizer: "wand-sparkles"
-        case .ferry: "send"
-        case .addons: "puzzle"
         case .about: "info"
         }
     }
+
+    var pages: [SettingsPage] { SettingsPage.allCases.filter { $0.category == self } }
+}
+
+/// A sub-page of Settings, in the order of its category's cards.
+enum SettingsPage: CaseIterable {
+    case language, startup, integration, operations
+    case theme, window, bars, sidebar, home
+    case tabs, twinPane
+    case view, layout, behaviour, delete, copy, archives, sizes, preview, tags, aliases, fileTypes
+    case contextMenu
+    case shortcuts
+    case addons, ferry, organizer
+    case performance, developer, diagnostics, speed
+    case about
+
+    /// Marked "Experimental" on its card, as on Windows.
+    var isExperimental: Bool { self == .ferry }
+
+    var category: SettingsCategory {
+        switch self {
+        case .language, .startup, .integration, .operations: .general
+        case .theme, .window, .bars, .sidebar, .home: .appearance
+        case .tabs, .twinPane: .tabs
+        case .view, .layout, .behaviour, .delete, .copy, .archives, .sizes, .preview, .tags, .aliases, .fileTypes: .files
+        case .contextMenu: .contextMenu
+        case .shortcuts: .input
+        case .addons, .ferry, .organizer: .addons
+        case .performance, .developer, .diagnostics, .speed: .advanced
+        case .about: .about
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .language: String(localized: "Language and region")
+        case .startup: String(localized: "Startup")
+        case .integration: String(localized: "macOS integration")
+        case .operations: String(localized: "Operations and notifications")
+        case .theme: String(localized: "Theme and colours")
+        case .window: String(localized: "Window")
+        case .bars: String(localized: "Command bar")
+        case .sidebar: String(localized: "Sidebar")
+        case .home: String(localized: "Home")
+        case .tabs: String(localized: "Tabs")
+        case .twinPane: String(localized: "Dual pane")
+        case .view: String(localized: "View")
+        case .layout: String(localized: "Layout and sorting")
+        case .behaviour: String(localized: "Behaviour")
+        case .delete: String(localized: "Deleting and renaming")
+        case .copy: String(localized: "Copying and moving")
+        case .archives: String(localized: "Archives")
+        case .sizes: String(localized: "Folder sizes")
+        case .preview: String(localized: "Preview pane")
+        case .tags: String(localized: "Tags")
+        case .aliases: String(localized: "Folder aliases")
+        case .fileTypes: String(localized: "File types")
+        case .contextMenu: String(localized: "Right-click menu")
+        case .shortcuts: String(localized: "Keyboard shortcuts")
+        case .addons: String(localized: "Add-on store")
+        case .ferry: "Ferry"
+        case .organizer: String(localized: "File organizer")
+        case .performance: String(localized: "Performance")
+        case .developer: String(localized: "Developer")
+        case .diagnostics: String(localized: "Diagnostics")
+        case .speed: String(localized: "Speed test")
+        case .about: String(localized: "About")
+        }
+    }
+
+    /// One line on what is in it, under its name on the category's card.
+    var blurb: String {
+        switch self {
+        case .language: String(localized: "The interface language, date and size format")
+        case .startup: String(localized: "What opens at start, opening at login, running in the background")
+        case .integration: String(localized: "Default file manager, opening archives")
+        case .operations: String(localized: "Copy progress, a notification when it is done")
+        case .theme: String(localized: "Light and dark theme, glass, accent, icons, font, background")
+        case .window: String(localized: "Animations, scroll bars, density, status bar")
+        case .bars: String(localized: "The command bar's buttons, the bookmarks bar")
+        case .sidebar: String(localized: "Sections, drives, folder tree, row density")
+        case .home: String(localized: "Home's sections")
+        case .tabs: String(localized: "New tab, when the last tab closes, how tabs look")
+        case .twinPane: String(localized: "Two panes, their direction")
+        case .view: String(localized: "Hidden items, extensions, thumbnails")
+        case .layout: String(localized: "Default layout, sorting, grouping, columns")
+        case .behaviour: String(localized: "Single click, typing in a folder, selection")
+        case .delete: String(localized: "Delete confirmation, renaming")
+        case .copy: String(localized: "Drag and drop, copy speed and checking")
+        case .archives: String(localized: "Opening, compressing and extracting archives")
+        case .sizes: String(localized: "Folders' total size, network drives")
+        case .preview: String(localized: "Its place and what it shows")
+        case .tags: String(localized: "Tags' names and colours")
+        case .aliases: String(localized: "Short names for folders")
+        case .fileTypes: String(localized: "Which app opens which file")
+        case .contextMenu: String(localized: "The commands in the menu")
+        case .shortcuts: String(localized: "Keyboard shortcuts, swiping")
+        case .addons: String(localized: "Installing and removing add-ons")
+        case .ferry: String(localized: "Sending files to devices nearby")
+        case .organizer: String(localized: "Tidying folders with rules")
+        case .performance: String(localized: "Performance information")
+        case .developer: String(localized: "Editor, terminal, Git")
+        case .diagnostics: String(localized: "Log file, cache, scripts")
+        case .speed: String(localized: "Measuring rustyfiles' speed on this Mac")
+        case .about: String(localized: "Version, updates, licences")
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .language: "languages"
+        case .startup: "power"
+        case .integration: "app-window"
+        case .operations: "list-checks"
+        case .theme: "palette"
+        case .window: "app-window"
+        case .bars: "panel-top"
+        case .sidebar: "panel-left"
+        case .home: "house"
+        case .tabs: "panel-top"
+        case .twinPane: "columns-2"
+        case .view: "folder"
+        case .layout: "layout-grid"
+        case .behaviour: "mouse-pointer-click"
+        case .delete: "trash"
+        case .copy: "copy"
+        case .archives: "file-archive"
+        case .sizes: "hard-drive"
+        case .preview: "panel-right"
+        case .tags: "tag"
+        case .aliases: "bookmark"
+        case .fileTypes: "file-type"
+        case .contextMenu: "menu"
+        case .shortcuts: "keyboard"
+        case .addons: "package"
+        case .ferry: "send"
+        case .organizer: "wand-sparkles"
+        case .performance: "gauge"
+        case .developer: "code"
+        case .diagnostics: "file-text"
+        case .speed: "gauge"
+        case .about: "info"
+        }
+    }
+
+    /// "Files › Archives": where it is, for a search result.
+    var path: String { category.pages.count > 1 ? "\(category.title) › \(title)" : category.title }
 }
 
 /// One line of a settings page.
@@ -57,6 +197,15 @@ enum SettingsRow {
     case list(title: String, detail: String?, icon: String?, entries: [(String, String?)], empty: String, remove: ((Int) -> Void)?, buttons: [(String, () -> Void)])
     /// The same with a colour dot per entry and buttons of its own on each row.
     case table(title: String, detail: String?, icon: String?, entries: [(String, String?, NSColor?)], empty: String, rowActions: [(String, (Int) -> Void)], buttons: [(String, () -> Void)])
+
+    /// What it is called (nil for a section header).
+    var title: String? {
+        switch self {
+        case .section: nil
+        case .sidebarSectionOrder: String(localized: "Sidebar sections")
+        case .card(let title, _, _, _), .list(let title, _, _, _, _, _, _), .table(let title, _, _, _, _, _, _): title
+        }
+    }
 
     var searchText: String {
         switch self {
@@ -82,9 +231,116 @@ enum SettingsControl {
 
 @MainActor
 enum SettingsContent {
+    /// The rows of a sub-page, taken by name from the groups below (each was one long page
+    /// before the categories). The self-test checks that every row is on exactly one sub-page.
     static func rows(_ page: SettingsPage) -> [SettingsRow] {
+        func L(_ key: String) -> String { Bundle.main.localizedString(forKey: key, value: nil, table: nil) }
+        func pick(_ pool: [SettingsRow], _ keys: [String]) -> [SettingsRow] {
+            keys.compactMap { k in let t = L(k); return pool.first { $0.title == t } }
+        }
+        func pick(_ pool: [SettingsRow], titles: [String]) -> [SettingsRow] {
+            titles.compactMap { t in pool.first { $0.title == t } }
+        }
+        // (rows after a section header: a name can be on two lists, a button and a Home section)
+        func after(_ pool: [SettingsRow], _ section: String) -> [SettingsRow] {
+            guard let i = pool.firstIndex(where: { if case .section(section) = $0 { true } else { false } }) else { return [] }
+            return Array(pool[(i + 1)...])
+        }
         switch page {
-        case .general:
+        case .language:
+            return pick(generalPool(), ["Language", "Date format"]) + pick(filesPool(), ["Size format"])
+        case .startup:
+            return pick(generalPool(), ["When rustyfiles starts", "Specific pages"])
+                + pick(advancedRows(), ["Open rustyfiles when you log in", "Keep running when the last window closes",
+                                        "Shortcut that opens rustyfiles from any app", "HyperSearch", "Shortcut that opens HyperSearch",
+                                        "Open disks when they're connected"])
+        case .integration:
+            return pick(advancedRows(), ["Default file manager", "Open archives with rustyfiles"])
+        case .operations:
+            return pick(advancedRows(), ["Show progress", "Clear finished operations", "Notify when long operations finish"])
+        case .theme:
+            let a = appearancePool()
+            return pick(a, ["Theme", "Window material", "Surface wash", "Accent colour", "Icons", "App icon", "Font", "Text size", "Interface scale"])
+                + [.section(String(localized: "File list background"))] + pick(a, ["Background colour", "Background picture", "Picture visibility"])
+        case .window:
+            return pick(appearancePool(), ["Animations", "Show scroll bars", "Compact window", "Compact items", "Alternating row colors", "Show the status bar"])
+        case .bars:
+            let a = appearancePool()
+            return pick(a, ["Show the command bar", "Bookmarks bar"]) + [.section(String(localized: "Command bar buttons"))]
+                + pick(after(a, String(localized: "Command bar buttons")), titles: AppSettings.ToolbarButton.allCases.map(\.title)) + pick(a, ["Your commands"])
+        case .sidebar:
+            let a = appearancePool()
+            return a.filter { if case .sidebarSectionOrder = $0 { true } else { false } }
+                + pick(a, ["Compact sidebar", "Sidebar text size", "Show drive space in numbers", "Hidden places", "Follow the open folder"])
+        case .home:
+            return pick(after(appearancePool(), String(localized: "Home sections")), titles: AppSettings.HomeSection.allCases.map(\.title))
+        case .tabs:
+            return pick(generalPool(), [
+                "A new tab opens", "Closing the last tab", "Always switch to a newly opened tab", "Open saved sessions in this window",
+                "Type in the address bar of a new tab", "The folder's path on tabs", "Close buttons on tabs", "Terminal button on tabs",
+                "Tabs as wide as their names", "Folders opened from other apps open in a new window",
+            ])
+        case .twinPane:
+            return pick(generalPool(), ["Dual pane orientation", "Dual pane: each pane shows its path", "Dual pane: both panes' folders on the tab"])
+        case .view:
+            return pick(filesPool(), [
+                "Show hidden items", "Show macOS system files", "Show file extensions", "Show thumbnails", "Mark videos",
+                "Name lines in the grid", "Show selection check boxes", "Show details on hover", "Thumbnails in the Details list",
+            ])
+        case .layout:
+            return layoutRows()
+        case .behaviour:
+            return pick(filesPool(), [
+                "Open items with a single click", "Open folders in a new tab", "Double-click empty space to go up", "Typing in a folder",
+                "Select the folder you came from when going up", "Select on hover", "Run programs from the address bar",
+                "Folders in the command palette", "Folder history", "Search subfolders while typing", "Search external disks too",
+            ])
+        case .delete:
+            return pick(filesPool(), ["Ask before deleting", "Rename with a slow second click", "Warn when an extension changes"])
+        case .copy:
+            return pick(advancedRows(), ["Dragging and dropping", "Drag with the right button", "Check copies", "Copy speed limit"])
+        case .archives:
+            return pick(filesPool(), ["Open archives like folders", "Compress in one click", "Where archives open", "Open the folder after extracting", "Open disk images as Finder does"])
+        case .sizes:
+            return pick(filesPool(), ["Calculate folder sizes", "At the top of a drive too", "On network drives too", "Show the size on disk for folders"])
+        case .preview:
+            return pick(appearancePool(), ["Preview pane position", "File details in the preview pane"])
+        case .tags:
+            return tagRows()
+        case .aliases:
+            return pick(filesPool(), ["Aliases"])
+        case .fileTypes:
+            return fileTypeRows()
+        case .contextMenu:
+            return menuRows().filter { $0.title != nil } + pick(advancedRows(), ["Show “Flatten folder” in the menu"])
+        case .shortcuts:
+            return shortcutRows()
+        case .addons:
+            return AddonsPage.rows()
+        case .ferry:
+            return FerryPage.rows()
+        case .organizer:
+            return organizerRows()
+        case .performance:
+            return pick(advancedRows(), ["Performance in the status bar"])
+        case .developer:
+            return devRows()
+        case .diagnostics:
+            return pick(advancedRows(), ["Settings file", "Log file", "Cache", "Let scripts read the open folders"])
+        case .speed:
+            return speedRows()
+        case .about:
+            return aboutRows()
+        }
+    }
+
+    /// Every row the pages had before they were split (for the self-test).
+    static func everyRow() -> [SettingsRow] {
+        generalPool() + appearancePool() + layoutRows() + filesPool() + tagRows() + fileTypeRows() + shortcutRows() + advancedRows()
+            + speedRows() + organizerRows() + FerryPage.rows() + AddonsPage.rows() + aboutRows()
+    }
+
+    static func generalPool() -> [SettingsRow] {
             return [
                 .card(
                     title: String(localized: "Language"),
@@ -104,7 +360,9 @@ enum SettingsContent {
                         set: { AppSettings.dateStyle = AppSettings.DateStyle(rawValue: $0) ?? .app },
                         examples: { ItemDisplay.example(AppSettings.DateStyle(rawValue: $0) ?? .app) })),
             ] + startupRows() + tabRows() + menuRows()
-        case .appearance:
+    }
+
+    static func appearancePool() -> [SettingsRow] {
             return [
                 .card(
                     title: String(localized: "Theme"), detail: nil, icon: "sun-moon",
@@ -132,9 +390,9 @@ enum SettingsContent {
             ] as [SettingsRow] : []) + [
                 .card(title: String(localized: "Accent colour"), detail: nil, icon: "paintbrush", control: .accent),
             ] + appearanceExtraRows()
-        case .layout:
-            return layoutRows()
-        case .files:
+    }
+
+    static func filesPool() -> [SettingsRow] {
             return [
                 .section(String(localized: "View")),
                 .card(
@@ -161,6 +419,9 @@ enum SettingsContent {
                     title: String(localized: "Show thumbnails"), detail: String(localized: "Pictures of the files themselves in the Tiles layout."), icon: "image",
                     control: .toggle(get: { AppSettings.showThumbnails }, set: { AppSettings.showThumbnails = $0 })),
                 .card(
+                    title: String(localized: "Thumbnails in the Details list"), detail: String(localized: "A picture or video shows itself in the name column of the Details list too (needs Show thumbnails)."), icon: "image",
+                    control: .toggle(get: { AppSettings.detailsThumbnails }, set: { AppSettings.detailsThumbnails = $0 })),
+                .card(
                     title: String(localized: "Mark videos"), detail: String(localized: "A small play mark on a video's picture in the grid, so it is told from a photo."), icon: "circle-play",
                     control: .toggle(get: { AppSettings.videoBadge }, set: { AppSettings.videoBadge = $0 })),
                 .card(
@@ -184,23 +445,9 @@ enum SettingsContent {
                     title: String(localized: "Folder history"), detail: nil, icon: "eraser",
                     control: .buttons([(String(localized: "Clear"), { FolderHistory.clear() })])),
             ] + fileBehaviourRows()
-        case .tags:
-            return tagRows()
-        case .fileTypes:
-            return fileTypeRows()
-        case .actions:
-            return shortcutRows()
-        case .advanced:
-            return advancedRows()
-        case .speed:
-            return speedRows()
-        case .organizer:
-            return organizerRows()
-        case .ferry:
-            return FerryPage.rows()
-        case .addons:
-            return AddonsPage.rows()
-        case .about:
+    }
+
+    static func aboutRows() -> [SettingsRow] {
             func open(_ s: String) -> () -> Void { { if let u = URL(string: s) { NSWorkspace.shared.open(u) } } }
             return [
                 .card(title: "rustyfiles", detail: String(localized: "A file manager that never freezes. Written in Rust."), icon: "info", control: .value(String(localized: "Version \(Updater.version)"))),
@@ -246,7 +493,6 @@ enum SettingsContent {
                     ],
                     empty: "", rowActions: [], buttons: []),
             ]
-        }
     }
 }
 
@@ -308,6 +554,11 @@ extension SettingsContent {
             .card(
                 title: String(localized: "Dual pane: each pane shows its path"), detail: nil, icon: "columns-2",
                 control: .toggle(get: { AppSettings.dualPanePaths }, set: { AppSettings.dualPanePaths = $0 })),
+            .card(
+                title: String(localized: "Dual pane: both panes' folders on the tab"),
+                detail: String(localized: "A dual-pane tab shows both panes' folders in its title, left pane first; the focused pane's part is highlighted"),
+                icon: "columns-2",
+                control: .toggle(get: { AppSettings.dualPaneTabTitles }, set: { AppSettings.dualPaneTabTitles = $0 })),
             .card(
                 title: String(localized: "Closing the last tab"), detail: nil, icon: "square-x",
                 control: .choice(
@@ -379,6 +630,9 @@ extension SettingsContent {
                 title: String(localized: "Double-click empty space to go up"), detail: nil, icon: "arrow-up",
                 control: .toggle(get: { AppSettings.doubleClickEmptyGoesUp }, set: { AppSettings.doubleClickEmptyGoesUp = $0 })),
             .card(
+                title: String(localized: "Search external disks too"), detail: String(localized: "A search from the Home folder also looks through the disks connected to this Mac (not network shares)."), icon: "hard-drive",
+                control: .toggle(get: { AppSettings.searchOtherDisks }, set: { AppSettings.searchOtherDisks = $0 })),
+            .card(
                 title: String(localized: "Rename with a slow second click"), detail: String(localized: "A click on the name of the item already selected starts renaming it, as in Finder."), icon: "text-cursor-input",
                 control: .toggle(get: { AppSettings.slowClickRename }, set: { AppSettings.slowClickRename = $0 })),
             .card(
@@ -386,6 +640,9 @@ extension SettingsContent {
                 control: .choice(
                     options: [("select", String(localized: "Selects the item whose name starts with those letters")), ("filter", String(localized: "Filters this folder"))],
                     get: { AppSettings.typeToFilter ? "filter" : "select" }, set: { AppSettings.typeToFilter = $0 == "filter" })),
+            .card(
+                title: String(localized: "Search subfolders while typing"), detail: String(localized: "Typing in the search box also searches the subfolders after a moment, and a click elsewhere closes the box. Off, it filters this folder and Enter searches the subfolders."), icon: "search",
+                control: .toggle(get: { AppSettings.searchWhileTyping }, set: { AppSettings.searchWhileTyping = $0 })),
             .card(
                 title: String(localized: "Select the folder you came from when going up"), detail: nil, icon: "corner-left-up",
                 control: .toggle(get: { AppSettings.upSelectsPrevious }, set: { AppSettings.upSelectsPrevious = $0 })),
@@ -411,6 +668,11 @@ extension SettingsContent {
             .card(
                 title: String(localized: "Open the folder after extracting"), detail: String(localized: "The new folder opens in a new tab."), icon: "folder-output",
                 control: .toggle(get: { AppSettings.openAfterExtract }, set: { AppSettings.openAfterExtract = $0 })),
+            .card(
+                title: String(localized: "Open disk images as Finder does"),
+                detail: String(localized: "A .dmg opens in its own Finder window, with its background and layout (an app’s installer, say). Off: the disk opens here like a folder."),
+                icon: "hard-drive",
+                control: .toggle(get: { AppSettings.diskImagesLikeFinder }, set: { AppSettings.diskImagesLikeFinder = $0 })),
             .section(String(localized: "Sizes")),
             .card(
                 title: String(localized: "Calculate folder sizes"), detail: String(localized: "The Size column shows each folder’s total, worked out in the background."),
@@ -972,7 +1234,9 @@ final class ValueLabel: FlippedView {
 /// (at most 980 wide).
 @MainActor
 final class SettingsView: FlippedView, NSTextFieldDelegate {
-    private var page: SettingsPage = .general
+    /// The category shown, and in it a sub-page, or nil for the category's cards.
+    private var category: SettingsCategory = .general
+    private var page: SettingsPage?
     private let nav = SettingsNavView()
     private let search = NSTextField()
     private let scroll = NSScrollView()
@@ -981,7 +1245,7 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        nav.onSelect = { [weak self] p in self?.show(p) }
+        nav.onSelect = { [weak self] c in self?.show(category: c) }
         search.isBordered = false
         search.drawsBackground = false
         search.focusRingType = .none
@@ -1037,9 +1301,19 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
     }
 
     func show(_ p: SettingsPage) {
+        go(p.category, p)
+    }
+
+    /// A category from the list: its cards, or its one sub-page.
+    func show(category c: SettingsCategory) {
+        go(c, c.pages.count == 1 ? c.pages[0] : nil)
+    }
+
+    private func go(_ c: SettingsCategory, _ p: SettingsPage?) {
         defer { reportFerryPage() }
+        category = c
         page = p
-        nav.selected = p
+        nav.selected = c
         search.stringValue = ""
         query = ""
         rebuild()
@@ -1078,7 +1352,7 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
 
     func controlTextDidChange(_ note: Notification) {
         query = search.stringValue.trimmingCharacters(in: .whitespaces).lowercased()
-        nav.selected = query.isEmpty ? page : nil
+        nav.selected = query.isEmpty ? category : nil
         rebuild()
         reportFerryPage()
     }
@@ -1102,14 +1376,24 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
         var source: [SettingsRow] = []
         // in a search, which page each result is on (a click there opens it)
         var pages: [SettingsPage?] = []
-        if query.isEmpty {
+        if query.isEmpty, let page {
             source = SettingsContent.rows(page)
             pages = source.map { _ in nil }
+        } else if query.isEmpty {
+            // the category's cards: one per sub-page
+            for p in category.pages {
+                let card = SettingsCardView(
+                    title: p.isExperimental ? "\(p.title) (\(String(localized: "Experimental").lowercased()))" : p.title,
+                    detail: p.blurb, icon: p.icon, control: ChevronMark())
+                card.onOpen = { [weak self] in self?.show(p) }
+                content.addSubview(card)
+                rows.append((.section(""), card))
+            }
         } else {
             for pg in SettingsPage.allCases {
                 let found = SettingsContent.rows(pg).filter { $0.searchText.contains(query) }
                 guard !found.isEmpty else { continue }
-                source.append(.section(pg.title))
+                source.append(.section(pg.path))
                 pages.append(nil)
                 source += found
                 pages += found.map { _ in pg }
@@ -1143,7 +1427,7 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
             content.addSubview(v)
             rows.append((row, v))
         }
-        if source.isEmpty {
+        if source.isEmpty && rows.isEmpty {
             let none = SectionHeader(String(localized: "No matching settings"), secondary: true)
             content.addSubview(none)
             rows.append((.section(""), none))
@@ -1205,7 +1489,9 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
             return acc
         }
         let width = max(min(avail - 48, 980), minWidth)
-        var y: CGFloat = 20 + titleHeight + 8
+        let showsPath = query.isEmpty && page != nil && category.pages.count > 1
+        let top: CGFloat = showsPath ? 20 + 22 : 20
+        var y: CGFloat = top + titleHeight + 8
         for (_, v) in rows {
             let h: CGFloat
             if let card = v as? SettingsCardView {
@@ -1222,11 +1508,25 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
         }
         content.frame = NSRect(x: 0, y: 0, width: max(avail, width + 48), height: max(y + 24, scroll.contentSize.height))
         content.needsDisplay = true
-        pageTitle.stringValue = query.isEmpty ? page.title : String(localized: "Search results")
+        pageTitle.stringValue = !query.isEmpty ? String(localized: "Search results") : page?.title ?? category.title
         if pageTitle.superview == nil { content.addSubview(pageTitle) }
-        pageTitle.frame = NSRect(x: 24, y: 20, width: width, height: titleHeight)
+        pageTitle.frame = NSRect(x: 24, y: top, width: width, height: titleHeight)
+        if pathLink.superview == nil { content.addSubview(pathLink) }
+        pathLink.isHidden = !showsPath
+        pathLink.title = category.title
+        pathLink.frame = NSRect(x: 24, y: 20, width: pathLink.intrinsicContentSize.width, height: 20)
         pageTitle.textColor = Palette.of(self).text
     }
+
+    /// "‹ Files" above a sub-page's title: back to its category's cards.
+    private lazy var pathLink: PathLink = {
+        let l = PathLink()
+        l.onClick = { [weak self] in
+            guard let self else { return }
+            self.go(self.category, nil)
+        }
+        return l
+    }()
 
     private lazy var pageTitle: NSTextField = {
         let t = NSTextField(labelWithString: "")
@@ -1244,6 +1544,36 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
         }
         redraw(self)
     }
+}
+
+/// The chevron at the right of a sub-page's card.
+final class ChevronMark: FlippedView {
+    override var intrinsicContentSize: NSSize { NSSize(width: 14, height: 14) }
+    override func draw(_ dirtyRect: NSRect) {
+        Draw.icon("chevron-right", in: bounds, size: 14, color: Palette.of(self).textSecondary)
+    }
+
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
+}
+
+/// "‹ Category" above a sub-page's title (settings_view.rs `path_row`): text_sm, secondary, the
+/// text colour under the pointer.
+final class PathLink: HoverView {
+    var title = "" { didSet { needsDisplay = true } }
+    var onClick: (() -> Void)?
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 14 + 4 + Draw.textWidth(title, font: Metrics.textSm) + 2, height: 20) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let p = Palette.of(self)
+        let c = hoverPoint != nil ? p.text : p.textSecondary
+        Draw.icon("chevron-left", in: NSRect(x: 0, y: 0, width: 14, height: bounds.height), size: 14, color: c)
+        Draw.text(title, in: NSRect(x: 18, y: 0, width: bounds.width - 18, height: bounds.height), font: Metrics.textSm, color: c)
+    }
+
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+    override func mouseUp(with event: NSEvent) { onClick?() }
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
 /// A section header (`pt_5 pb_1`, `text_sm` semibold).
@@ -1270,12 +1600,12 @@ final class SectionHeader: FlippedView {
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
-/// The page list: "Settings" (20 semibold), the search box (32, hover fill, border), then the
-/// pages: 36 high, `px_3 gap_3`, 16 px icons; the selected page stands on a glass lens.
+/// The category list: "Settings" (20 semibold), the search box (32, hover fill, border), then the
+/// categories: 36 high, `px_3 gap_3`, 16 px icons; the selected page stands on a glass lens.
 @MainActor
 final class SettingsNavView: HoverView {
-    var selected: SettingsPage? = .general { didSet { needsDisplay = true; placeLens(animated: true) } }
-    var onSelect: ((SettingsPage) -> Void)?
+    var selected: SettingsCategory? = .general { didSet { needsDisplay = true; placeLens(animated: true) } }
+    var onSelect: ((SettingsCategory) -> Void)?
     /// The selected page's lens. It lies in the settings view *under* this one, so it never
     /// bends the text drawn here; the page list is at the settings view's origin.
     let lens = LensView(cornerRadius: 14)
@@ -1287,7 +1617,7 @@ final class SettingsNavView: HoverView {
     }
 
     private func placeLens(animated: Bool) {
-        guard let s = selected, let i = SettingsPage.allCases.firstIndex(of: s) else {
+        guard let s = selected, let i = SettingsCategory.allCases.firstIndex(of: s) else {
             lens.isHidden = true
             return
         }
@@ -1309,8 +1639,8 @@ final class SettingsNavView: HoverView {
         p.border.setStroke()
         path.stroke()
         Draw.icon("search", in: NSRect(x: box.minX + 8, y: box.minY, width: 14, height: box.height), size: 14, color: p.textSecondary)
-        let hot = hoverPoint.flatMap { pt in SettingsPage.allCases.indices.first { itemRect($0).contains(pt) } }
-        for (i, page) in SettingsPage.allCases.enumerated() {
+        let hot = hoverPoint.flatMap { pt in SettingsCategory.allCases.indices.first { itemRect($0).contains(pt) } }
+        for (i, page) in SettingsCategory.allCases.enumerated() {
             let r = itemRect(i)
             let isSelected = page == selected
             if isSelected && !AppSettings.isGlass {
@@ -1319,29 +1649,18 @@ final class SettingsNavView: HoverView {
             } else if isSelected && !p.dark {
                 Draw.roundedRect(r, radius: 14, fill: p.tabActive.withAlphaComponent(0.60))
             } else if !isSelected && hot == i {
-                Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.hover)
+                // The hover has the corners of the selection it would become: the glass lens's 14, else 6.
+                Draw.roundedRect(r, radius: AppSettings.isGlass ? 14 : Metrics.radiusSmall, fill: p.hover)
             }
             Draw.icon(page.icon, in: NSRect(x: r.minX + 12, y: r.minY, width: 16, height: r.height), size: 16, color: isSelected ? p.accent : p.textSecondary)
             Draw.text(page.title, in: NSRect(x: r.minX + 12 + 16 + 12, y: r.minY, width: r.width - 52, height: r.height), font: isSelected ? Metrics.textSmMedium : Metrics.textSm, color: p.text)
-            if page.isExperimental {
-                // the "Experimental" pill: px 6, 1 px border, 10 pt secondary
-                let label = String(localized: "Experimental")
-                let font = NSFont.systemFont(ofSize: 10)
-                let w = Draw.textWidth(label, font: font) + 12
-                let x = r.minX + 12 + 16 + 12 + Draw.textWidth(page.title, font: Metrics.textSm) + 8
-                let pill = NSRect(x: x, y: r.midY - 8, width: w, height: 16)
-                let path = NSBezierPath(roundedRect: pill.insetBy(dx: 0.5, dy: 0.5), xRadius: 8, yRadius: 8)
-                p.border.setStroke()
-                path.stroke()
-                Draw.text(label, in: pill, font: font, color: p.textSecondary, align: .center)
-            }
         }
     }
 
     override func mouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        guard let i = SettingsPage.allCases.indices.first(where: { itemRect($0).contains(pt) }) else { return }
-        onSelect?(SettingsPage.allCases[i])
+        guard let i = SettingsCategory.allCases.indices.first(where: { itemRect($0).contains(pt) }) else { return }
+        onSelect?(SettingsCategory.allCases[i])
     }
 }
 

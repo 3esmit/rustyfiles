@@ -110,6 +110,9 @@ pub struct DialogView {
     card_h: Rc<Cell<f32>>,
     glass: Option<crate::glass_watch::PopupGlass>,
     _glass_watch: Option<Task<()>>,
+    /// A window of its own on a chosen popup material that is neither glass nor opaque (Mica, Acrylic): paint the popups'
+    /// wash over the backdrop instead of the plain card colour (issue 3660).
+    wash: bool,
     _sub: Option<Subscription>,
 }
 
@@ -323,8 +326,15 @@ struct Parts {
     default: Option<usize>,
 }
 
+/// What a dialog window of its own is made of: (glass, backdrop, opaque card). Automatic keeps the glass it always had.
+/// A chosen popup material wins over the glass of the window it was asked from (issue 3660: the Recycle Bin confirmation
+/// stayed HyperGlass while the menus were Solid or Mica).
+fn dialog_material(material: crate::settings::MenuMaterial, materials: bool, glass: bool) -> (bool, WindowBackgroundAppearance, bool) {
+    material.for_panel(true, false, materials, glass).unwrap_or((true, theme::popup_material(true), false))
+}
+
 /// The dialog as a window of its own over `window` (its owner: it stays above it and minimizes with it), centred on it, on
-/// HyperGlass, as tall as its content. The owner shows a dim veil that takes the clicks meanwhile (`current`). `topmost` keeps the
+/// the popup material chosen in Settings (issue 3660), as tall as its content. The owner shows a dim veil that takes the clicks meanwhile (`current`). `topmost` keeps the
 /// window above every other program's window until the question is answered, for an owner that could not hold a card above them
 /// (the desktop's cover window, or a window that is itself always-on-top, issue 1026).
 fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, topmost: bool, window: &mut Window, cx: &mut App) {
@@ -334,6 +344,9 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
     let ob = window.bounds();
     let origin = point(ob.origin.x + (ob.size.width - px(width)) / 2., ob.origin.y + (ob.size.height - px(height)) / 2.);
     let dark = Palette::for_window(window).dark;
+    let material = cx.global::<crate::settings::Settings>().menu_material;
+    let (liquid, backdrop, opaque) = dialog_material(material, crate::settings::materials_available(), crate::settings::glass_available());
+    let wash = !liquid && !opaque;
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(width), px(height))))),
         display_id: window.display(cx).map(|d| d.id()),
@@ -344,20 +357,22 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        window_background: theme::popup_material(true),
+        window_background: backdrop,
         ..Default::default()
     };
     let made: Rc<std::cell::RefCell<Option<Entity<DialogView>>>> = Rc::default();
     let got = made.clone();
     let opened = cx.open_window_sync(opts, move |w, cx| {
-        let hwnd = crate::look::window::hwnd_of(w);
-        rf_win::window::set_dark_mode(hwnd, dark);
+        let hwnd = crate::theme::style_popup(w, cx, dark, false);
         rf_win::window::set_owner(hwnd, owner_hwnd);
         crate::glass::keep_out_of_capture(hwnd);
         let view = make_view(parts, Some(owner), w, cx);
         view.update(cx, |v, cx| {
-            v.glass = Some(crate::glass_watch::PopupGlass::start_panel(hwnd, dark));
-            v._glass_watch = Some(crate::glass_watch::watch(cx, |t: &mut DialogView| t.glass.as_mut()));
+            v.wash = wash;
+            if liquid {
+                v.glass = Some(crate::glass_watch::PopupGlass::start_panel(hwnd, dark));
+                v._glass_watch = Some(crate::glass_watch::watch(cx, |t: &mut DialogView| t.glass.as_mut()));
+            }
         });
         snap_pointer(&view, w, cx);
         focus_view(&view, w, cx);
@@ -502,6 +517,7 @@ fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, 
             card_h: Rc::new(Cell::new(0.)),
             glass: None,
             _glass_watch: None,
+            wash: false,
             _sub: sub,
         }
     })
@@ -833,9 +849,12 @@ impl Render for DialogView {
                     // in a small window the body scrolls and the buttons stay in sight
                     .when(held, |d| d.max_h(window.viewport_size().height - px(24.)))
                     .when(!windowed, |d| d.rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg())
-                    // a window of its own: the glass is its surface, with the popups' wash over it, and it is as tall as this card
+                    // a window of its own: its material is its surface (glass or a chosen Mica or Acrylic, each with the
+                    // popups' wash over it; Solid as the plain card), and it is as tall as this card (issue 3660)
                     .when(windowed, |d| {
-                        let fill = self.glass.as_ref().map(|g| crate::glass_watch::panel_fill(p.dark, g.fallback())).unwrap_or(p.card_bg);
+                        let fill = self.glass.as_ref().map(|g| crate::glass_watch::panel_fill(p.dark, g.fallback())).unwrap_or_else(|| {
+                            if self.wash { theme::popup_fill(&p).unwrap_or(p.card_bg) } else { p.card_bg }
+                        });
                         let fit = move |b: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
                             if fit_window(b, keep_top && settled.get().is_some(), window, cx) {
                                 settled.set(Some(0.));
@@ -1053,5 +1072,23 @@ mod main_button_tests {
         assert_eq!(main_button(&[Kind::Danger, Kind::Normal]), Some(0), "a permanent delete: Enter confirms it (issue 42)");
         assert_eq!(main_button(&[Kind::Danger, Kind::Primary]), Some(1), "a primary button wins over a danger one");
         assert_eq!(main_button(&[Kind::Normal]), None);
+    }
+}
+
+#[cfg(test)]
+mod dialog_material_tests {
+    use super::dialog_material;
+    use crate::settings::MenuMaterial::{Acrylic, Automatic, Glass, Mica, Solid};
+    use gpui_kit::WindowBackgroundAppearance::{Blurred, MicaBackdrop, Opaque, Transparent};
+
+    #[test]
+    fn a_chosen_popup_material_wins_over_the_glass_behind_the_dialog() {
+        assert_eq!(dialog_material(Automatic, true, true), (true, Transparent, false), "Automatic keeps the glass");
+        assert_eq!(dialog_material(Solid, true, true), (false, Opaque, true), "issue 3660: Solid, not HyperGlass");
+        assert_eq!(dialog_material(Mica, true, true), (false, MicaBackdrop, false), "issue 3660: Mica, not HyperGlass");
+        assert_eq!(dialog_material(Acrylic, true, true), (false, Blurred, false));
+        assert_eq!(dialog_material(Glass, true, true), (true, Transparent, false));
+        assert_eq!(dialog_material(Mica, false, true), (false, Opaque, true), "no materials on this Windows: plain");
+        assert_eq!(dialog_material(Glass, true, false), (false, Opaque, true), "no glass here: plain");
     }
 }

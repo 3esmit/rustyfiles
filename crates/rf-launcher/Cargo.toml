@@ -16,6 +16,11 @@ path = "src/main.rs"
 name = "rustyfiles-open"
 path = "src/open.rs"
 
+# DirectLook runs inside rustyfiles.exe (`--directlook`); this small file keeps directlook.exe's name, icon and Run entry (src/directlook.rs).
+[[bin]]
+name = "directlook"
+path = "src/directlook.rs"
+
 # (build time only: the icon and the version resource)
 [build-dependencies]
 embed-resource = "3"

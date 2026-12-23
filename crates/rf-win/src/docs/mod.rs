@@ -25,6 +25,8 @@ pub enum Kind {
     Pptx,
     /// OpenDocument text, spreadsheet or presentation (their text).
     Odf,
+    /// A UYAP document, the Turkish courts' own format (`udf`).
+    Udf,
     Rtf,
     Html,
     Sqlite,
@@ -44,6 +46,7 @@ pub fn kind_of(ext: &str, head: &[u8]) -> Option<Kind> {
         "xlsx" | "xlsm" | "xltx" if zip => Some(Kind::Xlsx),
         "pptx" | "pptm" | "ppsx" | "potx" if zip => Some(Kind::Pptx),
         "odt" | "ods" | "odp" | "ott" if zip => Some(Kind::Odf),
+        "udf" if zip => Some(Kind::Udf),
         "rtf" if head.starts_with(b"{\\rtf") => Some(Kind::Rtf),
         "html" | "htm" | "xhtml" | "mht" | "mhtml" => Some(Kind::Html),
         "pf" if head.starts_with(b"MAM") || head.get(4..8) == Some(b"SCCA") => Some(Kind::Prefetch),
@@ -60,6 +63,7 @@ pub fn read(path: &Path, kind: Kind, tr: Tr) -> Result<Doc> {
         Kind::Xlsx => Doc::Markdown(xlsx(path)?),
         Kind::Pptx => Doc::Markdown(pptx(path)?),
         Kind::Odf => Doc::Markdown(odf(path)?),
+        Kind::Udf => Doc::Markdown(udf(path)?),
         Kind::Rtf => Doc::Markdown(rtf(&read_limited(path, 16 << 20)?)),
         Kind::Html => Doc::Html(html(&read_limited(path, 4 << 20)?)),
         Kind::Sqlite => Doc::Markdown(binary::sqlite(path, tr)?),
@@ -111,19 +115,24 @@ pub(crate) fn cell(s: &str) -> String {
     esc(s.trim()).replace(['\r', '\n'], " ")
 }
 
-/// A paragraph being built from runs of text with their own bold / italic.
+/// A paragraph being built from runs of text with their own bold / italic / struck-through.
 #[derive(Default)]
 struct Para {
     out: String,
     run: String,
-    style: (bool, bool),
+    style: (bool, bool, bool),
 }
 
 impl Para {
     fn text(&mut self, t: &str, bold: bool, italic: bool) {
-        if (bold, italic) != self.style {
+        self.styled(t, bold, italic, false);
+    }
+
+    /// [`Para::text`] for a run that can also be struck through (a UYAP document says so of its deleted words).
+    fn styled(&mut self, t: &str, bold: bool, italic: bool, strike: bool) {
+        if (bold, italic, strike) != self.style {
             self.flush();
-            self.style = (bold, italic);
+            self.style = (bold, italic, strike);
         }
         self.run.push_str(t);
     }
@@ -142,17 +151,20 @@ impl Para {
         }
         let lead = &run[..run.len() - run.trim_start().len()];
         let trail = &run[run.trim_end().len()..];
-        let mark = match self.style {
+        let mark = match (self.style.0, self.style.1) {
             (true, true) => "***",
             (true, false) => "**",
             (false, true) => "*",
             _ => "",
         };
+        let strike = if self.style.2 { "~~" } else { "" };
         self.out.push_str(lead);
+        self.out.push_str(strike);
         self.out.push_str(mark);
         // a line break inside a paragraph is a hard break
         self.out.push_str(&esc(core).replace('\n', "  \n"));
         self.out.push_str(mark);
+        self.out.push_str(strike);
         self.out.push_str(trail);
     }
 
@@ -297,6 +309,193 @@ fn docx(path: &Path) -> Result<String> {
     let mut out = String::new();
     docx_blocks(body, &mut out);
     Ok(end(out))
+}
+
+// ---------------------------------------------------------------- udf (UYAP)
+
+/// A UYAP document (`.udf`: what the editor of Turkey's courts writes, a lawyer's petition or a court's paper). A zip whose
+/// `content.xml` holds the whole text once, in one block, and then the document's shape as elements that point into that text by
+/// offset and length, counted in UTF-16 units (the editor is a Java program): paragraphs of runs with their own bold, italic and
+/// struck-through, tabs, lists, tables, page breaks, a header and a footer (shown once each, where the file has them). `comments.xml`, when there is one, holds the notes
+/// written beside the text in the same shape, and `sign.sgn` a signature.
+///
+/// WHY (an email from a law office, 2026-12-17: "we lawyers mostly work with .udf files"). No specification is published; this
+/// is written from two sample files that office sent, so an element they do not hold is passed over, never guessed at. Text and
+/// structure only, as for the other documents here: no fonts, alignment, pictures or page layout.
+fn udf(path: &Path) -> Result<String> {
+    let mut zip = open_zip(path)?;
+    let xml = zip_text(&mut zip, "content.xml").context(crate::tr::tr("Belgede metin bulunamadı"))?;
+    let mut out = udf_content(&xml)?;
+    if let Some(notes) = zip_text(&mut zip, "comments.xml").map(|x| udf_notes(&x)).filter(|n| !n.is_empty()) {
+        push_block(&mut out, &format!("### {}", crate::tr::tr("Notlar")));
+        for note in notes {
+            push_block(&mut out, &note);
+        }
+    }
+    // (said, not checked: checking a signature needs the courts' certificates, and a preview must not pass for a verdict)
+    if zip.by_name("sign.sgn").is_ok() {
+        push_block(&mut out, &format!("*{}*", crate::tr::tr("Belgede bir imza var (doğrulanmadı)")));
+    }
+    Ok(end(out))
+}
+
+/// The text a UYAP element points at: `startOffset` and `length` in UTF-16 units of the document's one text.
+fn udf_slice(n: roxmltree::Node, units: &[u16]) -> String {
+    let at = |name: &str| attr(n, name).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let start = at("startOffset").min(units.len());
+    let end = start.saturating_add(at("length")).min(units.len());
+    String::from_utf16_lossy(&units[start..end])
+}
+
+/// The `template`'s own text as UTF-16 units, and its `elements`.
+fn udf_parts<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> Option<(Vec<u16>, roxmltree::Node<'a, 'i>)> {
+    let template = doc.root_element();
+    let text: String = child(template, "content")?.children().filter_map(|t| t.text()).collect();
+    Some((text.encode_utf16().collect(), child(template, "elements")?))
+}
+
+/// One paragraph as Markdown, without what its list would put before it.
+fn udf_para(p: roxmltree::Node, units: &[u16]) -> String {
+    let mut para = Para::default();
+    for c in p.children().filter(|c| c.is_element()) {
+        let flag = |name: &str| attr(c, name) == Some("true");
+        match c.tag_name().name() {
+            // (the paragraph's own end is a run of its own, a line feed; the editor also leaves zero-width spaces where a table
+            // or a break stands: neither is text)
+            "content" => {
+                let text = udf_slice(c, units).replace(['\n', '\r', '\u{200b}'], "");
+                para.styled(&text, flag("bold"), flag("italic"), flag("strikethrough"));
+            }
+            "tab" => para.styled("\t", false, false, false),
+            _ => {}
+        }
+    }
+    para.finish()
+}
+
+/// Where the numbered lists of a UYAP document stand: the editor numbers a list by its `ListId`, and goes on counting after a
+/// plain paragraph between two items (a petition's "1.", its explanation, then "2."), where Markdown would start again at 1.
+#[derive(Default)]
+struct UdfLists {
+    /// The last number given, by list and level.
+    counts: std::collections::HashMap<(String, usize), usize>,
+    /// The level of the list item just written; 0 after anything else.
+    last_level: usize,
+}
+
+impl UdfLists {
+    /// The next number of this list at this level; the levels below it start again.
+    fn next(&mut self, list: &str, level: usize) -> usize {
+        self.counts.retain(|(id, l), _| id != list || *l <= level);
+        let n = self.counts.entry((list.to_string(), level)).or_insert(0);
+        *n += 1;
+        *n
+    }
+}
+
+fn udf_blocks(parent: roxmltree::Node, units: &[u16], lists: &mut UdfLists, out: &mut String) -> bool {
+    for n in parent.children().filter(|n| n.is_element()) {
+        let ok = match n.tag_name().name() {
+            "paragraph" => {
+                let text = udf_para(n, units);
+                let text = text.trim();
+                let (numbered, bulleted) = (attr(n, "Numbered") == Some("true"), attr(n, "Bulleted") == Some("true"));
+                // a list item stands as deep as its level, but never more than one below the item before it: a deeper line
+                // with nothing above it would be read as a code block
+                let asked = attr(n, "ListLevel").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 6);
+                let level = asked.min(lists.last_level + 1);
+                let indent = "   ".repeat(level - 1);
+                if text.is_empty() {
+                    true
+                } else if numbered {
+                    // (its own number, so that a list goes on after a paragraph; the editor's letters and Roman numerals
+                    // become numbers here: Markdown has no other)
+                    let number = lists.next(attr(n, "ListId").unwrap_or(""), asked);
+                    lists.last_level = level;
+                    push_block(out, &format!("{indent}{number}. {text}"))
+                } else if bulleted {
+                    lists.last_level = level;
+                    push_block(out, &format!("{indent}- {text}"))
+                } else {
+                    lists.last_level = 0;
+                    push_block(out, text)
+                }
+            }
+            "table" => {
+                lists.last_level = 0;
+                let rows: Vec<Vec<String>> = n
+                    .children()
+                    .filter(|r| r.tag_name().name() == "row")
+                    .map(|r| {
+                        r.children()
+                            .filter(|c| c.tag_name().name() == "cell")
+                            .map(|c| c.children().filter(|p| p.tag_name().name() == "paragraph").map(|p| udf_para(p, units)).collect::<Vec<_>>().join(" "))
+                            .collect()
+                    })
+                    .collect();
+                // (the cells are Markdown already: `table` would escape their marks again)
+                let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+                let mut t = String::new();
+                for (i, r) in rows.iter().enumerate() {
+                    t.push('|');
+                    for c in 0..cols {
+                        t.push(' ');
+                        t.push_str(r.get(c).map(|s| s.trim().replace('|', "\\|")).unwrap_or_default().as_str());
+                        t.push_str(" |");
+                    }
+                    t.push('\n');
+                    if i == 0 {
+                        t.push('|');
+                        t.push_str(&" --- |".repeat(cols));
+                        t.push('\n');
+                    }
+                }
+                cols == 0 || push_block(out, &t)
+            }
+            // a new page: a rule, then what the break itself holds
+            "page-break" => {
+                lists.last_level = 0;
+                push_block(out, "---") && udf_blocks(n, units, lists, out)
+            }
+            // what stands at the top and the bottom of the pages, once, where the file has it (first and last): a court's
+            // paper often carries its file number only there
+            "header" | "footer" => {
+                lists.last_level = 0;
+                udf_blocks(n, units, lists, out)
+            }
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn udf_content(xml: &str) -> Result<String> {
+    let doc = roxmltree::Document::parse(xml).context(crate::tr::tr("Belge okunamadı"))?;
+    let Some((units, elements)) = udf_parts(&doc) else { bail!(crate::tr::tr("Belgede metin bulunamadı")) };
+    let mut out = String::new();
+    udf_blocks(elements, &units, &mut UdfLists::default(), &mut out);
+    Ok(out)
+}
+
+/// The notes of `comments.xml`, one line each: who wrote it, then the note. Empty when it cannot be read.
+fn udf_notes(xml: &str) -> Vec<String> {
+    let Ok(doc) = roxmltree::Document::parse(xml) else { return Vec::new() };
+    let Some((units, elements)) = udf_parts(&doc) else { return Vec::new() };
+    elements
+        .children()
+        .filter(|c| c.tag_name().name() == "comment")
+        .filter_map(|c| {
+            let text = c.children().filter(|p| p.tag_name().name() == "paragraph").map(|p| udf_para(p, &units)).collect::<Vec<_>>().join(" ");
+            let text = text.trim();
+            (!text.is_empty()).then(|| match attr(c, "usr").map(str::trim).filter(|u| !u.is_empty()) {
+                Some(who) => format!("- **{}:** {text}", esc(who)),
+                None => format!("- {text}"),
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- xlsx
@@ -724,6 +923,85 @@ mod tests {
         zip_of(&p, &[("ppt/slides/slide1.xml", &slide("Giriş", "ilk madde")), ("ppt/slides/slide2.xml", &slide("Sonuç", "son"))]);
         let Doc::Markdown(md) = read(&p, Kind::Pptx, &|s| s.to_string()).unwrap() else { panic!() };
         assert_eq!(md, "## 1. Giriş\n\n- ilk madde\n\n## 2. Sonuç\n\n- son\n\n");
+    }
+
+    /// A UYAP document in the shape of the samples a law office sent: one text, and elements that point into it.
+    #[test]
+    fn a_uyap_document_becomes_markdown() {
+        // the text, as the editor keeps it: every paragraph ends with a line feed of its own run; "ş" and "İ" are one UTF-16 unit
+        // each and "😀" two, so the offsets below are units, not bytes and not characters
+        let text = "Esas No: 2026/1\nderin\nBAŞLIK\nDAVACI\t: Ali 😀 Veli\nSilinen söz kalır\nbir\naçıklama\niki\nalt\nmadde\n\u{200b}\nA\nB\nC\n\u{200b}\nİkinci sayfa\n";
+        let off = |needle: &str| text[..text.find(needle).unwrap()].encode_utf16().count();
+        let len = |s: &str| s.encode_utf16().count();
+        let run = |s: &str, more: &str| format!(r#"<content resolver="hvl-default" {more} startOffset="{}" length="{}"/>"#, off(s), len(s));
+        let content = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" ?>
+
+<template format_id="1.8" >
+<content><![CDATA[{text}]]></content><properties><pageFormat mediaSizeName="1"/></properties>
+<elements resolver="hvl-default" >
+<header startPage="2"><paragraph>{}</paragraph></header>
+<paragraph Numbered="true" ListLevel="3" ListId="4">{}</paragraph>
+<paragraph Alignment="1">{}</paragraph>
+<paragraph>{}<tab resolver="hvl-default" startOffset="{}" length="1"/>{}</paragraph>
+<paragraph>{}{}</paragraph>
+<paragraph Numbered="true" NumberType="NUMBER_TYPE_NUMBER_TRE" ListLevel="1" ListId="7">{}</paragraph>
+<paragraph>{}</paragraph>
+<paragraph Numbered="true" NumberType="NUMBER_TYPE_NUMBER_TRE" ListLevel="1" ListId="7">{}</paragraph>
+<paragraph Numbered="true" NumberType="NUMBER_TYPE_NUMBER_TRE" ListLevel="2" ListId="7">{}</paragraph>
+<paragraph Bulleted="true" BulletType="BULLET_TYPE_ELLIPSE" ListLevel="1" ListId="9">{}</paragraph>
+<table tableName="Sabit" columnCount="2" columnSpans="170,100"><row rowType="dataRow"><cell><paragraph>{}</paragraph></cell><cell><paragraph>{}</paragraph></cell></row><row columnSpans="270"><cell><paragraph>{}</paragraph></cell></row></table>
+<page-break><paragraph></paragraph></page-break>
+<paragraph>{}</paragraph>
+<footer pageNumber-spec="x"><paragraph></paragraph></footer>
+</elements>
+<styles><style name="default" family="Dialog" size="12" /></styles>
+</template>"#,
+            run("Esas No: 2026/1", ""),
+            run("derin", ""),
+            run("BAŞLIK", r#"bold="true""#),
+            run("DAVACI", r#"bold="true" underline="true""#),
+            off("\t"),
+            run(": Ali 😀 Veli", ""),
+            run("Silinen söz", r#"strikethrough="true""#),
+            run(" kalır", r#"italic="true""#),
+            run("bir", ""),
+            run("açıklama", ""),
+            run("iki", ""),
+            run("alt", ""),
+            run("madde", ""),
+            run("A", ""),
+            run("B", r#"bold="true""#),
+            run("C", ""),
+            run("İkinci sayfa", ""),
+        );
+        let notes = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<template format_id="1.8" ><content><![CDATA[Bu kısım önemli
+]]></content>
+<elements resolver="hvl-default" ><comment type="1" strtOffs="3" endOffs="9" indx="0" time="1" usr="Deneme Büro"><paragraph><content startOffset="0" length="16"/></paragraph></comment></elements>
+</template>"#;
+        let p = tmp("a.udf");
+        zip_of(&p, &[("content.xml", &content), ("comments.xml", notes), ("sign.sgn", "x")]);
+        assert_eq!(kind_of("udf", b"PK\x03\x04"), Some(Kind::Udf));
+        assert_eq!(kind_of("udf", b"not a zip"), None);
+        let Doc::Markdown(md) = read(&p, Kind::Udf, &|s| s.to_string()).unwrap() else { panic!() };
+        assert_eq!(
+            md,
+            "Esas No: 2026/1\n\n1. derin\n\n**BAŞLIK**\n\n**DAVACI**\t: Ali 😀 Veli\n\n~~Silinen söz~~ *kalır*\n\n1. bir\n\naçıklama\n\n2. iki\n\n   1. alt\n\n- madde\n\n| A | **B** |\n| --- | --- |\n| C |  |\n\n---\n\nİkinci sayfa\n\n### Notlar\n\n- **Deneme Büro:** Bu kısım önemli\n\n*Belgede bir imza var (doğrulanmadı)*\n\n"
+        );
+        // no notes and no signature: neither is said; a zip that is no UYAP document says so and does not panic
+        let p = tmp("b.udf");
+        zip_of(&p, &[("content.xml", &content)]);
+        let Doc::Markdown(md) = read(&p, Kind::Udf, &|s| s.to_string()).unwrap() else { panic!() };
+        assert!(md.ends_with("İkinci sayfa\n\n"), "{md}");
+        let p = tmp("c.udf");
+        zip_of(&p, &[("content.xml", "<template><elements/></template>"), ("other.xml", "<a/>")]);
+        assert!(read(&p, Kind::Udf, &|s| s.to_string()).is_err());
+        // an element that points past the end of the text gives what there is
+        let p = tmp("d.udf");
+        zip_of(&p, &[("content.xml", r#"<template><content><![CDATA[kısa]]></content><elements><paragraph><content startOffset="2" length="900"/></paragraph><paragraph><content startOffset="900" length="5"/></paragraph></elements></template>"#)]);
+        let Doc::Markdown(md) = read(&p, Kind::Udf, &|s| s.to_string()).unwrap() else { panic!() };
+        assert_eq!(md, "sa\n\n");
     }
 
     #[test]

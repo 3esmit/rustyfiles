@@ -92,9 +92,7 @@ pub mod dock {
         }
     }
     pub mod size_pref {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-        #[serde(rename_all = "lowercase")]
-        pub enum DockSizePref { Small, #[default] Medium, Large, ExtraLarge }
+        pub use rf_settings::size_pref::*;
     }
     pub mod size_slider {
         use gpui_kit::*;
@@ -285,6 +283,12 @@ pub mod glass_watch {
         pub fn tick(&mut self) -> bool { false }
         pub fn release(&mut self) {}
     }
+    #[derive(Default)]
+    pub struct WindowGlass;
+    impl WindowGlass {
+        pub fn notify_shown(&self) {}
+        pub fn sync<T: 'static>(&mut self, _want: bool, _dark: bool, _base: WindowBackgroundAppearance, _window: &mut Window, _cx: &mut Context<T>, _field: fn(&mut T) -> &mut WindowGlass) {}
+    }
     pub fn watch<T: 'static>(_cx: &mut Context<T>, _glass: fn(&mut T) -> Option<&mut PopupGlass>) -> Task<()> {
         Task::ready(())
     }
@@ -325,6 +329,7 @@ pub mod picker {
     pub(crate) fn renamed_for_type(_name: &str, _old: &str, _new: &str) -> Option<String> { None }
     pub(crate) fn cancel(_ws: &mut Workspace, _window: &mut Window) {}
     pub(crate) fn answer_cancel(_ws: &mut Workspace) {}
+    pub(crate) fn pasted_text(_ws: &mut Workspace, _text: &str, _window: &mut Window, _cx: &mut Context<Workspace>) {}
     pub(crate) fn picked(_ws: &mut Workspace, _paths: Vec<PathBuf>, _window: &mut Window, _cx: &mut Context<Workspace>) {}
     pub(crate) fn accept(_ws: &mut Workspace, _window: &mut Window, _cx: &mut Context<Workspace>) {}
     pub(crate) fn pick_address_file(_ws: &mut Workspace, _tab: Entity<FolderView>, _path: PathBuf, _window: &mut Window, _cx: &mut Context<Workspace>) {}
@@ -359,6 +364,7 @@ pub mod installer {
         UpToDate,
         Available(String),
         Downloading(String, u8),
+        Preparing(String),
         Ready(String),
         Failed(String),
     }
@@ -367,9 +373,8 @@ pub mod installer {
     pub fn version() -> String { env!("CARGO_PKG_VERSION").to_string() }
     pub fn version_full() -> String { format!("{}-linux", env!("CARGO_PKG_VERSION")) }
     pub fn state() -> State { State::NotInstalled }
-    pub fn set_beta_updates(_on: bool) {}
+    pub fn set_update_channel(_channel: crate::settings::UpdateChannel) {}
     pub fn is_beta(_version: &str) -> bool { false }
-    pub fn takes_betas(_switch_on: bool, _this_version: &str) -> bool { false }
     pub fn is_important(_version: &str) -> bool { false }
     pub fn ready_since() -> Option<std::time::Instant> { None }
     pub fn busy() -> bool { false }
@@ -378,7 +383,10 @@ pub mod installer {
     pub fn check(_download: bool) {}
     pub fn download_available() {}
     pub fn restart_to_update() {}
+    pub fn restart_to_update_saving(_cx: &mut App) {}
     pub fn count_start(_cx: &mut App) {}
+    pub fn count_window_from_none(_cx: &mut App) {}
+    pub fn ask_first_start(_cx: &mut App) {}
     pub fn donate_due(_s: &crate::settings::Settings) -> bool { false }
     pub fn star_due(_s: &crate::settings::Settings) -> bool { false }
     pub fn donate_answered(_s: &mut crate::settings::Settings, _donated: bool) {}
@@ -394,6 +402,8 @@ pub mod shell_view {
     pub fn copy_ftp(_cx: &mut gpui_kit::App, _items: Vec<(String, bool)>, _cut: bool) {}
     pub fn copy_items(_cx: &mut gpui_kit::App, _items: Vec<rf_win::shellfolder::ShellChild>, _cut: bool) {}
     pub fn device_copy_pending() -> bool { false }
+    // (cutting from a server and pasting there moves on the server; Linux keeps no pending server cut)
+    pub fn take_pending_server_cut(_dir_url: &str) -> Option<Vec<String>> { None }
     pub fn read_only_notice(_cx: &mut gpui_kit::App) {}
     pub fn sftp_read_only_notice(_cx: &mut gpui_kit::App) {}
     pub fn take_server_cut(_pasted: &[PathBuf], _dir_url: &str) -> Option<Vec<String>> { None }

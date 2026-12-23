@@ -55,12 +55,43 @@ fn sql_for(root: &Path, query: &str, max: usize) -> anyhow::Result<String> {
         let restrict = wide(format!("AND SCOPE='file:{scope}'"));
         helper.SetQueryWhereRestrictions(PCWSTR(restrict.as_ptr()))?;
         helper.SetQueryMaxResults(max.min(i32::MAX as usize) as i32)?;
-        let q = wide(query);
+        let q = wide(canonical_keywords(query));
         let sql = helper.GenerateSQLFromUserQuery(PCWSTR(q.as_ptr()))?;
         let s = sql.to_string()?;
         CoTaskMemFree(Some(sql.0 as *const _));
         Ok(s)
     }
+}
+
+/// `query` with `content:` written as the property's canonical name, `System.Search.Contents:`.
+///
+/// WHY (`content:word` found nothing on a Finnish Windows where `sisältö:word` found the files): the query helper reads property
+/// keywords in the language of Windows, so on a Finnish Windows only `sisältö:` is the content keyword and `content:word` went into the SQL as the
+/// word "content:word" (`CONTAINS(*,'"content:word*"')`, 0 hits). The canonical name is read in every language: measured on a Finnish
+/// Windows 11, `System.Search.Contents:word` gave the same SQL and the same hits as `sisältö:word`. Words in double quotes are left
+/// as they are. Pure.
+fn canonical_keywords(query: &str) -> String {
+    const KEYWORD: &str = "content:";
+    let mut out = String::with_capacity(query.len() + 16);
+    let mut quoted = false;
+    let mut at_start = true;
+    let mut rest = query;
+    while let Some(c) = rest.chars().next() {
+        if !quoted && at_start && rest.get(..KEYWORD.len()).is_some_and(|k| k.eq_ignore_ascii_case(KEYWORD)) {
+            out.push_str("System.Search.Contents:");
+            rest = &rest[KEYWORD.len()..];
+            at_start = false;
+            continue;
+        }
+        if c == '"' {
+            quoted = !quoted;
+        }
+        // (a keyword starts a word: after a space, a bracket or a "-" that starts a word itself, as in "-content:x")
+        at_start = c.is_whitespace() || c == '(' || (c == '-' && at_start);
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 // Row buffer layout (one binding per column: value, length, status).
@@ -218,6 +249,19 @@ mod tests {
         assert_eq!(path_of_item_url("file://nas/share/x.txt"), Some(PathBuf::from(r"\\nas\share\x.txt")));
         assert_eq!(path_of_item_url("mapi://something"), None);
         assert_eq!(path_of_item_url("file:"), None);
+    }
+
+    /// `content:` reaches the query helper by the canonical name, which it reads in every language (not only English).
+    #[test]
+    fn content_is_asked_by_its_canonical_name() {
+        assert_eq!(canonical_keywords("content:Kardex"), "System.Search.Contents:Kardex");
+        assert_eq!(canonical_keywords(r#"CONTENT:"due date" kind:document"#), r#"System.Search.Contents:"due date" kind:document"#);
+        assert_eq!(canonical_keywords("report (content:x OR -content:y)"), "report (System.Search.Contents:x OR -System.Search.Contents:y)");
+        // not a keyword: inside a word, inside quotes, the localized keyword, nothing
+        assert_eq!(canonical_keywords("mycontent:x"), "mycontent:x");
+        assert_eq!(canonical_keywords("foo-content:x"), "foo-content:x");
+        assert_eq!(canonical_keywords(r#""content:x" sisältö:y"#), r#""content:x" sisältö:y"#);
+        assert_eq!(canonical_keywords(""), "");
     }
 
     /// The real search on this PC finds files whose paths exist: the display path ("Desktop" for "Masaüstü") would not.

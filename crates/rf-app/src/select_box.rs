@@ -45,12 +45,21 @@ pub struct Choice {
     pub label: SharedString,
     pub selected: bool,
     pub disabled: bool,
+    /// A row that stands out from the others (the built-in font among the installed ones): its label is written in this
+    /// typeface, in the accent colour, with a small "Built in" mark after it.
+    pub featured: Option<SharedString>,
     pub run: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
 impl Choice {
     pub fn new(label: impl Into<SharedString>, selected: bool, run: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        Self { label: label.into(), selected, disabled: false, run: Rc::new(run) }
+        Self { label: label.into(), selected, disabled: false, featured: None, run: Rc::new(run) }
+    }
+
+    /// Makes the row stand out: its label in the typeface `face`, accent coloured, with the "Built in" mark.
+    pub fn featured(mut self, face: impl Into<SharedString>) -> Self {
+        self.featured = Some(face.into());
+        self
     }
 
     /// Marks this choice as unavailable (dimmed, unclickable, skipped by keyboard navigation).
@@ -60,15 +69,39 @@ impl Choice {
     }
 }
 
+struct OpenPopup {
+    window: AnyWindowHandle,
+    owner: AnyWindowHandle,
+    key: SharedString,
+    field: Bounds<Pixels>,
+    owner_origin: Point<Pixels>,
+}
+
 /// The open popup (one at a time), and which field closed one last: a click on the field that
 /// owns the open popup first deactivates the popup (closing it); that same click must not
 /// reopen it.
 #[derive(Default)]
 struct Host {
-    open: Option<AnyWindowHandle>,
+    open: Option<OpenPopup>,
     closed: Option<(SharedString, Instant)>,
 }
 impl Global for Host {}
+
+/// Whether a dropdown trigger or its parent window moved enough (> 1 logical px) that an anchored popup would detach.
+fn anchor_moved(open_field: Bounds<Pixels>, now_field: Bounds<Pixels>, open_origin: Point<Pixels>, now_origin: Point<Pixels>) -> bool {
+    (f32::from(open_field.origin.x) - f32::from(now_field.origin.x)).abs() > 1.0
+        || (f32::from(open_field.origin.y) - f32::from(now_field.origin.y)).abs() > 1.0
+        || (f32::from(open_field.size.width) - f32::from(now_field.size.width)).abs() > 1.0
+        || (f32::from(open_field.size.height) - f32::from(now_field.size.height)).abs() > 1.0
+        || (f32::from(open_origin.x) - f32::from(now_origin.x)).abs() > 1.0
+        || (f32::from(open_origin.y) - f32::from(now_origin.y)).abs() > 1.0
+}
+
+fn popup_moved_for(key: &SharedString, owner: AnyWindowHandle, field: Bounds<Pixels>, owner_origin: Point<Pixels>, cx: &App) -> bool {
+    cx.try_global::<Host>().and_then(|h| h.open.as_ref()).is_some_and(|p| {
+        p.owner == owner && p.key == *key && anchor_moved(p.field, field, p.owner_origin, owner_origin)
+    })
+}
 
 /// The field. `choices` is asked when it is clicked.
 pub fn select_box(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
@@ -109,10 +142,25 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
     } else {
         (base.px_3().rounded(theme::RADIUS_SM).bg(p.hover).border_1().border_color(p.border).hover(|s| s.border_color(p.text_tertiary)), L::ChevronsUpDown)
     };
+    let key_seen = key.clone();
     field
         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label.into()))
         .child(Icon::new(chevron).size(px(14.)).text_color(p.text_secondary))
-        .child(canvas(move |b, _, _| seen.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+        .child(
+            canvas(
+                move |b, window, cx| {
+                    seen.set(b);
+                    if popup_moved_for(&key_seen, window.window_handle(), b, window.bounds().origin, cx) {
+                        close_open(cx);
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
         .on_click(move |_, window, cx| {
             let key = key.clone();
             let just_closed = cx
@@ -254,29 +302,39 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
         ..Default::default()
     };
     let opaque = matches!(background, WindowBackgroundAppearance::Opaque);
+    let key_open = key.clone();
     let opened = cx.open_window_sync(opts, move |w, cx| {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(h) = w.window_handle() {
-            if let RawWindowHandle::Win32(h) = h.as_raw() {
-                rf_win::window::set_dark_mode(h.hwnd.get(), dark);
-                crate::glass::keep_out_of_capture(h.hwnd.get());
-            }
-        }
-        cx.new(|cx| SelectView::new(key, choices, search, main, liquid.then_some(dark), opaque, w, cx))
+        let hwnd = theme::style_popup(w, cx, dark, liquid);
+        crate::glass::keep_out_of_capture(hwnd);
+        cx.new(|cx| SelectView::new(key_open, choices, search, main, liquid.then_some(dark), opaque, w, cx))
     });
     match opened {
         Ok(h) => {
             // the app window keeps its active look while the popup has the keyboard
             gpui_platform_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
-            cx.default_global::<Host>().open = Some(h.into());
+            cx.default_global::<Host>().open = Some(OpenPopup {
+                window: h.into(),
+                owner: main,
+                key,
+                field,
+                owner_origin: win.origin,
+            });
         }
         Err(e) => log::warn!("select popup: {e:#}"),
     }
 }
 
+/// Closes the open popup if it belongs to `owner` (used when a scrollable container moves).
+pub(crate) fn close_open_for(owner: AnyWindowHandle, cx: &mut App) {
+    if cx.try_global::<Host>().and_then(|h| h.open.as_ref()).is_some_and(|p| p.owner == owner) {
+        close_open(cx);
+    }
+}
+
 /// Closes the open popup (if any), after the current update.
 fn close_open(cx: &mut App) {
-    let Some(w) = cx.default_global::<Host>().open.take() else { return };
+    let Some(p) = cx.default_global::<Host>().open.take() else { return };
+    let w = p.window;
     gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
     cx.defer(move |cx| {
         let _ = w.update(cx, |_, window, _| window.remove_window());
@@ -527,6 +585,27 @@ impl Render for SelectView {
                 .whitespace_nowrap()
                 .when(disabled, |d| d.text_color(p.text_tertiary))
                 .child(c.label.clone());
+            // a featured row: its own typeface, the accent colour, and a mark after the name
+            let label = match &c.featured {
+                Some(face) if !disabled => h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().font_family(face.clone()).font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child(c.label.clone()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .rounded_full()
+                            .bg(p.accent.opacity(0.14))
+                            .text_xs()
+                            .text_color(p.accent)
+                            .child(crate::t!("Yerleşik")),
+                    )
+                    .into_any_element(),
+                _ => label.into_any_element(),
+            };
             list = list.child(if liquid {
                 // the tick at the leading edge, the others make room for it; no fill of its own: the capsule behind is the highlight
                 row.px_3()
@@ -575,7 +654,7 @@ impl Render for SelectView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Choice, filter, first_enabled_index, fold, initial_hl, nearest_enabled, next_enabled};
+    use super::{Choice, anchor_moved, filter, first_enabled_index, fold, initial_hl, nearest_enabled, next_enabled};
     use gpui_kit::SharedString;
 
     #[test]
@@ -649,5 +728,35 @@ mod tests {
         assert_eq!(initial_hl(&[], &choices), 0);
         assert_eq!(next_enabled(&[], &choices, 0, 1), None);
         assert_eq!(nearest_enabled(&[], &choices, 0, true), None);
+    }
+
+    #[test]
+    fn anchor_moved_ignores_subpixel_jitter_and_catches_scroll_or_move() {
+        use gpui_kit::{Bounds, point, px, size};
+        let field = Bounds::new(point(px(600.), px(220.)), size(px(180.), px(32.)));
+        let origin = point(px(100.), px(80.));
+        assert!(!anchor_moved(field, field, origin, origin));
+        // Sub-pixel rounding never dismisses a freshly opened popup
+        assert!(!anchor_moved(
+            field,
+            Bounds::new(point(px(600.5), px(220.75)), size(px(180.5), px(32.25))),
+            origin,
+            point(px(100.5), px(80.5)),
+        ));
+        // Scrolling the parent page moves the trigger vertically
+        assert!(anchor_moved(
+            field,
+            Bounds::new(point(px(600.), px(160.)), size(px(180.), px(32.))),
+            origin,
+            origin,
+        ));
+        // Resizing the trigger or moving the parent window also detaches the popup
+        assert!(anchor_moved(
+            field,
+            Bounds::new(point(px(600.), px(220.)), size(px(220.), px(32.))),
+            origin,
+            origin,
+        ));
+        assert!(anchor_moved(field, field, origin, point(px(140.), px(80.))));
     }
 }

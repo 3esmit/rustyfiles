@@ -3,6 +3,37 @@
 
 use gpui_kit::App;
 
+/// `RUSTYFILES_GPU_LOG=1`: a line every five seconds with this process's dedicated and shared GPU memory, so the tray
+/// process's figure (about 590 MB dedicated with no window open, measured 2026-12-19) can be watched across opening a folder
+/// of pictures and closing to the tray, and compared with a run where caches are cleared. Off unless asked: no thread, no
+/// DXGI factory, nothing in the log.
+pub(crate) fn start_gpu_log() {
+    if std::env::var_os("RUSTYFILES_GPU_LOG").is_none() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("gpu-log".into()).spawn(|| {
+        let started = std::time::Instant::now();
+        loop {
+            log_gpu(&format!("gpu: +{}s", started.elapsed().as_secs()));
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+    });
+}
+
+fn log_gpu(when: &str) {
+    if std::env::var_os("RUSTYFILES_GPU_LOG").is_none() {
+        return;
+    }
+    match rf_win::memory::gpu_memory() {
+        Some(g) => log::info!("{when}: dedicated {} MB, shared {} MB", mb(g.dedicated), mb(g.shared)),
+        None => log::info!("{when}: DXGI would not say"),
+    }
+}
+
+fn mb(bytes: u64) -> u64 {
+    bytes / (1024 * 1024)
+}
+
 /// What to do once no main window is open any more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Next {
@@ -35,6 +66,10 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
     if what == Next::Nothing {
         return;
     }
+    // (issue 3699: a window that was slow to go leaves a line that says how slow, with the steps' own lines before it)
+    if let Some(took) = crate::workspace::close_took().filter(|t| t.as_millis() >= 300) {
+        log::warn!("close: the last window was gone {} ms after it was asked to close", took.as_millis());
+    }
     crate::hover_tip::shutdown(cx);
     // menus / flyouts left behind go too
     for w in cx.windows() {
@@ -42,6 +77,7 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
     }
     match what {
         Next::StayInBackground => {
+            log_gpu("gpu: last window closed, staying in the tray");
             crate::activate_main_services(cx);
             let s = cx.global::<crate::settings::Settings>().clone();
             std::thread::spawn(move || s.save());
@@ -52,7 +88,9 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
                 cx.background_executor().timer(std::time::Duration::from_secs(20)).await;
                 let still_idle = cx.update(|cx| !crate::workspace::any_main_window(cx) && !crate::shell::desktop::window_open(cx));
                 if still_idle {
+                    log_gpu("gpu: 20 s in the tray, before the working set trim");
                     cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;
+                    log_gpu("gpu: 20 s in the tray, after the working set trim");
                 }
             })
             .detach();
@@ -64,6 +102,12 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_bytes_read_as_whole_megabytes() {
+        assert_eq!(mb(0), 0);
+        assert_eq!(mb(590 * 1024 * 1024 + 999), 590);
+    }
 
     #[test]
     fn an_open_window_keeps_the_app_whatever_else_is_set() {

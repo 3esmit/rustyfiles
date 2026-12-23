@@ -118,8 +118,11 @@ pub fn apply_to_windows(wanted: Option<&str>) -> usize {
         unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
         let mut name = [0u16; 32];
         let n = unsafe { GetClassNameW(h, &mut name) };
-        // gpui's window class; the dock's and the desktop's windows are of it too and take the icon harmlessly
-        if pid == unsafe { GetCurrentProcessId() } && String::from_utf16_lossy(&name[..n.max(0) as usize]) == "Zed::Window" {
+        // gpui's window class; the dock's and the desktop's windows are of it too and take the icon harmlessly. rf-gpui names it
+        // "GPUI::Window"; the old fork's "Zed::Window" stayed here, so no window was found and the setting changed only the shortcuts
+        // (Discord, 2026-12-20: "App icon fails to change")
+        let class = String::from_utf16_lossy(&name[..n.max(0) as usize]);
+        if pid == unsafe { GetCurrentProcessId() } && (class == "GPUI::Window" || class == "Zed::Window") {
             out.push(h.0 as isize);
         }
         BOOL(1)

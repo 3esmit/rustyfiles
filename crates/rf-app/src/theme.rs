@@ -13,6 +13,8 @@ pub struct Palette {
     pub titlebar_bg: Hsla,
     pub sidebar_bg: Hsla,
     pub content_bg: Hsla,
+    /// Optional address bar background from `theme.toml` (`address_bar_bg`, issue 4162); falls back to `content_bg`.
+    pub address_bar_bg: Option<Hsla>,
     pub address_bg: Hsla,
     pub toolbar_bg: Hsla,
     /// Opaque surface for menus, dialogs and inputs that float over other content.
@@ -144,6 +146,7 @@ impl Palette {
             titlebar_bg: hexa(0xEBEBEB, 0.0),
             sidebar_bg: hexa(0xFFFFFF, 0.0),
             content_bg: hexa(0xFFFFFF, 0.50),
+            address_bar_bg: None,
             address_bg: hexa(0x000000, 0.0),
             toolbar_bg: hexa(0x000000, 0.0),
             card_bg: hex(0xF9F9F9),
@@ -175,6 +178,7 @@ impl Palette {
             titlebar_bg: hexa(0x000000, 0.0),
             sidebar_bg: hexa(0x000000, 0.0),
             content_bg: hex(0x000000),
+            address_bar_bg: None,
             address_bg: hexa(0x000000, 0.0),
             toolbar_bg: hexa(0x000000, 0.0),
             card_bg: hex(0x0A0A0A),
@@ -206,6 +210,7 @@ impl Palette {
             // darker than Fluent's LayerFill (#3A3A3A 30%), close to Explorer's content pane
             // (~#1B1B1B over Mica): calmer, less desktop tint behind the files
             content_bg: hexa(0x141414, 0.45),
+            address_bar_bg: None,
             address_bg: hexa(0x000000, 0.0),
             toolbar_bg: hexa(0x000000, 0.0),
             card_bg: hex(0x2C2C2C),
@@ -346,6 +351,11 @@ impl Palette {
         self.window_bg = solid_window_bg(&self, black_popups());
         self
     }
+
+    /// Address bar background: `address_bar_bg` from `theme.toml` when set, else `content_bg` (issue 4162).
+    pub fn address_bar_fill(&self) -> Hsla {
+        self.address_bar_bg.unwrap_or(self.content_bg)
+    }
 }
 
 /// The plain window ground of the "Solid" material: Windows 11's own colour, or pure black on the Black theme.
@@ -408,6 +418,36 @@ pub fn cleartype_material(wanted: WindowBackgroundAppearance) -> WindowBackgroun
     if cleartype_solid() { WindowBackgroundAppearance::Opaque } else { window_material(wanted) }
 }
 
+/// The material of the Properties window. On Linux there are no system materials, so [`cleartype_material`] is always opaque, yet the
+/// main window still shows Acrylic as a plain see-through window (`main_window_material`); Properties follows it, or it stayed solid
+/// beside a see-through main window. Windows keeps asking [`cleartype_material`] (Windows 10 has Acrylic in the main window only, issue 78).
+pub fn properties_material() -> WindowBackgroundAppearance {
+    if properties_acrylic() { WindowBackgroundAppearance::Blurred } else { cleartype_material(WindowBackgroundAppearance::MicaBackdrop) }
+}
+
+/// Whether Properties is see-through now: see [`properties_material`].
+pub fn properties_acrylic() -> bool {
+    properties_acrylic_for(cfg!(target_os = "linux"), crate::settings::backdrop_kind(), black_popups())
+}
+
+/// Pure check behind [`properties_acrylic`]. The Black theme stays opaque, as in the main window.
+fn properties_acrylic_for(linux: bool, kind: crate::settings::BackdropPref, black: bool) -> bool {
+    linux && !black && kind == crate::settings::BackdropPref::Acrylic
+}
+
+/// Whether the Properties and HyperDownload windows get HyperGlass now: the same switch as the main window (the Glass material, or
+/// `RUSTYFILES_GLASS=1` for one run), never in the Black theme, and only where the engine runs (Windows). They open on Mica and
+/// turn see-through once the engine has drawn (`glass_watch::WindowGlass`).
+pub fn window_glass() -> bool {
+    let kind = if crate::glass::forced() { crate::settings::BackdropPref::Glass } else { crate::settings::backdrop_kind() };
+    window_glass_for(cfg!(windows), kind, crate::settings::glass_available(), black_popups())
+}
+
+/// Pure check behind [`window_glass`].
+fn window_glass_for(windows: bool, kind: crate::settings::BackdropPref, available: bool, black: bool) -> bool {
+    windows && available && !black && kind == crate::settings::BackdropPref::Glass
+}
+
 /// Whether [`cleartype_material`] makes windows opaque now.
 pub fn cleartype_solid() -> bool {
     crate::settings::solid_cleartype() && crate::settings::solid_backdrop()
@@ -433,6 +473,32 @@ pub fn main_window_material(wanted: WindowBackgroundAppearance) -> WindowBackgro
         WindowBackgroundAppearance::Blurred if !crate::settings::materials_available() => WindowBackgroundAppearance::Blurred,
         _ => window_material(wanted),
     }
+}
+
+/// Style an interactive popup. On Windows 10 the system cannot hide its border or round its corners (issue 4333).
+pub fn style_popup(window: &Window, cx: &mut App, dark: bool, small_corners: bool) -> isize {
+    let hwnd = crate::look::window::hwnd_of(window);
+    rf_win::window::set_dark_mode(hwnd, dark);
+    // GPUI 0.3.0 switches off the system border of every popup (`DWMWA_COLOR_NONE`). On Windows 11 that took the top line and the
+    // visible rounding off menus and flyouts, which had the system's border before. A popup that wants none sets it again after this
+    // call (issue 4925).
+    #[cfg(windows)]
+    if hwnd != 0 && rf_win::osver::build() >= 22000 {
+        rf_win::window::set_border_color(hwnd, 0xFFFF_FFFF);
+    }
+    #[cfg(windows)]
+    if hwnd != 0 && matches!(rf_win::osver::build(), 1..22000) {
+        let handle = window.window_handle();
+        // A frame change can call back into GPUI. Do it outside the update, and only while this popup is still open.
+        cx.spawn(async move |cx| {
+            if handle.update(cx, |_, w, _| crate::look::window::hwnd_of(w)).ok() == Some(hwnd) {
+                if let Err(e) = rf_win::window::fit_popup_frame(hwnd, if small_corners { 4 } else { 8 }) {
+                    log::warn!("popup frame: {e}");
+                }
+            }
+        }).detach();
+    }
+    hwnd
 }
 
 /// The material of a popup (a menu, a flyout, a drop-down list): real glass when it was opened from a window that shows glass,
@@ -609,7 +675,30 @@ pub fn command_bar_h(explorer: bool) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Palette, apply_explorer_light, glass_bar_wash, glass_washes, hex, solid_window_bg};
+    use super::{Palette, apply_explorer_light, glass_bar_wash, glass_washes, hex, properties_acrylic_for, solid_window_bg, window_glass_for};
+
+    #[test]
+    fn other_windows_get_glass_only_for_the_glass_material_on_windows_outside_black() {
+        use crate::settings::BackdropPref as B;
+        assert!(window_glass_for(true, B::Glass, true, false));
+        // no engine (Linux), the plain-fallback switch, or the Black theme: the window keeps its Mica as before
+        assert!(!window_glass_for(false, B::Glass, true, false));
+        assert!(!window_glass_for(true, B::Glass, false, false));
+        assert!(!window_glass_for(true, B::Glass, true, true));
+        for kind in [B::Mica, B::MicaAlt, B::Acrylic, B::Solid] {
+            assert!(!window_glass_for(true, kind, true, false));
+        }
+    }
+
+    #[test]
+    fn properties_is_see_through_only_for_acrylic_on_linux() {
+        use crate::settings::BackdropPref as B;
+        assert!(properties_acrylic_for(true, B::Acrylic, false));
+        assert!(!properties_acrylic_for(true, B::Acrylic, true));
+        assert!(!properties_acrylic_for(true, B::Mica, false));
+        assert!(!properties_acrylic_for(true, B::Solid, false));
+        assert!(!properties_acrylic_for(false, B::Acrylic, false));
+    }
 
     #[test]
     fn primary_dialog_hover_does_not_cover_the_fill_or_focus_ring() {

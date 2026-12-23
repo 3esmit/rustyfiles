@@ -25,13 +25,17 @@ pub struct Win {
     pub ours: bool,
     /// The desktop, the taskbar or another piece of the shell.
     pub shell: bool,
+    /// Too small to see or click (a few px a side): a window a program keeps shown for its own use, as Raycast's 2 x 2 one with a
+    /// taskbar style. Minimizing it hides nothing, and once minimized its size is no longer its own, so the Dock's running apps took
+    /// it for a real window and showed Raycast after Show Desktop.
+    pub speck: bool,
 }
 
 /// Whether the command minimizes the window. Show Desktop (Win+D) takes an app's window even without a minimize box, as Explorer's
 /// does: a game in borderless full screen or a launcher that draws its own frame has none, and stayed in front of the desktop (a
 /// Discord report, 2026-12-13). Minimize All (Win+M) leaves such a window, as Explorer's does.
 pub fn is_candidate(w: &Win, kind: Kind) -> bool {
-    w.visible && !w.cloaked && !w.tool_window && (w.minimizable || kind == Kind::ShowDesktop) && !w.minimized && !w.ours && !w.shell
+    w.visible && !w.cloaked && !w.tool_window && (w.minimizable || kind == Kind::ShowDesktop) && !w.minimized && !w.ours && !w.shell && !w.speck
 }
 
 /// What is true of a remembered window now.
@@ -150,7 +154,7 @@ mod tests {
     use super::*;
 
     fn win(h: Hwnd) -> Win {
-        Win { hwnd: h, visible: true, cloaked: false, tool_window: false, minimizable: true, minimized: false, ours: false, shell: false }
+        Win { hwnd: h, visible: true, cloaked: false, tool_window: false, minimizable: true, minimized: false, ours: false, shell: false, speck: false }
     }
     fn now(list: &[(Hwnd, bool, bool)]) -> Vec<Now> {
         list.iter().map(|(hwnd, exists, minimized)| Now { hwnd: *hwnd, exists: *exists, minimized: *minimized }).collect()
@@ -169,6 +173,19 @@ mod tests {
         let mut s = State::default();
         assert_eq!(s.minimize(Kind::MinimizeAll, &z), Action::Minimize { windows: vec![1, 9], raise_desktop: false });
         assert_eq!(s.remembered(), [1, 9]);
+    }
+
+    #[test]
+    fn a_window_too_small_to_see_is_left_alone() {
+        // Raycast's background window: 2 x 2 px, visible, with a taskbar style and no minimize box
+        let mut z = vec![win(1), win(2)];
+        z[1].speck = true;
+        z[1].minimizable = false;
+        let mut s = State::default();
+        assert_eq!(s.minimize(Kind::ShowDesktop, &z), Action::Minimize { windows: vec![1], raise_desktop: true });
+        let mut m = State::default();
+        z[1].minimizable = true;
+        assert_eq!(m.minimize(Kind::MinimizeAll, &z), Action::Minimize { windows: vec![1], raise_desktop: false });
     }
 
     #[test]

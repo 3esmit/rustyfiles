@@ -277,8 +277,8 @@ fn volume_of(letter: char, kind: DriveKind) -> Drive {
     let mut fs = [0u16; 261];
     let asked = unsafe { GetVolumeInformationW(PCWSTR(w.as_ptr()), Some(&mut label), None, None, None, Some(&mut fs)) };
     let has_vol = asked.is_ok();
-    // (only "not ready" is an empty slot: a card that can't be read, unformatted say, is listed so that it can be formatted)
-    let no_media = kind == DriveKind::Removable && asked.is_err_and(|e| e.code() == windows::Win32::Foundation::ERROR_NOT_READY.to_hresult());
+    // (only "not ready" / "no media" is an empty slot: a card that can't be read, unformatted say, is listed so that it can be formatted)
+    let no_media = kind == DriveKind::Removable && asked.as_ref().is_err_and(|e| is_no_media_hresult(e.code()));
     let (mut free, mut total) = (0u64, 0u64);
     if has_vol {
         unsafe {
@@ -287,6 +287,23 @@ fn volume_of(letter: char, kind: DriveKind) -> Drive {
     }
     let external = kind == DriveKind::Fixed && external_bus(letter);
     Drive { root: PathBuf::from(root), letter, label: from_wide(&label), kind, total, free, fs: from_wide(&fs), external, no_media }
+}
+
+fn is_no_media_hresult(code: windows::core::HRESULT) -> bool {
+    code == windows::Win32::Foundation::ERROR_NOT_READY.to_hresult()
+        || code == windows::Win32::Foundation::ERROR_NO_MEDIA_IN_DRIVE.to_hresult()
+}
+
+/// Whether the optical or removable drive `letter` currently has no media loaded, checked with one
+/// `GetVolumeInformationW` call. Used when `FindFirstFileExW` on a drive root fails with an ambiguous
+/// error such as `ERROR_INVALID_PARAMETER` (87) from a virtual or legacy optical/removable driver.
+pub(crate) fn has_no_media(letter: char) -> bool {
+    let root = format!("{letter}:\\");
+    let w = wide(&root);
+    unsafe { GetVolumeInformationW(PCWSTR(w.as_ptr()), None, None, None, None, None) }.is_err_and(|e| {
+        let c = e.code();
+        is_no_media_hresult(c) || c == windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult()
+    })
 }
 
 /// Whether drive `letter`'s disk sits on an outside bus: USB (7), IEEE 1394 (4), SD (12) or MMC (13). One query of the volume,

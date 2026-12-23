@@ -271,6 +271,24 @@
       "appearance": "dark"
     },
     {
+      "id": "rafo-ember",
+      "name": "Rafo Ember",
+      "author": "Jokwa",
+      "by": "community",
+      "version": "1.0.0",
+      "appearance": "dark",
+      "description": "Near-black with warm sand text, a muted salmon accent and pale gold selections, made for HyperGlass; its light side is tan.",
+      "colors": [
+        "#1A1D1E",
+        "#25292A",
+        "#D36468"
+      ],
+      "file": {
+        "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/zed/rafo-ember/theme.toml",
+        "sha256": "eae22d7260ba86989e3e49eb599550726eb6ecc58d2480ac449e9f52c7b18d33"
+      }
+    },
+    {
       "id": "0-protan-prism-theme--0-protan-prism",
       "name": "0 Protan Prism",
       "author": "Brian Ortega",

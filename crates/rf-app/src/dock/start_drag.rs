@@ -293,7 +293,7 @@ impl StartView {
         let from = rules::local_slot(c.picked.slot()?, c.first, c.count)?;
         let over = c.over.map(|s| rules::clamped_local_slot(s, c.first, c.count));
         let cell = *rules::cells_while_held(c.count, from, over).get(from)?;
-        Some(((cell % page::COLS) as f32, (cell / page::COLS) as f32))
+        Some(((cell % self.dims.cols) as f32, (cell / self.dims.cols) as f32))
     }
 
     /// The first slot and the number of tiles of the grid's page that is shown.
@@ -307,20 +307,20 @@ impl StartView {
         let b = self.drag.grid.get()?;
         let (first, count) = self.page_tiles();
         let local = rules::local_slot(slot, first, count)?;
-        Some(point(b.origin.x + px(CELL_W * (local % page::COLS) as f32), b.origin.y + px(page::TILE_H * (local / page::COLS) as f32)))
+        Some(point(b.origin.x + px(CELL_W * (local % self.dims.cols) as f32), b.origin.y + px(page::TILE_H * (local / self.dims.cols) as f32)))
     }
 
     fn grid_box(&self) -> Option<Grid> {
         let b = self.drag.grid.get()?;
         let (first, count) = self.page_tiles();
-        Some(Grid { origin: (f32::from(b.origin.x), f32::from(b.origin.y)), cell: (CELL_W, page::TILE_H), cols: page::COLS, rows: self.layout.rows, first, count })
+        Some(Grid { origin: (f32::from(b.origin.x), f32::from(b.origin.y)), cell: (CELL_W, page::TILE_H), cols: self.dims.cols, rows: self.layout.rows, first, count })
     }
 
     /// The rectangles a point is judged by. The grid is there only while the home page shows it.
     fn drag_scene(&self, window: &Window, cx: &App) -> Scene {
         let size = window.viewport_size();
         let grid = if self.page == Page::Home && self.query.trim().is_empty() { self.grid_box() } else { None };
-        Scene { viewport: (f32::from(size.width), f32::from(size.height)), grid, island: host::visible_glass_rect(Kind::Middle, cx) }
+        Scene { viewport: (f32::from(size.width), f32::from(size.height)), grid, island: host::visible_glass_rect(Kind::Middle, cx), left: host::visible_glass_rect(Kind::Left, cx) }
     }
 
     // ------------------------------------------------------------------ drawing: the probes
@@ -437,7 +437,7 @@ impl StartView {
             return;
         }
         let (first, count) = self.page_tiles();
-        let cells: Vec<(f32, f32)> = (0..count).map(|j| ((j % page::COLS) as f32, (j / page::COLS) as f32)).collect();
+        let cells: Vec<(f32, f32)> = (0..count).map(|j| ((j % self.dims.cols) as f32, (j / self.dims.cols) as f32)).collect();
         let duration = if crate::settings::animations() { rules::SLIDE_MS } else { 0 };
         let looking = picked.app().cloned();
         let shortcut = if picked.app().is_some() { Shortcut::Looking } else { Shortcut::Missing };
@@ -486,6 +486,7 @@ impl StartView {
 
     /// One look at the left button. False when the drag is over.
     fn poll_pointer(&mut self, cx: &mut Context<Self>) -> bool {
+        let cols = self.dims.cols;
         let Some(c) = self.drag.carry.as_mut() else { return false };
         // (the release itself is heard as a mouse event and ends the drag with its drop; a button that looks up for a few looks in a row
         // while no mouse event comes either is a lost pointer. Events that keep coming settle it: touch and pen do not set the button.)
@@ -498,7 +499,7 @@ impl StartView {
             && since.elapsed() >= REST
         {
             c.pending = None;
-            make_room(c, Some(slot));
+            make_room(c, Some(slot), cols);
             cx.notify();
         }
         true
@@ -511,13 +512,14 @@ impl StartView {
         let from = rules::local_slot(c.picked.slot()?, c.first, c.count)?;
         let hole = c.over.map(|s| rules::clamped_local_slot(s, c.first, c.count));
         let cell = *rules::cells_while_held(c.count, from, hole).get(onto)?;
-        Some(((cell % page::COLS) as f32, (cell / page::COLS) as f32))
+        Some(((cell % self.dims.cols) as f32, (cell / self.dims.cols) as f32))
     }
 
     /// The held thing is at `pos` (panel window coordinates): where it is, what that means, what to show.
     fn carry_to(&mut self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let scene = self.drag_scene(window, cx);
         let screen = geo::cursor().unwrap_or((i32::MIN, i32::MIN));
+        let cols = self.dims.cols;
         let Some(c) = self.drag.carry.as_mut() else { return };
         c.pos = pos;
         c.last_event = Instant::now();
@@ -544,7 +546,7 @@ impl StartView {
             c.pending = None;
         } else if over.is_none() {
             c.pending = None;
-            make_room(c, None);
+            make_room(c, None, cols);
         } else if c.pending.map(|(s, _)| s) != over {
             c.pending = over.map(|s| (s, Instant::now()));
         }
@@ -565,7 +567,16 @@ impl StartView {
                 _ => {}
             }
         }
-        crate::dock::drop_hint::set(fb == Feedback::DockTakes && !leave, cx);
+        // Where the thing in the hand can go is shown from the first step: each island that would take it is outlined, and the one
+        // under the pointer is lit (`drop_hint.rs`). Nothing once the system's own drag has it (`poll_over_island` goes on from there).
+        let from = c.picked.slot();
+        let takes_middle = !leave && rules::drop_for(item, Where::Island, from, system_ok) == rules::Drop::PinToDock;
+        let takes_left = !leave && rules::drop_for(item, Where::LeftIsland, from, system_ok) == rules::Drop::PinToLeft;
+        crate::dock::drop_hint::show(
+            crate::dock::drop_hint::hint(takes_middle, at == Where::Island),
+            crate::dock::drop_hint::hint(takes_left, at == Where::LeftIsland),
+            cx,
+        );
         show_feedback(fb);
         if let Some(copy) = hand {
             self.hand_to_system(vec![copy], app, cx);
@@ -615,7 +626,7 @@ impl StartView {
         let Some(c) = self.drag.carry.take() else { return };
         self.drag.poll = None;
         self.drag.shortcut_task = None;
-        crate::dock::drop_hint::set(false, cx);
+        crate::dock::drop_hint::clear(cx);
         // (the release ends a drag: it is not a click on whatever lies under it)
         self.drag.click.drag_ended();
         let at = rules::where_is((f32::from(ev.position.x), f32::from(ev.position.y)), screen, &scene);
@@ -635,6 +646,14 @@ impl StartView {
                 if let Some(app) = c.picked.app().cloned() {
                     crate::dock::own_pins::pin_start_app(app, cx);
                     // a drop outside the panel: the panel closes
+                    self.finish(cx);
+                }
+            }
+            // let go over the left island (a packaged app, which never becomes a file drag: a classic app's shortcut is a real file
+            // by then, and that island takes it as any dropped file, `left.rs`)
+            rules::Drop::PinToLeft => {
+                if let Some(app) = c.picked.app().cloned() {
+                    crate::dock::own_pins::pin_left_start_app(app, cx);
                     self.finish(cx);
                 }
             }
@@ -666,7 +685,7 @@ impl StartView {
     /// come is not a click.
     pub(super) fn cancel_drag(&mut self, cx: &mut Context<Self>) {
         if self.drag.cancel() {
-            crate::dock::drop_hint::set(false, cx);
+            crate::dock::drop_hint::clear(cx);
             cx.notify();
         }
     }
@@ -674,7 +693,7 @@ impl StartView {
     /// A new opening of the panel: no drag and no silenced click, and no hand-over to the system whose end was never heard.
     pub(super) fn reset_drag(&mut self, cx: &mut Context<Self>) {
         self.drag.reset_open();
-        crate::dock::drop_hint::set(false, cx);
+        crate::dock::drop_hint::clear(cx);
     }
 
     // ------------------------------------------------------------------ the system's file drag
@@ -696,7 +715,7 @@ impl StartView {
         self.drag.press = None;
         self.drag.shortcut_task = None;
         self.drag.click.drag_ended();
-        crate::dock::drop_hint::set(false, cx);
+        crate::dock::drop_hint::clear(cx);
         let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
         unsafe {
             // (the window holds the mouse from the press; the system's loop takes it itself)
@@ -726,7 +745,7 @@ impl StartView {
                 // (also when the shell thread's job was dropped without an answer: a hand-over that never ends would leave the panel with a
                 // dead keyboard and no drag)
                 me.drag.end_hand_over();
-                crate::dock::drop_hint::set(false, cx);
+                crate::dock::drop_hint::clear(cx);
                 let Ok((done, at)) = answer else {
                     log::warn!("start drag: the shell thread gave no answer to the file drag");
                     cx.notify();
@@ -758,7 +777,9 @@ impl StartView {
         if !self.drag.handed_over {
             return false;
         }
-        crate::dock::drop_hint::set(on_island(geo::cursor(), cx), cx);
+        // (an app's shortcut is in the system's hand: both islands take it, the left one as a dropped file)
+        let at = geo::cursor();
+        crate::dock::drop_hint::show(crate::dock::drop_hint::hint(true, on_island(at, cx)), crate::dock::drop_hint::hint(true, crate::dock::left::at_screen(at, cx)), cx);
         true
     }
 
@@ -832,11 +853,11 @@ impl StartView {
 }
 
 /// The tiles make room for the held one at slot `over` (`None`: none, they go back to their places).
-fn make_room(c: &mut Carry, over: Option<usize>) {
+fn make_room(c: &mut Carry, over: Option<usize>, cols: usize) {
     c.over = over;
     if let Some(from) = c.picked.slot().and_then(|s| rules::local_slot(s, c.first, c.count)) {
         let held_over = over.map(|s| rules::clamped_local_slot(s, c.first, c.count));
-        let cells: Vec<(f32, f32)> = rules::cells_while_held(c.count, from, held_over).into_iter().map(|cell| ((cell % page::COLS) as f32, (cell / page::COLS) as f32)).collect();
+        let cells: Vec<(f32, f32)> = rules::cells_while_held(c.count, from, held_over).into_iter().map(|cell| ((cell % cols) as f32, (cell / cols) as f32)).collect();
         c.slides.retarget(&cells, crate::dock::backdrop::now_ms());
     }
 }

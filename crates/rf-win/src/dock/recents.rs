@@ -52,13 +52,44 @@ pub enum Noted {
     Apps,
 }
 
+/// Whether a name or an identity names the Windows lock screen app: its program and its package both carry `LockApp`.
+/// Locking the PC runs it in front, so without this it is noted like an app the user chose and stands in the recent
+/// apps after unlocking (issue 4161). It is never a recent app and it cannot be started from the island either.
+fn is_lock_screen(text: &str) -> bool {
+    text.to_lowercase().contains("lockapp")
+}
+
+/// Whether the dock app is the lock screen, by its key or its name or what it starts.
+fn app_is_lock_screen(app: &DockApp) -> bool {
+    is_lock_screen(&app.key)
+        || is_lock_screen(&app.name)
+        || app.launch.as_ref().is_some_and(|launch| match launch {
+            super::model::Launch::Exe { path, .. } | super::model::Launch::Link(path) => is_lock_screen(&path.to_string_lossy()),
+            super::model::Launch::Packaged(id) => is_lock_screen(id),
+        })
+}
+
+/// Whether a remembered app is the lock screen, by its key or the name and identities its pin keeps.
+fn recent_is_lock_screen(recent: &Recent) -> bool {
+    is_lock_screen(&recent.key)
+        || is_lock_screen(&recent.app.name)
+        || recent.app.aumid.as_deref().is_some_and(is_lock_screen)
+        || recent.app.exe.as_deref().is_some_and(is_lock_screen)
+        || match &recent.app.launch {
+            LaunchRec::Exe { path, .. } | LaunchRec::Link { path } => is_lock_screen(&path.to_string_lossy()),
+            LaunchRec::Packaged { id } => is_lock_screen(id),
+        }
+}
+
 /// Takes the running apps of `items` into `list`: a new one comes in with `now_ms`, the one in front gets `now_ms`. The list stays
 /// newest first and at most [`KEPT`] long. An app that cannot be started again is not kept.
 pub fn note(list: &mut Vec<Recent>, items: &[DockItem], now_ms: u64) -> Noted {
     let before: Vec<String> = list.iter().map(|r| r.key.clone()).collect();
+    // a lock screen entry saved before this rule is dropped rather than kept standing
+    list.retain(|r| !recent_is_lock_screen(r));
     for item in items {
         let DockItem::App(app) = item else { continue };
-        if !app.running() {
+        if !app.running() || app_is_lock_screen(app) {
             continue;
         }
         match list.iter_mut().find(|r| r.key == app.key) {
@@ -102,7 +133,7 @@ fn same_app(a: &DockApp, r: &Recent) -> bool {
 pub fn idle(list: &[Recent], items: &[DockItem], elsewhere: &[String], limit: usize) -> Vec<DockApp> {
     let shown: Vec<&DockApp> = items.iter().filter_map(|i| if let DockItem::App(a) = i { Some(a) } else { None }).collect();
     list.iter()
-        .filter(|r| !elsewhere.contains(&r.key) && !shown.iter().any(|a| same_app(a, r)))
+        .filter(|r| !recent_is_lock_screen(r) && !elsewhere.contains(&r.key) && !shown.iter().any(|a| same_app(a, r)))
         .take(limit)
         .map(|r| {
             let pin = r.app.to_pinned();
@@ -140,6 +171,7 @@ pub fn load(path: &Path, exists: impl Fn(&Path) -> bool) -> Vec<Recent> {
     let mut apps: Vec<Recent> = file
         .apps
         .into_iter()
+        .filter(|r| !recent_is_lock_screen(r))
         .filter(|r| match &r.app.launch {
             LaunchRec::Exe { path, .. } | LaunchRec::Link { path } => exists(path),
             LaunchRec::Packaged { .. } => true,
@@ -223,6 +255,30 @@ mod tests {
         }
         assert_eq!(note(&mut list, &[app("idle", true, &[], false), dead, DockItem::Separator, DockItem::Place(Place::RecycleBin)], 500), Noted::Nothing);
         assert_eq!(keys(&list), ["b", "a"]);
+    }
+
+    #[test]
+    fn the_lock_screen_is_never_a_recent_app() {
+        let mut list = Vec::new();
+        // locking the PC puts LockApp in front: it is not noted and the app beside it still is
+        assert_eq!(note(&mut list, &[app("LockApp", false, &[1], true), app("a", false, &[2], true)], 100), Noted::Apps);
+        assert_eq!(keys(&list), ["a"]);
+        assert_eq!(idle(&list, &[], &[], SHOWN).iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        // an entry saved before this rule leaves on the next note and on load
+        let mut saved = list[0].clone();
+        saved.key = "microsoft.lockapp_cw5n1h2txyewy!lockapp".into();
+        saved.app.name = "LockApp".into();
+        saved.used_ms = 200;
+        list.push(saved);
+        assert!(idle(&list, &[], &[], SHOWN).iter().all(|a| a.name != "LockApp"), "never shown");
+        let dir = std::env::temp_dir().join(format!("rf-recents-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(FILE);
+        save(&path, &list).unwrap();
+        assert_eq!(keys(&load(&path, |_| true)), ["a"], "dropped on load");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(note(&mut list, &[], 300), Noted::Apps);
+        assert_eq!(keys(&list), ["a"], "dropped on note");
     }
 
     #[test]

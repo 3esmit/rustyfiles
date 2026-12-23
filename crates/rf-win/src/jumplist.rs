@@ -8,13 +8,15 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::UI::Shell::Common::{IObjectArray, IObjectCollection};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
-    DestinationList, EnumerableObjectCollection, ICustomDestinationList, IShellLinkW, ShellLink,
+    DestinationList, EnumerableObjectCollection, ICustomDestinationList, IShellLinkW, SHFILEINFOW,
+    SHGFI_ICONLOCATION, SHGetFileInfoW, ShellLink,
 };
 use windows::Win32::Storage::EnhancedStorage::PKEY_Title;
+use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::core::{Interface, PCWSTR};
 
 use crate::shell::ensure_com;
-use crate::wide::wide;
+use crate::wide::{from_wide, wide};
 
 /// Command-line switch of the "New window" task.
 pub const NEW_WINDOW_ARG: &str = "--new-window";
@@ -38,6 +40,50 @@ fn link(exe: &Path, args: &str, title: &str, icon: Option<(&str, i32)>) -> windo
         store.Commit()?;
         Ok(l)
     }
+}
+
+/// An icon file the list can point at. A missing file would leave the entry with no picture at all
+/// and a file on another computer is never opened for a picture here.
+fn usable_icon(file: PathBuf, index: i32, folder: &Path) -> Option<(String, i32)> {
+    if file.as_os_str().is_empty() || crate::folder_custom::icon_on_another_computer(&file, Some(folder)) || !file.exists() {
+        return None;
+    }
+    Some((file.to_string_lossy().into_owned(), index))
+}
+
+/// The icon the folder names in its own desktop.ini. The shell is asked only after this because it
+/// can hand back an older icon for a folder whose icon was changed while the program was running.
+fn custom_folder_icon(path: &Path) -> Option<(String, i32)> {
+    let attrs = std::fs::metadata(path).ok().map(|m| std::os::windows::fs::MetadataExt::file_attributes(&m))?;
+    if !crate::thumbs::folder_has_own_icon(attrs) {
+        return None;
+    }
+    let (file, index) = crate::folder_custom::folder_icon(path)?;
+    let file = PathBuf::from(crate::folder_custom::expand_env(&file));
+    let file = if file.is_relative() { path.join(file) } else { file };
+    usable_icon(file, index, path)
+}
+
+/// The icon location the shell gives the folder itself. This is what names the Downloads and
+/// Documents pictures when no desktop.ini followed the folder to where it stands now.
+fn shell_folder_icon(path: &Path) -> Option<(String, i32)> {
+    let w = wide(path);
+    let mut info = SHFILEINFOW::default();
+    let got = unsafe {
+        SHGetFileInfoW(PCWSTR(w.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut info), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_ICONLOCATION)
+    };
+    if got == 0 {
+        return None;
+    }
+    let file = from_wide(&info.szDisplayName);
+    usable_icon(PathBuf::from(crate::folder_custom::expand_env(&file)), info.iIcon, path)
+}
+
+/// The icon a folder entry in the list carries (issue 4452). Every entry used to point at the plain
+/// folder picture so a pinned Downloads folder and a folder with its own icon both looked plain.
+/// The plain picture stays only for a folder that gives no usable icon of its own.
+fn icon_of_folder(path: &Path, fallback: &str) -> (String, i32) {
+    custom_folder_icon(path).or_else(|| shell_folder_icon(path)).unwrap_or_else(|| (fallback.to_string(), 3))
 }
 
 /// A named group of folders in the jump list: `(title, folder)` each.
@@ -96,7 +142,7 @@ fn write(exe: &Path, tasks: &[(&str, &str)], categories: &[Category]) -> windows
         let list: ICustomDestinationList = CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)?;
         let mut slots = 0u32;
         let _removed: IObjectArray = list.BeginList(&mut slots)?;
-        let folder_icon = std::env::var("SystemRoot").map(|r| format!(r"{r}\System32\imageres.dll")).unwrap_or_default();
+        let fallback_icon = std::env::var("SystemRoot").map(|r| format!(r"{r}\System32\imageres.dll")).unwrap_or_default();
         let mut room = slots.max(5) as usize;
         for (cat_title, folders) in categories {
             if folders.is_empty() || room == 0 {
@@ -105,7 +151,8 @@ fn write(exe: &Path, tasks: &[(&str, &str)], categories: &[Category]) -> windows
             let coll: IObjectCollection = CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)?;
             for (title, path) in folders.iter().take(room) {
                 let args = format!("\"{}\"", path.display());
-                if let Ok(l) = link(exe, &args, title, Some((&folder_icon, 3))) {
+                let icon = icon_of_folder(path, &fallback_icon);
+                if let Ok(l) = link(exe, &args, title, Some((&icon.0, icon.1))) {
                     coll.AddObject(&l)?;
                 }
             }
@@ -140,6 +187,19 @@ mod tests {
         let recent = vec![("Son".to_string(), std::env::temp_dir()), ("Önceki".to_string(), std::env::temp_dir())];
         let cats = [("Sabitlenenler".to_string(), pins), ("Son klasörler".to_string(), recent), ("Boş".to_string(), Vec::new())];
         super::set(&exe, &[("Yeni pencere", super::NEW_WINDOW_ARG)], &cats).unwrap();
+    }
+
+    #[test]
+    fn a_folder_with_its_own_icon_keeps_it_in_the_list() {
+        let dir = std::env::temp_dir().join(format!("rf-jumplist-icon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell32 = format!(r"{}\System32\shell32.dll", std::env::var("SystemRoot").unwrap());
+        crate::folder_custom::set_folder_icon(&dir, Some((&shell32, 15))).unwrap();
+        let icon = super::icon_of_folder(&dir, r"C:\Windows\System32\imageres.dll");
+        assert_eq!(icon, (shell32, 15));
+        let _ = crate::folder_custom::set_folder_icon(&dir, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

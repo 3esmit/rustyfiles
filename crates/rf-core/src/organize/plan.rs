@@ -195,8 +195,9 @@ fn uses_date(template: &str) -> bool {
 }
 
 fn vars_for<'a>(f: &'a FileFact, ctx: &'a PlanContext, template: &str) -> Result<Vars<'a>, SkipReason> {
-    let t = if f.modified_ms > 0 { f.modified_ms } else { f.created_ms };
-    let date = if t > 0 { ymd(t, ctx.offset_secs) } else { None };
+    // Only 0 is unknown: a negative time is a real date before 1970 (issue 2615).
+    let t = if f.modified_ms != 0 { f.modified_ms } else { f.created_ms };
+    let date = if t != 0 { ymd(t, ctx.offset_secs) } else { None };
     if date.is_none() && uses_date(template) {
         return Err(SkipReason::NoDate);
     }
@@ -873,7 +874,11 @@ mod tests {
         assert_eq!(p.skipped[0].reason, SkipReason::NoDate);
         // the created time stands in for a missing modified time
         f.created_ms = T0;
-        assert_eq!(moved(&run(&[r], &[f], &[])), [(format!(r"{DL}\a.jpg"), r"D:\2024\a.jpg".to_string())]);
+        assert_eq!(moved(&run(&[r.clone()], &[f.clone()], &[])), [(format!(r"{DL}\a.jpg"), r"D:\2024\a.jpg".to_string())]);
+        // before 1970 is a real date (issue 2615), not a missing one: 1965-06-15 12:00 UTC
+        f.modified_ms = -143_467_200_000;
+        f.created_ms = 0;
+        assert_eq!(moved(&run(&[r], &[f], &[])), [(format!(r"{DL}\a.jpg"), r"D:\1965\a.jpg".to_string())]);
     }
 
     #[test]

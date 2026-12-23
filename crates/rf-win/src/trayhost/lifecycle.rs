@@ -15,6 +15,50 @@ pub const TICK_MS: u32 = 250;
 pub const MIRROR_EVERY: u32 = 16;
 /// Sweep for dead owners every this many ticks (5 s).
 pub const SWEEP_EVERY: u32 = 20;
+/// Maximum `TICK_MS` polls to wait for Explorer's taskbar at sign-in in beside-Explorer mode (30 s, issue 4145).
+pub const EXPLORER_WAIT_MAX_POLLS: u32 = 120;
+
+/// Result of waiting for Explorer's tray window before creating ours in beside-Explorer mode (issue 4145).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExplorerWait {
+    /// Explorer's `Shell_TrayWnd` is present and ready.
+    Found(isize),
+    /// The host was stopped (or gave up) before Explorer's taskbar appeared; no window should be created.
+    Cancelled,
+    /// Explorer's taskbar did not appear within the wait limit; proceed without it (e.g. Explorer closed manually).
+    TimedOut,
+}
+
+/// Whether the host should wait for Explorer's `Shell_TrayWnd` before creating its own window (issue 4145).
+/// In full shell mode Explorer is not expected to start; beside Explorer we avoid creating a competing `Shell_TrayWnd` before
+/// Explorer has finished initializing its own taskbar at sign-in.
+pub fn should_wait_for_explorer(shell_mode: bool, explorer_tray: Option<isize>) -> bool {
+    !shell_mode && explorer_tray.is_none()
+}
+
+/// Polls up to `max_polls` times for Explorer's ready tray window, calling `on_poll` before each check (so the host heartbeat
+/// keeps moving) and `wait_cancel` between polls (returning `true` when stopped). Pure over closures so every outcome is tested.
+pub fn wait_for_explorer(
+    max_polls: u32,
+    mut probe: impl FnMut() -> Option<isize>,
+    mut on_poll: impl FnMut(),
+    mut wait_cancel: impl FnMut() -> bool,
+) -> ExplorerWait {
+    for _ in 0..max_polls {
+        on_poll();
+        if let Some(hwnd) = probe() {
+            return ExplorerWait::Found(hwnd);
+        }
+        if wait_cancel() {
+            return ExplorerWait::Cancelled;
+        }
+    }
+    on_poll();
+    match probe() {
+        Some(hwnd) => ExplorerWait::Found(hwnd),
+        None => ExplorerWait::TimedOut,
+    }
+}
 
 /// Whether a window property of Explorer's `Shell_TrayWnd` is copied onto ours. Programs (and Windows' own parts) that find the
 /// taskbar through the first `Shell_TrayWnd` read FACTS about it from these: the window of the taskbar buttons (`TaskbandHWND`, which
@@ -332,5 +376,52 @@ mod tests {
         w.set_first(false);
         l.on_taskbar_created(Some(3));
         assert_eq!(*log.lock(), vec!["window raised", "window mirrored Some(3)"]);
+    }
+
+    #[test]
+    fn beside_mode_waits_only_when_explorer_tray_is_absent() {
+        assert!(should_wait_for_explorer(false, None));
+        assert!(!should_wait_for_explorer(false, Some(0x100)));
+        assert!(!should_wait_for_explorer(true, None), "shell mode never waits for Explorer");
+        assert!(!should_wait_for_explorer(true, Some(0x100)));
+    }
+
+    #[test]
+    fn wait_for_explorer_returns_found_once_explorer_appears() {
+        let polls = std::cell::Cell::new(0u32);
+        let sleeps = std::cell::Cell::new(0u32);
+        let res = wait_for_explorer(
+            10,
+            || if polls.get() >= 3 { Some(0x55) } else { None },
+            || polls.set(polls.get() + 1),
+            || {
+                sleeps.set(sleeps.get() + 1);
+                false
+            },
+        );
+        assert_eq!(res, ExplorerWait::Found(0x55));
+        assert_eq!(polls.get(), 3);
+        assert_eq!(sleeps.get(), 2);
+    }
+
+    #[test]
+    fn wait_for_explorer_stops_when_cancelled() {
+        let polls = std::cell::Cell::new(0u32);
+        let res = wait_for_explorer(10, || None, || polls.set(polls.get() + 1), || polls.get() >= 2);
+        assert_eq!(res, ExplorerWait::Cancelled);
+        assert_eq!(polls.get(), 2);
+    }
+
+    #[test]
+    fn wait_for_explorer_times_out_after_limit_while_beating() {
+        let mut polls = 0u32;
+        let mut sleeps = 0u32;
+        let res = wait_for_explorer(4, || None, || polls += 1, || {
+            sleeps += 1;
+            false
+        });
+        assert_eq!(res, ExplorerWait::TimedOut);
+        assert_eq!(sleeps, 4);
+        assert_eq!(polls, 5, "one final check after the last wait");
     }
 }

@@ -234,7 +234,8 @@ impl Condition {
                     TimeField::Modified => f.modified_ms,
                     TimeField::Created => f.created_ms,
                 };
-                if t <= 0 {
+                // Only 0 is unknown: a negative time is a real date before 1970 (issue 2615).
+                if t == 0 {
                     return false;
                 }
                 let age = now_ms - t;
@@ -482,6 +483,10 @@ mod tests {
         f.modified_ms = 0;
         assert!(!Condition::Age { field: TimeField::Modified, cmp: Cmp::Greater, days: 1 }.matches(&f, now));
         assert!(!Condition::Age { field: TimeField::Modified, cmp: Cmp::Less, days: 1 }.matches(&f, now));
+        // before 1970 is a real date (issue 2615): a 1965 file is older than 30 days
+        f.modified_ms = -143_467_200_000;
+        assert!(Condition::Age { field: TimeField::Modified, cmp: Cmp::Greater, days: 30 }.matches(&f, now));
+        assert!(!Condition::Age { field: TimeField::Modified, cmp: Cmp::Less, days: 30 }.matches(&f, now));
     }
 
     #[test]

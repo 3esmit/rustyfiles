@@ -12862,12 +12862,6 @@
   "en": "The folder's path on tabs"
  },
  {
-  "id": "b47392d6",
-  "key": "Sekme, klasörün adı yerine tam yolunu küçük yazıyla gösterir; sığmayan kısım sondan kesilir.",
-  "tr": "Sekme, klasörün adı yerine tam yolunu küçük yazıyla gösterir; sığmayan kısım sondan kesilir.",
-  "en": "Tabs show the folder's whole path in smaller text instead of its name; what doesn't fit is cut at the end."
- },
- {
   "id": "d9cac923",
   "key": "Tüm grupları daralt",
   "tr": "Tüm grupları daralt",
@@ -20977,5 +20971,717 @@
   "key": "Başlat panelinin ya da Dock menüsünün güç menüsünde Yeniden başlat ya da Kapat seçilince onay adımı atlanır",
   "tr": "Başlat panelinin ya da Dock menüsünün güç menüsünde Yeniden başlat ya da Kapat seçilince onay adımı atlanır",
   "en": "Skip the confirmation step when choosing Restart or Shut down in the power menu of the Start panel or Dock menu"
+ },
+ {
+  "id": "dd3ac6b0",
+  "key": "Yenile\tCtrl+R",
+  "tr": "Yenile\tCtrl+R",
+  "en": "Refresh\tCtrl+R",
+  "note": "a menu item 'Refresh' and its shortcut after a TAB character: keep the \\t and 'Ctrl+R' exactly"
+ },
+ {
+  "id": "b358ecb0",
+  "key": "Could not connect to the network place",
+  "tr": "Could not connect to the network place",
+  "en": "Could not connect to the network place"
+ },
+ {
+  "id": "a3263d2d",
+  "key": "Could not disconnect the network place",
+  "tr": "Could not disconnect the network place",
+  "en": "Could not disconnect the network place"
+ },
+ {
+  "id": "da84790b",
+  "key": "Disconnect",
+  "tr": "Disconnect",
+  "en": "Disconnect",
+  "note": "a button that disconnects a mapped network drive or network place (not 'log out')"
+ },
+ {
+  "id": "0896f371",
+  "key": "This place asks for a password. It is used for this connection only and is not saved. To sign in as another user, put the name in the address: smb://name@server/share",
+  "tr": "This place asks for a password. It is used for this connection only and is not saved. To sign in as another user, put the name in the address: smb://name@server/share",
+  "en": "This place asks for a password. It is used for this connection only and is not saved. To sign in as another user, put the name in the address: smb://name@server/share"
+ },
+ {
+  "id": "d9c9cc3b",
+  "key": "Ctrl+Shift+Esc HyperTask'i açsın",
+  "tr": "Ctrl+Shift+Esc HyperTask'i açsın",
+  "en": "Ctrl+Shift+Esc opens HyperTask"
+ },
+ {
+  "id": "5699c4cc",
+  "key": "Ctrl+Shift+Esc tuşlarına basınca Windows'un Görev Yöneticisi yerine HyperTask açılır. Yönetici izni ya da kayıt defteri değişikliği gerekmez; rustyfiles çalışırken geçerlidir. HyperTask kurulu değilse ya da açılamazsa Windows'un Görev Yöneticisi açılır.",
+  "tr": "Ctrl+Shift+Esc tuşlarına basınca Windows'un Görev Yöneticisi yerine HyperTask açılır. Yönetici izni ya da kayıt defteri değişikliği gerekmez; rustyfiles çalışırken geçerlidir. HyperTask kurulu değilse ya da açılamazsa Windows'un Görev Yöneticisi açılır.",
+  "en": "Pressing Ctrl+Shift+Esc opens HyperTask instead of Windows' Task Manager. No administrator right or registry change is needed; it works while rustyfiles runs. If HyperTask is not installed or does not start, Windows' Task Manager opens."
+ },
+ {
+  "id": "dc071c9e",
+  "key": "Dock'un yazı rengi",
+  "tr": "Dock'un yazı rengi",
+  "en": "The Dock's text color"
+ },
+ {
+  "id": "b295bf88",
+  "key": "Pencere başlıkları, saat ve adlar bu renkte, tam opak yazılır. Varsayılan: Dock'un kendi rengi.",
+  "tr": "Pencere başlıkları, saat ve adlar bu renkte, tam opak yazılır. Varsayılan: Dock'un kendi rengi.",
+  "en": "Window titles, the clock and names are written in this color, fully opaque. Default: the Dock's own color."
+ },
+ {
+  "id": "9eee8d91",
+  "key": "Eklenti ara",
+  "tr": "Eklenti ara",
+  "en": "Search add-ons"
+ },
+ {
+  "id": "2f40c152",
+  "key": "inalterm ayarları",
+  "tr": "inalterm ayarları",
+  "en": "inalterm settings"
+ },
+ {
+  "id": "d9a59c8d",
+  "key": "rustyfiles'ın terminali inalterm olsun",
+  "tr": "rustyfiles'ın terminali inalterm olsun",
+  "en": "Use inalterm as rustyfiles' terminal"
+ },
+ {
+  "id": "b78eab5f",
+  "key": "Sağ tık menüsündeki \"Terminalde aç\" ve \"Terminalde yönetici olarak aç\" satırları, araç çubuğundaki terminal düğmesi ve kısayolu inalterm'i açar. Kapalıyken terminal kendiliğinden seçilir; başka bir terminali Ayarlar'daki terminal seçiminden belirleyebilirsiniz.",
+  "tr": "Sağ tık menüsündeki \"Terminalde aç\" ve \"Terminalde yönetici olarak aç\" satırları, araç çubuğundaki terminal düğmesi ve kısayolu inalterm'i açar. Kapalıyken terminal kendiliğinden seçilir; başka bir terminali Ayarlar'daki terminal seçiminden belirleyebilirsiniz.",
+  "en": "The \"Open in terminal\" and \"Open in terminal as administrator\" rows of the right-click menu, the toolbar's terminal button and its shortcut open inalterm. When off, the terminal is chosen automatically; another terminal can be set in the terminal choice of Settings."
+ },
+ {
+  "id": "77fbe63c",
+  "key": "Eklenti listesi",
+  "tr": "Eklenti listesi",
+  "en": "Add-on list"
+ },
+ {
+  "id": "d7590fe4",
+  "key": "Liste açılıştan yarım dakika sonra, sonra altı saatte bir kendiliğinden okunur. Yenile onu şimdi okur: yeni eklentiler ve kurulu eklentilerin yeni sürümleri hemen görünür.",
+  "tr": "Liste açılıştan yarım dakika sonra, sonra altı saatte bir kendiliğinden okunur. Yenile onu şimdi okur: yeni eklentiler ve kurulu eklentilerin yeni sürümleri hemen görünür.",
+  "en": "The list is read by itself half a minute after the start and then every six hours. Refresh reads it now: new add-ons and new versions of the installed ones show at once."
+ },
+ {
+  "id": "eb01a4c2",
+  "key": "Tümünü güncelle",
+  "tr": "Tümünü güncelle",
+  "en": "Update all",
+  "note": "a button that updates all installed add-ons"
+ },
+ {
+  "id": "f32a3db9",
+  "key": "Okunuyor…",
+  "tr": "Okunuyor…",
+  "en": "Reading…",
+  "note": "shown on a button while the add-on list is being loaded from the internet ('loading…')"
+ },
+ {
+  "id": "55515838",
+  "key": "Yerleşik",
+  "tr": "Yerleşik",
+  "en": "Built in",
+  "note": "a small badge next to a font name in the font list: the font ships inside rustyfiles (built-in)"
+ },
+ {
+  "id": "0abacef9",
+  "key": "Eşleşen eklenti yok",
+  "tr": "Eşleşen eklenti yok",
+  "en": "No add-on matches"
+ },
+ {
+  "id": "88e8cbf2",
+  "key": "En çok indirilen",
+  "tr": "En çok indirilen",
+  "en": "Most downloaded",
+  "note": "a sort order of the add-on list: most downloaded first"
+ },
+ {
+  "id": "a222e0dd",
+  "key": "En çok yıldız",
+  "tr": "En çok yıldız",
+  "en": "Most stars",
+  "note": "a sort order of the add-on list: most GitHub stars first"
+ },
+ {
+  "id": "f89a7dc6",
+  "key": "Ada göre",
+  "tr": "Ada göre",
+  "en": "By name",
+  "note": "a sort order of the add-on list: alphabetical"
+ },
+ {
+  "id": "fe84c009",
+  "key": "Başka bir ad ya da başka bir sözcük yazın.",
+  "tr": "Başka bir ad ya da başka bir sözcük yazın.",
+  "en": "Type another name or another word."
+ },
+ {
+  "id": "d6109ca7",
+  "key": "Klasör zaten bir sekmede açıksa yenisini açmak yerine o sekmeye geç",
+  "tr": "Klasör zaten bir sekmede açıksa yenisini açmak yerine o sekmeye geç",
+  "en": "Switch to the tab that already shows a folder instead of opening another"
+ },
+ {
+  "id": "bea379a6",
+  "key": "Bu bilgisayar yerine Ana Sayfayı aç",
+  "tr": "Bu bilgisayar yerine Ana Sayfayı aç",
+  "en": "Open Home instead of This PC"
+ },
+ {
+  "id": "1718a847",
+  "key": "Kenar çubuğundan, adres çubuğundan ya da bir sürücünün kökünden üst klasöre çıkınca Bu bilgisayar yerine sürücüleri de gösteren Ana Sayfa açılır. Geri düğmesi Bu bilgisayara dönmez.",
+  "tr": "Kenar çubuğundan, adres çubuğundan ya da bir sürücünün kökünden üst klasöre çıkınca Bu bilgisayar yerine sürücüleri de gösteren Ana Sayfa açılır. Geri düğmesi Bu bilgisayara dönmez.",
+  "en": "Going to This PC from the sidebar, the address bar or Up from a drive's root opens Home, which shows the drives too. Back never returns to This PC."
+ },
+ {
+  "id": "b68a3848",
+  "key": "Total Commander tuşları (F5 kopyala, F6 taşı, F7 yeni klasör, Insert işaretle)",
+  "tr": "Total Commander tuşları (F5 kopyala, F6 taşı, F7 yeni klasör, Insert işaretle)",
+  "en": "Total Commander keys (F5 copy, F6 move, F7 new folder, Insert marks)"
+ },
+ {
+  "id": "ac5112db",
+  "key": "Dosya listesinde F5 ve F6 seçimi diğer panele kopyalar ve taşır (tek panelde bir klasör sorarlar), F7 yeni klasör açar, Insert imleçteki öğeyi işaretleyip bir alta geçer. Yenileme Ctrl+R ile yapılır; paneller arasında Tab ya da komut paletiyle geçilir.",
+  "tr": "Dosya listesinde F5 ve F6 seçimi diğer panele kopyalar ve taşır (tek panelde bir klasör sorarlar), F7 yeni klasör açar, Insert imleçteki öğeyi işaretleyip bir alta geçer. Yenileme Ctrl+R ile yapılır; paneller arasında Tab ya da komut paletiyle geçilir.",
+  "en": "In the file list F5 and F6 copy and move the selection to the other pane (with one pane they ask for a folder), F7 makes a new folder, Insert marks the item under the cursor and moves down. Refresh with Ctrl+R; switch panes with Tab or the command palette."
+ },
+ {
+  "id": "ca43d20f",
+  "key": "Total Commander tuşları önce sorsun (F5, F6, F8)",
+  "tr": "Total Commander tuşları önce sorsun (F5, F6, F8)",
+  "en": "Total Commander keys ask first (F5, F6, F8)"
+ },
+ {
+  "id": "4c6dd00d",
+  "key": "F5 kopyalamadan, F6 taşımadan ve F8 silmeden önce öğelerin listesini gösteren bir soru açılır; kopyalama ve taşımada hedef klasör düzenlenebilir. Tamam (Enter) yapar, İptal (Esc) yapmaz. Total Commander tuşları açıkken çalışır.",
+  "tr": "F5 kopyalamadan, F6 taşımadan ve F8 silmeden önce öğelerin listesini gösteren bir soru açılır; kopyalama ve taşımada hedef klasör düzenlenebilir. Tamam (Enter) yapar, İptal (Esc) yapmaz. Total Commander tuşları açıkken çalışır.",
+  "en": "Before F5 copies, F6 moves or F8 deletes, a question lists the items; for a copy or a move the target folder can be edited. OK (Enter) does it, Cancel (Esc) does not. Works while the Total Commander keys are on."
+ },
+ {
+  "id": "c8d46e05",
+  "key": "Hedef klasör",
+  "tr": "Hedef klasör",
+  "en": "Target folder",
+  "note": "label of a text box: the folder files are copied or moved into"
+ },
+ {
+  "id": "3f43f91e",
+  "key": "{items} şuraya kopyalansın:",
+  "tr": "{items} şuraya kopyalansın:",
+  "en": "Copy {items} to:"
+ },
+ {
+  "id": "3eb83cd7",
+  "key": "{items} şuraya taşınsın:",
+  "tr": "{items} şuraya taşınsın:",
+  "en": "Move {items} to:"
+ },
+ {
+  "id": "13722b01",
+  "key": "Hedef klasörü yazın.",
+  "tr": "Hedef klasörü yazın.",
+  "en": "Type the target folder."
+ },
+ {
+  "id": "382835f0",
+  "key": "{items} geri alınamayacak şekilde silinsin mi?",
+  "tr": "{items} geri alınamayacak şekilde silinsin mi?",
+  "en": "Delete {items} for good? This cannot be undone."
+ },
+ {
+  "id": "f9cd8d6b",
+  "key": "{items} geri dönüşüm kutusuna taşınsın mı?",
+  "tr": "{items} geri dönüşüm kutusuna taşınsın mı?",
+  "en": "Move {items} to the Recycle Bin?"
+ },
+ {
+  "id": "82d60360",
+  "key": "Yalnızca ana sayfa",
+  "tr": "Yalnızca ana sayfa",
+  "en": "Home only",
+  "note": "a choice in a list: single click opens items only on the Home page"
+ },
+ {
+  "id": "41d08ea4",
+  "key": "Sekme, klasörün adı yerine tam yolunu küçük yazıyla gösterir; sığmayan yolun başı kesilir, sonu görünür.",
+  "tr": "Sekme, klasörün adı yerine tam yolunu küçük yazıyla gösterir; sığmayan yolun başı kesilir, sonu görünür.",
+  "en": "Tabs show the folder's whole path in smaller text instead of its name; a path that does not fit is cut at the front, so its end shows."
+ },
+ {
+  "id": "4bd59b9b",
+  "key": "Listenin başında üst klasör (..) satırı",
+  "tr": "Listenin başında üst klasör (..) satırı",
+  "en": "Parent folder (..) row at the top of the list"
+ },
+ {
+  "id": "00cf9a3a",
+  "key": "Ayrıntılar ve Izgara görünümünde. Çift tıklamak ya da üzerindeyken Enter üst klasöre çıkar; seçilmez, sayılmaz, sürüklenmez.",
+  "tr": "Ayrıntılar ve Izgara görünümünde. Çift tıklamak ya da üzerindeyken Enter üst klasöre çıkar; seçilmez, sayılmaz, sürüklenmez.",
+  "en": "In the Details and Grid views. A double-click, or Enter while it has the keyboard, goes up a folder; it is never selected, counted or dragged."
+ },
+ {
+  "id": "1ae31cda",
+  "key": "Pano geçmişi",
+  "tr": "Pano geçmişi",
+  "en": "Clipboard history"
+ },
+ {
+  "id": "fa82e1ad",
+  "key": "Kendi pano geçmişi (deneysel)",
+  "tr": "Kendi pano geçmişi (deneysel)",
+  "en": "Own clipboard history (experimental)"
+ },
+ {
+  "id": "19f9f548",
+  "key": "Win+V'ye basınca Windows'unki yerine rustyfiles'ın kendi pano geçmişi açılır. Geçmiş yalnızca bellekte tutulur, kapanınca silinir. Parolalar için kopyalanmasını istemeyen programların işaretine uyulur.",
+  "tr": "Win+V'ye basınca Windows'unki yerine rustyfiles'ın kendi pano geçmişi açılır. Geçmiş yalnızca bellekte tutulur, kapanınca silinir. Parolalar için kopyalanmasını istemeyen programların işaretine uyulur.",
+  "en": "Win+V opens rustyfiles' own clipboard history instead of Windows'. The history is kept in memory only and is gone when rustyfiles closes. Programs that ask not to be recorded (password managers) are respected."
+ },
+ {
+  "id": "7c7cb117",
+  "key": "Henüz kopyalanan bir şey yok",
+  "tr": "Henüz kopyalanan bir şey yok",
+  "en": "Nothing copied yet"
+ },
+ {
+  "id": "dd2eab7d",
+  "key": "Kopyalandı. Bu pencere yönetici olarak çalışıyor, Ctrl+V'ye kendiniz basın.",
+  "tr": "Kopyalandı. Bu pencere yönetici olarak çalışıyor, Ctrl+V'ye kendiniz basın.",
+  "en": "Copied. This window runs as administrator, press Ctrl+V yourself."
+ },
+ {
+  "id": "6b6a390a",
+  "key": "Kopyalandı. Yapıştırmak için Ctrl+V'ye basın.",
+  "tr": "Kopyalandı. Yapıştırmak için Ctrl+V'ye basın.",
+  "en": "Copied. Press Ctrl+V to paste."
+ },
+ {
+  "id": "f871588b",
+  "key": "{n} dosya",
+  "tr": "{n} dosya",
+  "en": "{n} files"
+ },
+ {
+  "id": "435edf6c",
+  "key": "Resim {w} x {h}",
+  "tr": "Resim {w} x {h}",
+  "en": "Picture {w} x {h}"
+ },
+ {
+  "id": "330df368",
+  "key": "rustyfiles'ı yeniden başlatmak açık pencereyi öne getirsin",
+  "tr": "rustyfiles'ı yeniden başlatmak açık pencereyi öne getirsin",
+  "en": "Starting rustyfiles again brings the open window forward"
+ },
+ {
+  "id": "54a6dd92",
+  "key": "Başlat menüsünden, bir kısayoldan ya da rustyfiles.exe ile klasör vermeden yeniden açınca, açık pencere (küçültülmüşse geri yüklenerek) öne gelir ve yeni sekme eklenmez. Yeni pencere Ctrl+N ile ya da menüden açılır.",
+  "tr": "Başlat menüsünden, bir kısayoldan ya da rustyfiles.exe ile klasör vermeden yeniden açınca, açık pencere (küçültülmüşse geri yüklenerek) öne gelir ve yeni sekme eklenmez. Yeni pencere Ctrl+N ile ya da menüden açılır.",
+  "en": "Starting rustyfiles again with no folder (the Start menu, a shortcut, rustyfiles.exe) brings the open window to the front, restored if it was minimised, and adds no tab. A new window comes from Ctrl+N or the menu."
+ },
+ {
+  "id": "c760f520",
+  "key": "Bu program tüm kullanıcılar için yönetici olarak çalıştırılıyor; Windows özelliklerinden kapatabilirsiniz.",
+  "tr": "Bu program tüm kullanıcılar için yönetici olarak çalıştırılıyor; Windows özelliklerinden kapatabilirsiniz.",
+  "en": "This program runs as administrator for all users; turn it off in Windows properties."
+ },
+ {
+  "id": "5da569c1",
+  "key": "Notlar",
+  "tr": "Notlar",
+  "en": "Notes",
+  "note": "heading above the comments (annotations) of a legal document (.udf) in a document preview"
+ },
+ {
+  "id": "547616f0",
+  "key": "Belgede bir imza var (doğrulanmadı)",
+  "tr": "Belgede bir imza var (doğrulanmadı)",
+  "en": "The document carries a signature (not verified)"
+ },
+ {
+  "id": "f7a4b08e",
+  "key": "Pencere başlıklarının yazı boyutu",
+  "tr": "Pencere başlıklarının yazı boyutu",
+  "en": "Size of the window titles"
+ },
+ {
+  "id": "da7091cb",
+  "key": "Tek çubuktaki pencere başlıklarının yazı boyutu. Düğme aynı genişlikte kalır; büyük yazıda başlığın daha azı görünür.",
+  "tr": "Tek çubuktaki pencere başlıklarının yazı boyutu. Düğme aynı genişlikte kalır; büyük yazıda başlığın daha azı görünür.",
+  "en": "The text size of the window titles in the One bar. The button keeps its width, so a larger title shows fewer letters."
+ },
+ {
+  "id": "7a6898c3",
+  "key": "Ses düzeyi karıştırıcısı",
+  "tr": "Ses düzeyi karıştırıcısı",
+  "en": "Volume mixer",
+  "note": "Windows' Volume mixer (per-app sound levels), a menu item"
+ },
+ {
+  "id": "738b906d",
+  "key": "Klasöre kopyala",
+  "tr": "Klasöre kopyala",
+  "en": "Copy to a folder"
+ },
+ {
+  "id": "fdc8dd65",
+  "key": "Sabit uygulamalar yalnızca ana ekranda",
+  "tr": "Sabit uygulamalar yalnızca ana ekranda",
+  "en": "Pinned apps on the main screen only"
+ },
+ {
+  "id": "7f11c584",
+  "key": "Her ekranda bir Dock varken sabitlenmiş ama o ekranda çalışmayan uygulamalar yalnızca ana ekranın Dock'unda durur; diğer ekranlardaki Dock'lar yalnızca çalışan uygulamaları gösterir.",
+  "tr": "Her ekranda bir Dock varken sabitlenmiş ama o ekranda çalışmayan uygulamalar yalnızca ana ekranın Dock'unda durur; diğer ekranlardaki Dock'lar yalnızca çalışan uygulamaları gösterir.",
+  "en": "With a Dock on every monitor, pinned apps that aren't running there stay on the main screen's Dock; other monitors' Docks show only running apps."
+ },
+ {
+  "id": "038d5fde",
+  "key": "Simge üzerinde kaydırarak sistemin sesini ayarla",
+  "tr": "Simge üzerinde kaydırarak sistemin sesini ayarla",
+  "en": "Scroll over an icon to change the overall volume"
+ },
+ {
+  "id": "43174f0d",
+  "key": "Açıkken bir uygulamanın Dock simgesi üzerinde fare tekerleğini çevirmek o uygulamanın sesi yerine sistemin sesini açar ya da kısar; düzey simgenin üzerinde kısa süre gösterilir. Kapalıyken uygulamanın kendi sesi değişir.",
+  "tr": "Açıkken bir uygulamanın Dock simgesi üzerinde fare tekerleğini çevirmek o uygulamanın sesi yerine sistemin sesini açar ya da kısar; düzey simgenin üzerinde kısa süre gösterilir. Kapalıyken uygulamanın kendi sesi değişir.",
+  "en": "When on, turning the mouse wheel over an app's Dock icon turns the overall volume up or down instead of that app's own volume; the level is shown on the icon for a moment. When off, the app's own volume changes."
+ },
+ {
+  "id": "4118774c",
+  "key": "Çift bölmede her bölmenin Geri ve Yukarı düğmeleri",
+  "tr": "Çift bölmede her bölmenin Geri ve Yukarı düğmeleri",
+  "en": "Back and Up buttons on each pane (dual pane)"
+ },
+ {
+  "id": "84b03d91",
+  "key": "Her bölmenin üstündeki şeritte yalnızca o bölmeyi yöneten küçük Geri ve Yukarı düğmeleri durur; bölme yolları kapalı olsa da şerit görünür.",
+  "tr": "Her bölmenin üstündeki şeritte yalnızca o bölmeyi yöneten küçük Geri ve Yukarı düğmeleri durur; bölme yolları kapalı olsa da şerit görünür.",
+  "en": "The strip above each pane has small Back and Up buttons that act on that pane only; the strip shows even with the pane paths off."
+ },
+ {
+  "id": "7df93e54",
+  "key": "Yukarı",
+  "tr": "Yukarı",
+  "en": "Up",
+  "note": "tooltip of a toolbar button that goes to the parent folder (Explorer's 'Up' button), not the arrow key or 'above'"
+ },
+ {
+  "id": "098031b0",
+  "key": "Çift bölmeli sekmenin üzerine gelince öbür bölmenin klasörü",
+  "tr": "Çift bölmeli sekmenin üzerine gelince öbür bölmenin klasörü",
+  "en": "Other pane's folder when pointing at a dual-pane tab"
+ },
+ {
+  "id": "2b375766",
+  "key": "İşaretçi çift bölmeli bir sekmenin üzerindeyken, başlıkta görünmeyen bölmenin klasörü sekmenin altında açılan bir kartta yazar",
+  "tr": "İşaretçi çift bölmeli bir sekmenin üzerindeyken, başlıkta görünmeyen bölmenin klasörü sekmenin altında açılan bir kartta yazar",
+  "en": "While the pointer is on a dual-pane tab, a card that folds out under it names the folder of the pane its title does not show"
+ },
+ {
+  "id": "21a0344b",
+  "key": "Saatin altında tarihi gösterme",
+  "tr": "Saatin altında tarihi gösterme",
+  "en": "Leave the date out of the clock"
+ },
+ {
+  "id": "10c4d429",
+  "key": "Dock'un saati tek satırdır, yalnızca saat. Tarih, saatin üzerine gelince ve takvimde görünür.",
+  "tr": "Dock'un saati tek satırdır, yalnızca saat. Tarih, saatin üzerine gelince ve takvimde görünür.",
+  "en": "The Dock's clock is one line, the time alone. The date shows when you point at the clock, and in the calendar."
+ },
+ {
+  "id": "953443d8",
+  "key": "Tab ile sekmeler, kenar çubuğu ve paneller arasında dolaş",
+  "tr": "Tab ile sekmeler, kenar çubuğu ve paneller arasında dolaş",
+  "en": "Tab moves between the tabs, the sidebar and the panes"
+ },
+ {
+  "id": "779b847e",
+  "key": "Tab ve Shift+Tab sırayla sekme çubuğuna (Sol/Sağ sekme seçer, Enter getirir), kenar çubuğuna (klasör ağacı ya da yerler; oklar gezinir, Enter açar), sol ve sağ panele geçer. Odaklanan yer bir çerçeveyle gösterilir.",
+  "tr": "Tab ve Shift+Tab sırayla sekme çubuğuna (Sol/Sağ sekme seçer, Enter getirir), kenar çubuğuna (klasör ağacı ya da yerler; oklar gezinir, Enter açar), sol ve sağ panele geçer. Odaklanan yer bir çerçeveyle gösterilir.",
+  "en": "Tab and Shift+Tab go in turn to the tab bar (Left/Right pick a tab, Enter brings it forward), the sidebar (the folder tree or the places; the arrows move, Enter opens), and the left and right panes. The focused part is outlined."
+ },
+ {
+  "id": "67f87c87",
+  "key": "Klasörler rustyfiles'ta açılsın mı?",
+  "tr": "Klasörler rustyfiles'ta açılsın mı?",
+  "en": "Open folders in rustyfiles?"
+ },
+ {
+  "id": "8dd16dfd",
+  "key": "Evet derseniz rustyfiles varsayılan dosya yöneticiniz olur: masaüstündeki klasörler, Win+E, Geri Dönüşüm Kutusu ve başka programların \"Klasörde göster\" komutu rustyfiles'ta açılır. İstediğiniz zaman Ayarlar'dan ya da Ana Sayfa'daki Hızlı kurulum'dan değiştirebilirsiniz.",
+  "tr": "Evet derseniz rustyfiles varsayılan dosya yöneticiniz olur: masaüstündeki klasörler, Win+E, Geri Dönüşüm Kutusu ve başka programların \"Klasörde göster\" komutu rustyfiles'ta açılır. İstediğiniz zaman Ayarlar'dan ya da Ana Sayfa'daki Hızlı kurulum'dan değiştirebilirsiniz.",
+  "en": "With Yes, rustyfiles becomes your default file manager: folders on the desktop, Win+E, the Recycle Bin and other programs' \"Show in folder\" open in rustyfiles. You can change it at any time in Settings or in Quick setup on Home."
+ },
+ {
+  "id": "2c2609ce",
+  "key": "Şimdi değil",
+  "tr": "Şimdi değil",
+  "en": "Not now"
+ },
+ {
+  "id": "6bc5ae9f",
+  "key": "Kısayol oklarını gizle",
+  "tr": "Kısayol oklarını gizle",
+  "en": "Hide shortcut arrows"
+ },
+ {
+  "id": "b0aaa508",
+  "key": "Kısayolların simgesinin köşesindeki küçük ok, klasörlerde ve masaüstünde çizilmez",
+  "tr": "Kısayolların simgesinin köşesindeki küçük ok, klasörlerde ve masaüstünde çizilmez",
+  "en": "The small arrow in the corner of a shortcut's icon is not drawn, in folders and on the desktop"
+ },
+ {
+  "id": "8871a939",
+  "key": "Başlat'ın boyutu",
+  "tr": "Başlat'ın boyutu",
+  "en": "Start's size",
+  "note": "label of a setting: how large the Start panel (start menu) is"
+ },
+ {
+  "id": "a203e516",
+  "key": "Başlat panelinin genişliği ve yüksekliği. Büyüdükçe yan yana ve alt alta daha çok sabitlenmiş uygulama sığar; ekranda yer yoksa panel ekrana sığdığı kadar yüksek olur.",
+  "tr": "Başlat panelinin genişliği ve yüksekliği. Büyüdükçe yan yana ve alt alta daha çok sabitlenmiş uygulama sığar; ekranda yer yoksa panel ekrana sığdığı kadar yüksek olur.",
+  "en": "The Start panel's width and height. A larger one holds more pinned apps side by side and in more rows; where the screen has no room for it, the panel is as tall as fits."
+ },
+ {
+  "id": "0f06682f",
+  "key": "Alt klasörleri de karşılaştır aç/kapat",
+  "tr": "Alt klasörleri de karşılaştır aç/kapat",
+  "en": "Toggle comparing subfolders too"
+ },
+ {
+  "id": "ee7d356c",
+  "key": "Alt klasörleri de karşılaştır",
+  "tr": "Alt klasörleri de karşılaştır",
+  "en": "Compare subfolders too"
+ },
+ {
+  "id": "360cccee",
+  "key": "İçinde diğer paneldekinden farklı olan var",
+  "tr": "İçinde diğer paneldekinden farklı olan var",
+  "en": "Something inside differs from the other pane"
+ },
+ {
+  "id": "7d688b7e",
+  "key": "Alt klasörler karşılaştırılıyor…",
+  "tr": "Alt klasörler karşılaştırılıyor…",
+  "en": "Comparing subfolders…"
+ },
+ {
+  "id": "41531ad5",
+  "key": "Çok fazla fark var: alt klasörlerin hepsine bakılmadı",
+  "tr": "Çok fazla fark var: alt klasörlerin hepsine bakılmadı",
+  "en": "Too many differences: not every subfolder was compared"
+ },
+ {
+  "id": "5813a9b0",
+  "key": "Çok derindeki klasörlere bakılmadı",
+  "tr": "Çok derindeki klasörlere bakılmadı",
+  "en": "The deepest folders were not compared"
+ },
+ {
+  "id": "aa472cbd",
+  "key": "1 klasör okunamadı",
+  "tr": "1 klasör okunamadı",
+  "en": "1 folder could not be read"
+ },
+ {
+  "id": "878c8bd8",
+  "key": "{n} klasör okunamadı",
+  "tr": "{n} klasör okunamadı",
+  "en": "{n} folders could not be read"
+ },
+ {
+  "id": "9274a8e9",
+  "key": "Ses simgesine sağ tık menüyü açsın",
+  "tr": "Ses simgesine sağ tık menüyü açsın",
+  "en": "Right click on the sound button opens a menu"
+ },
+ {
+  "id": "162cfb07",
+  "key": "Dock'taki ses simgesine sağ tıklayınca ağ simgesindeki gibi bir menü açılır: ses ayarları, ses düzeyi karıştırıcısı, bu simgeyi gizle, dock ayarları. Kapalıyken sağ tık çıkış aygıtlarını hemen açar. Sol tık iki durumda da aynıdır.",
+  "tr": "Dock'taki ses simgesine sağ tıklayınca ağ simgesindeki gibi bir menü açılır: ses ayarları, ses düzeyi karıştırıcısı, bu simgeyi gizle, dock ayarları. Kapalıyken sağ tık çıkış aygıtlarını hemen açar. Sol tık iki durumda da aynıdır.",
+  "en": "A right click on the dock's sound button opens a menu like the network button's: sound settings, volume mixer, hide this icon, dock settings. Off, a right click opens the output devices at once, as it does today. The left click is the same either way."
+ },
+ {
+  "id": "ca0d2fd0",
+  "key": "HyperSearch kısayolu",
+  "tr": "HyperSearch kısayolu",
+  "en": "HyperSearch shortcut"
+ },
+ {
+  "id": "4178ef6a",
+  "key": "USB sürücüsünü durdurma kısayolu",
+  "tr": "USB sürücüsünü durdurma kısayolu",
+  "en": "Shortcut to stop the USB drive"
+ },
+ {
+  "id": "330ffa4a",
+  "key": "Sürücüde medya yok",
+  "tr": "Sürücüde medya yok",
+  "en": "No media in drive"
+ },
+ {
+  "id": "3a4676ae",
+  "key": "Bir disk takın",
+  "tr": "Bir disk takın",
+  "en": "Insert a disc"
+ },
+ {
+  "id": "6b268bb7",
+  "key": "Bir disk veya bellek kartı takın",
+  "tr": "Bir disk veya bellek kartı takın",
+  "en": "Insert a disc or memory card"
+ },
+ {
+  "id": "628f8dae",
+  "key": "Ekran alıntısı al",
+  "tr": "Ekran alıntısı al",
+  "en": "Take a snip",
+  "note": "a button on the hypersnip add-on card: takes a screenshot of part of the screen now"
+ },
+ {
+  "id": "4085750d",
+  "key": "Ekran alıntısını hypersnip alsın",
+  "tr": "Ekran alıntısını hypersnip alsın",
+  "en": "hypersnip takes the screen snips"
+ },
+ {
+  "id": "988b23c8",
+  "key": "Win+Shift+S, kontrol merkezindeki Ekran alıntısı düğmesi ve rustyfiles --snip, rustyfiles'ın kendi alıntısı yerine hypersnip'i açar. hypersnip açılamazsa rustyfiles'ın kendi alıntısı çalışır.",
+  "tr": "Win+Shift+S, kontrol merkezindeki Ekran alıntısı düğmesi ve rustyfiles --snip, rustyfiles'ın kendi alıntısı yerine hypersnip'i açar. hypersnip açılamazsa rustyfiles'ın kendi alıntısı çalışır.",
+  "en": "Win+Shift+S, the control centre's Screen snip button and rustyfiles --snip open hypersnip instead of rustyfiles' own snip. If hypersnip does not start, rustyfiles' own snip runs."
+ },
+ {
+  "id": "0dcf1501",
+  "key": "Bu eklentiyi rustyfiles değil, yazarı yapıyor. İndirilen dosya listedeki sürümle karşılaştırılır; ama eklenti her program gibi sizin yetkilerinizle çalışır. Yalnızca yazarına güveniyorsanız kurun.",
+  "tr": "Bu eklentiyi rustyfiles değil, yazarı yapıyor. İndirilen dosya listedeki sürümle karşılaştırılır; ama eklenti her program gibi sizin yetkilerinizle çalışır. Yalnızca yazarına güveniyorsanız kurun.",
+  "en": "This add-on is made by its author, not by rustyfiles. The downloaded file is checked against the version in the list, but the add-on runs with your rights, like any program. Install it only if you trust its author."
+ },
+ {
+  "id": "a43ac862",
+  "key": "hypersnip ayarları",
+  "tr": "hypersnip ayarları",
+  "en": "hypersnip settings"
+ },
+ {
+  "id": "3a6e27ad",
+  "key": "Bölge seçilince çizim araçları açılsın",
+  "tr": "Bölge seçilince çizim araçları açılsın",
+  "en": "Drawing tools after a region is chosen"
+ },
+ {
+  "id": "6a919548",
+  "key": "Seçilen bölgenin yanında oklar, şekiller, yazı, bulanıklaştırma gibi araçlar çıkar; Enter ya da Ctrl+C ile kopyalanır. Kapalıyken bölge çizilir çizilmez panoya kopyalanır. Aynı düğme hypersnip'in araç çubuğunda da var.",
+  "tr": "Seçilen bölgenin yanında oklar, şekiller, yazı, bulanıklaştırma gibi araçlar çıkar; Enter ya da Ctrl+C ile kopyalanır. Kapalıyken bölge çizilir çizilmez panoya kopyalanır. Aynı düğme hypersnip'in araç çubuğunda da var.",
+  "en": "Arrows, shapes, text, blur and the other tools come up beside the region; Enter or Ctrl+C copies it. Off: the region is copied to the clipboard as soon as it is drawn. hypersnip's toolbar has the same button."
+ },
+ {
+  "id": "328e924f",
+  "key": "rustyfiles {v} hazırlanıyor",
+  "tr": "rustyfiles {v} hazırlanıyor",
+  "en": "Preparing rustyfiles {v}"
+ },
+ {
+  "id": "41558c7e",
+  "key": "Geri Dönüşüm Kutusu: 10.000 dosyalık klasör",
+  "tr": "Geri Dönüşüm Kutusu: 10.000 dosyalık klasör",
+  "en": "Recycle Bin: a folder of 10,000 files"
+ },
+ {
+  "id": "1ae5df75",
+  "key": "Kalıcı silme: 10.000 dosyalık klasör",
+  "tr": "Kalıcı silme: 10.000 dosyalık klasör",
+  "en": "Deleting for good: a folder of 10,000 files"
+ },
+ {
+  "id": "b2e260bb",
+  "key": "Aynı sürücüde taşıma: 10.000 dosya",
+  "tr": "Aynı sürücüde taşıma: 10.000 dosya",
+  "en": "Moving on the same drive: 10,000 files"
+ },
+ {
+  "id": "a9450c8d",
+  "key": "Hazırlanıyor:",
+  "tr": "Hazırlanıyor:",
+  "en": "Preparing:",
+  "note": "an update state in Settings, followed by a version number: the update is being made ready to install"
+ },
+ {
+  "id": "2e526207",
+  "key": "Akıllı Uygulama Denetimi açık: rustyfiles imzalanana kadar tarayıcılarda indirmeler engellenebilir.",
+  "tr": "Akıllı Uygulama Denetimi açık: rustyfiles imzalanana kadar tarayıcılarda indirmeler engellenebilir.",
+  "en": "Smart App Control is on: downloads in browsers may be blocked until rustyfiles is signed."
+ },
+ {
+  "id": "80ac9a34",
+  "key": "Akıllı Uygulama Denetimi açık: \"Aç / Kaydet pencerelerinde rustyfiles\" işaretliyken tarayıcılarda indirmeler engellenebilir (rustyfiles imzalanana kadar).",
+  "tr": "Akıllı Uygulama Denetimi açık: \"Aç / Kaydet pencerelerinde rustyfiles\" işaretliyken tarayıcılarda indirmeler engellenebilir (rustyfiles imzalanana kadar).",
+  "en": "Smart App Control is on: while \"rustyfiles in Open / Save dialogs\" is ticked, downloads in browsers may be blocked (until rustyfiles is signed)."
+ },
+ {
+  "id": "82c7a12d",
+  "key": "Otomatik gizleme kapalı: bu ayar yalnızca \"Dock'u otomatik gizle\" açıkken işe yarar.",
+  "tr": "Otomatik gizleme kapalı: bu ayar yalnızca \"Dock'u otomatik gizle\" açıkken işe yarar.",
+  "en": "Auto-hide is off: this setting only works while \"Hide the dock automatically\" is on."
+ },
+ {
+  "id": "f51dd662",
+  "key": "Oturum açıldığında rustyfiles'ı aç",
+  "tr": "Oturum açıldığında rustyfiles'ı aç",
+  "en": "Open rustyfiles when you sign in"
+ },
+ {
+  "id": "ea17ce07",
+  "key": "Şifreli arşiv parolalarını oturum boyunca hatırla",
+  "tr": "Şifreli arşiv parolalarını oturum boyunca hatırla",
+  "en": "Remember encrypted archive passwords for this session"
+ },
+ {
+  "id": "93bf14e1",
+  "key": "Kapalıyken parola bellekte tutulmaz ve her işlemde yeniden sorulur",
+  "tr": "Kapalıyken parola bellekte tutulmaz ve her işlemde yeniden sorulur",
+  "en": "When off, passwords are not kept in memory and are asked again each time"
+ },
+ {
+  "id": "030d1907",
+  "key": "Uygulama: yakın zamanlar \"5 dakika önce\", eskileri sistemin biçiminde; Sistem: her zaman sistemin tarih ve saat biçimi; Evrensel: 2026-11-05 13:45",
+  "tr": "Uygulama: yakın zamanlar \"5 dakika önce\", eskileri sistemin biçiminde; Sistem: her zaman sistemin tarih ve saat biçimi; Evrensel: 2026-11-05 13:45",
+  "en": "Application: recent times as \"5 min ago\", older ones in the system's format; System: always the system's date and time format; Universal: 2026-11-05 13:45"
+ },
+ {
+  "id": "cb12bf8a",
+  "key": "Şimdi bir şey değişmez: Explorer siz oturumu kapatana kadar çalışmaya devam eder. Geçmek için oturumu kapatıp yeniden açın ya da bilgisayarı yeniden başlatın.",
+  "tr": "Şimdi bir şey değişmez: Explorer siz oturumu kapatana kadar çalışmaya devam eder. Geçmek için oturumu kapatıp yeniden açın ya da bilgisayarı yeniden başlatın.",
+  "en": "Nothing changes right now: Explorer keeps running until you sign out. To switch, sign out and sign in again, or restart the PC."
+ },
+ {
+  "id": "6fe48a88",
+  "key": "Oturumu şimdi kapatalım mı?",
+  "tr": "Oturumu şimdi kapatalım mı?",
+  "en": "Sign out now?"
+ },
+ {
+  "id": "ee713f98",
+  "key": "rustyfiles, oturumu kapatıp yeniden açtığınızda Windows kabuğu olur. Önce açık işlerinizi kaydedin.",
+  "tr": "rustyfiles, oturumu kapatıp yeniden açtığınızda Windows kabuğu olur. Önce açık işlerinizi kaydedin.",
+  "en": "rustyfiles becomes the Windows shell when you sign out and sign in again. Save your open work first."
+ },
+ {
+  "id": "bbecf93b",
+  "key": "Yeni öğeyi hemen yeniden adlandır",
+  "tr": "Yeni öğeyi hemen yeniden adlandır",
+  "en": "Rename a new item right away"
+ },
+ {
+  "id": "11bab896",
+  "key": "Yeni bir dosya ya da klasör oluşturulunca adı seçili olarak hemen düzenlemeye açılır. Kapalıyken yeni öğe yalnızca seçilir.",
+  "tr": "Yeni bir dosya ya da klasör oluşturulunca adı seçili olarak hemen düzenlemeye açılır. Kapalıyken yeni öğe yalnızca seçilir.",
+  "en": "After creating a new file or folder, open its name for editing at once with the name selected. Off: the new item is only selected."
  }
 ]

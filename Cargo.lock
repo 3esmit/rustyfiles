@@ -71,8 +71,7 @@ dependencies = [
 [[package]]
 name = "accesskit_windows"
 version = "0.35.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cf48dbd04039df6029473f97881c7302010896ff48fa1d967422f312f44a12c"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -264,7 +263,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -275,7 +274,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1040,7 +1039,7 @@ dependencies = [
  "log",
  "quick-xml 0.42.0",
  "serde",
- "zip 9.9.0",
+ "zip",
 ]
 
 [[package]]
@@ -1602,9 +1601,9 @@ dependencies = [
  "cfg-if",
  "crossbeam-utils",
  "hashbrown 0.14.5",
- "lock_api",
+ "lock_api 0.4.14",
  "once_cell",
- "parking_lot_core",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -1778,7 +1777,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.3",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2108,7 +2107,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3026,7 +3025,7 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -3034,6 +3033,7 @@ dependencies = [
  "async-task",
  "backtrace",
  "bitflags 2.13.2",
+ "blocking",
  "derive_more",
  "etagere",
  "futures",
@@ -3045,6 +3045,7 @@ dependencies = [
  "gpui_shared_string",
  "gpui_sum_tree",
  "gpui_util",
+ "hashlink",
  "heapless 0.9.4",
  "icu_segmenter",
  "image",
@@ -3058,7 +3059,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-video",
  "parking",
- "parking_lot",
+ "parking_lot 0.13.0",
  "pin-project",
  "pollster",
  "profiling",
@@ -3130,7 +3131,7 @@ dependencies = [
 [[package]]
 name = "gpui-component"
 version = "1.0.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "anyhow",
  "core-text",
@@ -3223,7 +3224,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-video",
  "parking",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project",
  "pollster",
  "profiling",
@@ -3282,7 +3283,7 @@ dependencies = [
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-security",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pathfinder_geometry",
  "smallvec",
  "thiserror 2.0.21",
@@ -3302,7 +3303,7 @@ dependencies = [
  "gpui_util",
  "itertools 0.14.0",
  "log",
- "parking_lot",
+ "parking_lot 0.12.5",
  "windows",
  "windows-core",
 ]
@@ -3324,7 +3325,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-ui-kit",
- "parking_lot",
+ "parking_lot 0.12.5",
  "raw-window-handle",
  "uuid",
 ]
@@ -3356,7 +3357,7 @@ dependencies = [
  "notify-rust",
  "oo7",
  "open",
- "parking_lot",
+ "parking_lot 0.12.5",
  "raw-window-handle",
  "smallvec",
  "strum",
@@ -3404,7 +3405,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-uniform-type-identifiers",
  "objc2-user-notifications",
- "parking_lot",
+ "parking_lot 0.12.5",
  "raw-window-handle",
  "semver",
  "serde_json",
@@ -3451,7 +3452,7 @@ dependencies = [
  "backtrace",
  "flume 0.12.0",
  "futures",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rand 0.9.5",
  "wasm_thread 0.3.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "web-time",
@@ -3474,7 +3475,7 @@ dependencies = [
  "gpui_util",
  "js-sys",
  "log",
- "parking_lot",
+ "parking_lot 0.12.5",
  "raw-window-handle",
  "smallvec",
  "unicode-properties",
@@ -3503,7 +3504,7 @@ dependencies = [
  "itertools 0.14.0",
  "js-sys",
  "log",
- "parking_lot",
+ "parking_lot 0.12.5",
  "profiling",
  "raw-window-handle",
  "skrifa 0.40.0",
@@ -3536,7 +3537,7 @@ dependencies = [
  "image",
  "itertools 0.14.0",
  "log",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rand 0.9.5",
  "raw-window-handle",
  "smallvec",
@@ -3583,7 +3584,7 @@ dependencies = [
 [[package]]
 name = "gpui-macros"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -3607,7 +3608,7 @@ dependencies = [
 [[package]]
 name = "gpui_derive_refineable"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3617,24 +3618,23 @@ dependencies = [
 [[package]]
 name = "gpui_http_client"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "anyhow",
  "bytes",
  "futures",
  "http",
  "http-body",
- "parking_lot",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
- "serde_urlencoded",
  "url",
 ]
 
 [[package]]
 name = "gpui_platform"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -3649,7 +3649,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_apple"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "anyhow",
  "async-task",
@@ -3671,7 +3671,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-security",
- "parking_lot",
+ "parking_lot 0.13.0",
  "pathfinder_geometry",
  "smallvec",
  "thiserror 2.0.21",
@@ -3681,7 +3681,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_ios"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -3695,7 +3695,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-ui-kit",
- "parking_lot",
+ "parking_lot 0.13.0",
  "raw-window-handle",
  "uuid",
 ]
@@ -3703,7 +3703,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_linux"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -3726,7 +3726,7 @@ dependencies = [
  "notify-rust",
  "oo7",
  "open",
- "parking_lot",
+ "parking_lot 0.13.0",
  "raw-window-handle",
  "smallvec",
  "url",
@@ -3745,7 +3745,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_macos"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -3763,16 +3763,17 @@ dependencies = [
  "gpui_renderer_metal",
  "gpui_scheduler",
  "gpui_util",
- "itertools 0.14.0",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-graphics",
  "objc2-core-video",
  "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "objc2-quartz-core 0.3.2",
  "objc2-uniform-type-identifiers",
  "objc2-user-notifications",
- "parking_lot",
+ "parking_lot 0.13.0",
  "raw-window-handle",
  "semver",
  "serde_json",
@@ -3784,7 +3785,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_web"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3797,7 +3798,7 @@ dependencies = [
  "gpui_util",
  "js-sys",
  "log",
- "parking_lot",
+ "parking_lot 0.13.0",
  "raw-window-handle",
  "smallvec",
  "unicode-properties",
@@ -3814,7 +3815,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_windows"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -3828,9 +3829,10 @@ dependencies = [
  "gpui_util",
  "itertools 0.14.0",
  "log",
- "parking_lot",
+ "parking_lot 0.13.0",
  "rand 0.9.5",
  "raw-window-handle",
+ "serde_json",
  "skrifa 0.50.0",
  "smallvec",
  "unicode-bidi",
@@ -3845,7 +3847,7 @@ dependencies = [
 [[package]]
 name = "gpui_refineable"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "gpui_derive_refineable",
 ]
@@ -3853,7 +3855,7 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_d3d11"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "anyhow",
  "etagere",
@@ -3862,14 +3864,14 @@ dependencies = [
  "gpui_util",
  "itertools 0.14.0",
  "log",
- "parking_lot",
+ "parking_lot 0.13.0",
  "windows",
 ]
 
 [[package]]
 name = "gpui_renderer_metal"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -3885,13 +3887,13 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
- "parking_lot",
+ "parking_lot 0.13.0",
 ]
 
 [[package]]
 name = "gpui_renderer_wgpu"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3902,7 +3904,7 @@ dependencies = [
  "itertools 0.14.0",
  "js-sys",
  "log",
- "parking_lot",
+ "parking_lot 0.13.0",
  "profiling",
  "raw-window-handle",
  "smallvec",
@@ -3918,22 +3920,22 @@ dependencies = [
 [[package]]
 name = "gpui_scheduler"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "async-task",
  "backtrace",
+ "blocking",
  "flume 0.12.0",
  "futures",
- "parking_lot",
+ "parking_lot 0.13.0",
  "rand 0.9.5",
- "wasm_thread 0.3.3 (git+https://github.com/zed-industries/wasm_thread?rev=0cf96c7708dfb97ccf3da50347e25edcf75d6937)",
  "web-time",
 ]
 
 [[package]]
 name = "gpui_shared_string"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "schemars",
  "serde",
@@ -3943,7 +3945,7 @@ dependencies = [
 [[package]]
 name = "gpui_sum_tree"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "heapless 0.9.4",
  "rayon",
@@ -3952,7 +3954,7 @@ dependencies = [
 [[package]]
 name = "gpui_util"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"
 dependencies = [
  "anyhow",
  "log",
@@ -3962,7 +3964,7 @@ dependencies = [
 
 [[package]]
 name = "gpustress"
-version = "1.3.0"
+version = "1.3.4-beta.1"
 dependencies = [
  "windows",
 ]
@@ -4214,6 +4216,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "hashlink"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
+dependencies = [
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -5341,6 +5352,15 @@ name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
 dependencies = [
  "scopeguard",
 ]
@@ -6572,8 +6592,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -6584,7 +6614,19 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
- "redox_syscall",
+ "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -7064,6 +7106,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "proptest"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
+dependencies = [
+ "bitflags 2.13.2",
+ "chacha20",
+ "core_detect",
+ "num-traits",
+ "rand 0.10.5",
+ "rand_xorshift",
+ "regex-syntax",
+ "unarray",
+]
+
+[[package]]
 name = "psd"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7125,7 +7183,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.4",
  "rustls",
- "socket2 0.6.7",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -7163,9 +7221,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.7",
+ "socket2 0.5.10",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7255,6 +7313,15 @@ name = "rand_pcg"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
+dependencies = [
+ "rand_core 0.10.1",
+]
+
+[[package]]
+name = "rand_xorshift"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
 ]
@@ -7438,6 +7505,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redox_syscall"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
+dependencies = [
+ "bitflags 2.13.2",
+]
+
+[[package]]
 name = "redox_users"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7613,7 +7689,7 @@ dependencies = [
 
 [[package]]
 name = "rf-app"
-version = "1.3.0"
+version = "1.3.4-beta.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7629,7 +7705,7 @@ dependencies = [
  "log",
  "mail-parser",
  "memchr",
- "parking_lot",
+ "parking_lot 0.12.5",
  "png 0.18.1",
  "raw-window-handle",
  "resvg 0.46.0",
@@ -7638,9 +7714,11 @@ dependencies = [
  "rf-core",
  "rf-dialog",
  "rf-elevate",
+ "rf-i18n",
  "rf-linux",
  "rf-nearby",
  "rf-player",
+ "rf-settings",
  "rf-win",
  "rustdecoder",
  "serde",
@@ -7660,7 +7738,7 @@ dependencies = [
 
 [[package]]
 name = "rf-archive"
-version = "1.3.0"
+version = "1.3.4-beta.1"
 dependencies = [
  "anyhow",
  "bzip2",
@@ -7678,13 +7756,13 @@ dependencies = [
  "sevenz-rust2",
  "tar",
  "windows",
- "zip 9.9.0",
+ "zip",
  "zstd",
 ]
 
 [[package]]
 name = "rf-convert"
-version = "1.3.0"
+version = "1.3.4-beta.1"
 dependencies = [
  "anyhow",
  "calamine",
@@ -7705,12 +7783,12 @@ dependencies = [
  "symphonia",
  "ttf-parser",
  "webp-lossy",
- "zip 9.9.0",
+ "zip",
 ]
 
 [[package]]
 name = "rf-core"
-version = "1.3.0"
+version = "1.3.4-beta.1"
 dependencies = [
  "anyhow",
  "chardetng",
@@ -7718,7 +7796,8 @@ dependencies = [
  "encoding_rs",
  "log",
  "memchr",
- "parking_lot",
+ "parking_lot 0.12.5",
+ "proptest",
  "regex",
  "serde",
  "serde_json",
@@ -7728,7 +7807,7 @@ dependencies = [
 
 [[package]]
 name = "rf-dialog"
-version = "1.3.0"
+version = "1.3.4-beta.1"
 dependencies = [
  "embed-resource",
  "serde",
@@ -7739,7 +7818,7 @@ dependencies = [
 
 [[package]]
 name = "rf-elevate"
-version = "1.3.0"
+version = "1.3.4-beta.1"
 dependencies = [
  "embed-resource",
  "rayon",
@@ -7748,7 +7827,7 @@ dependencies = [
 
 [[package]]
 name = "rf-glass"
-version = "1.3.0"
+version = "1.3.4-beta.1"
 dependencies = [
  "crossbeam-channel",
  "log",
@@ -7758,8 +7837,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rf-i18n"
+version = "1.3.4-beta.1"
+dependencies = [
+ "flate2",
+ "log",
+ "parking_lot 0.12.5",
+ "rf-core",
+ "serde",
+ "serde_json",
+ "windows",
+]
+
+[[package]]
 name = "rf-jxl"
-version = "1.3.0"
+version = "1.3.4-beta.1"
 dependencies = [
  "image",
  "jxl-image-rs-integration",
@@ -7769,7 +7861,7 @@ dependencies = [
 
 [[package]]
 name = "rf-launcher"
-version = "1.3.0"
+version = "1.3.4-beta.1"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -7779,29 +7871,36 @@ dependencies = [
 
 [[package]]
 name = "rf-linux"
-version = "1.3.0"
+version = "1.3.4-beta.1"
 dependencies = [
  "anyhow",
  "chrono",
  "crc32fast",
  "dirs 6.0.0",
+ "encoding_rs",
  "image",
  "libc",
  "log",
  "md-5 0.10.6",
- "parking_lot",
+ "parking_lot 0.12.5",
  "png 0.18.1",
+ "rayon",
  "rf-convert",
  "rf-core",
+ "roxmltree 0.20.0",
+ "russh",
+ "russh-sftp",
  "serde",
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
+ "tokio",
+ "zip",
 ]
 
 [[package]]
 name = "rf-nearby"
-version = "1.3.0"
+version = "1.3.4-beta.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -7821,7 +7920,7 @@ dependencies = [
 
 [[package]]
 name = "rf-player"
-version = "1.3.0"
+version = "1.3.4-beta.1"
 dependencies = [
  "anyhow",
  "fast_image_resize",
@@ -7837,16 +7936,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "rf-settings"
+version = "1.3.4-beta.1"
+dependencies = [
+ "dirs 6.0.0",
+ "gpui-kit",
+ "log",
+ "parking_lot 0.12.5",
+ "rf-core",
+ "rf-i18n",
+ "rf-linux",
+ "rf-win",
+ "serde",
+ "toml 0.9.12+spec-1.1.0",
+ "windows",
+]
+
+[[package]]
 name = "rf-shellguard"
-version = "1.3.0"
+version = "1.3.4-beta.1"
 dependencies = [
  "embed-resource",
  "windows",
 ]
 
 [[package]]
+name = "rf-startup"
+version = "1.3.4-beta.1"
+
+[[package]]
 name = "rf-win"
-version = "1.3.0"
+version = "1.3.4-beta.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -7861,7 +7981,7 @@ dependencies = [
  "log",
  "md-5 0.10.6",
  "notify 8.2.2",
- "parking_lot",
+ "parking_lot 0.12.5",
  "png 0.18.1",
  "psd",
  "rayon",
@@ -7870,6 +7990,7 @@ dependencies = [
  "rf-core",
  "rf-glass",
  "rf-shellguard",
+ "rf-startup",
  "roxmltree 0.20.0",
  "russh",
  "russh-sftp",
@@ -7884,7 +8005,7 @@ dependencies = [
  "windows-collections",
  "windows-core",
  "windows-registry",
- "zip 9.9.0",
+ "zip",
 ]
 
 [[package]]
@@ -8168,7 +8289,7 @@ version = "0.105.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2eedbb371a442ed16337a70bcbe143a1a4a2ecea6b0339dd0a62aa763a10604a"
 dependencies = [
- "zip 9.9.0",
+ "zip",
 ]
 
 [[package]]
@@ -8200,7 +8321,7 @@ dependencies = [
 
 [[package]]
 name = "rustdecoder"
-version = "1.3.0"
+version = "1.3.4-beta.1"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -8230,7 +8351,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8288,7 +8409,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8706,7 +8827,7 @@ version = "3.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32824fab5e16e6c4d86dc1ba84489390419a39f97699852b66480bb87d297ed8"
 dependencies = [
- "dirs 6.0.0",
+ "dirs 5.0.1",
 ]
 
 [[package]]
@@ -8893,7 +9014,7 @@ version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 dependencies = [
- "lock_api",
+ "lock_api 0.4.14",
 ]
 
 [[package]]
@@ -8902,7 +9023,7 @@ version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 dependencies = [
- "lock_api",
+ "lock_api 0.4.14",
 ]
 
 [[package]]
@@ -9046,7 +9167,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bf776ba3fa74f83bf4b63c3dcbbf82173db2632ed8452cb2d891d33f459de70f"
 dependencies = [
  "new_debug_unreachable",
- "parking_lot",
+ "parking_lot 0.12.5",
  "phf_shared 0.11.3",
  "precomputed-hash",
  "serde",
@@ -9434,7 +9555,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9890,12 +10011,6 @@ dependencies = [
 
 [[package]]
 name = "typed-path"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54ec2755506471f54baf5e4bb5499d8e510cc1caf271270e778a736bd2d7336c"
-
-[[package]]
-name = "typed-path"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
@@ -9916,6 +10031,12 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "unarray"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unicase"
@@ -10030,6 +10151,7 @@ dependencies = [
  "ureq-proto",
  "utf8-zero",
  "webpki-roots",
+ "winreg",
 ]
 
 [[package]]
@@ -10224,7 +10346,7 @@ dependencies = [
  "waitpid-any",
  "windows",
  "xml",
- "zip 8.6.0",
+ "zip",
 ]
 
 [[package]]
@@ -10737,9 +10859,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d69b34b28350a5c6690d7023ebf72be32c9d1abed381045a0b6bdc067f20ba8"
 dependencies = [
  "cfg-if",
- "lock_api",
+ "lock_api 0.4.14",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "portable-atomic",
  "portable-atomic-util",
 ]
@@ -10792,7 +10914,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -11128,7 +11250,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -11745,20 +11867,6 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "8.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d04a6b5381502aa6087c94c669499eb1602eb9c5e8198e534de571f7154809b"
-dependencies = [
- "crc32fast",
- "flate2",
- "indexmap",
- "memchr",
- "typed-path 0.12.4",
- "zopfli",
-]
-
-[[package]]
-name = "zip"
 version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
@@ -11776,7 +11884,7 @@ dependencies = [
  "nix 0.32.0",
  "pbkdf2",
  "sha1 0.11.0",
- "typed-path 0.13.0",
+ "typed-path",
  "windows-sys 0.61.2",
  "zeroize",
  "zopfli",
@@ -11926,4 +12034,4 @@ dependencies = [
 [[patch.unused]]
 name = "gpui_bench_metrics"
 version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=554c317187cb72b63b8fdba12fe4bfba923784da#554c317187cb72b63b8fdba12fe4bfba923784da"
+source = "git+https://github.com/gelenmedya/rf-gpui?rev=bed09921868b3145c48d63e8dac113779e1fd807#bed09921868b3145c48d63e8dac113779e1fd807"

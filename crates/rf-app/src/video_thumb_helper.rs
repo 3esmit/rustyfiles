@@ -106,7 +106,7 @@ fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> O
         converters.insert(key, conv);
     }
     let (w, h, mut data) = r.ok()?;
-    if w == 0 || h == 0 || w > crate::video_thumb::MAX_SIDE || h > crate::video_thumb::MAX_SIDE || data.len() != (w * h * 4) as usize || is_black(&data) {
+    if w == 0 || h == 0 || w > crate::video_thumb::MAX_SIDE || h > crate::video_thumb::MAX_SIDE || data.len() != (w * h * 4) as usize || is_black(&data) || is_empty_green(&data) {
         return None;
     }
     // (the picture of a video is opaque)
@@ -143,6 +143,23 @@ fn low_gpu_priority(device: &windows::Win32::Graphics::Direct3D11::ID3D11Device)
     }
 }
 
+/// Whether BGRA pixels are the green of an empty decoded picture (issue 4224): the decoder hands back a surface
+/// with nothing in it and the colour conversion turns that into one flat green with almost no blue or red in it.
+/// A real picture keeps some blue or red somewhere or varies across the frame. Every 7th pixel is looked at and
+/// nearly all of them have to be that green, so a green scene is still a thumbnail and only the empty picture is
+/// left to Windows like a black one.
+fn is_empty_green(bgra: &[u8]) -> bool {
+    let (mut green, mut n) = (0u64, 0u64);
+    for p in bgra.chunks_exact(4).step_by(7) {
+        let (b, g, r) = (p[0] as u32, p[1] as u32, p[2] as u32);
+        if (40..=190).contains(&g) && r < 32 && b < 32 && g > r + 40 && g > b + 40 {
+            green += 1;
+        }
+        n += 1;
+    }
+    n > 0 && green * 10 >= n * 9
+}
+
 /// Whether BGRA pixels are (nearly) black: the mean of the blue, green and red values below `BLACK`. Every 7th pixel is looked at.
 fn is_black(bgra: &[u8]) -> bool {
     let (mut sum, mut n) = (0u64, 0u64);
@@ -165,6 +182,17 @@ mod tests {
         assert!(!is_black(&[30u8, 30, 30, 255].repeat(64)));
         assert!(!is_black(&[200u8, 200, 200, 255].repeat(64)));
         assert!(!is_black(&[]), "nothing to look at is not black");
+    }
+
+    /// An empty green picture is not a thumbnail; a green scene with blue and red in it is.
+    #[test]
+    fn an_empty_green_first_picture_is_told_from_a_green_scene() {
+        assert!(is_empty_green(&[0u8, 77, 0, 255].repeat(64)));
+        assert!(is_empty_green(&[2u8, 110, 3, 255].repeat(64)));
+        assert!(!is_empty_green(&[40u8, 160, 60, 255].repeat(64)), "grass keeps its blue and red");
+        assert!(!is_empty_green(&[200u8, 200, 200, 255].repeat(64)));
+        assert!(!is_empty_green(&[0u8, 20, 0, 255].repeat(64)), "a dark green picture is a picture");
+        assert!(!is_empty_green(&[]), "nothing to look at is not green");
     }
 
     /// The helper opens full paths of real video files only.

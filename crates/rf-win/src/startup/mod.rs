@@ -52,14 +52,10 @@
 //! * Whether the Startup folders and the policy keys are skipped in Safe Mode as Run is (documented for Run only); the plan skips
 //!   them too, and the shell guard does not start the shell in Safe Mode at all.
 
-pub mod approved;
-pub mod collect;
-pub mod command;
+// The parts that touch no Windows API live in rf-startup (HyperTask uses them too); the old paths still work.
+pub use rf_startup::{approved, collect, command, model, plan, run, runonce};
+
 pub mod gate;
-pub mod model;
-pub mod plan;
-pub mod run;
-pub mod runonce;
 pub mod system;
 
 pub use model::{Approval, Counts, Presence, Running, ShortcutState, Source, SourceKind, StartupEntry, counts_by_source};

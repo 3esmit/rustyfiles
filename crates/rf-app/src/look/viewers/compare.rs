@@ -488,6 +488,8 @@ impl CompareView {
         let Some(s) = self.settings.as_ref().or_else(|| cx.try_global::<LookSettings>()) else { return div().into_any_element() };
         let font_size = s.look_text_font_size.clamp(6.0, 72.0);
         let font: SharedString = if s.look_text_font.trim().is_empty() { "Cascadia Mono".into() } else { s.look_text_font.clone().into() };
+        // (the built-in Inal Sans is in the font list of Settings: it is loaded where it is asked for)
+        crate::ui_font::prepare(&font, cx);
         let row_h = px((font_size * 1.45).round());
         let lines = t.left.lines.len().max(t.right.lines.len()).max(1);
         let digits = (lines as f64).log10().floor() as usize + 1;

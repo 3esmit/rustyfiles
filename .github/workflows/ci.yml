@@ -102,3 +102,13 @@ jobs:
           shared-key: linux-app
       - name: Check rf-app
         run: cargo check --locked -p rf-app --target x86_64-unknown-linux-gnu
+
+  # The dependency tree against deny.toml: known vulnerabilities, licenses (nothing GPL or AGPL may come in, even through a
+  # dependency of a dependency) and where crates come from. Two versions of one crate are shown as warnings only.
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses sources bans

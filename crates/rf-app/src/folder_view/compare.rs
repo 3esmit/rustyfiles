@@ -4,18 +4,27 @@
 //! one of them changed (`entries_gen`), off the UI thread: the marks follow a copy, a delete or a visit to another folder without
 //! being asked for again. The comparison is `rf_core::panecompare`. The contents check reads files, so it runs as a Status Center
 //! job ([`check_contents`]).
+//!
+//! When asked for ("Alt klasörleri de karşılaştır"), the subfolders are compared too (`rf_core::treecompare`): both trees are walked
+//! in the background from the two folders shown, a folder both sides have gets a mark when something inside it differs, and
+//! opening such a folder (or going up) in one pane opens the same folder in the other, so that what differs in there can be
+//! selected and copied over the same way.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::Icon;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rf_core::Location;
 use rf_core::panecompare::{self, ContentCheck, ContentChecks, Item, Mark, Marks};
+use rf_core::treecompare::{self, Side, TreeItem, TreeSource};
 
 use super::FolderView;
 use crate::t;
@@ -48,8 +57,175 @@ impl SharedChecks {
     }
 }
 
-/// What marks were worked out from: the left and the right listing's generations, the checks' generation and the two folders.
-type MarksKey = (u64, u64, u64, PathBuf, PathBuf);
+/// What marks were worked out from: the left and the right listing's generations, the checks' and the subfolder walks' generations
+/// and the two folders.
+type MarksKey = (u64, u64, u64, u64, PathBuf, PathBuf);
+
+/// At most this many folders with something different inside are kept from one walk of the subfolders; past it the walk stops,
+/// and the status bar says so. A folder's key is some tens of bytes, so the hugest trees cost some tens of megabytes at most.
+const MAX_FOLDERS_KEPT: usize = 250_000;
+
+/// The comparison of the subfolders, shared by a compared tab's two panes. Off until the user asks for it.
+pub(crate) struct SharedTree {
+    on: bool,
+    /// The two folders the walks start from: those the panes showed when it was asked for, or when they went to two folders that
+    /// are not the same place under these.
+    roots: Option<(PathBuf, PathBuf)>,
+    found: Option<Arc<TreeFound>>,
+    /// The walk going on, or waiting to start.
+    pending: Option<Task<()>>,
+    /// The two folders shown at the last look and their listings' generations: a listing that changed in the same two folders (a
+    /// copy, a delete) has the trees walked again, a visit to other folders does not.
+    seen: Option<(PathBuf, PathBuf, u64, u64)>,
+    /// A walk is wanted (asked for, or the listings changed since the last one).
+    stale: bool,
+    /// When the last walk ended and how long it took: the next one waits as long, so that a folder that keeps changing does not
+    /// keep the disk busy with walks more than half of the time.
+    last: Option<(Instant, Duration)>,
+    /// Grows with every walk's answer and with every switch on or off (part of the marks' cache key).
+    generation: u64,
+    /// Set when the walks are no longer wanted (switched off, comparison ended): a walk going on stops at its next folder.
+    cancel: Arc<AtomicBool>,
+    panes: [WeakEntity<FolderView>; 2],
+}
+
+impl Drop for SharedTree {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// What a walk of the subfolders found.
+pub(crate) struct TreeFound {
+    /// The (left, right) folders it started from.
+    roots: (PathBuf, PathBuf),
+    /// The keys (`treecompare::Found::key`) of the folders under the roots that have something different inside.
+    differs: HashSet<String>,
+    outcome: treecompare::Outcome,
+    /// It stopped at [`MAX_FOLDERS_KEPT`].
+    too_many: bool,
+}
+
+impl TreeFound {
+    /// The key of the two folders the panes show when they are the same place under the roots.
+    fn key_of(&self, left: &Path, right: &Path) -> Option<String> {
+        same_place(&self.roots, left, right)
+    }
+}
+
+/// The key of `left` and `right` when they are the same place under `roots` (left root, right root): the same names one under the
+/// other, whatever their case.
+fn same_place(roots: &(PathBuf, PathBuf), left: &Path, right: &Path) -> Option<String> {
+    let k = treecompare::key_under(&roots.0, left)?;
+    (treecompare::key_under(&roots.1, right)? == k).then_some(k)
+}
+
+/// The disk as the walk of the subfolders reads it: each folder listed as a pane lists it.
+struct DiskTree {
+    roots: (PathBuf, PathBuf),
+    cancel: Arc<AtomicBool>,
+}
+
+impl TreeSource for DiskTree {
+    fn list(&mut self, side: Side, rel: &str) -> std::io::Result<Vec<TreeItem>> {
+        let root = if side == Side::Left { &self.roots.0 } else { &self.roots.1 };
+        let dir = if rel.is_empty() { root.clone() } else { root.join(rel) };
+        let mut items = Vec::new();
+        let cancel = &self.cancel;
+        rf_win::listing::list_dir(&dir, 4096, &|| cancel.load(Ordering::Relaxed), &mut |batch| {
+            items.extend(batch.into_iter().map(|e| TreeItem { name: e.name.to_string(), dir: e.is_dir(), size: e.size, modified_ms: e.modified_ms, link: e.link }))
+        })
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(items)
+    }
+}
+
+/// Walks the two trees from `roots` (on a background thread): `None` when the walks were no longer wanted before it ended.
+fn walk_disk(roots: (PathBuf, PathBuf), cancel: Arc<AtomicBool>) -> Option<TreeFound> {
+    let mut source = DiskTree { roots: roots.clone(), cancel: cancel.clone() };
+    let mut differs = HashSet::new();
+    let too_many = Cell::new(false);
+    let stop = || cancel.load(Ordering::Relaxed) || too_many.get();
+    let outcome = treecompare::walk(&mut source, &treecompare::Options::default(), &stop, &mut |f| {
+        // (the folders above are still added once it stopped: a few more than the limit, and the top ones keep their marks)
+        if f.left_mark == Some(Mark::DiffersInside) {
+            differs.insert(f.key.to_string());
+            if differs.len() >= MAX_FOLDERS_KEPT {
+                too_many.set(true);
+            }
+        }
+    });
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    if !outcome.unreadable.is_empty() {
+        for u in &outcome.unreadable {
+            log::warn!("pane compare: {:?} {}: {}", u.side, u.path, u.error);
+        }
+    }
+    Some(TreeFound { roots, differs, outcome, too_many: too_many.get() })
+}
+
+/// Looks at the two folders the panes show (both listed) and starts a walk of the subfolders when one is wanted and none is going
+/// on.
+fn look_at_tree(tree: &Rc<RefCell<SharedTree>>, left_dir: &Path, right_dir: &Path, gens: (u64, u64), cx: &App) {
+    let start = {
+        let mut t = tree.borrow_mut();
+        if !t.on {
+            return;
+        }
+        if t.roots.as_ref().and_then(|r| same_place(r, left_dir, right_dir)).is_none() {
+            t.roots = Some((left_dir.to_path_buf(), right_dir.to_path_buf()));
+            t.stale = true;
+        } else if let Some((l, r, lg, rg)) = &t.seen
+            && l == left_dir
+            && r == right_dir
+            && (*lg, *rg) != gens
+        {
+            t.stale = true;
+        }
+        t.seen = Some((left_dir.to_path_buf(), right_dir.to_path_buf(), gens.0, gens.1));
+        t.stale && t.pending.is_none()
+    };
+    if start {
+        walk_trees(tree, cx);
+    }
+}
+
+/// Starts a walk of the subfolders from the roots, after the wait the last walk asks for; the panes are told when it is done.
+fn walk_trees(tree: &Rc<RefCell<SharedTree>>, cx: &App) {
+    let (roots, cancel, wait) = {
+        let mut t = tree.borrow_mut();
+        let Some(roots) = t.roots.clone() else { return };
+        t.stale = false;
+        let wait = t.last.map_or(Duration::ZERO, |(ended, took)| took.saturating_sub(ended.elapsed()));
+        (roots, t.cancel.clone(), wait)
+    };
+    let weak = Rc::downgrade(tree);
+    let task = cx.spawn(async move |cx| {
+        if !wait.is_zero() {
+            cx.background_executor().timer(wait).await;
+        }
+        let started = Instant::now();
+        let found = cx.background_spawn(async move { walk_disk(roots, cancel) }).await;
+        let Some(tree) = weak.upgrade() else { return };
+        let panes = {
+            let mut t = tree.borrow_mut();
+            t.pending = None;
+            t.last = Some((Instant::now(), started.elapsed()));
+            if let Some(found) = found {
+                t.found = Some(Arc::new(found));
+                t.generation += 1;
+            }
+            t.panes.clone()
+        };
+        // (a listing that changed meanwhile has the next walk started when the panes draw)
+        for pane in &panes {
+            let _ = pane.update(cx, |_, cx| cx.notify());
+        }
+    });
+    tree.borrow_mut().pending = Some(task);
+}
 
 /// Marks worked out for both panes at once.
 struct WorkedOut {
@@ -97,6 +273,7 @@ pub(crate) struct CompareLink {
     left: bool,
     checks: Rc<RefCell<SharedChecks>>,
     marks: Rc<RefCell<SharedMarks>>,
+    tree: Rc<RefCell<SharedTree>>,
 }
 
 impl CompareLink {
@@ -104,7 +281,19 @@ impl CompareLink {
     pub(crate) fn pair(first: &Entity<FolderView>, second: &Entity<FolderView>) -> (CompareLink, CompareLink) {
         let checks = Rc::new(RefCell::new(SharedChecks::default()));
         let marks = Rc::new(RefCell::new(SharedMarks { done: None, pending: None, select_when_ready: [false; 2], panes: [first.downgrade(), second.downgrade()] }));
-        let link = |other: &Entity<FolderView>, left| CompareLink { other: other.downgrade(), left, checks: checks.clone(), marks: marks.clone() };
+        let tree = Rc::new(RefCell::new(SharedTree {
+            on: false,
+            roots: None,
+            found: None,
+            pending: None,
+            seen: None,
+            stale: false,
+            last: None,
+            generation: 0,
+            cancel: Arc::default(),
+            panes: [first.downgrade(), second.downgrade()],
+        }));
+        let link = |other: &Entity<FolderView>, left| CompareLink { other: other.downgrade(), left, checks: checks.clone(), marks: marks.clone(), tree: tree.clone() };
         (link(second, true), link(first, false))
     }
 
@@ -115,14 +304,19 @@ impl CompareLink {
 }
 
 /// Works out the marks of both panes in the background, and tells the panes when they are there.
-fn work_out_marks(shared: &Rc<RefCell<SharedMarks>>, key: MarksKey, left: &FolderView, right: &FolderView, checks: ContentChecks, cx: &App) {
+/// `inside`: what the walk of the subfolders found, with the key of the two folders compared, to mark the folders in them that
+/// differ inside.
+fn work_out_marks(shared: &Rc<RefCell<SharedMarks>>, key: MarksKey, left: &FolderView, right: &FolderView, checks: ContentChecks, inside: Option<(Arc<TreeFound>, String)>, cx: &App) {
     // (copying the facts here costs a few milliseconds for 100,000 items; comparing them costs ten times that)
     let owned = |v: &FolderView| v.entries.iter().map(OwnedItem::of).collect::<Vec<_>>();
     let (left, right) = (owned(left), owned(right));
     let work = cx.background_spawn(async move {
         let l: Vec<Item> = left.iter().map(OwnedItem::item).collect();
         let r: Vec<Item> = right.iter().map(OwnedItem::item).collect();
-        let c = panecompare::compare(&l, &r, &checks);
+        let c = match &inside {
+            Some((found, at)) => panecompare::compare_with_inside(&l, &r, &checks, &|k| found.differs.contains(&treecompare::child_key(at, k))),
+            None => panecompare::compare(&l, &r, &checks),
+        };
         (c.left, c.right)
     });
     let weak = Rc::downgrade(shared);
@@ -153,6 +347,7 @@ fn look(mark: Mark) -> (L, Hsla, &'static str) {
         Mark::Differs => (L::Diff, c(0xFF9F0A), t!("Tarihi aynı, boyutu farklı")),
         Mark::KindDiffers => (L::TriangleAlert, c(0xBF5AF2), t!("Bir panelde dosya, diğerinde klasör")),
         Mark::ContentDiffers => (L::FileDiff, c(0xFF453A), t!("Boyutu ve tarihi aynı, içeriği farklı")),
+        Mark::DiffersInside => (L::FolderTree, c(0xFF9F0A), t!("İçinde diğer paneldekinden farklı olan var")),
     }
 }
 
@@ -172,13 +367,16 @@ pub(crate) fn badge(mark: Mark, vi: usize) -> Stateful<Div> {
 fn diff_pair(mark: Mark, here_is_left: bool, here: PathBuf, there: PathBuf) -> Option<(PathBuf, PathBuf)> {
     match mark {
         Mark::Newer | Mark::Older | Mark::Differs | Mark::ContentDiffers => Some(if here_is_left { (here, there) } else { (there, here) }),
-        Mark::Unique | Mark::KindDiffers => None,
+        Mark::Unique | Mark::KindDiffers | Mark::DiffersInside => None,
     }
 }
 
 /// The marks' counts for the status bar: one icon and number per kind of mark that is there; "the folders are the same" when none
-/// is.
-pub(crate) fn summary_chips(s: &panecompare::Summary, p: &Palette) -> Vec<AnyElement> {
+/// is, unless the subfolders are still being compared (`busy`).
+pub(crate) fn summary_chips(s: &panecompare::Summary, busy: bool, p: &Palette) -> Vec<AnyElement> {
+    if s.total() == 0 && busy {
+        return Vec::new();
+    }
     if s.total() == 0 {
         return vec![
             gpui_kit::component::h_flex()
@@ -245,23 +443,32 @@ impl FolderView {
         let (left, right) = if link.left { (self, other) } else { (other, self) };
         let (left_dir, right_dir) = if link.left { (here, there) } else { (there, here) };
         let checks = link.checks.borrow();
-        let key: MarksKey = (left.entries_gen, right.entries_gen, checks.generation, left_dir.to_path_buf(), right_dir.to_path_buf());
+        let listed = !self.loading && !other.loading;
+        if listed {
+            look_at_tree(&link.tree, left_dir, right_dir, (left.entries_gen, right.entries_gen), cx);
+        }
+        let (tree_gen, inside) = {
+            let t = link.tree.borrow();
+            let found = t.found.as_ref().filter(|f| t.on && t.roots.as_ref() == Some(&f.roots));
+            (t.generation, found.and_then(|f| Some((f.clone(), f.key_of(left_dir, right_dir)?))))
+        };
+        let key: MarksKey = (left.entries_gen, right.entries_gen, checks.generation, tree_gen, left_dir.to_path_buf(), right_dir.to_path_buf());
         let side = |w: &WorkedOut| if link.left { w.left.clone() } else { w.right.clone() };
         let (fresh, stale, idle) = {
             let shared = link.marks.borrow();
             let done = shared.done.as_ref();
             (
                 done.filter(|w| w.key == key).map(side),
-                done.filter(|w| w.key.3 == key.3 && w.key.4 == key.4).map(side),
+                done.filter(|w| w.key.4 == key.4 && w.key.5 == key.5).map(side),
                 shared.pending.is_none(),
             )
         };
         if let Some(marks) = fresh {
             return Some((marks, true));
         }
-        if idle && !self.loading && !other.loading {
+        if idle && listed {
             let known = checks.for_folders(left_dir, right_dir).cloned().unwrap_or_default();
-            work_out_marks(&link.marks, key, left, right, known, cx);
+            work_out_marks(&link.marks, key, left, right, known, inside, cx);
         }
         stale.map(|marks| (marks, false))
     }
@@ -272,6 +479,109 @@ impl FolderView {
             return None;
         }
         marks.get(&self.entries.get(ei as usize)?.name)
+    }
+
+    /// The subfolders are compared too ("Alt klasörleri de karşılaştır").
+    pub(crate) fn compare_subfolders(&self) -> bool {
+        self.compare.as_ref().is_some_and(|l| l.tree.borrow().on)
+    }
+
+    /// Switches the comparison of the subfolders on or off for the tab (both panes share it). On walks the trees from the two
+    /// folders shown; asked for while it is on, it walks them again (for changes made outside the two folders shown, which the
+    /// panes do not see). The caller has both panes drawn again.
+    pub(crate) fn set_compare_subfolders(&mut self, on: bool) {
+        let Some(link) = self.compare.as_ref() else { return };
+        let mut t = link.tree.borrow_mut();
+        if t.on != on || !on {
+            t.cancel.store(true, Ordering::Relaxed);
+            t.cancel = Arc::default();
+            t.pending = None;
+            t.found = None;
+            t.roots = None;
+            t.seen = None;
+            t.last = None;
+        }
+        t.on = on;
+        t.stale = on;
+        t.generation += 1;
+    }
+
+    /// The subfolders' walk is going on (the status bar says so, and does not say the folders are the same before it ends).
+    pub(crate) fn compare_tree_busy(&self) -> bool {
+        self.compare.as_ref().is_some_and(|l| {
+            let t = l.tree.borrow();
+            t.on && (t.pending.is_some() || t.found.is_none())
+        })
+    }
+
+    /// The status bar's words on the subfolders' walk: that it is going on, or what it could not compare.
+    pub(crate) fn compare_tree_chips(&self, p: &Palette) -> Vec<AnyElement> {
+        let Some(link) = self.compare.as_ref() else { return Vec::new() };
+        let t = link.tree.borrow();
+        if !t.on {
+            return Vec::new();
+        }
+        let chip = |id: &'static str, icon: L, color: Hsla, words: String, tip: Option<String>| {
+            gpui_kit::component::h_flex()
+                .id(id)
+                .gap_1()
+                .items_center()
+                .text_color(p.text_secondary)
+                .child(Icon::new(icon).size(px(12.)).text_color(color))
+                .child(words)
+                .when_some(tip, |el, tip| el.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)))
+                .into_any_element()
+        };
+        if t.pending.is_some() || t.found.is_none() {
+            return vec![chip("cmp-tree", L::FolderTree, p.text_secondary, t!("Alt klasörler karşılaştırılıyor…").to_string(), None)];
+        }
+        let Some(found) = t.found.as_ref() else { return Vec::new() };
+        let o = &found.outcome;
+        let mut why: Vec<String> = Vec::new();
+        if o.unreadable_count > 0 {
+            let first = o.unreadable.first().map(|u| format!(": {} ({})", u.path, u.error)).unwrap_or_default();
+            why.push(format!("{}{first}", crate::organizer::plural(o.unreadable_count, t!("1 klasör okunamadı"), t!("{n} klasör okunamadı"))));
+        }
+        if found.too_many {
+            why.push(t!("Çok fazla fark var: alt klasörlerin hepsine bakılmadı").to_string());
+        }
+        if o.too_deep > 0 {
+            why.push(t!("Çok derindeki klasörlere bakılmadı").to_string());
+        }
+        if why.is_empty() {
+            return Vec::new();
+        }
+        let words = why.remove(0);
+        let tip = (!why.is_empty()).then(|| why.join("\n"));
+        vec![chip("cmp-tree", L::TriangleAlert, rgb(0xFF9F0A).into(), words, tip)]
+    }
+
+    /// With the subfolders compared, opening a folder in one pane (or going up) opens the same folder in the other, while the two
+    /// panes show the same place under the folders the comparison started from: the other pane's folder of that name, whatever its
+    /// case. Nothing when the other pane has no such folder, or the panes are elsewhere. The pane followed does not follow back: by
+    /// then the two panes are no longer at the same place.
+    pub(crate) fn compare_follow(&self, to: &Location, cx: &App) -> Option<(WeakEntity<FolderView>, Location)> {
+        let link = self.compare.as_ref()?;
+        let tree = link.tree.borrow();
+        let roots = tree.roots.as_ref().filter(|_| tree.on)?;
+        let Location::Path(to) = to else { return None };
+        let here = self.compared_folder()?;
+        let other = link.other.upgrade()?;
+        let other = other.read(cx);
+        let there = other.compared_folder()?;
+        let (left, right) = if link.left { (here, there) } else { (there, here) };
+        let at = same_place(roots, left, right)?;
+        let target = if to.parent() == Some(here) {
+            let name = panecompare::name_key(&to.file_name()?.to_string_lossy());
+            let ei = (0..other.entries.len() as u32)
+                .find(|&ei| other.parent_of(ei) == Some(there) && other.entries[ei as usize].is_dir() && panecompare::name_key(&other.entries[ei as usize].name) == name)?;
+            there.join(&*other.entries[ei as usize].name)
+        } else if !at.is_empty() && here.parent() == Some(to.as_path()) {
+            there.parent()?.to_path_buf()
+        } else {
+            return None;
+        };
+        Some((link.other.clone(), Location::Path(target)))
     }
 
     /// Space on a file the comparison marked as not the same (issue 1912): the file under the cursor and the other pane's file of
@@ -419,5 +729,38 @@ mod diff_pair_tests {
         let (l, r) = (PathBuf::from(r"C:\A\x"), PathBuf::from(r"D:\B\x"));
         assert_eq!(diff_pair(Mark::Unique, true, l.clone(), r.clone()), None);
         assert_eq!(diff_pair(Mark::KindDiffers, true, l, r), None, "a file against a folder");
+    }
+}
+
+#[cfg(test)]
+mod disk_tree_tests {
+    use super::walk_disk;
+    use std::sync::Arc;
+
+    /// A junction on disk, pointing back at the root it is in: the walk of the subfolders must see it as a link (the folder
+    /// listing's `link`) and not enter it, or it would circle until the path is too long.
+    #[test]
+    fn the_walk_on_disk_finds_differences_deep_down_and_does_not_enter_a_junction() {
+        let base = std::env::temp_dir().join(format!("rf-treecompare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (l, r) = (base.join("L"), base.join("R"));
+        for (root, text) in [(&l, "x"), (&r, "xy")] {
+            std::fs::create_dir_all(root.join("sub").join("deeper")).unwrap();
+            std::fs::write(root.join("sub").join("deeper").join("a.txt"), text).unwrap();
+            std::fs::write(root.join("same.txt"), "same").unwrap();
+        }
+        // (mklink /J needs no administrator rights)
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(l.join("loop")).arg(&l).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        std::fs::create_dir(r.join("loop")).unwrap();
+        let found = walk_disk((l.clone(), r.clone()), Arc::default()).expect("not cancelled");
+        let _ = std::fs::remove_dir(l.join("loop"));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut differs: Vec<&str> = found.differs.iter().map(String::as_str).collect();
+        differs.sort();
+        assert_eq!(differs, ["sub", "sub\\deeper"]);
+        assert_eq!(found.outcome.links_not_entered, 1);
+        assert!(found.outcome.complete(), "{:?}", found.outcome);
+        assert!(!found.too_many);
     }
 }

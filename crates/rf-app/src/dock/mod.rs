@@ -85,7 +85,7 @@ pub(crate) mod parts_status;
 mod panel;
 pub(crate) mod panel_parts;
 mod plan;
-mod popup_win;
+pub(crate) mod popup_win;
 mod recent_apps;
 mod reorder;
 mod right;
@@ -200,6 +200,11 @@ pub fn open_app_number(n: usize, cx: &mut App) {
 /// is wired to it when the tray host is (`RUSTYFILES_TRAY_FAKE_FOCUS_MS` tries it with the made-up source).
 pub fn focus_tray_strip(cx: &mut App) -> bool {
     tray_strip::focus_strip(cx)
+}
+
+/// Alt+F4 on our own desktop without Explorer (issue 4166): the Start panel with its power menu showing. False: Start could not open.
+pub fn open_power_menu(cx: &mut App) -> bool {
+    panel::open_start_power_menu(cx)
 }
 
 /// Whether a full-screen application is in front (the islands are hidden). The keyboard layer stands down then.

@@ -185,9 +185,15 @@ pub fn cat_of(sub: Sub) -> Cat {
     info(sub).cat
 }
 
+/// Whether a sub-page has something on this system. On Linux the Dock and the rustyfiles desktop do not exist yet (they are
+/// Windows' shell), and their pages were empty: they are left out of the list, the search and the links to them.
+pub fn on_this_system(sub: Sub) -> bool {
+    !(cfg!(target_os = "linux") && matches!(sub, Sub::DockGeneral | Sub::DockLeft | Sub::DockMiddle | Sub::DockRight | Sub::Desktop))
+}
+
 /// A category's sub-pages that are ready, in order.
 pub fn subs(cat: Cat) -> Vec<&'static SubInfo> {
-    SUBS.iter().filter(|i| i.cat == cat && i.ready).collect()
+    SUBS.iter().filter(|i| i.cat == cat && i.ready && on_this_system(i.sub)).collect()
 }
 
 /// Where Settings stands: a category, and in it a sub-page or (`None`) the category's list of cards.
@@ -349,6 +355,16 @@ mod tests {
         for (cat, _, _) in CATS {
             assert!(!subs(cat).is_empty() || matches!(cat, Cat::Tabs | Cat::ContextMenu), "{cat:?} has nothing ready");
         }
+    }
+
+    #[test]
+    fn the_dock_and_desktop_pages_are_left_out_on_linux_only() {
+        let shell: Vec<Sub> = subs(Cat::Shell).iter().map(|i| i.sub).collect();
+        for sub in [Sub::DockGeneral, Sub::DockLeft, Sub::DockMiddle, Sub::DockRight, Sub::Desktop] {
+            assert_eq!(shell.contains(&sub), !cfg!(target_os = "linux"), "{sub:?}");
+        }
+        // (the category keeps its integration page: setting the default file manager works on Linux too)
+        assert!(shell.contains(&Sub::Integration));
     }
 
     #[test]

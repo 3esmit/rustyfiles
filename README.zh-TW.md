@@ -6,6 +6,7 @@
   <a href="README.de.md">Deutsch</a> ·
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
+  <a href="README.ar.md">العربية</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a>
@@ -54,7 +55,7 @@
 
 > [!WARNING]
 > **Microsoft Defender 和部分其他防毒軟體可能會將下載的檔案判定為木馬（例如 "Trojan:Win32/Wacatac.B!ml"）。這是誤判。**
-> 這是以機器學習做出的判斷，針對的是安裝程式（Velopack）放在應用程式旁的小型啟動器。自 1.1.6 起，這個啟動器就是我們自己的，由本儲存庫建置（`crates/rf-launcher`），放在安裝程式、可攜版 zip 與每個已更新的副本中。我們仍在等待 SignPath Foundation 的程式碼簽章憑證，以便為每個版本簽章。相關檔案已回報給 Microsoft。詳情與進度請見 [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200)。
+> 這是以機器學習做出的判斷，針對的是安裝程式（Velopack）放在應用程式旁的小型啟動器。自 1.1.6 起，這個啟動器就是我們自己的，由本儲存庫建置（`crates/rf-launcher`），放在安裝程式、可攜版 zip 與每個已更新的副本中。我們仍在等待 SignPath Foundation 的程式碼簽章憑證，以便為每個版本簽章。相關檔案已回報給 Microsoft。詳情與進度請見 [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200)。如果 Defender 或瀏覽器刪除了下載的檔案，可以試試 [SourceForge 鏡像](https://sourceforge.net/projects/rustyfiles/)：有多位使用者回報，同一版本從那裡下載不會出現警告。
 
 > [!IMPORTANT]
 > **請只從本儲存庫的 [Releases](https://github.com/gelenmedya/rustyfiles/releases)、[rustyfiles.com](https://rustyfiles.com)（其中連結到此處）、其 [Scoop bucket](https://github.com/gelenmedya/scoop-rustyfiles) 或 [SourceForge 鏡像](https://sourceforge.net/projects/rustyfiles/) 取得 rustyfiles。**
@@ -343,7 +344,7 @@ scoop install rustyfiles/rustyfiles
 ```
 
 **可攜式或 ARM64：** 可攜式 zip 與 ARM64 安裝程式（`rustyfiles-win-arm64-Setup.exe`）都位於 [Releases](https://github.com/gelenmedya/rustyfiles/releases) 頁面。
-需要 Windows 11（Windows 10 未經測試）。Linux 版正在 main 上進行，目前還沒有 Linux 下載。
+建議使用 Windows 11；rustyfiles 也能在 Windows 10 上執行，但在那裡測試較少，部分 Windows 11 效果（如 Mica）會顯示為純色。從 1.3.2 起，同一頁面也提供實驗性的 Linux 套件（.deb、.rpm 與 AppImage，支援 x86-64 與 ARM）。
 
 **在 rustyfiles 中開啟資料夾與 <kbd>Win</kbd>+<kbd>E</kbd>：** 開啟 設定 › 進階 › 設為預設檔案管理員。你隨時都可以關閉它。
 

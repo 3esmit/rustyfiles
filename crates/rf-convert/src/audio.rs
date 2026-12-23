@@ -602,8 +602,15 @@ pub struct FlacSink<W: Write + Seek> {
 
 impl<W: Write + Seek> FlacSink<W> {
     pub fn new(mut w: W, rate: u32, channels: u16, bits: u8) -> anyhow::Result<Self> {
-        ensure!(matches!(bits, 16 | 24) && (1..=8).contains(&channels), "a FLAC of {channels} channels and {bits} bits is not made");
-        let info = flacenc::component::StreamInfo::new(rate as usize, channels as usize, bits as usize).map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
+        use flacenc::error::Verify;
+        ensure!(
+            matches!(bits, 16 | 24) && (1..=8).contains(&channels) && (1..=655_350).contains(&rate),
+            "a FLAC of {rate} Hz, {channels} channels and {bits} bits is not made"
+        );
+        let info =
+            flacenc::component::StreamInfo::new(rate as usize, channels as usize, bits as usize)
+                .map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
+        info.verify().map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
         // "fLaC", then one metadata block (the last): the stream info, with its numbers still to come
         w.write_all(b"fLaC")?;
         w.write_all(&[0x80, 0, 0, 34])?;
@@ -628,7 +635,11 @@ impl<W: Write + Seek> FlacSink<W> {
         use flacenc::error::Verify;
         use flacenc::source::{Fill, FrameBuf};
         let samples: Vec<i32> = self.pending.drain(..frames * self.channels).collect();
-        let mut fb = FrameBuf::with_size(self.channels, frames).map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
+        // `FrameBuf::with_size` checks capacity against `MIN_BLOCK_SIZE` (16), while `fill_interleaved`
+        // records `filled_size = frames` so a `< 16`-frame tail block encodes exact samples without padding.
+        let cap = frames.max(flacenc::constant::MIN_BLOCK_SIZE);
+        let mut fb =
+            FrameBuf::with_size(self.channels, cap).map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
         fb.fill_interleaved(&samples).map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
         self.ctx.fill_interleaved(&samples).map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
         let config = self.config.clone().into_verified().map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
@@ -674,12 +685,8 @@ impl<W: Write + Seek> PcmSink for FlacSink<W> {
 /// Makes a NEW empty file in `dir` named `name`, or `name (2)`, `name (3)`... when that is taken (as `write_new` does, for a result
 /// that is written as it is made: audio can be an hour long). Never replaces a file. The caller removes it when the work fails.
 pub fn create_new_in(dir: &Path, name: &str) -> std::io::Result<(File, std::path::PathBuf)> {
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
-        _ => (name, ""),
-    };
     for n in 1u32.. {
-        let path = if n == 1 { dir.join(name) } else { dir.join(format!("{stem} ({n}){ext}")) };
+        let path = dir.join(crate::candidate_name(name, n));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => return Ok((file, path)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -909,6 +916,55 @@ mod tests {
         assert_eq!((tag.title().as_deref(), tag.artist().as_deref()), (Some("Song"), Some("Artist")));
         // the sound is still all there after the tag was written
         assert!(decode_all(&flac).0.len() > 40_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flac_encodes_short_tail_blocks_and_rejects_bad_rates() {
+        for (rate, ch, bits) in [
+            (0, 2, 16),
+            (700_000, 2, 16),
+            (44_100, 0, 16),
+            (44_100, 9, 16),
+            (44_100, 2, 8),
+        ] {
+            assert!(
+                FlacSink::new(Cursor::new(Vec::new()), rate, ch, bits).is_err(),
+                "({rate}, {ch}, {bits})"
+            );
+        }
+
+        let dir = tmp("flac-tail");
+        for frames in [1usize, 15, FLAC_BLOCK + 1, FLAC_BLOCK * 2 + 15] {
+            let input: Vec<f32> = (0..frames * 2)
+                .map(|i| ((i as f32 * 0.137).sin() * 0.75).clamp(-1.0, 1.0))
+                .collect();
+            let wav = dir.join(format!("in_{frames}.wav"));
+            let flac = dir.join(format!("out_{frames}.flac"));
+            write_wav(&wav, 48_000, 2, 16, &input);
+            let sink = Box::new(
+                FlacSink::new(std::fs::File::create(&flac).unwrap(), 48_000, 2, 16).unwrap(),
+            );
+            assert!(
+                transcode(
+                    AudioReader::open(&wav).unwrap(),
+                    48_000,
+                    2,
+                    sink,
+                    &mut |_| {},
+                    &|| false,
+                )
+                .unwrap()
+            );
+            let (expected, er, ec) = decode_all(&wav);
+            let (actual, ar, ac) = decode_all(&flac);
+            assert_eq!((ar, ac), (er, ec));
+            assert_eq!(actual.len(), frames * 2, "frame count for {frames}");
+            assert!(
+                actual == expected,
+                "bit-exact round-trip for {frames} frames"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

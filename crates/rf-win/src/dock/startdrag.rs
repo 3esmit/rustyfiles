@@ -168,6 +168,8 @@ pub enum Where {
     Panel,
     /// Over the dock's middle island.
     Island,
+    /// Over the dock's left island (Start, search): an app let go there becomes one of that island's own launchers.
+    LeftIsland,
     /// Anywhere else.
     Outside,
 }
@@ -181,6 +183,8 @@ pub struct Scene {
     pub grid: Option<Grid>,
     /// The dock's middle island, screen device px.
     pub island: Option<Rect>,
+    /// The dock's left island, screen device px.
+    pub left: Option<Rect>,
 }
 
 /// Where the pointer is. `panel` is the pointer in panel pixels (they run on outside the window while the window holds the mouse),
@@ -193,6 +197,9 @@ pub fn where_is(panel: (f32, f32), screen: (i32, i32), scene: &Scene) -> Where {
     if scene.island.is_some_and(|r| r.contains(screen.0, screen.1)) {
         return Where::Island;
     }
+    if scene.left.is_some_and(|r| r.contains(screen.0, screen.1)) {
+        return Where::LeftIsland;
+    }
     Where::Outside
 }
 
@@ -203,6 +210,8 @@ pub enum Drop {
     Reorder { to: usize },
     /// The app is added to the dock's own pins (at the end of the pinned part).
     PinToDock,
+    /// The app becomes a launcher of the dock's left island (at the end of that island's own list).
+    PinToLeft,
     /// A real file drag starts (an app's shortcut, a recommended file): the target decides.
     HandToSystem,
     /// Everything stays as it was.
@@ -218,9 +227,10 @@ pub fn drop_for(item: Item, at: Where, from: Option<usize>, system_ok: bool) -> 
         // a file is a real drag from the first moment
         (Item::Recommended, _) => Drop::HandToSystem,
         (Item::Pinned | Item::Folder, Where::Grid(slot)) => if from == Some(slot) { Drop::Nothing } else { Drop::Reorder { to: slot } },
-        (Item::Folder, Where::Island | Where::Outside) => Drop::NotAllowed,
+        (Item::Folder, Where::Island | Where::LeftIsland | Where::Outside) => Drop::NotAllowed,
         (Item::Listed, Where::Grid(_)) | (_, Where::Panel) => Drop::Nothing,
         (_, Where::Island) => Drop::PinToDock,
+        (_, Where::LeftIsland) => Drop::PinToLeft,
         (_, Where::Outside) => if system_ok { Drop::HandToSystem } else { Drop::NotAllowed },
     }
 }
@@ -862,11 +872,75 @@ fn as_dock_app(p: &PinnedApp) -> DockApp {
     }
 }
 
+/// Where a pin of the Start panel sits in the dock's pin file: `(in_left, index)`.
+/// Checks the pin file's own matching rules first, and falls back to the executable path when the Start pin
+/// carries an AppUserModelID that the dock pin lacks (`as_dock_app` drops `exe` when `aumid` is set).
+/// Two pins with different AppUserModelIDs (for example a browser and its web app) are never confused.
+fn find_on_dock(file: &PinFile, p: &PinnedApp) -> Option<(bool, usize)> {
+    let app = as_dock_app(p);
+    if !app.key.is_empty() {
+        if let Some(i) = file.find(&app) {
+            return Some((false, i));
+        }
+        if let Some(i) = file.find_left(&app) {
+            return Some((true, i));
+        }
+    }
+    if p.aumid.is_some()
+        && let Some(exe) = p.exe.as_deref().filter(|e| !e.is_empty())
+    {
+        let exe = exe.to_lowercase();
+        let same_exe = |pin: &OwnPin| {
+            if pin.aumid.is_some() {
+                return false;
+            }
+            match &pin.exe {
+                Some(e) => e.to_lowercase() == exe,
+                None => matches!(&pin.launch, super::ownpins::LaunchRec::Exe { path, .. } if path.to_string_lossy().to_lowercase() == exe),
+            }
+        };
+        if let Some(i) = file.pins.iter().position(same_exe) {
+            return Some((false, i));
+        }
+        if let Some(i) = file.left.iter().position(same_exe) {
+            return Some((true, i));
+        }
+    }
+    None
+}
+
 /// Whether the dock's own list has this app already.
 pub fn already_on_dock(file: &PinFile, p: &PinnedApp) -> bool {
     // (an app with no identity at all cannot be told from another: it is not added)
     let app = as_dock_app(p);
-    app.key.is_empty() || file.is_pinned(&app)
+    app.key.is_empty() || find_on_dock(file, p).is_some()
+}
+
+/// Whether this app is on the middle island's pin list or the left island's launchers.
+/// Unlike [`already_on_dock`], a pin with no identity returns `false`.
+pub fn on_dock_lists(pins: &[PinnedApp], left: &[PinnedApp], p: &PinnedApp) -> bool {
+    let file = PinFile {
+        version: 1,
+        seeded: true,
+        pins: pins.iter().map(OwnPin::from_pinned).collect(),
+        left: left.iter().map(OwnPin::from_pinned).collect(),
+    };
+    find_on_dock(&file, p).is_some()
+}
+
+/// Removes the app from the dock's own list (middle island's pins or left island's launchers). False: nothing changed.
+pub fn remove_from_dock(file: &mut PinFile, p: &PinnedApp) -> bool {
+    match find_on_dock(file, p) {
+        Some((false, i)) => {
+            file.pins.remove(i);
+            true
+        }
+        Some((true, i)) => {
+            file.left.remove(i);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Adds the app to the end of the dock's list unless it is on it. `keep` is given the pin (the caller copies the shortcut into the
@@ -1061,13 +1135,19 @@ mod tests {
 
     #[test]
     fn where_the_pointer_is_comes_from_the_rectangles() {
-        let scene = Scene { viewport: (642.0, 720.0), grid: Some(grid()), island: Some(Rect::new(800, 1300, 1700, 1380)) };
+        let scene = Scene { viewport: (642.0, 720.0), grid: Some(grid()), island: Some(Rect::new(800, 1300, 1700, 1380)), left: Some(Rect::new(20, 1300, 400, 1380)) };
         // inside the panel: over a cell, or elsewhere in the panel
         assert_eq!(where_is((40.0, 70.0), (40, 70), &scene), Where::Grid(18));
         assert_eq!(where_is((40.0, 400.0), (40, 400), &scene), Where::Panel);
         // outside the panel: over the island's rectangle (screen px), or anywhere else
         assert_eq!(where_is((900.0, 600.0), (1000, 1340), &scene), Where::Island);
         assert_eq!(where_is((900.0, 600.0), (1000, 1200), &scene), Where::Outside);
+        // over the left island's rectangle: an app let go there is that island's launcher; a folder of pins cannot go there
+        assert_eq!(where_is((-600.0, 600.0), (100, 1340), &scene), Where::LeftIsland);
+        assert_eq!(drop_for(Item::Pinned, Where::LeftIsland, Some(2), false), Drop::PinToLeft);
+        assert_eq!(drop_for(Item::Listed, Where::LeftIsland, None, true), Drop::PinToLeft);
+        assert_eq!(drop_for(Item::Folder, Where::LeftIsland, Some(1), true), Drop::NotAllowed);
+        assert_eq!(where_is((-600.0, 600.0), (100, 1340), &Scene { left: None, ..scene }), Where::Outside);
         assert_eq!(where_is((-5.0, 100.0), (-5, 100), &scene), Where::Outside, "left of the window");
         assert_eq!(where_is((300.0, 720.0), (300, 720), &scene), Where::Outside, "the window's bottom edge is outside it");
         // the all-apps page has no grid
@@ -1457,6 +1537,38 @@ mod tests {
         let mut file = PinFile::default();
         assert!(!add_to_dock(&mut file, &nameless, |p| p));
         assert!(file.pins.is_empty());
+        assert!(!on_dock_lists(&[], &[], &nameless));
+        assert!(!remove_from_dock(&mut file, &nameless));
+    }
+
+    #[test]
+    fn start_pin_matches_and_removes_dock_pins_across_aumid_exe_and_left_lists() {
+        let steam_dock = pinned("Steam", None, Some(r"C:\Program Files (x86)\Steam\steam.exe"), Launch::Link(PathBuf::from(r"C:\cfg\dock-pins\Steam.lnk")));
+        let pwa_dock = pinned("Example App", Some("chrome._crx_abc"), Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"), Launch::Link(PathBuf::from(r"C:\cfg\dock-pins\Example.lnk")));
+        let left_tool = pinned("LeftTool", None, None, Launch::Exe { path: PathBuf::from(r"C:\Tools\left.exe"), args: String::new() });
+        let mut file = PinFile::default();
+        file.seed(&[steam_dock.clone(), pwa_dock.clone()]);
+        file.left.push(OwnPin::from_pinned(&left_tool));
+
+        // Start menu shortcut carries an AUMID while the dock pin only has the executable path.
+        let steam_start = pinned("Steam", Some("Valve.Steam.Client"), Some(r"C:\Program Files (x86)\Steam\Steam.exe"), Launch::Link(PathBuf::from(r"C:\ProgramData\Start Menu\Programs\Steam\Steam.lnk")));
+        assert!(already_on_dock(&file, &steam_start));
+        assert!(on_dock_lists(&[steam_dock.clone(), pwa_dock.clone()], &[left_tool.clone()], &steam_start));
+
+        // A different AUMID sharing the same executable is not treated as the same app.
+        let chrome_start = pinned("Google Chrome", Some("Chrome"), Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"), Launch::Link(PathBuf::from(r"C:\ProgramData\Start Menu\Programs\Google Chrome.lnk")));
+        assert!(!already_on_dock(&file, &chrome_start));
+        assert!(!on_dock_lists(&[steam_dock.clone(), pwa_dock.clone()], &[left_tool.clone()], &chrome_start));
+
+        // Removing Steam removes the matched pin; removing a left-island launcher removes it from `left`.
+        assert!(remove_from_dock(&mut file, &steam_start));
+        assert_eq!(file.pins.len(), 1);
+        assert_eq!(file.pins[0].name, "Example App");
+        let left_start = pinned("LeftTool", Some("Vendor.LeftTool"), Some(r"C:\Tools\left.exe"), Launch::Link(PathBuf::from(r"C:\Start\LeftTool.lnk")));
+        assert!(on_dock_lists(&[], &[left_tool], &left_start));
+        assert!(remove_from_dock(&mut file, &left_start));
+        assert!(file.left.is_empty());
+        assert!(!remove_from_dock(&mut file, &steam_start));
     }
 
     #[test]

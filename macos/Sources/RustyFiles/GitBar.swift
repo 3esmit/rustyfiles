@@ -13,22 +13,108 @@ enum GitRepo {
         let hasUpstream: Bool
     }
 
-    /// Runs git in `dir`; (exit status, output, error output).
+    /// Runs git in `dir`; (exit status, output, error output). Never with what the repository's own
+    /// settings would start by themselves (a private security report): its file monitor, its
+    /// filters, its submodules, a signature program, a fetch of missing objects. Browsing a folder
+    /// someone else made reads its status, and `.git/config` can name any program for those.
+    /// Mirrors rf-win/src/git.rs (`git_base`, `git_read`, `git_cmd`).
     static func run(_ args: [String], in dir: URL) -> (Int32, String, String) {
+        let (st, out, err) = runData(args, in: dir)
+        return (st, String(decoding: out, as: UTF8.self), err)
+    }
+
+    static func runData(_ args: [String], in dir: URL) -> (Int32, Data, String) {
+        // these never look at a file's content: no filter can run, so none is looked for
+        let reads = ["config", "for-each-ref", "remote", "show-ref", "symbolic-ref", "rev-parse"].contains(args.first ?? "")
+        var pre = Self.base
+        if reads || args.first == "status" { pre += Self.readOnly }
+        if !reads {
+            switch Self.filterOverrides(dir) {
+            case .success(let o): pre += o
+            case .failure(let why): return (-1, Data(), why.text)
+            }
+        }
+        return exec(pre + args, in: dir, quiet: reads || args.first == "status")
+    }
+
+    /// For every git: the file monitor and the untracked cache are programs or files the repository
+    /// names; no optional locks while only looking; submodules are not entered (their own config).
+    static let base = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "--no-optional-locks",
+                       "-c", "status.submoduleSummary=false", "-c", "submodule.recurse=false", "-c", "diff.ignoreSubmodules=all"]
+
+    /// For reading while browsing: no signature program, no fetch of any kind (a partial clone
+    /// fetches a missing object by itself, with the program the repository names).
+    static let readOnly: [String] = ["-c", "log.showSignature=false", "-c", "protocol.allow=never"]
+        + ["file", "ssh", "git", "http", "https", "ext", "fd"].flatMap { ["-c", "protocol.\($0).allow=never"] }
+
+    private static func exec(_ args: [String], in dir: URL, quiet: Bool) -> (Int32, Data, String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: AppSettings.gitProgram)
         p.arguments = args
         p.currentDirectoryURL = dir
+        var env = ProcessInfo.processInfo.environment
         // never a password prompt nobody can answer
-        p.environment = ProcessInfo.processInfo.environment.merging(["GIT_TERMINAL_PROMPT": "0"]) { $1 }
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GIT_OPTIONAL_LOCKS"] = "0"
+        // `git config` would list this file instead of the settings the other commands use
+        env["GIT_CONFIG"] = nil
+        if quiet {
+            env["GIT_NO_LAZY_FETCH"] = "1"
+            env["GIT_ALLOW_PROTOCOL"] = "none"
+        }
+        p.environment = env
+        p.standardInput = FileHandle.nullDevice
         let out = Pipe(), err = Pipe()
         p.standardOutput = out
         p.standardError = err
-        guard (try? p.run()) != nil else { return (-1, "", "git could not be started") }
+        guard (try? p.run()) != nil else { return (-1, Data(), String(localized: "git could not be started")) }
+        // (both read at once: a full error pipe would hold git while the output is read)
+        var e = Data()
+        let errDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            e = err.fileHandleForReading.readDataToEndOfFile()
+            errDone.signal()
+        }
         let o = out.fileHandleForReading.readDataToEndOfFile()
-        let e = err.fileHandleForReading.readDataToEndOfFile()
+        errDone.wait()
         p.waitUntilExit()
-        return (p.terminationStatus, String(decoding: o, as: UTF8.self), String(decoding: e, as: UTF8.self))
+        return (p.terminationStatus, o, String(decoding: e, as: UTF8.self))
+    }
+
+    struct Refusal: Error { let text: String }
+
+    /// `-c filter.<name>.clean=` (smudge, process, required) for each filter the repository's own
+    /// settings name, so none of their programs runs. Its local, worktree and included files
+    /// count, not the user's own (system, global): theirs are the user's choice, except when the
+    /// repository names a Git LFS extension, which the user's LFS filter would then run.
+    static func filterOverrides(_ dir: URL) -> Result<[String], Refusal> {
+        let (st, out, err) = exec(base + ["config", "--list", "-z", "--name-only", "--show-scope"], in: dir, quiet: true)
+        guard st == 0 else { return .failure(Refusal(text: err.isEmpty ? String(localized: "git config failed") : err)) }
+        return overrides(from: out)
+    }
+
+    static func overrides(from listing: Data) -> Result<[String], Refusal> {
+        var fields = listing.split(separator: 0, omittingEmptySubsequences: false).map { String(decoding: $0, as: UTF8.self) }
+        if fields.last == "" { fields.removeLast() }
+        // the last settings listed are the ones given here: a listing without them was cut short
+        guard fields.count % 2 == 0, zip(fields, fields.dropFirst()).contains(where: { $0 == "command" && $1.lowercased() == "core.untrackedcache" }) else {
+            return .failure(Refusal(text: String(localized: "git config gave an incomplete answer")))
+        }
+        let entries = stride(from: 0, to: fields.count, by: 2).map { (repo: !["system", "global", "command"].contains(fields[$0]), key: fields[$0 + 1]) }
+        let every = entries.contains { $0.repo && $0.key.lowercased().hasPrefix("lfs.extension.") }
+        var names = Set<String>()
+        for (repo, key) in entries where (repo || every) && key.lowercased().hasPrefix("filter.") {
+            // filter.<name>.<variable>; the name may be empty (`* filter=` uses that one)
+            let rest = key.dropFirst("filter.".count)
+            guard let dot = rest.lastIndex(of: ".") else { continue }
+            let name = String(rest[..<dot])
+            // `-c` ends the key at the first "=": no real filter has a name that could change on the way
+            guard name.unicodeScalars.allSatisfy({ ($0.isASCII && CharacterSet.alphanumerics.contains($0)) || "-_. ".unicodeScalars.contains($0) }) else {
+                return .failure(Refusal(text: String(localized: "A filter in the repository's settings cannot be switched off safely: \(name)")))
+            }
+            names.insert(name)
+        }
+        return .success(names.sorted().flatMap { n in ["clean=", "smudge=", "process=", "required=false"].flatMap { ["-c", "filter.\(n).\($0)"] } })
     }
 
     /// The repository `dir` is in, or nil.

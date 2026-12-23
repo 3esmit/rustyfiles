@@ -12,9 +12,10 @@
 //!   (containing `0x0` `SysListView32` "FolderView") and, on `0x052C`, a full-virtual-screen child
 //!   `WorkerW` placed below `SHELLDLL_DefView`.
 //! - Windows 10 and Windows 11 <= 23H2 (build < 26100): `Progman` owns the `0x0` `SHELLDLL_DefView`
-//!   and, on `0x052C`, a full-virtual-screen top-level sibling `WorkerW` placed directly behind
-//!   `Progman` (with `Progman` using `WS_EX_NOREDIRECTIONBITMAP` so it draws no opaque pixels over
-//!   the sibling `WorkerW`).
+//!   until the first `0x052C`. Then, as with Explorer there, `SHELLDLL_DefView` is in a top-level
+//!   `WorkerW` of its own (see [`ensure_icons`]) and a full-virtual-screen top-level sibling `WorkerW`
+//!   takes the wallpaper: from the top, the `WorkerW` with `SHELLDLL_DefView`, `Progman`, the wallpaper's
+//!   `WorkerW` (the first two use `WS_EX_NOREDIRECTIONBITMAP`, so they draw no opaque pixels over the third).
 //!
 //! SAFETY AND IDLE COST:
 //! - Off by default; while off (or while Explorer already owns `GetShellWindow()` or any foreign
@@ -181,6 +182,17 @@ pub fn z_target_sibling_worker(
     Some(HWND_BOTTOM.0 as isize)
 }
 
+/// `hwndInsertAfter` verdict for the top-level `WorkerW` that holds `SHELLDLL_DefView` on Windows 10 / 11 <= 23H2: directly
+/// under the lowest cover while raised, else directly above our `Progman` (`progman_prev`: the neighbour above `Progman`).
+/// Returns `None` when it is already there. With `Progman` directly above the wallpaper's `WorkerW`, the next `WorkerW` under
+/// this one is always the wallpaper's, which is what a wallpaper app asks for.
+pub fn z_target_icons(raised: bool, lowest_cover: Option<isize>, progman_prev: Option<(isize, bool)>, me: isize) -> Option<isize> {
+    if raised && let Some(cover) = lowest_cover {
+        return Some(cover);
+    }
+    insert_above_floor(progman_prev, me)
+}
+
 /// Whether a monitor's rectangle has an active live wallpaper child window covering it.
 /// Counts a visible child window when it overlaps at least half of the monitor's area so tiny 0x0
 /// helper windows or borders never replace the user's static wallpaper with a black desktop.
@@ -203,6 +215,10 @@ pub fn monitor_has_live_wallpaper(monitor: Rect, child_rects: &[Rect]) -> bool {
 
 static PROGMAN_HWND: AtomicIsize = AtomicIsize::new(0);
 static WORKER_HWND: AtomicIsize = AtomicIsize::new(0);
+/// The top-level `WorkerW` that holds `SHELLDLL_DefView` after the first `0x052C` on Windows 10 / 11 <= 23H2 ([`ensure_icons`]).
+static ICONS_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Our `SHELLDLL_DefView`, kept so the one in `Progman` can end when [`ICONS_HWND`] gets its own.
+static DEFVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Incremented whenever a live wallpaper app sends `0x052C` to our shell-mode `Progman`.
 static SPAWN_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Optional bare `Progman` owned by `ShellAppRuntime.exe` in shell mode; our host sits directly
@@ -276,6 +292,68 @@ pub fn active_wallpaper_rects() -> Vec<Rect> {
         }
     }
     out
+}
+
+/// What a live wallpaper app attached to the desktop layer, for the log: one text per window (class, program, parent, styles,
+/// rectangle, shown or not), after one text for the host itself. Read-only.
+///
+/// WHY (Discord, 2026-12-17): with "Live wallpaper apps" on and Wallpaper Engine running, one reporter's desktop as the shell was
+/// black, while the same setup drew here (Windows 11 build 26300: a layered `WPEDesktopDX11Window` inside our `WorkerW`). The log
+/// held nothing about what was attached, where and in which layout, so the two could not be told apart.
+pub fn describe_attached() -> Vec<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_PARENT, GWL_STYLE, GetAncestor};
+    struct Ctx {
+        my_pid: u32,
+        seen: Vec<isize>,
+        out: Vec<String>,
+    }
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        // SAFETY: `lp` points to `Ctx` for the duration of `EnumChildWindows`.
+        let ctx = unsafe { &mut *(lp.0 as *mut Ctx) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        if pid == ctx.my_pid || ctx.seen.contains(&(h.0 as isize)) || ctx.out.len() >= 12 {
+            return BOOL(1);
+        }
+        ctx.seen.push(h.0 as isize);
+        let own = crate::shellhost::mode::owner_of(h.0 as isize);
+        let parent = unsafe { GetAncestor(h, GA_PARENT) };
+        let parent_class = crate::shellhost::mode::owner_of(parent.0 as isize).class;
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(h, &mut r) };
+        let style = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32;
+        let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
+        let shown = unsafe { IsWindowVisible(h) }.as_bool();
+        ctx.out.push(format!(
+            "{} of {} in {parent_class}: style {style:#x} ex {ex:#x}, {},{} {}x{}, {}",
+            own.class,
+            own.program,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            if shown { "shown" } else { "hidden" }
+        ));
+        BOOL(1)
+    }
+    let mut ctx = Ctx { my_pid: unsafe { GetCurrentProcessId() }, seen: Vec::new(), out: Vec::new() };
+    let (parents, host) = if is_running() {
+        let layout = HostLayout::from_code(LAYOUT_CODE.load(Ordering::Acquire));
+        (vec![PROGMAN_HWND.load(Ordering::Acquire), WORKER_HWND.load(Ordering::Acquire)], format!("our host ({layout:?})"))
+    } else {
+        let shell = unsafe { GetShellWindow() };
+        (vec![shell.0 as isize, explorer_worker_hwnd().map_or(0, |w| w.0 as isize)], "Explorer's desktop".to_string())
+    };
+    ctx.out.push(host);
+    for p in parents {
+        let ph = HWND(p as *mut _);
+        if p != 0 && unsafe { IsWindow(Some(ph)) }.as_bool() {
+            unsafe {
+                let _ = EnumChildWindows(Some(ph), Some(each), LPARAM(&mut ctx as *mut Ctx as isize));
+            }
+        }
+    }
+    ctx.out
 }
 
 fn explorer_worker_hwnd() -> Option<HWND> {
@@ -554,6 +632,69 @@ unsafe fn register_class(hinst: HINSTANCE, name: PCWSTR, proc: unsafe extern "sy
     Ok(())
 }
 
+/// Our `SHELLDLL_DefView` with its `SysListView32` inside `parent` (`Progman` at the start; the `WorkerW` of [`ensure_icons`]
+/// after the first `0x052C` on Windows 10 / 11 <= 23H2).
+fn make_defview(parent: HWND, hinst: HINSTANCE) {
+    // 0x0 SHELLDLL_DefView -> 0x0 SysListView32 ("FolderView") matches Explorer's discovery tree
+    // without blocking any pixels or showing duplicate icons.
+    let defview = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            CLASS_DEFVIEW,
+            PCWSTR::null(),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            None,
+            Some(hinst),
+            None,
+        )
+    };
+    if let Ok(dv) = defview && !dv.0.is_null() {
+        DEFVIEW_HWND.store(dv.0 as isize, Ordering::Release);
+        let lv = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                CLASS_LISTVIEW,
+                TITLE_LISTVIEW,
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                0,
+                0,
+                0,
+                0,
+                Some(dv),
+                None,
+                Some(hinst),
+                None,
+            )
+        };
+        if lv.is_err() {
+            // If comctl32 has not registered SysListView32 in this process yet, register a
+            // process-local placeholder class so wallpaper apps still find the expected child.
+            let _ = unsafe { register_class(hinst, CLASS_LISTVIEW, def_proc) };
+            let _ = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    CLASS_LISTVIEW,
+                    TITLE_LISTVIEW,
+                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(dv),
+                    None,
+                    Some(hinst),
+                    None,
+                )
+            };
+        }
+    }
+}
+
 fn run_thread(layout: HostLayout, ready_tx: std::sync::mpsc::Sender<Result<isize, String>>) {
     unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -597,63 +738,7 @@ fn run_thread(layout: HostLayout, ready_tx: std::sync::mpsc::Sender<Result<isize
         }
     };
 
-    // 0x0 SHELLDLL_DefView -> 0x0 SysListView32 ("FolderView") matches Explorer's discovery tree
-    // without blocking any pixels or showing duplicate icons.
-    let defview = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            CLASS_DEFVIEW,
-            PCWSTR::null(),
-            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
-            0,
-            0,
-            0,
-            0,
-            Some(progman),
-            None,
-            Some(hinst),
-            None,
-        )
-    };
-    if let Ok(dv) = defview && !dv.0.is_null() {
-        let lv = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                CLASS_LISTVIEW,
-                TITLE_LISTVIEW,
-                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
-                0,
-                0,
-                0,
-                0,
-                Some(dv),
-                None,
-                Some(hinst),
-                None,
-            )
-        };
-        if lv.is_err() {
-            // If comctl32 has not registered SysListView32 in this process yet, register a
-            // process-local placeholder class so wallpaper apps still find the expected child.
-            let _ = unsafe { register_class(hinst, CLASS_LISTVIEW, def_proc) };
-            let _ = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    CLASS_LISTVIEW,
-                    TITLE_LISTVIEW,
-                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
-                    0,
-                    0,
-                    0,
-                    0,
-                    Some(dv),
-                    None,
-                    Some(hinst),
-                    None,
-                )
-            };
-        }
-    }
+    make_defview(progman, hinst);
 
     PROGMAN_HWND.store(progman.0 as isize, Ordering::Release);
     unsafe {
@@ -682,6 +767,7 @@ fn run_thread(layout: HostLayout, ready_tx: std::sync::mpsc::Sender<Result<isize
 
     PROGMAN_HWND.store(0, Ordering::Release);
     let w = WORKER_HWND.swap(0, Ordering::AcqRel);
+    destroy_icons();
     unsafe {
         if layout == HostLayout::SiblingWorkerW && w != 0 && IsWindow(Some(HWND(w as *mut _))).as_bool() {
             let _ = DestroyWindow(HWND(w as *mut _));
@@ -730,6 +816,7 @@ fn ensure_worker(progman: HWND, layout: HostLayout) {
     SPAWN_EPOCH.fetch_add(1, Ordering::AcqRel);
     let existing = WORKER_HWND.load(Ordering::Acquire);
     if existing != 0 && unsafe { IsWindow(Some(HWND(existing as *mut _))) }.as_bool() {
+        ensure_icons(progman, layout);
         apply_geometry(layout);
         apply_zorder(layout);
         return;
@@ -785,10 +872,83 @@ fn ensure_worker(progman: HWND, layout: HostLayout) {
         },
         HostLayout::SiblingWorkerW => unsafe {
             let _ = SetWindowPos(worker, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+            ensure_icons(progman, layout);
             apply_zorder(layout);
         },
     }
     log::info!("wallhost: spawned WorkerW {:#x} ({layout:?}, {}x{})", worker.0 as isize, wr.width(), wr.height());
+}
+
+/// On Windows 10 / 11 <= 23H2, after the first `0x052C`: a top-level `WorkerW` that holds `SHELLDLL_DefView` in `Progman`'s place.
+///
+/// WHY (Discord, 2026-12-17/18: Wallpaper Engine black as the shell on Windows 10 build 19044, while frame-rust drew). Explorer
+/// there answers `0x052C` by moving `SHELLDLL_DefView` into a top-level `WorkerW` and putting the wallpaper's `WorkerW` right
+/// behind it, and Wallpaper Engine looks for exactly that: a `WorkerW` holding `SHELLDLL_DefView`, then the next `WorkerW`.
+/// Ours kept `SHELLDLL_DefView` in `Progman`. Measured with a stand-in for each layout (notes/tools/win10_host_replica.py):
+/// against ours Wallpaper Engine sent `0x052C` 25 times in 12 s and attached nothing; against Explorer's it sent it once and
+/// put its window into the `WorkerW` behind. A program that looks for any top-level window with `SHELLDLL_DefView` and takes the
+/// next `WorkerW` (frame-rust did draw in the old layout) finds the same window in both. The window draws nothing
+/// (`WS_EX_NOREDIRECTIONBITMAP`) and sits directly above `Progman` ([`z_target_icons`]). Not seen on a Windows 10 machine.
+fn ensure_icons(progman: HWND, layout: HostLayout) {
+    if layout != HostLayout::SiblingWorkerW {
+        return;
+    }
+    let existing = ICONS_HWND.load(Ordering::Acquire);
+    if existing != 0 && unsafe { IsWindow(Some(HWND(existing as *mut _))) }.as_bool() {
+        return;
+    }
+    let vs = virtual_screen();
+    let created = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(progman_ex_style()),
+            CLASS_WORKERW,
+            PCWSTR::null(),
+            WINDOW_STYLE(WS_POPUP.0 | WS_CLIPSIBLINGS.0 | WS_CLIPCHILDREN.0),
+            vs.left,
+            vs.top,
+            vs.width().max(1),
+            vs.height().max(1),
+            None,
+            None,
+            Some(current_hinstance()),
+            None,
+        )
+    };
+    let Ok(icons) = created else {
+        log::warn!("wallhost: failed to create the WorkerW for SHELLDLL_DefView");
+        return;
+    };
+    if icons.0.is_null() {
+        return;
+    }
+    ICONS_HWND.store(icons.0 as isize, Ordering::Release);
+    // (a new one here and the one in Progman ended, both our own windows: this file never gives a window another parent)
+    let old = DEFVIEW_HWND.swap(0, Ordering::AcqRel);
+    make_defview(icons, current_hinstance());
+    unsafe {
+        if old != 0 && IsWindow(Some(HWND(old as *mut _))).as_bool() {
+            let _ = DestroyWindow(HWND(old as *mut _));
+        }
+        // (worker_proc's WM_WINDOWPOSCHANGING rewrites HWND_TOP into its place above Progman)
+        let _ = SetWindowPos(icons, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+    }
+    log::info!("wallhost: SHELLDLL_DefView is in WorkerW {:#x} now, above Progman {:#x}", icons.0 as isize, progman.0 as isize);
+}
+
+/// Ends [`ensure_icons`]'s window; `SHELLDLL_DefView` goes with it (the host is stopping).
+fn destroy_icons() {
+    let i = ICONS_HWND.swap(0, Ordering::AcqRel);
+    DEFVIEW_HWND.store(0, Ordering::Release);
+    if i != 0 && unsafe { IsWindow(Some(HWND(i as *mut _))) }.as_bool() {
+        unsafe {
+            let _ = DestroyWindow(HWND(i as *mut _));
+        }
+    }
+}
+
+fn live_icons() -> Option<isize> {
+    let i = ICONS_HWND.load(Ordering::Acquire);
+    (i != 0 && unsafe { IsWindow(Some(HWND(i as *mut _))) }.as_bool()).then_some(i)
 }
 
 fn apply_geometry(layout: HostLayout) {
@@ -805,6 +965,11 @@ fn apply_geometry(layout: HostLayout) {
                 vs.height().max(1),
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
+        }
+    }
+    if let Some(i) = live_icons() {
+        unsafe {
+            let _ = SetWindowPos(HWND(i as *mut _), None, vs.left, vs.top, vs.width().max(1), vs.height().max(1), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
     }
     let w = WORKER_HWND.load(Ordering::Acquire);
@@ -851,6 +1016,10 @@ fn apply_zorder(layout: HostLayout) {
         let after = RAISED_AFTER.load(Ordering::Acquire);
         if after != 0 {
             unsafe {
+                // (the WorkerW with SHELLDLL_DefView first, under the cover; progman_proc then puts Progman under it)
+                if let Some(i) = live_icons() {
+                    let _ = SetWindowPos(HWND(i as *mut _), Some(HWND(after as *mut _)), 0, 0, 0, 0, flags);
+                }
                 let _ = SetWindowPos(progman, Some(HWND(after as *mut _)), 0, 0, 0, 0, flags);
                 if layout == HostLayout::SiblingWorkerW && w != 0 {
                     let _ = SetWindowPos(HWND(w as *mut _), Some(progman), 0, 0, 0, 0, flags);
@@ -863,6 +1032,10 @@ fn apply_zorder(layout: HostLayout) {
             // and progman_proc puts Progman directly above sibling WorkerW.
             let _ = SetWindowPos(HWND(w as *mut _), Some(HWND_TOP), 0, 0, 0, 0, flags);
             let _ = SetWindowPos(progman, Some(HWND_TOP), 0, 0, 0, 0, flags);
+            // (and the WorkerW with SHELLDLL_DefView directly above Progman: worker_proc rewrites HWND_TOP)
+            if let Some(i) = live_icons() {
+                let _ = SetWindowPos(HWND(i as *mut _), Some(HWND_TOP), 0, 0, 0, 0, flags);
+            }
         }
     } else {
         unsafe {
@@ -890,6 +1063,7 @@ unsafe extern "system" fn progman_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_RF_SHUTDOWN => {
             PROGMAN_HWND.store(0, Ordering::Release);
             let w = WORKER_HWND.swap(0, Ordering::AcqRel);
+            destroy_icons();
             unsafe {
                 if layout == HostLayout::SiblingWorkerW && w != 0 && IsWindow(Some(HWND(w as *mut _))).as_bool() {
                     let _ = DestroyWindow(HWND(w as *mut _));
@@ -907,7 +1081,8 @@ unsafe extern "system" fn progman_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 if pos.flags.0 & (SWP_NOZORDER.0 | SWP_HIDEWINDOW.0) == 0 {
                     let raised = RAISED.load(Ordering::Acquire);
                     let after = RAISED_AFTER.load(Ordering::Acquire);
-                    let lowest_cover = (after != 0).then_some(after);
+                    // (with a WorkerW for SHELLDLL_DefView, Progman stays directly under that one, which stays under the cover)
+                    let lowest_cover = live_icons().filter(|_| after != 0).or((after != 0).then_some(after));
                     let below = if layout == HostLayout::SiblingWorkerW {
                         let w = WORKER_HWND.load(Ordering::Acquire);
                         (w != 0 && unsafe { IsWindow(Some(HWND(w as *mut _))) }.as_bool()).then_some(w).or_else(live_floor)
@@ -941,7 +1116,15 @@ unsafe extern "system" fn worker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if !pos.is_null() {
                 // SAFETY: Windows passes a valid WINDOWPOS pointer for WM_WINDOWPOSCHANGING.
                 let pos = unsafe { &mut *pos };
-                if pos.flags.0 & (SWP_NOZORDER.0 | SWP_HIDEWINDOW.0) == 0 {
+                if pos.flags.0 & (SWP_NOZORDER.0 | SWP_HIDEWINDOW.0) == 0 && ICONS_HWND.load(Ordering::Acquire) == hwnd.0 as isize {
+                    let after = RAISED_AFTER.load(Ordering::Acquire);
+                    let p = PROGMAN_HWND.load(Ordering::Acquire);
+                    let progman_prev = if p != 0 { prev_of(p) } else { None };
+                    match z_target_icons(RAISED.load(Ordering::Acquire), (after != 0).then_some(after), progman_prev, hwnd.0 as isize) {
+                        None => pos.flags = windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(pos.flags.0 | SWP_NOZORDER.0),
+                        Some(target) => pos.hwndInsertAfter = HWND(target as *mut _),
+                    }
+                } else if pos.flags.0 & (SWP_NOZORDER.0 | SWP_HIDEWINDOW.0) == 0 {
                     let raised = RAISED.load(Ordering::Acquire);
                     let p = PROGMAN_HWND.load(Ordering::Acquire);
                     let floor = live_floor();
@@ -958,6 +1141,7 @@ unsafe extern "system" fn worker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_CLOSE => return LRESULT(0),
         WM_NCDESTROY => {
             WORKER_HWND.compare_exchange(hwnd.0 as isize, 0, Ordering::AcqRel, Ordering::Acquire).ok();
+            ICONS_HWND.compare_exchange(hwnd.0 as isize, 0, Ordering::AcqRel, Ordering::Acquire).ok();
         }
         _ => {}
     }
@@ -1095,6 +1279,13 @@ mod tests {
         assert_eq!(z_target_sibling_worker(true, Some(10), true, Some((50, false)), 20), Some(10));
         assert_eq!(z_target_sibling_worker(true, None, false, None, 20), Some(bottom));
 
+        // The WorkerW with SHELLDLL_DefView: under the lowest cover while raised, else directly above Progman (10 here).
+        assert_eq!(z_target_icons(true, Some(99), Some((50, false)), 30), Some(99));
+        assert_eq!(z_target_icons(false, Some(99), Some((30, false)), 30), None, "already right above Progman");
+        assert_eq!(z_target_icons(false, None, Some((50, false)), 30), Some(50));
+        assert_eq!(z_target_icons(true, None, Some((50, true)), 30), Some(top), "no cover known: above Progman, under the topmost windows");
+        assert_eq!(z_target_icons(false, None, None, 30), Some(top));
+
         assert!(is_shell_app_runtime("ShellAppRuntime.exe"));
         assert!(is_shell_app_runtime("shellappruntime.exe"));
         assert!(!is_shell_app_runtime("explorer.exe"));
@@ -1139,6 +1330,59 @@ mod tests {
         assert!(monitor_has_live_wallpaper(m0, &span));
         assert!(monitor_has_live_wallpaper(m1, &span));
         assert!(monitor_has_live_wallpaper(m2, &span));
+    }
+
+    /// The Windows 10 layout built for real, whatever this PC's build is, and asked the way Wallpaper Engine asks: the top-level
+    /// `WorkerW` that holds `SHELLDLL_DefView`, then the next `WorkerW` under it, which must be the wallpaper's. A look (it makes
+    /// full-screen windows at the bottom of the z-order for a moment, in this process only):
+    /// `cargo test -p rf-win --lib sibling_host_look -- --ignored --nocapture`
+    #[test]
+    #[ignore = "makes real desktop-layer windows; run alone"]
+    fn sibling_host_look() {
+        LAYOUT_CODE.store(HostLayout::SiblingWorkerW.code(), Ordering::Release);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || run_thread(HostLayout::SiblingWorkerW, tx));
+        let progman = HWND(rx.recv_timeout(Duration::from_secs(3)).expect("the host answers").expect("the host starts") as *mut _);
+        assert!(has_child_defview(progman), "before 0x052C SHELLDLL_DefView is in Progman");
+        let spawn = || unsafe { SendMessageTimeoutW(progman, WM_SPAWN_WORKER, WPARAM(0xD), LPARAM(0x1), SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, None) };
+        let _ = spawn();
+        let (worker, icons) = (WORKER_HWND.load(Ordering::Acquire), ICONS_HWND.load(Ordering::Acquire));
+        assert!(worker != 0 && icons != 0, "0x052C makes the wallpaper's WorkerW and the one for SHELLDLL_DefView");
+        let icons_h = HWND(icons as *mut _);
+        assert!(!has_child_defview(progman) && has_child_defview(icons_h), "SHELLDLL_DefView moved out of Progman");
+        let asked = |after: HWND| unsafe { FindWindowExW(None, Some(after), CLASS_WORKERW, PCWSTR::null()) }.map(|h| h.0 as isize).unwrap_or(0);
+        println!("progman {:#x}, icons {icons:#x}, worker {worker:#x}; the next WorkerW under icons: {:#x}", progman.0 as isize, asked(icons_h));
+        assert_eq!(asked(icons_h), worker, "the next WorkerW under the one with SHELLDLL_DefView is the wallpaper's");
+        // a program that sends 0x052C again (Wallpaper Engine repeats it) changes nothing
+        let _ = spawn();
+        assert_eq!((WORKER_HWND.load(Ordering::Acquire), ICONS_HWND.load(Ordering::Acquire)), (worker, icons));
+        assert_eq!(asked(icons_h), worker);
+        // raised under a window (the lowest desktop cover, in the app): the same order, right under it. With
+        // RF_WALLHOST_LOOK_AFTER=<that window's handle> and RF_WALLHOST_LOOK_SECS=<n> the host stays for n seconds there, so a
+        // wallpaper program started meanwhile finds it before any other Progman (see where it attaches with notes/tools/wall_tree.py)
+        let under = std::env::var("RF_WALLHOST_LOOK_AFTER").ok().and_then(|v| isize::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+        if let Some(under) = under {
+            RAISED_AFTER.store(under, Ordering::Release);
+            RAISED.store(true, Ordering::Release);
+            let _ = unsafe { SendMessageTimeoutW(progman, WM_RF_SYNC_ZORDER, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, None) };
+            let prev = |h: isize| prev_of(h).map(|(p, _)| p).unwrap_or(0);
+            println!("raised under {under:#x}: above icons {:#x}, above progman {:#x}, above worker {:#x}", prev(icons), prev(progman.0 as isize), prev(worker));
+            assert_eq!((prev(icons), prev(progman.0 as isize), prev(worker)), (under, icons, progman.0 as isize));
+            assert_eq!(asked(icons_h), worker);
+            let secs = std::env::var("RF_WALLHOST_LOOK_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            std::thread::sleep(Duration::from_secs(secs));
+            println!("after {secs} s: 0x052C came {} times; attached: {:?}", spawn_epoch(), {
+                let mut out = Vec::new();
+                collect_visible_child_rects(HWND(worker as *mut _), &mut out);
+                out
+            });
+            RAISED.store(false, Ordering::Release);
+            RAISED_AFTER.store(0, Ordering::Release);
+        }
+        let _ = unsafe { SendMessageTimeoutW(progman, WM_RF_SHUTDOWN, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, None) };
+        join.join().unwrap();
+        assert_eq!((WORKER_HWND.load(Ordering::Acquire), ICONS_HWND.load(Ordering::Acquire)), (0, 0), "nothing is left behind");
+        assert!(!unsafe { IsWindow(Some(icons_h)) }.as_bool());
     }
 
     #[test]

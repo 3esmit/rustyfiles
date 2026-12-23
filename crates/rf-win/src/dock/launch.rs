@@ -173,6 +173,18 @@ pub fn way(minimized: bool, restore_taken: bool) -> Way {
     if minimized && !restore_taken { Way::AltTab } else { Way::Front }
 }
 
+/// Whether a restore from the dock goes without DWM's animation ([`disable_transitions`]).
+///
+/// With no Explorer (issue 2086) on any Windows. And on Windows 10 in every mode: two reports from Windows 10 (the rustyfiles
+/// Discord, 2026-12-18; builds 19044 and 19045, the Dock standing in for the taskbar while Explorer runs underneath) describe the
+/// same thing as issue 2086: a click on the icon of a minimised app gives it the keyboard (Alt+F4 closes it) but the window is
+/// not seen until the next window change; with Windows' "Animate windows when minimizing and maximizing" off it came up every
+/// time. Not tried on a Windows 10 PC of our own: there is none. On Windows 11 beside Explorer the animation works and stays.
+/// Pure.
+pub fn restore_without_animation(shell: bool, win11: bool) -> bool {
+    shell || !win11
+}
+
 /// Turns DWM's minimize/restore animation off (`true`) or back on for one window. `false`: DWM refused (the window is gone).
 ///
 /// Issue 2086: with no Explorer, a window restored from the dock stayed invisible until the next window change, although Windows
@@ -196,8 +208,9 @@ pub fn activate(hwnd: isize) {
             return;
         }
         let minimized = IsIconic(h).as_bool();
-        // Issue 2086: no animation for the restore, and only with no Explorer (beside it the animation works)
-        let disabled = minimized && crate::shellhost::mode::detect() == crate::shellhost::ShellMode::Shell && disable_transitions(h, true);
+        // Issue 2086: no animation for the restore where it never gets on the screen (`restore_without_animation`)
+        let shell = crate::shellhost::mode::detect() == crate::shellhost::ShellMode::Shell;
+        let disabled = minimized && restore_without_animation(shell, crate::osver::is_win11()) && disable_transitions(h, true);
         (minimized, minimized && ShowWindowAsync(h, SW_RESTORE).as_bool(), disabled)
     };
     if taken {
@@ -354,6 +367,15 @@ mod tests {
         minimize(0);
         assert!(perform(ClickAction::Raise(0), None).is_ok());
         assert!(perform(ClickAction::Minimize(0), None).is_ok());
+    }
+
+    /// The restore's animation is left out with no Explorer, and on Windows 10 in every mode; on Windows 11 beside Explorer it stays.
+    #[test]
+    fn a_restore_goes_without_animation_as_the_shell_and_on_windows_10() {
+        assert!(restore_without_animation(true, true));
+        assert!(restore_without_animation(true, false));
+        assert!(restore_without_animation(false, false), "Windows 10 beside Explorer: the Dock stands in for the taskbar");
+        assert!(!restore_without_animation(false, true), "Windows 11 beside Explorer: the animation works");
     }
 
     /// Read-only: names come from the file's version information and the shell.

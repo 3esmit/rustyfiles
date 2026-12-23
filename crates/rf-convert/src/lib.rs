@@ -334,16 +334,39 @@ pub fn target_name(source: &Path, ext: &str) -> String {
     format!("{stem}.{ext}")
 }
 
-/// Writes `bytes` as a NEW file in `dir`, named `name`, or `name (2)`, `name (3)`... when that is taken (the number goes before the
-/// extension). Never replaces a file: the name is taken with create-new, so two conversions running at once cannot pick the same
-/// one, and a file that appears between the look and the write is not written over. A write that fails leaves no half file.
-pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+/// The name to try for a converted file: `name` itself first (`n` 1), then `name (2)`, `name (3)`... with the number before the
+/// extension. A name too long for a folder is shortened from the stem: a source already at the limit, converted to a longer
+/// extension, otherwise fails outright, and so does the number on a name that only just fits. Both limits count — 255 UTF-16
+/// units on Windows, 255 bytes on Linux and macOS — so the result fits wherever the converter runs.
+pub(crate) fn candidate_name(name: &str, n: u32) -> String {
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),
     };
+    let suffix = if n == 1 { String::new() } else { format!(" ({n})") };
+    let (mut bytes, mut units) = (255usize.saturating_sub(suffix.len() + ext.len()), 255usize.saturating_sub(suffix.encode_utf16().count() + ext.encode_utf16().count()));
+    let mut end = 0;
+    for (i, c) in stem.char_indices() {
+        if c.len_utf8() > bytes || c.len_utf16() > units {
+            break;
+        }
+        bytes -= c.len_utf8();
+        units -= c.len_utf16();
+        end = i + c.len_utf8();
+    }
+    // Windows drops trailing dots and spaces from a name, so a cut that lands after one gives it up too; a stem cut down to
+    // nothing still needs a name
+    let stem = if end < stem.len() { stem[..end].trim_end_matches(['.', ' ']) } else { stem };
+    let stem = if stem.is_empty() { "file" } else { stem };
+    format!("{stem}{suffix}{ext}")
+}
+
+/// Writes `bytes` as a NEW file in `dir`, named `name`, or `name (2)`, `name (3)`... when that is taken (the number goes before the
+/// extension). Never replaces a file: the name is taken with create-new, so two conversions running at once cannot pick the same
+/// one, and a file that appears between the look and the write is not written over. A write that fails leaves no half file.
+pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     for n in 1u32.. {
-        let path = if n == 1 { dir.join(name) } else { dir.join(format!("{stem} ({n}){ext}")) };
+        let path = dir.join(candidate_name(name, n));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut file) => {
                 if let Err(e) = file.write_all(bytes).and_then(|_| file.flush()) {
@@ -533,6 +556,27 @@ mod tests {
         assert_eq!(write_new(&d, "LICENSE", b"y").unwrap().file_name().unwrap(), "LICENSE (2)");
         std::fs::write(d.join(".env"), b"x").unwrap();
         assert_eq!(write_new(&d, ".env", b"y").unwrap().file_name().unwrap(), ".env (2)");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_converted_name_that_is_too_long_is_shortened_to_fit() {
+        let d = tmp("long-names");
+        // a source whose name is already at the limit, converted to a longer extension:
+        // the result's name is one character over what a folder can hold
+        let name = format!("{}.png", "a".repeat(252));
+        let a = write_new(&d, &name, b"one").unwrap();
+        let made = a.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(made, format!("{}.png", "a".repeat(251)), "the stem gives up the room the extension needs");
+        // and when that is taken, the number fits too instead of failing
+        let b = write_new(&d, &name, b"two").unwrap();
+        assert_eq!(b.file_name().unwrap().to_string_lossy(), format!("{} (2).png", "a".repeat(247)));
+        // letters that take two bytes (and one UTF-16 unit) fit both limits
+        let wide = format!("{}.png", "ş".repeat(130));
+        let c = write_new(&d, &wide, b"three").unwrap();
+        let made = c.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(made.len() <= 255 && made.encode_utf16().count() <= 255, "{made}");
+        assert!(made.ends_with(".png"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

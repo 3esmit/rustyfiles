@@ -457,6 +457,13 @@ impl Grow {
     }
 }
 
+/// How many times its own size a captured pointer picture is (issue 3559). The loaded picture can be a different size from the
+/// one asked for when the pointer file holds no image that large. The factor follows the picture that was loaded so the drawn
+/// pointer comes back to its own size and not under it.
+pub fn picture_factor(loaded_w: i32, own_w: i32) -> f32 {
+    loaded_w as f32 / own_w.max(1) as f32
+}
+
 /// `src` scaled by `f` into `out` (bilinear; premultiplied pixels stay premultiplied), the hotspot with it. `out`'s buffer is reused.
 pub fn resample(src: &CursorImage, f: f32, out: &mut CursorImage) {
     let f = f.max(0.01);
@@ -1308,12 +1315,13 @@ mod win {
             let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
             if let Ok(h) = unsafe { LoadImageW(None, PCWSTR(wide.as_ptr()), IMAGE_CURSOR, size, size, LR_LOADFROMFILE) } {
                 let big = HCURSOR(h.0);
+                let loaded = icon_info(big).map(|(bw, _, _, _)| bw).unwrap_or(size);
                 let got = capture_at(big, 1);
                 unsafe {
                     let _ = DestroyCursor(big);
                 }
                 if let Some((img, _)) = got.filter(|(img, _)| seen(img)) {
-                    return Some((img, size as f32 / w as f32));
+                    return Some((img, picture_factor(loaded, w)));
                 }
             }
         }
@@ -1636,6 +1644,13 @@ mod tests {
         assert!(out.px.iter().all(|&p| p == 0xFF20_4060));
         resample(&src, 0.5, &mut out);
         assert_eq!((out.w, out.h), (2, 2));
+    }
+
+    #[test]
+    fn the_picture_factor_follows_the_loaded_size() {
+        // asked for 224 from a file whose largest image is 128 while the pointer itself is 64 wide
+        assert_eq!(picture_factor(128, 64), 2.0);
+        assert_eq!(picture_factor(224, 64), 3.5);
     }
 
     #[test]

@@ -7,8 +7,9 @@
 //! their own menu:
 //! * the empty glass: Task Manager and "Masaüstünü göster" (with its shortcut, a double click on the empty glass), which of the
 //!   island's own symbols are shown (ticks), the "Show desktop" strip and the tray's two layouts (ticks), and the dock's settings;
-//! * one of the island's own symbols: the Windows Settings page it belongs to and "hide this symbol" (the volume symbol keeps its own
-//!   right click, the list of output devices, and has no menu);
+//! * one of the island's own symbols: the Windows Settings page it belongs to and "hide this symbol" (the volume symbol's menu,
+//!   only with its switch on, has the sound settings and the volume mixer, as Windows' own right click on its sound symbol does;
+//!   off, its right click keeps opening the output devices straight away);
 //! * the clock: the date and time settings; the bell: the notification settings.
 //!
 //! A hidden symbol comes back from the empty glass's menu, so hiding one never needs a trip to the Settings window.
@@ -74,6 +75,8 @@ pub enum Spot {
 pub enum Page {
     Language,
     Network,
+    Sound,
+    VolumeMixer,
     Power,
     Security,
     DateTime,
@@ -85,6 +88,8 @@ impl Page {
         match self {
             Page::Language => "ms-settings:regionlanguage",
             Page::Network => "ms-settings:network",
+            Page::Sound => "ms-settings:sound",
+            Page::VolumeMixer => "ms-settings:apps-volume",
             Page::Power => "ms-settings:powersleep",
             Page::Security => "windowsdefender:",
             Page::DateTime => "ms-settings:dateandtime",
@@ -154,14 +159,15 @@ pub enum Head {
     Methods,
 }
 
-/// The Settings page of one of the island's own symbols (none for safe removal and the volume: the click opens their panel).
+/// The Settings page of one of the island's own symbols (none for safe removal: the click opens its panel).
 pub fn page_of(s: Status) -> Option<Page> {
     match s {
         Status::Language | Status::ImeMode => Some(Page::Language),
         Status::Network => Some(Page::Network),
+        Status::Volume => Some(Page::Sound),
         Status::Battery => Some(Page::Power),
         Status::Security => Some(Page::Security),
-        Status::Eject | Status::Volume => None,
+        Status::Eject => None,
     }
 }
 
@@ -182,7 +188,11 @@ pub fn items(spot: Spot, right: bool, home: bool, offered: &[Status], tray: bool
     let mut v = Vec::new();
     match spot {
         Spot::Status(s) => {
-            if let Some(p) = page_of(s) {
+            if s == Status::Volume {
+                // (as Windows' own right click on its sound symbol, and as the network symbol's menu here: its settings
+                // page first, the volume mixer beside it, then to hide the symbol)
+                v.extend([Row::Page(Page::Sound), Row::Page(Page::VolumeMixer)].map(Item::Row));
+            } else if let Some(p) = page_of(s) {
                 v.push(Item::Row(Row::Page(p)));
             }
             // (the IME's mode is hidden with the input language: they go together)
@@ -736,12 +746,12 @@ impl MenuView {
             }
             Row::ImeSwitch(i) => {
                 if let Some(tool) = self.ime.as_ref().and_then(|ime| ime.tools.get(usize::from(i))).cloned() {
-                    // (COM on a thread of its own: on a worker)
-                    cx.background_executor()
-                        .spawn(async move {
-                            rf_win::inputlang::activate_tool(&tool);
-                        })
-                        .detach();
+                    // Wait until the menu finishes closing so the user's app window is back in front (#3481).
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor().timer(Duration::from_millis(u64::from(geo::ANIM_MS) + 60)).await;
+                        cx.background_executor().spawn(async move { rf_win::inputlang::activate_tool(&tool); }).await;
+                    })
+                    .detach();
                 }
             }
             Row::ImeSettings(i) => {
@@ -851,6 +861,8 @@ fn label(row: Row) -> (Option<L>, String, Option<&'static str>) {
         Row::DockSettings => (Some(L::Settings), t!("Dock ayarları").to_string(), None),
         Row::Page(Page::Language) => (Some(L::Languages), t!("Dil ve klavye ayarları").to_string(), None),
         Row::Page(Page::Network) => (Some(L::Network), t!("Ağ ve İnternet ayarları").to_string(), None),
+        Row::Page(Page::Sound) => (Some(L::Volume2), t!("Ses ayarları").to_string(), None),
+        Row::Page(Page::VolumeMixer) => (Some(L::SlidersHorizontal), t!("Ses düzeyi karıştırıcısı").to_string(), None),
         Row::Page(Page::Power) => (Some(L::BatteryFull), t!("Güç ve pil ayarları").to_string(), None),
         Row::Page(Page::Security) => (Some(L::ShieldCheck), t!("Windows Güvenliği'ni aç").to_string(), None),
         Row::Page(Page::DateTime) => (Some(L::Clock), t!("Tarih ve saat ayarları").to_string(), None),
@@ -1051,6 +1063,11 @@ mod tests {
         let m = items(Spot::Status(Status::Language), true, true, &[], true);
         assert_eq!(rows(&m), [Row::Page(Page::Language), Row::Hide(Status::Language), Row::DockSettings]);
         assert_eq!(rows(&items(Spot::Status(Status::Eject), true, true, &[], true)), [Row::Hide(Status::Eject), Row::DockSettings], "safe removal has no page");
+        assert_eq!(
+            rows(&items(Spot::Status(Status::Volume), true, true, &[], true)),
+            [Row::Page(Page::Sound), Row::Page(Page::VolumeMixer), Row::Hide(Status::Volume), Row::DockSettings],
+            "the volume symbol: the sound settings, the mixer, and to hide it"
+        );
         assert_eq!(rows(&items(Spot::Clock, true, false, &[], false)), [Row::Page(Page::DateTime), Row::DockSettings]);
         assert_eq!(rows(&items(Spot::Bell, true, false, &[], false)), [Row::Page(Page::Notifications), Row::DockSettings]);
         // discussion 1439: the Recycle Bin's icon can empty it, and either place can be hidden on its own

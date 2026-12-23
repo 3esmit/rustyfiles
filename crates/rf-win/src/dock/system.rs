@@ -277,6 +277,59 @@ struct OtherBar {
     monitor: String,
     hwnd: isize,
     band: Band,
+    recovery: BandRecovery,
+}
+
+// Explorer can lose just one appbar when a display reconnects, without restarting
+// its main tray. The normal set-position retries then run out against a stale
+// registration. Check the actual work area twice before renewing that one bar.
+#[derive(Default)]
+struct BandRecovery {
+    missing: bool,
+    next: Duration,
+}
+
+impl BandRecovery {
+    fn due(&mut self, now: Duration, missing: bool) -> bool {
+        let again = self.missing && missing && now >= self.next;
+        self.missing = missing;
+        if again {
+            self.next = now + Duration::from_secs(30);
+        }
+        again
+    }
+}
+
+fn band_missing(info: MonitorInfo, edge: DockEdge, thickness: i32) -> bool {
+    use super::layout::edge_axes;
+    let screen = edge_axes(info.rect, edge);
+    let work = edge_axes(info.work, edge);
+    thickness > 0 && screen.bottom - work.bottom < thickness
+}
+
+fn renew_lost_bands(ctx: &mut Ctx, displays: &[super::monitors::Display]) -> bool {
+    if ctx.others.is_empty() || ctx.retry_armed || ctx.layout_pending || APPBAR_SUPPRESSED.load(Ordering::SeqCst) {
+        return false;
+    }
+    let edge = ctx.shared().edge;
+    let now = ctx.started.elapsed();
+    let want = other_want();
+    let mut renew = false;
+    for o in &mut ctx.others {
+        let display = displays.iter().find(|d| !d.primary && d.name == o.monitor);
+        let size = want.iter().find(|(name, _)| *name == o.monitor);
+        let missing = match (display, size) {
+            (Some(d), Some((_, px))) => band_missing(d.info, edge, *px)
+                && !ctx.fullscreen.load(Ordering::Relaxed) && !super::fullscreen::on_monitor(d.info.rect),
+            _ => false,
+        };
+        if o.recovery.due(now, missing) {
+            log::warn!("dock: renewing missing appbar on {}", o.monitor);
+            o.band.announced();
+            renew = true;
+        }
+    }
+    renew
 }
 
 /// Which of the held bands go (their monitor is no longer wanted or no longer there) and which monitors need a new one. Pure, so that
@@ -301,6 +354,7 @@ const TIMER_POLL: usize = 1;
 const TIMER_DEBOUNCE: usize = 2;
 /// One shot: the toolbar registration is tried again after Explorer refused it right after its announcement.
 const TIMER_RETRY: usize = 3;
+
 /// Delays before retrying a failed or timed-out toolbar registration (31 s total, covering a slow Explorer sign-in; issue 777).
 const RETRY_DELAYS_MS: [u32; 5] = [1_000, 2_000, 4_000, 8_000, 16_000];
 const POLL_MS: u32 = 500;
@@ -322,6 +376,13 @@ struct Ctx {
     other_register_tries: u8,
     /// Whether `TIMER_RETRY` is currently armed (issue 777: pairs with `PROBE_PAUSED` so one retry round probes at most once).
     retry_armed: bool,
+    /// The apply running now was started by `TIMER_RETRY`, not by a change of the screen or of the taskbar.
+    retry_round: bool,
+    /// The home band / the other monitors' bands gave up after [`MAX_REGISTER_TRIES`]: a retry round (armed by the other kind) does not
+    /// start them over, only a real change does. Before this the two kinds shared the one timer and kept starting each other again
+    /// every 16 s for good (seen after a Remote Desktop session changed the monitors, 2026-12-22).
+    home_gave_up: bool,
+    others_gave_up: bool,
     /// Whether the shell window is still the one the host saw (see `shellhost/watch.rs`).
     shell: ModeWatch,
     started: std::time::Instant,
@@ -369,6 +430,9 @@ impl DockSystem {
                 register_tries: 0,
                 other_register_tries: 0,
                 retry_armed: false,
+                retry_round: false,
+                home_gave_up: false,
+                others_gave_up: false,
                 shell: ModeWatch::new(&SystemLook),
                 started: std::time::Instant::now(),
                 last_monitor: None,
@@ -756,6 +820,49 @@ fn bar_data(hwnd: windows::Win32::Foundation::HWND) -> windows::Win32::UI::Shell
 }
 
 /// The real toolbar calls: messages to Explorer's taskbar window (`SHAppBarMessage`), for this window.
+/// The rectangles of Explorer's taskbars on the secondary monitors (`Shell_SecondaryTrayWnd`), shown or not.
+fn secondary_taskbars() -> Vec<Rect> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowRect};
+    use windows::core::w;
+    let mut out = Vec::new();
+    let mut after: Option<HWND> = None;
+    for _ in 0..16 {
+        let Ok(h) = (unsafe { FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), None) }) else { break };
+        if h.0.is_null() {
+            break;
+        }
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(h, &mut r) }.is_ok() {
+            out.push(Rect::new(r.left, r.top, r.right, r.bottom));
+        }
+        after = Some(h);
+    }
+    out
+}
+
+/// What Explorer offered a band on another monitor (`got`, for the whole `asked` monitor), with the cut of that monitor's own taskbar
+/// given back: the side at the dock's edge is put back to the monitor's edge when it was cut by exactly the thickness of a taskbar that
+/// stands across that monitor (its rectangle, shown or slid away, overlaps it along the edge). Any other cut (another program's
+/// toolbar) is kept. Pure.
+fn untrim_autohidden(asked: Rect, got: Rect, bars: &[Rect], edge: DockEdge) -> Rect {
+    let across = |b: &Rect| match edge {
+        DockEdge::Bottom => b.left < asked.right && b.right > asked.left && b.right - b.left >= (asked.right - asked.left) / 2,
+        DockEdge::Right => b.top < asked.bottom && b.bottom > asked.top && b.bottom - b.top >= (asked.bottom - asked.top) / 2,
+    };
+    let (cut, thick): (i32, fn(&Rect) -> i32) = match edge {
+        DockEdge::Bottom => (asked.bottom - got.bottom, |b| b.bottom - b.top),
+        DockEdge::Right => (asked.right - got.right, |b| b.right - b.left),
+    };
+    if cut <= 0 || !bars.iter().any(|b| across(b) && (thick(b) - cut).abs() <= 1) {
+        return got;
+    }
+    match edge {
+        DockEdge::Bottom => Rect::new(got.left, got.top, got.right, asked.bottom),
+        DockEdge::Right => Rect::new(got.left, got.top, asked.right, got.bottom),
+    }
+}
+
 struct RealBar {
     hwnd: windows::Win32::Foundation::HWND,
     edge: DockEdge,
@@ -800,7 +907,15 @@ impl AppBarCalls for RealBar {
         };
         d.rc = windows::Win32::Foundation::RECT { left: edge.left, top: edge.top, right: edge.right, bottom: edge.bottom };
         unsafe { bar_message(windows::Win32::UI::Shell::ABM_QUERYPOS, &mut d) };
-        rect_of(d.rc)
+        let got = rect_of(d.rc);
+        // Explorer keeps the room of its taskbar on a SECONDARY monitor out of what it offers there even while that taskbar hides itself
+        // (measured: the primary is offered down to its bottom edge, the second monitor 48 px less, its taskbar's height), and the band
+        // of the dock there stood a taskbar's height above the monitor's edge. A taskbar that hides itself holds no room: that cut is
+        // given back. Only a cut of exactly the height of that monitor's own taskbar, and only while it hides itself.
+        if self.other && crate::taskbar_autohide::get() == Some(true) {
+            return untrim_autohidden(edge, got, &secondary_taskbars(), self.edge);
+        }
+        got
     }
 
     fn set_pos(&mut self, rc: Rect) {
@@ -826,10 +941,20 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
     // If a previous probe already timed out and `TIMER_RETRY` is waiting, skip consuming extra retries on intervening events.
     let paused_before = probe_paused() && ctx.retry_armed;
     // While the host owns the bottom edge no band is registered (the host sets the work area itself): the wish is "none".
+    // Nor while the host keeps the band itself with no shell at all (`set_own_band`): there is no taskbar to register with, our tray
+    // host passes the message on to an Explorer that is not there, and every `ABM_NEW` was refused (and retried) for nothing.
+    let host_owns = own_band().is_some();
     let (want, edge) = {
         let shared = ctx.shared();
-        (if APPBAR_SUPPRESSED.load(Ordering::SeqCst) { None } else { shared.want }, shared.edge)
+        (if APPBAR_SUPPRESSED.load(Ordering::SeqCst) || host_owns { None } else { shared.want }, shared.edge)
     };
+    if !ctx.retry_round {
+        ctx.home_gave_up = false;
+        ctx.others_gave_up = false;
+    }
+    if want.is_none() {
+        ctx.register_tries = 0;
+    }
     let view = primary_monitor().map(|m| (m.rect, m.work));
     let applied = ctx.band.apply_on(&mut RealBar::home(hwnd, edge), want, view, edge);
     APPBAR_HELD.store(ctx.band.registered(), Ordering::SeqCst);
@@ -858,7 +983,7 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
             ctx.emit(SystemEvent::LayoutChanged);
         }
         Applied::RegisterFailed => {
-            if !paused_before {
+            if !paused_before && !(ctx.retry_round && ctx.home_gave_up) {
                 ctx.register_tries += 1;
                 if ctx.register_tries < MAX_REGISTER_TRIES {
                     let delay = retry_delay_ms(ctx.register_tries);
@@ -870,6 +995,7 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
                 } else {
                     log::warn!("dock: the desktop toolbar could not be registered ({} tries); it is tried again at the next change of the screen or of the taskbar", ctx.register_tries);
                     ctx.register_tries = 0;
+                    ctx.home_gave_up = true;
                 }
             }
         }
@@ -889,7 +1015,10 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
 unsafe fn apply_other_bands(system: windows::Win32::Foundation::HWND, ctx: &mut Ctx, edge: DockEdge, paused_before: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SetTimer};
     // While the host owns the edges it sets these monitors' work areas itself: no band is registered.
-    let want = if APPBAR_SUPPRESSED.load(Ordering::SeqCst) { Vec::new() } else { other_want() };
+    let want = if APPBAR_SUPPRESSED.load(Ordering::SeqCst) || own_band().is_some() { Vec::new() } else { other_want() };
+    if want.is_empty() {
+        ctx.other_register_tries = 0;
+    }
     if want.is_empty() && ctx.others.is_empty() {
         return;
     }
@@ -913,7 +1042,7 @@ unsafe fn apply_other_bands(system: windows::Win32::Foundation::HWND, ctx: &mut 
     }
     for m in come {
         match unsafe { other_bar_window(system) } {
-            Some(hwnd) => ctx.others.push(OtherBar { monitor: m, hwnd, band: Band::new() }),
+            Some(hwnd) => ctx.others.push(OtherBar { monitor: m, hwnd, band: Band::new(), recovery: BandRecovery::default() }),
             None => log::warn!("dock: no window for the band on {m}; that monitor's work area stays as it is"),
         }
     }
@@ -936,7 +1065,7 @@ unsafe fn apply_other_bands(system: windows::Win32::Foundation::HWND, ctx: &mut 
         ctx.emit(SystemEvent::LayoutChanged);
     }
     if refused {
-        if !paused_before {
+        if !paused_before && !(ctx.retry_round && ctx.others_gave_up) {
             ctx.other_register_tries += 1;
             if ctx.other_register_tries < MAX_REGISTER_TRIES {
                 let delay = retry_delay_ms(ctx.other_register_tries);
@@ -947,6 +1076,7 @@ unsafe fn apply_other_bands(system: windows::Win32::Foundation::HWND, ctx: &mut 
             } else {
                 log::warn!("dock: a secondary monitor's toolbar could not be registered ({} tries); it is tried again at the next change of the screen or of the taskbar", ctx.other_register_tries);
                 ctx.other_register_tries = 0;
+                ctx.others_gave_up = true;
             }
         }
     } else {
@@ -1284,8 +1414,11 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
                         let _ = KillTimer(Some(hwnd), TIMER_RETRY);
                         ctx.retry_armed = false;
                         set_probe_paused(false);
+                        ctx.retry_round = true;
                         apply_reservation(hwnd, ctx);
+                        ctx.retry_round = false;
                     }
+
                     TIMER_POLL => {
                         let _ = check_fullscreen(ctx);
                         ctx.ticks = ctx.ticks.wrapping_add(1);
@@ -1300,7 +1433,11 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
                             }
                             // the other monitors (a DPI change of one of them is not told to this window): only with docks on them
                             if WATCH_ALL.load(Ordering::Relaxed) {
-                                let all: Vec<MonitorInfo> = super::monitors::displays().into_iter().map(|d| d.info).collect();
+                                let displays = super::monitors::displays();
+                                if renew_lost_bands(ctx, &displays) {
+                                    apply_reservation(hwnd, ctx);
+                                }
+                                let all: Vec<MonitorInfo> = displays.into_iter().map(|d| d.info).collect();
                                 if all != ctx.last_all {
                                     let first = ctx.last_all.is_empty();
                                     ctx.last_all = all;
@@ -1350,6 +1487,23 @@ fn check_fullscreen(ctx: &mut Ctx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secondary_appbar_recovers_only_after_a_persistent_loss_and_backs_off() {
+        let rect = Rect::new(2560, -361, 4480, 719);
+        let mut m = MonitorInfo { handle: 1, rect, work: rect, dpi: 96 };
+        assert!(band_missing(m, DockEdge::Bottom, 72));
+        m.work.bottom = 647;
+        assert!(!band_missing(m, DockEdge::Bottom, 72));
+        assert!(band_missing(m, DockEdge::Right, 72));
+        m.work.right -= 72;
+        assert!(!band_missing(m, DockEdge::Right, 72));
+        let mut r = BandRecovery::default();
+        for (t, missing, due) in [(0,true,false),(2,false,false),(4,true,false),(6,true,true),
+            (8,true,false),(34,true,false),(36,true,true),(70,false,false),(72,true,false)] {
+            assert_eq!(r.due(Duration::from_secs(t), missing), due);
+        }
+    }
 
     #[test]
     fn the_primary_monitor_is_readable() {
@@ -1416,6 +1570,22 @@ mod tests {
         assert!(sane_taskbar_rect(&RECT { left: -1440, top: 2311, right: 0, bottom: 2359 }), "a monitor to the left");
         assert!(!sane_taskbar_rect(&RECT::default()), "what comes back when nothing was written");
         assert!(!sane_taskbar_rect(&RECT { left: 0, top: 1440, right: 2560, bottom: 1440 }));
+    }
+
+    #[test]
+    fn a_secondary_taskbar_that_hides_itself_does_not_lift_the_band() {
+        use super::untrim_autohidden;
+        // the left monitor of two 2560x1440 ones, its taskbar 48 px high: shown, or slid down out of sight
+        let mon = Rect::new(-2560, 0, 0, 1440);
+        let offered = Rect::new(-2560, 0, 0, 1392);
+        for bar in [Rect::new(-2560, 1392, 0, 1440), Rect::new(-2560, 1438, 0, 1486)] {
+            assert_eq!(untrim_autohidden(mon, offered, &[bar], DockEdge::Bottom), mon);
+        }
+        // another program's toolbar (a cut of another height) is kept, and so is a cut on a monitor without a taskbar
+        assert_eq!(untrim_autohidden(mon, Rect::new(-2560, 0, 0, 1400), &[Rect::new(-2560, 1392, 0, 1440)], DockEdge::Bottom), Rect::new(-2560, 0, 0, 1400));
+        assert_eq!(untrim_autohidden(mon, offered, &[Rect::new(0, 1392, 2560, 1440)], DockEdge::Bottom), offered);
+        // nothing cut: as offered
+        assert_eq!(untrim_autohidden(mon, mon, &[Rect::new(-2560, 1392, 0, 1440)], DockEdge::Bottom), mon);
     }
 
     #[test]

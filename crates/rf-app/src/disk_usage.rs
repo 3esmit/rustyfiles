@@ -214,8 +214,19 @@ impl DiskUsageView {
         }
     }
 
+    /// Whether Back has a folder to go up to: the toolbar's Back button lights up by it (issue 4227).
+    pub(crate) fn can_back(&self) -> bool {
+        self.tree.as_ref().and_then(|t| t.parent(self.cur)).is_some()
+    }
+
+    /// Whether Forward has a folder to go down into again (issue 4227).
+    pub(crate) fn can_forward(&self) -> bool {
+        self.ahead.last().is_some_and(|&next| self.tree.as_ref().and_then(|t| t.parent(next)) == Some(self.cur))
+    }
+
     /// The mouse's Back button: up one folder, as the Up button (issue 1495: it did nothing here, while it goes back in a folder view).
-    fn back(&mut self, cx: &mut Context<Self>) {
+    /// The toolbar's Back button and Alt+Left come here too (issue 4227).
+    pub(crate) fn back(&mut self, cx: &mut Context<Self>) {
         let from = self.cur;
         let mut ahead = std::mem::take(&mut self.ahead);
         self.up(cx);
@@ -226,7 +237,7 @@ impl DiskUsageView {
     }
 
     /// The mouse's Forward button: down again into the folder Back came up from.
-    fn forward(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn forward(&mut self, cx: &mut Context<Self>) {
         let Some(&next) = self.ahead.last() else { return };
         if self.tree.as_ref().and_then(|t| t.parent(next)) != Some(self.cur) {
             self.ahead.clear();
@@ -529,8 +540,8 @@ impl Render for DiskUsageView {
         {
             return v_flex()
                 .size_full()
-                .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|v, _: &MouseDownEvent, _, cx| v.back(cx)))
-                .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|v, _: &MouseDownEvent, _, cx| v.forward(cx)))
+                .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|v, _: &MouseDownEvent, _, cx| if v.can_back() { v.back(cx); cx.stop_propagation(); }))
+                .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|v, _: &MouseDownEvent, _, cx| if v.can_forward() { v.forward(cx); cx.stop_propagation(); }))
                 .child(header)
                 .child(div().flex_1().min_h_0().child(d))
                 .into_any_element();
@@ -735,8 +746,8 @@ impl Render for DiskUsageView {
 
         v_flex()
             .size_full()
-            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|v, _: &MouseDownEvent, _, cx| v.back(cx)))
-            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|v, _: &MouseDownEvent, _, cx| v.forward(cx)))
+            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|v, _: &MouseDownEvent, _, cx| if v.can_back() { v.back(cx); cx.stop_propagation(); }))
+            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|v, _: &MouseDownEvent, _, cx| if v.can_forward() { v.forward(cx); cx.stop_propagation(); }))
             .child(header)
             .child(
                 h_flex()

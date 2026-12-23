@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::{Context, Task};
+use gpui_kit::{Context, Task, Window, WindowBackgroundAppearance};
 use rf_win::glass::GlassState;
 
 /// How long to wait before trying again after the 1st, 2nd and 3rd failure. After the third retry fails the surface keeps its own fill
@@ -135,6 +135,22 @@ fn flat_panel_fill(dark: bool, fallback: bool, flat: bool) -> gpui_kit::Hsla {
     c
 }
 
+/// How long a popup whose glass is still starting goes without its plain fill (issue 2147). The engine draws its first frame some
+/// 25 ms after the window is attached, and the watch that tells the view comes every 50 ms: the plain fill was the first thing seen
+/// on every opening (the Start panel opened dark and flat, then turned to glass). Only a glass that is still not running after this
+/// long gets the plain fill, as one that failed does at once.
+pub const STARTING_CLEAR_MS: u64 = 250;
+
+/// Whether a popup paints its plain fill: not over a running glass, not while its glass is starting (for [`STARTING_CLEAR_MS`]),
+/// always when the glass failed or was never attached. Pure.
+pub fn popup_plain(phase: Phase, starting_ms: u64) -> bool {
+    match phase {
+        Phase::Running => false,
+        Phase::Starting => starting_ms >= STARTING_CLEAR_MS,
+        Phase::Failed { .. } => true,
+    }
+}
+
 /// The glass behind one popup window (menu level, dropdown list, flyout). Lives in the popup's view: dropping it, or [`release`],
 /// takes the glass off the window.
 ///
@@ -255,9 +271,9 @@ impl PopupGlass {
         g
     }
 
-    /// True while the popup has to paint its plain fill (the glass is starting, failed or never was).
+    /// True while the popup has to paint its plain fill (the glass failed or never was, or has been starting for too long).
     pub fn fallback(&self) -> bool {
-        self.machine.fallback()
+        popup_plain(self.machine.phase, self.started.elapsed().as_millis() as u64)
     }
 
     /// Nothing more to watch (the glass failed for good).
@@ -275,7 +291,7 @@ impl PopupGlass {
         if self.gave_up || !self.attached {
             return false;
         }
-        let before = self.machine.fallback();
+        let before = self.fallback();
         let now_ms = self.started.elapsed().as_millis() as u64;
         match self.machine.observe(&rf_win::glass::state(self.hwnd), now_ms) {
             Act::GiveUp(why) => {
@@ -286,7 +302,7 @@ impl PopupGlass {
             // (a popup never waits for a retry: it has given up above, for good)
             Act::Retry | Act::Nothing => {}
         }
-        before != self.machine.fallback()
+        before != self.fallback()
     }
 
     fn release_glass(&mut self) {
@@ -306,6 +322,172 @@ impl PopupGlass {
 }
 
 impl Drop for PopupGlass {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// The glass behind a whole window of ours that is not the main window and not a popup (Properties, HyperDownload). It follows what
+/// the main window does (`Workspace::start_glass`): the window opens on its own material (Mica), the glass is attached, and only
+/// when the engine reports it is running does the window turn see-through. If the engine fails or lets go, the window goes back to
+/// its material at once, so it is never see-through with nothing behind it. A popup's [`PopupGlass`] is not used here: it rounds
+/// the corners small and marks the window as a popup, and these windows keep the system's own corners.
+///
+/// The view keeps one in a field, calls [`sync`](Self::sync) from every render and gives its own pointer to that field. Dropping it
+/// (the window closed) takes the glass off the window.
+#[derive(Default)]
+pub struct WindowGlass {
+    hwnd: isize,
+    /// The engine has been told about the window (and must be told to let go of it).
+    attached: bool,
+    /// The glass has drawn and the window is see-through.
+    shown: bool,
+    /// The glass failed for this window: it stays on its material until the setting is left and chosen again, like the main window.
+    failed: bool,
+    dark: bool,
+    /// Ends the watching task of an earlier attach.
+    generation: u32,
+    /// The material the window goes back to.
+    base: WindowBackgroundAppearance,
+}
+
+impl WindowGlass {
+    /// Tells the glass engine that this window was just brought back to view, so its capture
+    /// exclusion is resent before the next frame (#2780, #4147).
+    pub fn notify_shown(&self) {
+        if self.attached && self.hwnd != 0 {
+            rf_win::glass::shown(self.hwnd);
+        }
+    }
+
+    /// One look from the view's render. `want`: the window should have glass (`theme::window_glass`); `base`: the material the window
+    /// has without it (what it opened with). Starts the glass, follows the theme, takes it off when no longer wanted.
+    pub fn sync<T: 'static>(
+        &mut self,
+        want: bool,
+        dark: bool,
+        base: WindowBackgroundAppearance,
+        window: &mut Window,
+        cx: &mut Context<T>,
+        field: fn(&mut T) -> &mut WindowGlass,
+    ) {
+        self.base = base;
+        if !want {
+            // (choosing the glass again later tries again)
+            self.failed = false;
+            if self.attached {
+                self.stop(window);
+            }
+            return;
+        }
+        if self.failed {
+            return;
+        }
+        if self.attached {
+            if self.dark != dark {
+                self.dark = dark;
+                rf_win::glass::set_dark(self.hwnd, dark);
+            }
+            return;
+        }
+        let hwnd = crate::look::window::hwnd_of(window);
+        self.generation = self.generation.wrapping_add(1);
+        if hwnd == 0 || !rf_win::glass::attach(hwnd, dark) {
+            let why = match rf_win::glass::state(hwnd) {
+                GlassState::Failed(why) => why,
+                _ => "the window has no handle or the engine did not accept it".into(),
+            };
+            log::warn!("window glass: the window keeps its material: {why}");
+            if hwnd != 0 {
+                rf_win::glass::detach(hwnd); // clears the failed entry
+            }
+            self.failed = true;
+            return;
+        }
+        self.hwnd = hwnd;
+        self.attached = true;
+        self.dark = dark;
+        // this is a window the user works in: its glass may freeze while it is not in front, if the setting is on (as the main window's)
+        rf_win::glass::set_freezable(hwnd, true);
+        // The engine reports from its own thread, so ask it: every 50 ms until it has drawn (then the window turns see-through), and
+        // after that every 500 ms, so a glass that is lost later is noticed within half a second.
+        let generation = self.generation;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let Ok(shown) = this.update_in(cx, |t, _, _| field(t).shown) else { break };
+                cx.background_executor().timer(poll_every(shown)).await;
+                let Ok(go_on) = this.update_in(cx, |t, window, cx| field(t).check(generation, window, cx)) else { break };
+                if !go_on {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One look at the engine's report. False when there is nothing more to watch.
+    fn check<T: 'static>(&mut self, generation: u32, window: &mut Window, cx: &mut Context<T>) -> bool {
+        if generation != self.generation || !self.attached {
+            return false;
+        }
+        match rf_win::glass::state(self.hwnd) {
+            GlassState::Failed(why) => {
+                self.give_up(why, window, cx);
+                false
+            }
+            // the engine no longer holds the window: it must not stay see-through
+            GlassState::Off => {
+                self.give_up("the engine no longer holds this window".into(), window, cx);
+                false
+            }
+            GlassState::Running => {
+                if !self.shown {
+                    // the glass is on the window: now the scene may be see-through
+                    self.shown = true;
+                    crate::glass::forget_window(self.hwnd); // a glass that shows now has no lens yet: send them all again
+                    crate::glass::set_shown(self.hwnd, true); // the palette thins its washes over the glass
+                    window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+                    cx.notify();
+                }
+                true
+            }
+            // still starting: the window keeps its material
+            GlassState::Starting => true,
+        }
+    }
+
+    fn give_up<T: 'static>(&mut self, why: String, window: &mut Window, cx: &mut Context<T>) {
+        log::warn!("window glass: giving up on this window, its own material is used: {why}");
+        self.stop(window);
+        self.failed = true;
+        cx.notify();
+    }
+
+    /// Takes the glass off and puts the window's own material back. Safe to call without glass.
+    fn stop(&mut self, window: &mut Window) {
+        self.generation = self.generation.wrapping_add(1);
+        let was_shown = self.shown;
+        self.release();
+        if was_shown {
+            // "Transparent" turns on a window accent policy that the Mica calls do not turn off: clear it first so the material is clean
+            window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+            window.set_background_appearance(self.base);
+        }
+    }
+
+    /// Lets the engine go of the window and clears the app's marks of it (no window needed: also what a closing window does).
+    fn release(&mut self) {
+        if self.attached {
+            rf_win::glass::detach(self.hwnd);
+            crate::glass::set_shown(self.hwnd, false);
+            crate::glass::forget_window(self.hwnd); // the engine drops the lenses with the glass
+        }
+        self.attached = false;
+        self.shown = false;
+    }
+}
+
+impl Drop for WindowGlass {
     fn drop(&mut self) {
         self.release();
     }
@@ -446,5 +628,16 @@ mod tests {
     #[test]
     fn a_popup_looks_quickly_until_the_glass_runs() {
         assert!(poll_every(false) < poll_every(true));
+    }
+
+    /// Issue 2147: a popup opens without its plain fill while its glass starts, and gets the fill only when the glass failed or has
+    /// not come in a quarter of a second.
+    #[test]
+    fn a_starting_glass_does_not_show_the_plain_fill_first() {
+        assert!(!popup_plain(Phase::Starting, 0), "the first frames of an opening");
+        assert!(!popup_plain(Phase::Starting, STARTING_CLEAR_MS - 1));
+        assert!(popup_plain(Phase::Starting, STARTING_CLEAR_MS), "a glass that does not come");
+        assert!(!popup_plain(Phase::Running, 10_000));
+        assert!(popup_plain(Phase::Failed { at_ms: 0 }, 0), "a failed glass: the fill at once");
     }
 }

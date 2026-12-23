@@ -340,6 +340,24 @@ fn relaunch_icon(r: &Relaunch, exe: Option<&PathBuf>, has_icon: impl FnOnce(&Pat
     IconSource::File(path.clone())
 }
 
+// LibreOffice reuses the Start Center HWND. Make the module's own resource
+// the first icon source so the Dock cache notices even a title-only change.
+fn office_module(tasks: &[Task], foreground: isize) -> Option<IconSource> {
+    let task = tasks.iter().find(|t| t.hwnd == foreground).or_else(|| tasks.first())?;
+    let exe = task.exe.as_ref()?;
+    let name = exe.file_name()?;
+    if !name.eq_ignore_ascii_case("soffice.bin") && !name.eq_ignore_ascii_case("soffice.exe") { return None; }
+    let title = task.title.to_lowercase();
+    let id = task.app_id.as_deref().unwrap_or_default().to_lowercase();
+    for (module, launcher) in [("writer", "swriter.exe"), ("calc", "scalc.exe"), ("impress", "simpress.exe"),
+        ("draw", "sdraw.exe"), ("base", "sbase.exe"), ("math", "smath.exe")] {
+        if title.contains(&format!("libreoffice {module}")) || (!title.contains("libreoffice ") && id.ends_with(&format!(".{module}"))) {
+            return Some(IconSource::Resource { file: exe.with_file_name(launcher), index: 0 });
+        }
+    }
+    None
+}
+
 /// The app for a running group, with the reading of a program's resource directory given, so the icon choice is tested without the disk.
 fn running_app_with(group: &str, tasks: &[Task], foreground: isize, has_icon: impl Fn(&Path) -> bool, knows_id: &dyn Fn(&str) -> bool) -> DockApp {
     let first = &tasks[0];
@@ -375,6 +393,7 @@ fn running_app_with(group: &str, tasks: &[Task], foreground: isize, has_icon: im
         (None, None, Some(exe)) => IconSource::File(exe.clone()),
         (None, None, None) => IconSource::Window(first.hwnd),
     };
+    let icon = office_module(tasks, foreground).unwrap_or(icon);
     DockApp { key: group.to_string(), name: fallback_name(tasks), pinned: false, launch, icon, active, windows }
 }
 
@@ -446,6 +465,8 @@ fn merge_with(pins: &[PinnedApp], groups: Vec<(String, Vec<Task>)>, foreground: 
         // A pin's own icon still wins when it is a real icon (a shortcut's icon location, a program with resources). Only a file
         // without any icon of its own - the shell then hands out its generic document picture - yields to the running app's icon.
         let icon = match (&pin.icon, running_icon) {
+            (IconSource::File(p) | IconSource::Resource { file: p, .. }, Some(module @ IconSource::Resource { .. }))
+                if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("soffice.exe") || n.eq_ignore_ascii_case("soffice.bin")) => module,
             (IconSource::File(p), Some(better)) if !has_icon(p) => better,
             _ => pin.icon.clone(),
         };
@@ -653,6 +674,17 @@ mod tests {
 
     fn task(hwnd: isize, exe: &str, id: Option<&str>) -> Task {
         Task { hwnd, title: format!("w{hwnd}"), pid: hwnd as u32, exe: Some(PathBuf::from(exe)), app_id: id.map(String::from), minimized: false, relaunch: None }
+    }
+
+    #[test]
+    fn office_switching_modules_changes_the_source_on_the_same_window() {
+        let mut t = task(7, r"C:\LibreOffice\program\soffice.bin", None);
+        assert_eq!(office_module(std::slice::from_ref(&t), 7), None);
+        for (name, file) in [("Writer", "swriter.exe"), ("Calc", "scalc.exe")] {
+            t.title = format!("Untitled 1 - LibreOffice {name}");
+            let expected = t.exe.as_ref().unwrap().with_file_name(file);
+            assert_eq!(office_module(std::slice::from_ref(&t), 7), Some(IconSource::Resource { file: expected, index: 0 }));
+        }
     }
 
     fn group(tasks: Vec<Task>) -> (String, Vec<Task>) {

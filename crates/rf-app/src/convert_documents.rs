@@ -258,9 +258,9 @@ mod tests {
     #[test]
     fn the_menu_gets_the_targets_that_make_sense() {
         assert_eq!(doc_targets(&[p("a.md"), p("b.txt")]), [DocFormat::Pdf, DocFormat::Docx]);
-        assert_eq!(doc_targets(&[p("a.DOCX")]), [DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
-        assert_eq!(doc_targets(&[p("a.epub"), p("b.odt")]), [DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
-        assert!(doc_targets(&[p("a.md"), p("b.docx")]).is_empty());
+        assert_eq!(doc_targets(&[p("a.DOCX")]), [DocFormat::Pdf, DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
+        assert_eq!(doc_targets(&[p("a.epub"), p("b.odt")]), [DocFormat::Pdf, DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
+        assert_eq!(doc_targets(&[p("a.md"), p("b.docx")]), [DocFormat::Pdf], "the one thing both can become");
         assert!(doc_targets(&[p("a.png")]).is_empty());
         assert!(doc_targets(&[]).is_empty());
         assert!(all_pdf(&[p("a.pdf"), p("B.PDF")]));

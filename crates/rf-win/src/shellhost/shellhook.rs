@@ -18,6 +18,12 @@
 //! when that window was destroyed the registration was gone by itself. It is a window of its own, not the hook window, so that a
 //! shell message is not delivered twice to the window that acts on the keys. Nothing is registered when somebody else has one.
 //!
+//! EXPLORER COMES FIRST. Windows refuses a second task manager window while the first one lives, and Explorer does not ask again. The
+//! dock can be up before Explorer's shell window at sign-in (or while a crashed Explorer restarts); a window of ours registered in
+//! that gap left Explorer without its own for the whole session: minimized windows stayed title bars beside a running Explorer, and
+//! Windows Settings was suspended seconds after it opened. So where Explorer is the shell of this sign-in, ours waits
+//! [`EXPLORER_GRACE`] for it.
+//!
 //! NOT RUN in the increment that wrote it: the registration changes what Windows delivers to this process only, but it only does
 //! anything useful without Explorer, which the test copy never has.
 
@@ -39,7 +45,25 @@ static HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Coalesces `WM_ENSURE_TASKMAN` posts so the hook window never queues duplicates.
 static TASKMAN_RECLAIM_QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// How long Explorer is given to come (back) before our task manager window takes its place. Long, because a slow sign-in took
+/// Explorer more than 40 s to have its taskbar; the cost is title bars for that time when Explorer was closed for good.
+const EXPLORER_GRACE: Duration = Duration::from_secs(120);
+
+/// Whether Windows starts Explorer as this user's shell, from the user's own Winlogon `Shell` value (`None`: there is none, and the
+/// machine's default is Explorer).
+fn explorer_expected(user_shell: Option<&str>) -> bool {
+    user_shell.is_none_or(|v| v.to_ascii_lowercase().contains("explorer.exe"))
+}
+
+/// Whether the task manager window is still left free for an Explorer that is on its way.
+fn waits_for_explorer(expected: bool, without_shell: Duration) -> bool {
+    expected && without_shell < EXPLORER_GRACE
+}
+
 struct State {
+    /// When the hook started: since then nobody has owned the shell window.
+    since: Instant,
+    explorer_expected: bool,
     tx: Sender<u16>,
     message: u32,
     hinst: windows::Win32::Foundation::HINSTANCE,
@@ -213,7 +237,7 @@ fn run(tx: Sender<u16>, ready: Sender<Result<isize, String>>) {
         let class = w!("RustyfilesShellHook");
         let wc = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: class, ..Default::default() };
         RegisterClassExW(&wc);
-        let state = Box::into_raw(Box::new(State { tx, message: shell_hook_message(), hinst: hinst.into(), taskman: None, taskman_warned: false }));
+        let state = Box::into_raw(Box::new(State { since: Instant::now(), explorer_expected: explorer_expected(crate::shell_switch::current().as_deref()), tx, message: shell_hook_message(), hinst: hinst.into(), taskman: None, taskman_warned: false }));
         let hwnd = match CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst.into()), Some(state as *const _)) {
             Ok(h) => h,
             Err(e) => {
@@ -315,10 +339,14 @@ pub fn ensure_taskman_if_missing() {
 
 /// Ensures this thread's hidden window is registered as the session's task manager window when nobody owns the shell window and
 /// `GetTaskmanWindow()` is null (see the module). When reclaiming a lost registration (`reclaim == true`), also hides any minimized
-/// windows that already fell back to bottom-left title bars on a one-shot background thread.
+/// windows that already fell back to bottom-left title bars on a one-shot background thread. Does nothing while Explorer is awaited;
+/// the 2 s shell watch asks again.
 unsafe fn ensure_taskman(state: &mut State, reclaim: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetShellWindow, IsWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
     use windows::core::w;
+    if waits_for_explorer(state.explorer_expected, state.since.elapsed()) {
+        return;
+    }
     let Some((set_taskman, get_taskman)) = taskman_calls() else { return };
     unsafe {
         let shell_missing = GetShellWindow().0.is_null();
@@ -341,7 +369,7 @@ unsafe fn ensure_taskman(state: &mut State, reclaim: bool) {
             state.taskman = Some(hwnd);
             state.taskman_warned = false;
             if reclaim {
-                log::info!("shell host: the task manager window was lost - ours is registered again, so that minimized windows stay hidden");
+                log::info!("shell host: there was no task manager window any more, or Explorer did not come - ours is registered, so that minimized windows stay hidden");
                 if !super::minimized::left_alone(std::env::var(super::minimized::ENV_KEEP).ok().as_deref()) {
                     let _ = std::thread::Builder::new().name("rf-taskman-park".into()).spawn(|| {
                         let moved = super::minimized::park_shown_bars();
@@ -420,7 +448,20 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
 
 #[cfg(test)]
 mod taskman_tests {
-    use super::{TaskmanAction, should_reclaim_taskman, taskman_action};
+    use super::{EXPLORER_GRACE, TaskmanAction, explorer_expected, should_reclaim_taskman, taskman_action, waits_for_explorer};
+    use std::time::Duration;
+
+    #[test]
+    fn the_task_manager_window_is_left_to_an_explorer_that_is_on_its_way() {
+        assert!(explorer_expected(None), "the machine's default shell");
+        assert!(explorer_expected(Some(r"C:\Windows\Explorer.exe")));
+        assert!(!explorer_expected(Some(r#""C:\Apps\rustyfiles\rustyfiles-shellguard.exe""#)));
+
+        assert!(waits_for_explorer(true, Duration::ZERO));
+        assert!(waits_for_explorer(true, Duration::from_secs(46)), "a slow sign-in");
+        assert!(!waits_for_explorer(true, EXPLORER_GRACE), "Explorer was closed for good");
+        assert!(!waits_for_explorer(false, Duration::ZERO), "rustyfiles is the shell: at once");
+    }
 
     #[test]
     fn taskman_action_reclaims_only_when_no_shell_and_no_taskman() {

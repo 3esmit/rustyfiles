@@ -301,7 +301,40 @@ pub fn open_with(path: &Path) -> anyhow::Result<()> {
 
 /// Shows the Windows properties dialog for the item.
 pub fn properties(path: &Path) -> anyhow::Result<()> {
+    // A known folder (Downloads, Pictures, Music... wherever it was moved to) is opened by the item the shell has for it, not by its
+    // path: only that item's sheet has the Location tab, and a folder moved to a drive's root would show the drive's sheet without it.
+    if let Some(id) = crate::known::known_folder_id_for(path) {
+        match off_ui(|| known_folder_properties(&id)) {
+            Ok(()) => return Ok(()),
+            Err(e) => log::warn!("properties of a known folder {}: {e:#}; by its path instead", path.display()),
+        }
+    }
     exec(path, Some("properties"), None)
+}
+
+fn known_folder_properties(id: &windows::core::GUID) -> anyhow::Result<()> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderIDList};
+    ensure_com();
+    let verb = wide("properties");
+    let (mon_mask, monitor) = launch_monitor();
+    // SAFETY: the ID list is ours until it is freed below; the call returns when the sheet is closed (SEE_MASK_NOASYNC)
+    unsafe {
+        let pidl = SHGetKnownFolderIDList(id, KF_FLAG_DEFAULT.0 as u32, None)?;
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: mon_mask | SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpIDList: pidl as *mut _,
+            nShow: SW_SHOWNORMAL.0,
+            Anonymous: monitor,
+            ..Default::default()
+        };
+        let r = ShellExecuteExW(&mut info);
+        CoTaskMemFree(Some(pidl as *const _));
+        r?;
+    }
+    Ok(())
 }
 
 /// Settings > Developer tools > "Terminal": the program "Open in Terminal" starts (issue 224), and the Windows Terminal profile or
@@ -331,6 +364,19 @@ pub fn is_inalterm(program: &str) -> bool {
 pub fn is_inalterm_selected() -> bool {
     let chosen = &TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).0;
     is_inalterm(chosen)
+}
+
+/// The profile Windows Terminal opens `dir` with; empty for its default one. `profile`, the one chosen in Settings, counts only when
+/// Windows Terminal is the terminal `chosen`; the automatic one opens the default profile.
+///
+/// WHY a folder of a WSL distribution gets that distribution's own profile instead: any other one came up as a Windows shell on
+/// `\\wsl.localhost\...`, where Linux's programs are not there and cmd.exe does not even stay in the folder.
+fn wt_profile_in(dir: &Path, chosen: &str, profile: String) -> String {
+    let profile = if is_windows_terminal(chosen) { profile } else { String::new() };
+    if !chosen.is_empty() && !is_windows_terminal(chosen) {
+        return profile;
+    }
+    crate::wt_profiles::for_wsl_folder(dir, &profile).unwrap_or(profile)
 }
 
 /// `-p <profile>` for Windows Terminal, before its other arguments; nothing for the default profile. (`;` is escaped as in a folder:
@@ -487,8 +533,7 @@ pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
 
 fn open_terminal_here(dir: &Path) -> anyhow::Result<()> {
     let (chosen, profile, custom) = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    // the profile counts only when Windows Terminal is the terminal chosen; the automatic one opens the default profile
-    let profile = if is_windows_terminal(&chosen) { profile } else { String::new() };
+    let profile = wt_profile_in(dir, &chosen, profile);
     let custom = (is_windows_terminal(&chosen) && !custom.is_empty()).then(|| wt_custom_args(&custom, &dir.to_string_lossy(), &wt_default_is_windows_powershell));
     let wt_ps = ps_misreads(&dir.to_string_lossy()) && wt_profile_is_windows_powershell(&profile);
     if !chosen.is_empty() {
@@ -560,7 +605,7 @@ fn wt_start_args(dir: &str, wt_ps: bool) -> Vec<String> {
 const WT_WINDOWS_POWERSHELL: &str = "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}";
 
 /// `defaultProfile` out of the text of Windows Terminal's settings.json (an id, or a profile's name). Pure.
-fn wt_default_profile(settings: &str) -> Option<&str> {
+pub(crate) fn wt_default_profile(settings: &str) -> Option<&str> {
     const KEY: &str = "\"defaultProfile\"";
     let rest = &settings[settings.find(KEY)? + KEY.len()..];
     let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
@@ -627,10 +672,55 @@ fn ps_single_quoted(s: &str) -> String {
     out
 }
 
-/// Opens an elevated terminal in `dir` (Windows asks for permission: UAC). Windows Terminal if
-/// present, else PowerShell. Declining the permission prompt is not an error.
+/// Opens an elevated terminal in `dir` (Windows asks for permission: UAC): the terminal chosen in
+/// Settings, else Windows Terminal if present, else PowerShell. Declining the permission prompt is not an error.
 pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
     off_ui(|| open_terminal_admin_here(dir))
+}
+
+/// Starts `program` with `args` in `dir` as administrator (Windows asks for permission): the terminal add-on, when it is the
+/// terminal chosen, for "Open in terminal as administrator". A "no" at the prompt is not an error.
+pub fn run_elevated(program: &Path, args: &[String], dir: &Path) -> anyhow::Result<()> {
+    off_ui(|| {
+        ensure_com();
+        let (file, args, verb, cwd) = (wide(program), wide(command_line(args)), wide("runas"), wide(dir));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(args.as_ptr()),
+            lpDirectory: PCWSTR(cwd.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        match unsafe { ShellExecuteExW(&mut info) } {
+            Ok(()) => Ok(()),
+            // ERROR_CANCELLED: the user said no at the prompt
+            Err(e) if e.code().0 as u32 == 0x8007_04C7 => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    })
+}
+
+/// The terminal chosen in Settings for the administrator row: its program and its arguments as one line. Nothing when no
+/// terminal was chosen or Windows Terminal was chosen: the row then opens Windows Terminal as before. A chosen terminal
+/// that is told its folder by an argument gets that argument (issue 4635: inalterm set by hand opened Windows Terminal
+/// as administrator). The shells that only take the folder they start in are told to go to `dir` themselves, since an
+/// elevated process starts in System32 whatever directory is asked for.
+fn chosen_admin_terminal(chosen: &str, dir: &Path) -> Option<(String, String)> {
+    if chosen.is_empty() || is_windows_terminal(chosen) {
+        return None;
+    }
+    let name = Path::new(chosen).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let name = if name.ends_with(".exe") || name.contains('.') { name } else { format!("{name}.exe") };
+    let d = dir.to_string_lossy();
+    let args = match name.as_str() {
+        "powershell.exe" | "pwsh.exe" => vec!["-NoExit".into(), "-Command".into(), ps_go_to(&d)],
+        "cmd.exe" => vec!["/K".into(), "cd".into(), "/d".into(), d.into_owned()],
+        _ => terminal_dir_args(&name, &d, false),
+    };
+    Some((chosen.to_string(), command_line(&args)))
 }
 
 fn open_terminal_admin_here(dir: &Path) -> anyhow::Result<()> {
@@ -653,8 +743,17 @@ fn open_terminal_admin_here(dir: &Path) -> anyhow::Result<()> {
     let declined = |e: &windows::core::Error| e.code().0 as u32 == 0x8007_04C7;
     // the profile or the arguments chosen for Windows Terminal, when Windows Terminal is the terminal chosen
     let (chosen, profile, custom) = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let profile = if is_windows_terminal(&chosen) { profile } else { String::new() };
+    let profile = wt_profile_in(dir, &chosen, profile);
     let custom = (is_windows_terminal(&chosen) && !custom.is_empty()).then(|| command_line(&wt_custom_args(&custom, &dir.to_string_lossy(), &wt_default_is_windows_powershell)));
+    // a terminal chosen in Settings that is not Windows Terminal starts as administrator itself (issue 4635); one that
+    // is gone falls through to Windows Terminal rather than nothing, as the plain row does
+    if let Some((file, args)) = chosen_admin_terminal(&chosen, dir) {
+        match run(&file, &args) {
+            Ok(()) => return Ok(()),
+            Err(e) if declined(&e) => return Ok(()),
+            Err(e) => log::warn!("terminal (admin) {file}: {e}"),
+        }
+    }
     // (both by their full paths: see `windows_terminal`)
     let first = match windows_terminal() {
         Some(wt) => {
@@ -1251,6 +1350,19 @@ mod terminal_tests {
         assert_eq!(terminal_dir_args("wt.exe", r"C:\work", false), ["-d", r"C:\work"]);
         assert_eq!(terminal_dir_args("rexapp.exe", r"C:\work", false), [r"C:\work"]);
         assert!(terminal_dir_args("cmd.exe", r"C:\work", false).is_empty());
+    }
+
+    /// Issue 4635: inalterm set by hand as the terminal opened Windows Terminal as administrator.
+    #[test]
+    fn the_administrator_row_starts_the_terminal_chosen_in_settings() {
+        let dir = std::path::Path::new(r"C:\work dir");
+        assert_eq!(
+            super::chosen_admin_terminal(r"C:\Tools\inalterm.exe", dir),
+            Some((r"C:\Tools\inalterm.exe".into(), r#"--cwd "C:\work dir""#.into()))
+        );
+        assert_eq!(super::chosen_admin_terminal("cmd.exe", dir).map(|(_, a)| a), Some(r#"/K cd /d "C:\work dir""#.into()));
+        assert!(super::chosen_admin_terminal("", dir).is_none());
+        assert!(super::chosen_admin_terminal("wt.exe", dir).is_none());
     }
 
     /// Issue 1091: Windows PowerShell 5.1 comes up in its own folder when it is only started in `C:\dl\[TEST]`.
