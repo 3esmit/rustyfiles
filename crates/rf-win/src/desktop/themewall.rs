@@ -6,8 +6,7 @@
 //! `[Control Panel\Desktop]` section is read and applied through `SystemParametersInfo(SPI_SETDESKWALLPAPER)`, which needs no shell
 //! and tells every window (our desktop cover among them) with `WM_SETTINGCHANGE`.
 //!
-//! Not done: a theme's slideshow (`[Slideshow]`): only its first picture would be a guess, so a slideshow theme leaves the
-//! wallpaper as it is.
+//! Theme slideshows are read from `[Slideshow]` and advanced by the shell host when Explorer is absent (issue 5384).
 
 use std::path::{Path, PathBuf};
 
@@ -20,6 +19,14 @@ pub struct ThemeWallpaper {
     pub style: Option<String>,
     /// `TileWallpaper` (0 or 1), as written.
     pub tile: Option<String>,
+}
+
+/// The pictures and timing of a theme's `[Slideshow]` section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThemeSlideshow {
+    pub pictures: Vec<PathBuf>,
+    pub interval_ms: u64,
+    pub shuffle: bool,
 }
 
 /// The theme file's text: UTF-16 with its byte order mark, or 8-bit (themes Windows ships are plain text).
@@ -35,6 +42,11 @@ pub fn decode(bytes: &[u8]) -> String {
 /// The wallpaper lines of the `[Control Panel\Desktop]` section. `None` when the section names no picture (a slideshow theme, a
 /// solid colour, or no such section).
 pub fn wallpaper_of(text: &str) -> Option<ThemeWallpaper> {
+    let w = desktop_settings(text);
+    (!w.path.is_empty()).then_some(w)
+}
+
+fn desktop_settings(text: &str) -> ThemeWallpaper {
     let mut inside = false;
     let mut w = ThemeWallpaper::default();
     for line in text.lines() {
@@ -56,7 +68,84 @@ pub fn wallpaper_of(text: &str) -> Option<ThemeWallpaper> {
             w.tile = Some(value);
         }
     }
-    (!w.path.is_empty()).then_some(w)
+    w
+}
+
+/// Reads the image list and timing from a theme's `[Slideshow]` section (issue 5384).
+/// Explicit `ItemNPath` entries take precedence over `ImagesRootPath`.
+pub fn slideshow_of(text: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<ThemeSlideshow> {
+    let mut inside = false;
+    let mut root = None;
+    let mut interval_ms = 1_800_000;
+    let mut shuffle = false;
+    let mut items = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            inside = line.eq_ignore_ascii_case("[Slideshow]");
+            continue;
+        }
+        if !inside || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let (key, value) = (key.trim(), value.trim().trim_matches('"'));
+        if key.eq_ignore_ascii_case("ImagesRootPath") {
+            root = Some(PathBuf::from(expand(value, var)));
+        } else if key.eq_ignore_ascii_case("Interval") {
+            interval_ms = value.parse::<u64>().ok().filter(|n| *n > 0).unwrap_or(interval_ms);
+        } else if key.eq_ignore_ascii_case("Shuffle") {
+            shuffle = value == "1";
+        } else if key.len() > 8
+            && key.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("Item"))
+            && key.get(key.len() - 4..).is_some_and(|s| s.eq_ignore_ascii_case("Path"))
+            && let Ok(index) = key[4..key.len() - 4].parse::<usize>()
+        {
+            let path = PathBuf::from(expand(value, var));
+            if path.is_file() && is_wallpaper_file(&path) {
+                items.push((index, path));
+            }
+        }
+    }
+    items.sort_by_key(|(index, _)| *index);
+    let mut pictures: Vec<PathBuf> = items.into_iter().map(|(_, path)| path).collect();
+    if pictures.is_empty() {
+        let dir = root?;
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.is_file() && is_wallpaper_file(p)).collect();
+        entries.sort();
+        pictures = entries;
+    }
+    (!pictures.is_empty()).then_some(ThemeSlideshow { pictures, interval_ms: interval_ms.max(1_000), shuffle })
+}
+
+fn is_wallpaper_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "bmp" | "gif" | "jpe" | "jpeg" | "jpg" | "jxr" | "png" | "tif" | "tiff" | "webp"))
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+/// Selects the next picture, wrapping at the end and avoiding the current picture when shuffling (issue 5384).
+pub fn next_picture(slideshow: &ThemeSlideshow, current: Option<&Path>, seed: u64) -> Option<PathBuf> {
+    if slideshow.pictures.is_empty() {
+        return None;
+    }
+    let current_index = current.and_then(|p| slideshow.pictures.iter().position(|candidate| same_path(candidate, p)));
+    if slideshow.shuffle && slideshow.pictures.len() > 1 {
+        let index = match current_index {
+            Some(i) => {
+                let offset = seed as usize % (slideshow.pictures.len() - 1);
+                (i + 1 + offset) % slideshow.pictures.len()
+            }
+            None => seed as usize % slideshow.pictures.len(),
+        };
+        return Some(slideshow.pictures[index].clone());
+    }
+    let next = current_index.map_or(0, |i| (i + 1) % slideshow.pictures.len());
+    Some(slideshow.pictures[next].clone())
 }
 
 /// `%NAME%` replaced by the environment's value (a name that is not set stays as it is, `%%` too).
@@ -104,11 +193,45 @@ pub fn current_theme() -> Option<PathBuf> {
 /// picture that was set, or why nothing was.
 pub fn apply(theme: &Path) -> Result<PathBuf, String> {
     let bytes = std::fs::read(theme).map_err(|e| format!("the theme could not be read: {e}"))?;
-    let Some(w) = wallpaper_of(&decode(&bytes)) else { return Err("the theme names no single picture (a slideshow or a colour)".into()) };
+    let text = decode(&bytes);
+    let Some(w) = wallpaper_of(&text) else { return Err("the theme names no single picture".into()) };
     let picture = PathBuf::from(expand(&w.path, &|n| std::env::var(n).ok()));
     if !picture.is_file() {
         return Err("the theme's picture is not there".into());
     }
+    apply_picture(&w, &picture)?;
+    Ok(picture)
+}
+
+/// Loads a theme's slideshow definition with its paths expanded (issue 5384).
+pub fn slideshow(theme: &Path) -> Result<Option<ThemeSlideshow>, String> {
+    let bytes = std::fs::read(theme).map_err(|e| format!("the theme could not be read: {e}"))?;
+    Ok(slideshow_of(&decode(&bytes), &|n| std::env::var(n).ok()))
+}
+
+/// The current system wallpaper path used to resume or advance a theme slideshow (issue 5384).
+pub fn current_wallpaper() -> Option<PathBuf> {
+    windows_registry::CURRENT_USER
+        .open(r"Control Panel\Desktop")
+        .ok()?
+        .get_string("WallPaper")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+}
+
+/// Applies the theme's layout and one of its slideshow pictures (issue 5384).
+pub fn apply_slideshow_picture(theme: &Path, picture: &Path) -> Result<PathBuf, String> {
+    let bytes = std::fs::read(theme).map_err(|e| format!("the theme could not be read: {e}"))?;
+    let w = desktop_settings(&decode(&bytes));
+    if !picture.is_file() {
+        return Err("the slideshow picture is not there".into());
+    }
+    apply_picture(&w, picture)?;
+    Ok(picture.to_path_buf())
+}
+
+fn apply_picture(w: &ThemeWallpaper, picture: &Path) -> Result<(), String> {
     if let Ok(desk) = windows_registry::CURRENT_USER.create(r"Control Panel\Desktop") {
         if let Some(style) = &w.style {
             let _ = desk.set_string("WallpaperStyle", style);
@@ -117,8 +240,7 @@ pub fn apply(theme: &Path) -> Result<PathBuf, String> {
             let _ = desk.set_string("TileWallpaper", tile);
         }
     }
-    crate::fileactions::set_wallpaper(&picture).map_err(|e| format!("Windows did not take the picture: {e}"))?;
-    Ok(picture)
+    crate::fileactions::set_wallpaper(picture).map_err(|e| format!("Windows did not take the picture: {e}"))
 }
 
 #[cfg(test)]
@@ -161,5 +283,56 @@ mod tests {
         assert_eq!(expand(r"%Nope%\a.jpg", &var), r"%Nope%\a.jpg");
         assert_eq!(expand("100% sure", &var), "100% sure");
         assert_eq!(expand(r"C:\plain.jpg", &var), r"C:\plain.jpg");
+    }
+
+    #[test]
+    fn slideshow_reads_explicit_items_in_numeric_order_and_uses_windows_interval() {
+        let dir = std::env::temp_dir().join(format!("rf-theme-slideshow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.jpg");
+        let second = dir.join("second.png");
+        std::fs::write(&first, b"").unwrap();
+        std::fs::write(&second, b"").unwrap();
+        let text = format!(
+            "[Slideshow]\r\nInterval=60000\r\nShuffle=1\r\nItem10Path={}\r\nItem2Path={}\r\n[Control Panel\\Desktop]\r\nWallpaper=ignored.jpg\r\n",
+            first.display(),
+            second.display()
+        );
+        let slideshow = slideshow_of(&text, &|_| None).unwrap();
+        assert_eq!(slideshow.pictures, vec![second.clone(), first.clone()]);
+        assert_eq!(slideshow.interval_ms, 60_000);
+        assert!(slideshow.shuffle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slideshow_reads_sorted_files_from_its_root_and_clamps_a_zero_interval() {
+        let dir = std::env::temp_dir().join(format!("rf-theme-slideshow-root-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("a.jpg");
+        let second = dir.join("b.png");
+        std::fs::write(&second, b"").unwrap();
+        std::fs::write(&first, b"").unwrap();
+        let text = format!("[Slideshow]\r\nImagesRootPath={}\r\nInterval=0\r\n", dir.display());
+        let slideshow = slideshow_of(&text, &|_| None).unwrap();
+        assert_eq!(slideshow.pictures, vec![first, second]);
+        assert_eq!(slideshow.interval_ms, 1_000);
+        assert!(!slideshow.shuffle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slideshow_advance_wraps_and_shuffle_does_not_repeat_the_current_picture() {
+        let slideshow = ThemeSlideshow {
+            pictures: vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg"), PathBuf::from("c.jpg")],
+            interval_ms: 60_000,
+            shuffle: false,
+        };
+        assert_eq!(next_picture(&slideshow, Some(Path::new("c.jpg")), 0), Some(PathBuf::from("a.jpg")));
+        assert_eq!(next_picture(&slideshow, None, 0), Some(PathBuf::from("a.jpg")));
+        assert_eq!(next_picture(&slideshow, Some(Path::new("B.JPG")), 0), Some(PathBuf::from("c.jpg")));
+        let shuffled = ThemeSlideshow { shuffle: true, ..slideshow };
+        assert_ne!(next_picture(&shuffled, Some(Path::new("b.jpg")), 0), Some(PathBuf::from("b.jpg")));
+        assert_eq!(next_picture(&ThemeSlideshow { pictures: vec![], interval_ms: 1_000, shuffle: false }, None, 0), None);
     }
 }
