@@ -99,6 +99,8 @@ pub struct Prefs {
     pub size: super::size_pref::DockSizePref,
     /// A dock on every monitor.
     pub all_monitors: bool,
+    /// Show the dock only on the monitor named by `Settings::dock_monitor` (empty: the usual primary/all monitors).
+    pub monitor: String,
     /// Which dock shows which running app.
     pub apps_where: crate::settings::DockAppsWhere,
     /// The pinned apps that are not running in the left island (the middle islands sort their items again).
@@ -163,6 +165,7 @@ impl Prefs {
             location: s.dock_weather_location,
             size: s.dock_size,
             all_monitors: s.dock_all_monitors,
+            monitor: s.dock_monitor.trim().to_string(),
             apps_where: s.dock_apps_where,
             pins_left: s.dock_pins_left,
             pins_main_only: s.dock_pins_main_only,
@@ -201,6 +204,18 @@ impl Prefs {
     pub fn reserves(&self) -> bool {
         self.reserve && !self.autohide
     }
+}
+
+/// Whether `dock_monitor` names this display: its full device name (`\\.\DISPLAY4`) or its short part (`DISPLAY4`), ignoring case.
+fn display_matches(query: &str, device: &str) -> bool {
+    let query = query.trim();
+    !query.is_empty() && (device.eq_ignore_ascii_case(query) || device.rsplit('\\').next().is_some_and(|short| short.eq_ignore_ascii_case(query)))
+}
+
+/// The secondary monitor chosen by `dock_monitor`, if the setting names one. The primary monitor is never returned: an empty or
+/// primary name keeps the home dock on the primary monitor as before.
+fn chosen_display(setting: &str) -> Option<monitors::Display> {
+    monitors::displays().into_iter().find(|d| !d.primary && display_matches(setting, &d.name))
 }
 
 /// What differs between two readings of the settings.
@@ -432,6 +447,11 @@ pub struct Host {
 impl Global for Host {}
 
 impl Host {
+    /// Whether the home dock stands on the monitor chosen by `dock_monitor`: it then carries that monitor's name like a secondary dock.
+    fn home_is_chosen_monitor(&self) -> bool {
+        self.docks.first().is_some_and(|d| d.id.is_home() && d.name.is_some())
+    }
+
     fn now_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
@@ -453,17 +473,26 @@ impl Host {
         self.dock(self.active).unwrap_or_else(|| self.home())
     }
 
-    /// The monitor and the area a dock's islands are placed in. The home dock: the work area with our own toolbar band put back, so the
-    /// islands do not climb the screen by the band's height. A secondary dock: its monitor's work area, with the band the host holds
-    /// there (while Explorer's taskbar is hidden by us) put back (`monitors::placement_area`).
+    /// The monitor and the area a dock's islands are placed in. The home dock on the primary monitor: the work area with our own
+    /// toolbar band put back, so the islands do not climb the screen by the band's height. A secondary dock, or the home dock on the
+    /// monitor chosen by `dock_monitor`: its monitor's work area, with the band the host holds there (while Explorer's taskbar is
+    /// hidden by us) put back (`monitors::placement_area`).
     fn area_of(&self, dock: &Dock) -> Option<(MonitorInfo, Rect)> {
-        if dock.id.is_home() {
+        if dock.id.is_home() && dock.name.is_none() {
             self.system.as_ref().and_then(|s| s.placement_area()).or_else(|| rf_win::dock::primary_monitor().map(|m| (m, m.work)))
         } else {
+            // The chosen monitor must be read fresh: its stored work area still carries Explorer's old taskbar strip, which left the
+            // dock inset from the screen edge (issue 3035).
+            let fresh = if dock.id.is_home() {
+                dock.name.as_ref().and_then(|n| monitors::displays().into_iter().find(|d| &d.name == n)).map(|d| d.info)
+            } else {
+                None
+            };
+            let mon = fresh.unwrap_or(dock.monitor);
             let told: &[i32] = if self.hide_in_force { &dock.told_bands } else { &[] };
             let edge = self.prefs.position;
-            let area = monitors::placement_area(layout::edge_axes(dock.monitor.rect, edge), layout::edge_axes(dock.monitor.work, edge), told);
-            Some((dock.monitor, layout::screen_axes(area, edge)))
+            let area = monitors::placement_area(layout::edge_axes(mon.rect, edge), layout::edge_axes(mon.work, edge), told);
+            Some((mon, layout::screen_axes(area, edge)))
         }
     }
 
@@ -1577,6 +1606,14 @@ fn refresh_hide_flag(cx: &mut App) {
 fn apply_home_reserve(cx: &mut App) {
     let Some(host) = cx.try_global::<Host>() else { return };
     let Some(system) = host.system.as_ref() else { return };
+    if host.home_is_chosen_monitor() {
+        // The chosen monitor (dock_monitor) reserves its band through apply_secondary_bands, not the primary monitor's AppBar; the
+        // real primary monitor keeps its whole work area.
+        system.reserve_on(None, host.prefs.position);
+        crate::shell::taskbar_hide::band_changed(None, cx);
+        crate::shell::live::layout_changed(cx);
+        return;
+    }
     let band = if host.prefs.reserves() {
         // the band is the dock's own height and margins: it follows the size (and any enlarged side islands) too
         let (unit, side_unit) = host.area().map_or((1.0, 1.0), |(m, _)| {
@@ -1681,7 +1718,8 @@ fn sync_docks_at_new_edge(cx: &mut App) {
 
 fn sync_docks_inner(cx: &mut App, force_refresh: bool) -> Vec<MonId> {
     let Some(host) = cx.try_global::<Host>() else { return Vec::new() };
-    let switch = host.prefs.all_monitors;
+    // A dock pinned to one monitor (dock_monitor) is the home dock: no other monitor gets one, even with dock_all_monitors on.
+    let switch = host.prefs.all_monitors && !host.home_is_chosen_monitor();
     let have_any = host.has_secondary();
     if !switch && !have_any {
         // today's single dock: no list of monitors is read at all
@@ -3004,7 +3042,17 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
             None
         }
     };
-    let area = system.as_ref().and_then(|s| s.placement_area()).or_else(|| rf_win::dock::primary_monitor().map(|m| (m, m.work)));
+    // dock_monitor: a chosen secondary monitor takes the home dock's place (its islands, tray strip and band), and no other monitor
+    // gets a dock. The stored name is what apply_secondary_bands and area_of use to keep that monitor's band and fresh work area.
+    let selected = chosen_display(&prefs.monitor);
+    let selected_name = selected.as_ref().map(|d| d.name.clone());
+    let area = if let Some(d) = &selected {
+        let edge = prefs.position;
+        let logical = monitors::placement_area(layout::edge_axes(d.info.rect, edge), layout::edge_axes(d.info.work, edge), &[]);
+        Some((d.info, layout::screen_axes(logical, edge)))
+    } else {
+        system.as_ref().and_then(|s| s.placement_area()).or_else(|| rf_win::dock::primary_monitor().map(|m| (m, m.work)))
+    };
     let Some((monitor, area)) = area else {
         log::error!("dock: this session has no monitor to put the dock on");
         crate::shell::exits::log_exit(crate::shell::exits::Exit::NoMonitor, "");
@@ -3023,7 +3071,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
 
     let mut home = Dock {
         id: MonId::HOME,
-        name: None,
+        name: selected_name,
         monitor,
         placed: Vec::new(),
         left: None,
@@ -3080,7 +3128,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         live: SizeLive::new(prefs.size.permille()),
         secondary_watch: None,
         autohide_watch: None,
-        last_primary: rf_win::dock::primary_monitor(),
+        last_primary: selected.as_ref().map(|d| d.info).or_else(rf_win::dock::primary_monitor),
         hide_in_force: false,
     };
     // the first styling, placing, region and glass, from the message loop (the windows exist now but are still being set up). Each glass
@@ -3308,6 +3356,16 @@ mod tests {
     use super::{Changes, Geo, Kind, MonId, Prefs, Settings, changes, file_changed, lowered, lowered_rect, panel_is_hit, region_differs, side_drop, slide_at, slide_delay, slide_enters_other, slide_offset, spring, switch_stops, HIDE_FOR, SHOW_FOR, STAGGER};
     use super::DockEdge;
 
+    #[test]
+    fn dock_monitor_accepts_the_full_or_short_display_name() {
+        assert!(super::display_matches("DISPLAY4", r"\\.\DISPLAY4"));
+        assert!(super::display_matches(r"\\.\display4", r"\\.\DISPLAY4"));
+        assert!(super::display_matches("display4", r"\\.\DISPLAY4"));
+        assert!(!super::display_matches("", r"\\.\DISPLAY4"));
+        assert!(!super::display_matches("DISPLAY1", r"\\.\DISPLAY4"));
+        assert!(!super::display_matches("DISPLAY", r"\\.\DISPLAY4"));
+    }
+
     /// A dock hides for a full-screen program, except in the moment after it was brought up over one for the Start panel.
     #[test]
     fn a_dock_brought_up_for_start_stays_up_for_its_moment() {
@@ -3382,7 +3440,7 @@ mod tests {
     }
 
     fn prefs(reserve: bool, city: &str) -> Prefs {
-        Prefs { reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, magnify: crate::settings::DockMagnify::Full, text_color: None, pins_main_only: false }
+        Prefs { reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, size: Default::default(), all_monitors: true, monitor: String::new(), apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, magnify: crate::settings::DockMagnify::Full, text_color: None, pins_main_only: false }
     }
 
     #[test]
