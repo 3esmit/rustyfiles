@@ -592,9 +592,11 @@ pub fn vertical(cx: &App) -> bool {
 }
 
 /// A screen point in the dock's logical axes (along the edge, inward): the point form of [`layout::edge_axes`], for the pointer
-/// checks that compare a cursor with logical rectangles.
+/// checks that compare a cursor with logical rectangles. The PIXEL under the pointer is converted, not a point without a size: on the
+/// left and top edges the axes are mirrored, and there a bare point on the outermost row fell just outside the monitor, so a dock that
+/// had hidden itself did not come back when the pointer was pushed against its edge (issue 1996).
 pub fn logical_point(cursor: (i32, i32), edge: DockEdge) -> (i32, i32) {
-    let r = layout::edge_axes(Rect::new(cursor.0, cursor.1, cursor.0, cursor.1), edge);
+    let r = layout::edge_axes(Rect::new(cursor.0, cursor.1, cursor.0 + 1, cursor.1 + 1), edge);
     (r.left, r.top)
 }
 
@@ -3504,6 +3506,18 @@ mod tests {
         let side = [(1, Rect::new(2470, 10, 2552, 300))];
         assert!(slide_enters_other(DockEdge::Right, left, &side, &[Rect::new(2560, 0, 5120, 1440)]));
         assert!(!slide_enters_other(DockEdge::Right, left, &side, &[Rect::new(0, 1440, 2560, 2880)]));
+    }
+
+    /// The outermost pixel of each side of the screen is the dock's own edge there, and is still on the monitor.
+    #[test]
+    fn a_pointer_pushed_against_the_docks_edge_is_at_it() {
+        let screen = Rect::new(0, 0, 1920, 1080);
+        for (edge, at) in [(DockEdge::Bottom, (900, 1079)), (DockEdge::Right, (1919, 500)), (DockEdge::Top, (900, 0)), (DockEdge::Left, (0, 500))] {
+            let r = rf_win::dock::layout::edge_axes(screen, edge);
+            let (x, y) = super::logical_point(at, edge);
+            assert!(r.contains(x, y), "{edge:?}");
+            assert_eq!(y, r.bottom - 1, "{edge:?}");
+        }
     }
 
     #[test]
