@@ -146,6 +146,8 @@ impl WindowOps for SystemOps {
                     minimized: unsafe { IsIconic(w) }.as_bool(),
                     ours: pid == own_pid || super::cover::is_cover(h),
                     shell: crate::dock::fullscreen::is_shell_class(&class),
+                    // (the same measure as the Dock's running apps and Alt+Tab use, see `switcher::rules::is_speck`)
+                    speck: crate::window::rect(h).is_some_and(|(r, _)| crate::switcher::rules::is_speck(r[2] - r[0], r[3] - r[1])),
                 }
             })
             .collect()
@@ -226,7 +228,7 @@ mod tests {
 
     impl Fake {
         fn new(handles: &[Hwnd]) -> Fake {
-            let z = handles.iter().map(|&h| Win { hwnd: h, visible: true, cloaked: false, tool_window: false, minimizable: true, minimized: false, ours: false, shell: false }).collect();
+            let z = handles.iter().map(|&h| Win { hwnd: h, visible: true, cloaked: false, tool_window: false, minimizable: true, minimized: false, ours: false, shell: false, speck: false }).collect();
             Fake { z: RefCell::new(z), log: RefCell::new(Vec::new()) }
         }
         fn set(&self, h: Hwnd, f: impl FnOnce(&mut Win)) {

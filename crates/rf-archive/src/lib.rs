@@ -45,7 +45,9 @@
 //! * **Existing files are never overwritten** unless [`Options::taken`] says so: a colliding file is auto-renamed to
 //!   `name (2).ext`, `name (3).ext`, ... Directories merge into existing directories.
 //! * Symbolic / hard links inside archives are skipped (counted in [`ExtractStats::skipped`]).
-//! * File modification times are restored; directory times are not.
+//! * File times are restored from the entry time. Directory times are not. The created time
+//!   takes the entry time too since a plain archive entry carries no true created time and
+//!   Windows would otherwise stamp the extraction moment.
 
 mod names;
 mod timeconv;
@@ -54,6 +56,10 @@ mod edit;
 mod iso;
 mod own;
 pub mod tr;
+
+/// Read individual ZIP members when the caller needs to validate a package before
+/// writing any of it. Keep the ZIP implementation shared with the archive browser.
+pub use zip::ZipArchive;
 mod pardeflate;
 mod parwrite;
 mod rar;
@@ -1121,6 +1127,7 @@ impl<'a> Extractor<'a> {
             w.flush()?;
             drop(w);
             if let Some(t) = mtime {
+                timeconv::set_created(&file, t);
                 let _ = file.set_modified(t);
             }
             Ok(n)
@@ -3131,6 +3138,9 @@ mod tests {
             };
             assert!(fs::read(&got).unwrap() == *data, "{name}");
             assert_eq!(fs::metadata(&got).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_700_000_000, "{name}");
+            // the created time takes the entry time too (issue 4417)
+            #[cfg(windows)]
+            assert_eq!(fs::metadata(&got).unwrap().created().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_700_000_000, "{name}");
         }
         assert_eq!(fs::read(dest.join("d3/f10.txt")).unwrap(), b"was here");
         assert_eq!(fs::read(dest.join("d1/big.bin")).unwrap(), b"was here");
@@ -3156,6 +3166,8 @@ mod tests {
         let read = std::cell::Cell::new(0u64);
         let begun = std::time::Instant::now();
         let r = compress(&[src.clone()], &out.join("big.7z"), Format::SevenZ, 5, &mut |p| read.set(p.done_bytes), &|| read.get() > 1 << 20);
+        // (only the early cancel is timed: the late one below reads the whole file first, which takes long on a slow runner)
+        let took = begun.elapsed();
         // and when every byte was read already: the encoder is still at work on its last chunks (the card shows 100 %)
         // (the first check after the last byte is the readers' own, at the end of the file: Cancel is pressed after it, as on the card)
         read.set(0);
@@ -3171,7 +3183,6 @@ mod tests {
         let late = r2.expect_err("a cancel after the last read still ends the compression");
         assert!(late.downcast_ref::<Cancelled>().is_some(), "{late:#}");
         assert!(!out.join("late.7z").exists(), "no archive is left");
-        let took = begun.elapsed();
         let err = r.expect_err("a cancelled compression ends with an error");
         assert!(err.downcast_ref::<Cancelled>().is_some() || format!("{err:#}").contains("iptal"), "{err:#}");
         assert!(took < std::time::Duration::from_secs(10), "the cancel took {took:?}");

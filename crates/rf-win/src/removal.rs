@@ -292,6 +292,11 @@ fn volume_word(guid: u128) -> Option<VolumeWord> {
 /// elsewhere, their watchers stop), for a bounded time. The drive is not watched again until the removal completes or fails, or
 /// the grace time passes.
 fn let_go(letter: char) {
+    // the process's own working directory is a handle on the drive too (issue 4225: rustyfiles.exe and directlook.exe, both started in
+    // the disk's root, were the two programs Windows named as holding it)
+    if crate::ownfolder::leave_drive(letter) {
+        log::info!("{letter}: is being removed; this process left its working directory on it");
+    }
     {
         let mut st = state().lock();
         if let Some(r) = st.regs.remove(&letter) {

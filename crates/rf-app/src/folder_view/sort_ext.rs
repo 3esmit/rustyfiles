@@ -401,7 +401,9 @@ mod tests {
     }
 
     fn store() -> TagStore {
-        let mut s = TagStore { defs: Vec::new(), items: Default::default(), next_id: 10 };
+        let mut s = TagStore::default();
+        s.defs.clear();
+        s.next_id = 10;
         // the user's list: blue first, red second (ids are not positions)
         s.defs.push(TagDef { id: 7, name: "Mavi".into(), color: 1 });
         s.defs.push(TagDef { id: 3, name: "Kırmızı".into(), color: 2 });

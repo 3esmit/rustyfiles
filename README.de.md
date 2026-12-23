@@ -6,6 +6,7 @@
   <a href="README.md">English</a> ·
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
+  <a href="README.ar.md">العربية</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a>
@@ -345,7 +346,7 @@ scoop bucket add rustyfiles https://github.com/gelenmedya/scoop-rustyfiles
 scoop install rustyfiles/rustyfiles
 ```
 
-**Portabel oder ARM64:** Ein portables ZIP und ein ARM64-Installationsprogramm (`rustyfiles-win-arm64-Setup.exe`) liegen auf der Seite [Releases](https://github.com/gelenmedya/rustyfiles/releases). Windows 11 ist erforderlich (Windows 10 ist nicht getestet). Ein Linux-Port ist auf main in Arbeit; einen Linux-Download gibt es noch nicht.
+**Portabel oder ARM64:** Ein portables ZIP und ein ARM64-Installationsprogramm (`rustyfiles-win-arm64-Setup.exe`) liegen auf der Seite [Releases](https://github.com/gelenmedya/rustyfiles/releases). Windows 11 wird empfohlen; rustyfiles läuft auch unter Windows 10, wird dort aber weniger getestet, und einige Windows-11-Effekte (wie Mica) werden dort schlicht dargestellt. Experimentelle Linux-Pakete (.deb, .rpm und AppImage, für x86-64 und ARM) liegen seit 1.3.2 auf derselben Seite.
 
 **Ordner und <kbd>Win</kbd>+<kbd>E</kbd> in rustyfiles:** Schalten Sie unter Einstellungen › Erweitert › Als Standard-Dateimanager festlegen ein. Sie können es jederzeit wieder ausschalten.
 

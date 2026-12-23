@@ -1142,6 +1142,10 @@ fn engines_card(p: &Palette, r: &Results) -> Option<AnyElement> {
     versus(t!("Kopyalama: 10.000 küçük dosya"), &e.copy_small, "Windows");
     versus(t!("Kopyalama: 1 GB'lık tek dosya"), &e.copy_big, "Windows");
     versus(t!("ZIP çıkarma: 10.000 dosya"), &e.unzip, "Windows");
+    // (the operations Arke's own table times too)
+    versus(t!("Geri Dönüşüm Kutusu: 10.000 dosyalık klasör"), &e.recycle, "Windows");
+    versus(t!("Kalıcı silme: 10.000 dosyalık klasör"), &e.delete, "Windows");
+    versus(t!("Aynı sürücüde taşıma: 10.000 dosya"), &e.move_files, "Windows");
     if let Some(s) = e.search_ms {
         let rate = e.search_entries as f64 / (s / 1000.0).max(0.001);
         let usage = cost((e.search_cpu_ms, e.search_mb), None);

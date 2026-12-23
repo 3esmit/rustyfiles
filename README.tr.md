@@ -6,6 +6,7 @@
   <a href="README.de.md">Deutsch</a> ·
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
+  <a href="README.ar.md">العربية</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <b>Türkçe</b>
@@ -403,8 +404,8 @@ scoop install rustyfiles/rustyfiles
 ```
 
 **Taşınabilir veya ARM64:** taşınabilir bir zip ve bir ARM64 kurulum programı (`rustyfiles-win-arm64-Setup.exe`)
-[Releases](https://github.com/gelenmedya/rustyfiles/releases) sayfasındadır. Windows 11 gereklidir (Windows 10 denenmedi).
-Linux portu main'de sürüyor; henüz bir Linux indirmesi yok.
+[Releases](https://github.com/gelenmedya/rustyfiles/releases) sayfasındadır. Windows 11 önerilir; rustyfiles Windows 10'da da çalışır, ama orada daha az denenir ve Mica gibi bazı Windows 11 görünümleri düz görünür.
+1.3.2'den beri aynı sayfada deneysel Linux paketleri de var (.deb, .rpm ve AppImage; x86-64 ve ARM için).
 
 **rustyfiles'ta klasörler ve <kbd>Win</kbd>+<kbd>E</kbd>:** Settings › Advanced › Set as default file manager seçeneğini
 açın. İstediğiniz zaman kapatabilirsiniz.

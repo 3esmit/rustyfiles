@@ -19,7 +19,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ELEVATION_REQUIRED, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TokenStatistics};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TOKEN_STATISTICS, TokenElevationType, TokenElevationTypeLimited, TokenStatistics};
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLongPathNameW};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows::Win32::System::Registry::{
@@ -456,6 +456,38 @@ fn shell_execute(file: &str, params: &str, dir: &str, show: i32, keep_process: b
     Ok((keep_process && !info.hProcess.is_invalid()).then_some(info.hProcess.0 as isize))
 }
 
+/// What [`create_process`] says of a program that asks for administrator rights.
+const NEEDS_ADMIN: &str = "the program asks for administrator rights; not started";
+
+/// Whether a program that asks for administrator rights may be started as Explorer starts it, through the shell: only when Windows
+/// would raise it with no question, so that a sign-in never shows a UAC prompt. That is an administrator's limited token
+/// (`limited_admin`) with "Elevate without prompting" (`ConsentPromptBehaviorAdmin` = 0). Explorer starts such a program silently
+/// there, and rustyfiles as the shell skipped it (Discord 2026-12-20: SteelSeries GG did not start at sign-in in shell mode). Pure.
+fn elevates_silently(consent_admin: Option<u32>, limited_admin: bool) -> bool {
+    limited_admin && consent_admin == Some(0)
+}
+
+/// [`elevates_silently`] for this sign-in: the token's elevation type and the UAC policy value, both read only.
+fn this_session_elevates_silently() -> bool {
+    let consent = windows_registry::LOCAL_MACHINE
+        .open(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System")
+        .and_then(|k| k.get_u32("ConsentPromptBehaviorAdmin"))
+        .ok();
+    let mut limited = false;
+    let mut token = HANDLE::default();
+    // SAFETY: the out-pointers are valid; the token is closed below.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_ok() {
+            let mut kind = TOKEN_ELEVATION_TYPE::default();
+            let mut returned = 0u32;
+            let got = GetTokenInformation(token, TokenElevationType, Some(&mut kind as *mut _ as *mut _), std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32, &mut returned);
+            limited = got.is_ok() && kind == TokenElevationTypeLimited;
+            let _ = CloseHandle(token);
+        }
+    }
+    elevates_silently(consent, limited)
+}
+
 /// `CreateProcess` on `program` (an absolute path), the command line `"program" args`. The process handle comes back when `keep_process`.
 fn create_process(program: &str, args: &str, dir: &str, show: i32, keep_process: bool) -> Result<Option<isize>, LaunchError> {
     let app = wide(program);
@@ -486,7 +518,7 @@ fn create_process(program: &str, args: &str, dir: &str, show: i32, keep_process:
     };
     if let Err(e) = created {
         return Err(LaunchError::Failed(if e.code() == windows::core::HRESULT::from_win32(ERROR_ELEVATION_REQUIRED.0) {
-            "the program asks for administrator rights; not started".to_string()
+            NEEDS_ADMIN.to_string()
         } else {
             e.to_string()
         }));
@@ -566,7 +598,16 @@ impl Launcher for ShellLauncher {
         let wait = req.wait_exit_ms;
         let show = e.show.unwrap_or(SW_SHOWNORMAL.0);
         let handle = if !e.program.is_empty() && is_exe(&e.program) {
-            create_process(&e.program, &e.args, &e.working_dir, show, wait.is_some())?
+            match create_process(&e.program, &e.args, &e.working_dir, show, wait.is_some()) {
+                // a program that asks for administrator rights: through the shell as Explorer does, only where Windows raises it with
+                // no question (`elevates_silently`); otherwise it stays not started, and no sign-in shows a UAC prompt
+                Err(LaunchError::Failed(m)) if m == NEEDS_ADMIN && this_session_elevates_silently() => {
+                    let (file, params, dir) = (e.program.clone(), e.args.clone(), e.working_dir.clone());
+                    crate::sta::call(LAUNCH_LIMIT, move || shell_execute(&file, &params, &dir, show, wait.is_some()))
+                        .ok_or_else(|| LaunchError::Failed("the shell thread did not answer in time; the program may still start".into()))??
+                }
+                other => other?,
+            }
         } else {
             let (file, params, dir) = match &e.file_path {
                 Some(p) => (p.clone(), String::new(), String::new()),
@@ -743,6 +784,18 @@ impl Pacer for ThreadPacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program that asks for administrator rights is started through the shell only where Windows raises it with no question: an
+    /// administrator's limited token and "Elevate without prompting". Never where a UAC prompt would come at sign-in.
+    #[test]
+    fn a_program_that_asks_for_admin_rights_starts_only_where_no_prompt_would_come() {
+        assert!(elevates_silently(Some(0), true));
+        for prompting in [1, 2, 3, 4, 5] {
+            assert!(!elevates_silently(Some(prompting), true), "{prompting}: Windows would ask");
+        }
+        assert!(!elevates_silently(None, true), "no policy value: the default, which asks");
+        assert!(!elevates_silently(Some(0), false), "a standard user or an elevated token: not this case");
+    }
 
     /// Read-only: lists the machine's own sources. Whatever is there, the list must be consistent.
     #[test]

@@ -6,6 +6,7 @@
   <a href="README.de.md">Deutsch</a> ·
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
+  <a href="README.ar.md">العربية</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a> ·
@@ -334,7 +335,7 @@ scoop bucket add rustyfiles https://github.com/gelenmedya/scoop-rustyfiles
 scoop install rustyfiles/rustyfiles
 ```
 
-**પોર્ટેબલ અથવા ARM64:** એક પોર્ટેબલ ઝિપ અને એક ARM64 ઇન્સ્ટોલર (`rustyfiles-win-arm64-Setup.exe`) [Releases](https://github.com/gelenmedya/rustyfiles/releases) પૃષ્ઠ પર ઉપલબ્ધ છે. Windows 11 જરૂરી છે (Windows 10 પર પરીક્ષણ કરવામાં આવ્યું નથી). Linux નું આયોજન છે.
+**પોર્ટેબલ અથવા ARM64:** એક પોર્ટેબલ ઝિપ અને એક ARM64 ઇન્સ્ટોલર (`rustyfiles-win-arm64-Setup.exe`) [Releases](https://github.com/gelenmedya/rustyfiles/releases) પૃષ્ઠ પર ઉપલબ્ધ છે. Windows 11 ભલામણપાત્ર છે; rustyfiles Windows 10 પર પણ ચાલે છે, જ્યાં તેનું પરીક્ષણ ઓછું થાય છે અને Windows 11ના કેટલાક દેખાવ (જેમ કે Mica) સાદા દેખાય છે. 1.3.2 થી એ જ પૃષ્ઠ પર પ્રાયોગિક Linux પેકેજ (.deb, .rpm અને AppImage, x86-64 અને ARM માટે) છે.
 
 **rustyfiles માં ફોલ્ડર્સ અને <kbd>Win</kbd>+<kbd>E</kbd>:** સેટિંગ્સ › એડવાન્સ્ડ › ડિફોલ્ટ ફાઇલ મેનેજર તરીકે સેટ કરો ને સક્ષમ કરો. તમે તેને કોઈપણ સમયે બંધ કરી શકો છો.
 

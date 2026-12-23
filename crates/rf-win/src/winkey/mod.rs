@@ -25,6 +25,7 @@ pub mod layer;
 pub mod machine;
 pub mod mask;
 pub mod queue;
+pub mod remote;
 pub mod service;
 pub mod shared;
 

@@ -61,16 +61,23 @@ fn root_of(path: &Path) -> PathBuf {
     path.ancestors().last().unwrap_or(path).to_path_buf()
 }
 
+/// What stuck calls are counted against: the root and the file type. A provider answers for one type, so two files of a type that
+/// never came back do not stop the pictures of every other type on the drive.
+fn key_of(path: &Path) -> PathBuf {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    root_of(path).join(ext)
+}
+
 /// Runs `job` (`path`'s shell call) on a thread of its own and waits [`LIMIT`] for it: its answer when it came back in time,
 /// [`NoAnswer::TooSlow`] when it did not, [`NoAnswer::RootLeft`] when `path`'s root already has [`STUCK_LIMIT`] calls given up on
 /// and still out (then `job` is not run at all).
 pub fn run<T: Send + 'static>(path: &Path, job: impl FnOnce() -> T + Send + 'static) -> Result<T, NoAnswer> {
-    run_with(LIMIT, &root_of(path), job)
+    run_with(LIMIT, &key_of(path), job)
 }
 
 /// [`run`] with a wait of the caller's own.
 pub fn run_within<T: Send + 'static>(wait: Duration, path: &Path, job: impl FnOnce() -> T + Send + 'static) -> Result<T, NoAnswer> {
-    run_with(wait, &root_of(path), job)
+    run_with(wait, &key_of(path), job)
 }
 
 fn run_with<T: Send + 'static>(wait: Duration, root: &Path, job: impl FnOnce() -> T + Send + 'static) -> Result<T, NoAnswer> {
@@ -134,6 +141,23 @@ mod tests {
     /// A root of this test's own: the map is shared by every test in this file.
     fn root(name: &str) -> PathBuf {
         PathBuf::from(format!("{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn a_stuck_type_leaves_the_other_types_of_its_drive_alone() {
+        let release = Arc::new(AtomicBool::new(false));
+        for name in [r"Q:\a.jxr", r"Q:\b.JXR"] {
+            let release = release.clone();
+            let stuck = run_within(Duration::from_millis(20), Path::new(name), move || {
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            assert_eq!(stuck, Err(NoAnswer::TooSlow));
+        }
+        assert_eq!(run_within(Duration::from_secs(5), Path::new(r"Q:\c.jxr"), || 1), Err(NoAnswer::RootLeft));
+        assert_eq!(run_within(Duration::from_secs(5), Path::new(r"Q:\c.png"), || 1), Ok(1));
+        release.store(true, Ordering::SeqCst);
     }
 
     /// A provider that never answers must not hold the caller for good, and another root is still answered while it is out

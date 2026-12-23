@@ -66,6 +66,11 @@ pub struct AddonInfo {
     /// on disk for when there is no connection.
     #[serde(default)]
     pub screenshots: Vec<String>,
+    /// The argument its program is started with just before Remove (a community add-on: "--uninstall"), so it can undo what it put
+    /// outside its folder and end by itself. Notchi's sign-in entry pointed at the removed folder afterwards (Discord, 2026-12-21).
+    /// Without it nothing is started: an add-on that does not know the argument would only open.
+    #[serde(default)]
+    pub uninstall: Option<String>,
 }
 
 /// Who made an add-on or a theme, for the badge on its card.
@@ -115,6 +120,45 @@ impl AddonInfo {
     /// The zip for this machine, if the add-on has one.
     pub fn file(&self) -> Option<&FileRef> {
         self.files.get(arch())
+    }
+
+    /// The systems the add-on has a build for, read from the names of its files (`x64` and `arm64` are Windows', the list's first
+    /// names; `macos-...` and `linux-...` the others'), in that order, each once. The store shows them on the add-on's row.
+    pub fn systems(&self) -> Vec<System> {
+        let mut out: Vec<System> = Vec::new();
+        for key in self.files.keys() {
+            let sys = if key.starts_with("macos") {
+                System::MacOs
+            } else if key.starts_with("linux") {
+                System::Linux
+            } else {
+                System::Windows
+            };
+            if !out.contains(&sys) {
+                out.push(sys);
+            }
+        }
+        out.sort();
+        out
+    }
+}
+
+/// A system an add-on runs on (`AddonInfo::systems`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum System {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+impl System {
+    /// Its name as the store shows it (a name, the same in every language).
+    pub fn name(self) -> &'static str {
+        match self {
+            System::Windows => "Windows",
+            System::MacOs => "macOS",
+            System::Linux => "Linux",
+        }
     }
 }
 
@@ -372,6 +416,37 @@ pub fn extension_version(id: &str) -> Option<String> {
     extension_version_in(extension_dir(id)?.parent()?)
 }
 
+fn replace_extension(
+    staging: &Path,
+    target: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let backup = target.with_file_name(".extension.old");
+    if backup.exists() {
+        if target.exists() {
+            return Err(format!("{} already exists; refusing to replace the current extension", backup.display()));
+        }
+        rename(&backup, target).map_err(|e| format!("could not restore {}: {e}", backup.display()))?;
+    }
+    let had_target = target.exists();
+    if had_target {
+        rename(target, &backup).map_err(|e| format!("{}: {e}", target.display()))?;
+    }
+    if let Err(e) = rename(staging, target) {
+        if had_target {
+            return match rename(&backup, target) {
+                Ok(()) => Err(e.to_string()),
+                Err(restore) => Err(format!("install failed ({e}); restoring {} also failed ({restore})", backup.display())),
+            };
+        }
+        return Err(e.to_string());
+    }
+    if had_target {
+        let _ = std::fs::remove_dir_all(backup);
+    }
+    Ok(())
+}
+
 /// Brings `file` (the extension's zip), checks its SHA-256 and unpacks it into `dir`'s extension folder, in place of what was
 /// there. Gives the folder. A zip that is not the listed one, or that has no manifest.json at its top, changes nothing.
 fn unpack_extension(dir: &Path, file: &FileRef, cancelled: &dyn Fn() -> bool) -> Result<PathBuf, String> {
@@ -401,10 +476,10 @@ fn unpack_extension(dir: &Path, file: &FileRef, cancelled: &dyn Fn() -> bool) ->
         return Err("manifest.json is not at the top of the extension's zip".into());
     }
     let target = dir.join(EXTENSION_DIR);
-    if target.exists() {
-        std::fs::remove_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+    if let Err(e) = replace_extension(&staging, &target, |from, to| std::fs::rename(from, to)) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
     }
-    std::fs::rename(&staging, &target).map_err(|e| e.to_string())?;
     Ok(target)
 }
 
@@ -818,8 +893,88 @@ pub fn remove(id: &str) -> Result<(), String> {
 /// Bumped when an add-on was installed, updated or removed: what shows an add-on's place (the sidebar's HyperDownload row) looks again.
 pub static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// ---------------------------------------------------------------- hypersnip's own settings
+
+/// hypersnip's settings file: `HYPERSNIP_CONFIG_DIR` (its test copies) or `%APPDATA%\hypersnip`, as hypersnip itself reads it.
+fn hypersnip_settings_file() -> Option<PathBuf> {
+    let dir = match std::env::var_os("HYPERSNIP_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(std::env::var_os("APPDATA")?).join("hypersnip"),
+    };
+    Some(dir.join("settings.toml"))
+}
+
+/// Whether hypersnip shows its drawing tools after a region is chosen: its setting `instant` turned around (copied as soon as it is
+/// drawn when true). A missing file or key is hypersnip's default: the tools. Pure.
+pub fn hypersnip_tools_of(text: &str) -> bool {
+    !text.parse::<toml::Table>().ok().and_then(|t| t.get("instant").and_then(|v| v.as_bool())).unwrap_or(false)
+}
+
+/// `text` (hypersnip's settings file) with the drawing tools on or off; every other key stays as it was. A file that does not read
+/// as TOML is not written over. Pure.
+pub fn with_hypersnip_tools(text: &str, on: bool) -> Result<String, String> {
+    let mut t: toml::Table = if text.trim().is_empty() { toml::Table::new() } else { text.parse().map_err(|e: toml::de::Error| e.to_string())? };
+    t.insert("instant".into(), (!on).into());
+    Ok(t.to_string())
+}
+
+/// Reads hypersnip's setting (blocking: off the interface thread).
+pub fn hypersnip_tools() -> bool {
+    hypersnip_settings_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| hypersnip_tools_of(&t)).unwrap_or(true)
+}
+
+/// Writes hypersnip's setting (blocking). hypersnip reads its file again when a snip starts and when its settings window opens.
+pub fn set_hypersnip_tools(on: bool) -> Result<(), String> {
+    let file = hypersnip_settings_file().ok_or("no settings folder for hypersnip")?;
+    let old = std::fs::read_to_string(&file).unwrap_or_default();
+    let text = with_hypersnip_tools(&old, on)?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = file.with_extension("toml.tmp");
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &file).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod hypersnip_tests {
+    use super::*;
+
+    #[test]
+    fn hypersnip_s_tools_are_its_instant_setting_turned_around() {
+        assert!(hypersnip_tools_of(""), "no file: the tools, hypersnip's default");
+        assert!(!hypersnip_tools_of("instant = true"));
+        assert!(hypersnip_tools_of("instant = false\nformat = \"png\""));
+        assert!(hypersnip_tools_of("not toml ["), "a broken file is the default");
+    }
+
+    #[test]
+    fn writing_the_tools_keeps_the_other_settings() {
+        let t = with_hypersnip_tools("format = \"jpeg\"\nquality = 72\ninstant = false\n", false).unwrap();
+        assert!(!hypersnip_tools_of(&t));
+        let table: toml::Table = t.parse().unwrap();
+        assert_eq!(table["format"].as_str(), Some("jpeg"));
+        assert_eq!(table["quality"].as_integer(), Some(72));
+        assert!(hypersnip_tools_of(&with_hypersnip_tools("", true).unwrap()));
+        assert!(with_hypersnip_tools("not toml [", true).is_err(), "a file that does not read is not written over");
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_addons_systems_come_from_the_names_of_its_files() {
+        let parse = |files: &str| -> super::AddonInfo {
+            serde_json::from_str(&format!(r#"{{"id":"a","name":"A","version":"1","license":"MIT","source":"","files":{{{files}}}}}"#)).unwrap()
+        };
+        let f = r#"{"url":"u","sha256":"s"}"#;
+        use super::System::*;
+        assert_eq!(parse(&format!(r#""x64":{f},"arm64":{f}"#)).systems(), [Windows]);
+        assert_eq!(parse(&format!(r#""macos-x64":{f},"x64":{f},"macos-arm64":{f},"arm64":{f}"#)).systems(), [Windows, MacOs]);
+        assert_eq!(parse(&format!(r#""linux-x64":{f},"macos-arm64":{f}"#)).systems(), [MacOs, Linux]);
+        assert!(parse("").systems().is_empty());
+    }
+
     #[test]
     fn only_a_github_repository_address_is_asked_for_numbers() {
         assert_eq!(super::github_repo("https://github.com/gelenmedya/hyperdownload").as_deref(), Some("gelenmedya/hyperdownload"));
@@ -1071,6 +1226,52 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_extension_replacement_restores_the_previous_folder() {
+        let base = scratch_file("extension-rollback");
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("extension");
+        let staging = base.join(".extension.tmp");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("manifest.json"), b"old version").unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("manifest.json"), b"new version").unwrap();
+
+        let mut renames = 0;
+        let result = replace_extension(&staging, &target, |from, to| {
+            renames += 1;
+            if renames == 2 {
+                Err(std::io::Error::other("simulated install rename failure"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        });
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(target.join("manifest.json")).unwrap(), b"old version");
+        assert!(!base.join(".extension.old").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_previous_interrupted_extension_replacement_is_recovered_before_updating() {
+        let base = scratch_file("extension-recover");
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("extension");
+        let backup = base.join(".extension.old");
+        let staging = base.join(".extension.tmp");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("manifest.json"), b"old version").unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("manifest.json"), b"new version").unwrap();
+
+        replace_extension(&staging, &target, |from, to| std::fs::rename(from, to)).unwrap();
+
+        assert_eq!(std::fs::read(target.join("manifest.json")).unwrap(), b"new version");
+        assert!(!backup.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn the_list_may_name_an_extension_and_an_older_list_has_none() {
         let with: Manifest = serde_json::from_str(r#"{"addons":[{"id":"x","name":"X","version":"1.0.0","license":"MIT","source":"","files":{},"extension":{"url":"https://example.com/e.zip","sha256":"ab"}}]}"#).unwrap();
         assert_eq!(with.addons[0].extension.as_ref().map(|e| e.url.as_str()), Some("https://example.com/e.zip"));
@@ -1161,6 +1362,9 @@ mod tests {
         // a list from a later version with fields this one does not know is still read
         let later: Manifest = serde_json::from_str(r#"{"addons":[{"id":"x","name":"X","version":"1","license":"MIT","source":"s","new":1}],"more":true}"#).unwrap();
         assert!(later.addons[0].file().is_none());
+        assert_eq!(a.uninstall, None);
+        let undo: Manifest = serde_json::from_str(r#"{"addons":[{"id":"x","name":"X","version":"1","license":"MIT","source":"s","uninstall":"--uninstall"}]}"#).unwrap();
+        assert_eq!(undo.addons[0].uninstall.as_deref(), Some("--uninstall"));
     }
 
     #[test]
@@ -1177,7 +1381,7 @@ mod tests {
         let zip = tmp.join("demo.zip");
         rf_archive::compress(&[src.join("demo.exe")], &zip, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
         let sha: String = Sha256::digest(std::fs::read(&zip).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
-        let mut info = AddonInfo { id: "demo".into(), name: "Demo".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, screenshots: Vec::new() };
+        let mut info = AddonInfo { id: "demo".into(), name: "Demo".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, screenshots: Vec::new(), uninstall: None };
         info.files.insert(arch().into(), FileRef { url: zip.display().to_string(), sha256: "00".into(), size: 0 });
         let err = install(&info, &|_, _| {}, &|| false).unwrap_err();
         assert!(err.contains("SHA-256"), "{err}");

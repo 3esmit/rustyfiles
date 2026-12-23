@@ -3,11 +3,13 @@
 //! A copy that wasn't installed by Velopack (a dev build, scripts/install.ps1) runs without
 //! updates.
 
+use crate::settings::SettingsExt as _;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use velopack::sources::GithubSource;
+use velopack::sources::{GithubSource, UpdateSource};
+use velopack::{VelopackAsset, VelopackAssetFeed};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
 pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
@@ -155,6 +157,10 @@ pub enum State {
     Available(String),
     /// Version and percent downloaded.
     Downloading(String, u8),
+    /// The delta packages have arrived and the full package is being built from them: no percent
+    /// of its own, and it can take a minute (issue 3319: the card said "Downloading · 70%" for
+    /// that whole time, so the update looked stuck).
+    Preparing(String),
     /// Downloaded: applied on restart (or at the next start anyway).
     Ready(String),
     Failed(String),
@@ -251,7 +257,7 @@ pub fn ready_since() -> Option<std::time::Instant> {
 
 /// A check or download is running (the About page redraws while this is true).
 pub fn busy() -> bool {
-    matches!(state(), State::Checking | State::Downloading(..))
+    matches!(state(), State::Checking | State::Downloading(..) | State::Preparing(_))
 }
 
 /// `RUSTYFILES_FAKE_UPDATE=1` (test copies): check, download 0→100 % and "ready" without a network,
@@ -273,6 +279,8 @@ fn fake_download() {
         set(State::Downloading("9.9.9".into(), pct));
         sleep(Duration::from_millis(120));
     }
+    set(State::Preparing("9.9.9".into()));
+    sleep(Duration::from_millis(1500));
     // (`RUSTYFILES_FAKE_UPDATE=important`: the look of an important one)
     if std::env::var("RUSTYFILES_FAKE_UPDATE").is_ok_and(|v| v.trim() == "important") {
         *IMPORTANT.lock().unwrap_or_else(|p| p.into_inner()) = Some("9.9.9".into());
@@ -280,12 +288,42 @@ fn fake_download() {
     set(State::Ready("9.9.9".into()));
 }
 
-/// The beta switch of the settings (About page), as the update checks read it: they run off the UI thread and cannot ask the
-/// settings themselves. Set at start and before every check.
-static BETAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The update channel of the settings (About page), as the update checks read it: they run off the UI thread and cannot ask
+/// the settings themselves. Set at start and before every check. Stored as a number: 0 Stable, 1 Canary, 2 Nightly.
+static CHANNEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-pub fn set_beta_updates(on: bool) {
-    BETAS.store(on, std::sync::atomic::Ordering::Relaxed);
+pub fn set_update_channel(channel: crate::settings::UpdateChannel) {
+    use crate::settings::UpdateChannel;
+    let n = match channel { UpdateChannel::Stable => 0, UpdateChannel::Canary => 1, UpdateChannel::Nightly => 2 };
+    CHANNEL.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn update_channel() -> crate::settings::UpdateChannel {
+    use crate::settings::UpdateChannel;
+    match CHANNEL.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => UpdateChannel::Canary,
+        2 => UpdateChannel::Nightly,
+        _ => UpdateChannel::Stable,
+    }
+}
+
+/// The GitHub source with the channel's releases kept and the rest left out. Velopack's source knows only "pre-releases or
+/// not", which cannot tell a beta from a nightly build: without this, a Canary copy would take a nightly build the day one
+/// is published. The feed's assets carry their version, so the channel's rule (`UpdateChannel::accepts`) is applied there.
+struct ChannelSource {
+    inner: GithubSource,
+    channel: crate::settings::UpdateChannel,
+}
+
+impl UpdateSource for ChannelSource {
+    fn get_release_feed(&self, channel: &str, app: &velopack::bundle::Manifest, staged_user_id: &str) -> Result<VelopackAssetFeed, velopack::Error> {
+        let mut feed = self.inner.get_release_feed(channel, app, staged_user_id)?;
+        feed.Assets.retain(|a| self.channel.accepts(&a.Version));
+        Ok(feed)
+    }
+    fn download_release_entry(&self, asset: &VelopackAsset, local_file: &Path, progress_sender: Option<std::sync::mpsc::Sender<i16>>) -> Result<(), velopack::Error> {
+        self.inner.download_release_entry(asset, local_file, progress_sender)
+    }
 }
 
 /// Whether a version is a beta: it has a pre-release part ("0.7.0-beta.1"; build metadata after a plus does not count). Pure.
@@ -293,17 +331,12 @@ pub fn is_beta(version: &str) -> bool {
     version.split('+').next().unwrap_or("").contains('-')
 }
 
-/// Whether a copy looks at GitHub's PRE-RELEASES too. A beta is published as a pre-release, which the update source leaves out
-/// unless it is asked for them, so a copy on an ordinary version with the switch off never sees one and never downloads one. The
-/// switch asks for them; so does a copy that is a beta itself, or whoever installed a beta by hand would stay on it with no way on
-/// until the release. Pure.
-pub fn takes_betas(switch_on: bool, this_version: &str) -> bool {
-    switch_on || is_beta(this_version)
-}
-
 fn manager() -> Option<UpdateManager> {
-    let betas = takes_betas(BETAS.load(std::sync::atomic::Ordering::Relaxed), env!("CARGO_PKG_VERSION"));
-    UpdateManager::new(GithubSource::new(REPO, None, betas), None, None).ok()
+    // a beta or nightly copy follows at least its own channel (`UpdateChannel::effective`); pre-releases are asked for
+    // whenever the channel is not Stable, and the feed is then narrowed to the channel's own releases
+    let channel = update_channel().effective(env!("CARGO_PKG_VERSION"));
+    let prereleases = channel != crate::settings::UpdateChannel::Stable;
+    UpdateManager::new(ChannelSource { inner: GithubSource::new(REPO, None, prereleases), channel }, None, None).ok()
 }
 
 /// This build's version (Velopack's when installed, else the crate's). Read once.
@@ -525,6 +558,16 @@ pub fn download_available() {
     }
 }
 
+/// What one progress value from Velopack means for the card: a percent while bytes arrive, and
+/// the preparing state while the delta packages are patched into the full one (issue 3319). Pure.
+fn progress_state(version: &str, pct: i16) -> State {
+    if pct == velopack::PROGRESS_PREPARING {
+        State::Preparing(version.to_string())
+    } else {
+        State::Downloading(version.to_string(), pct.clamp(0, 100) as u8)
+    }
+}
+
 /// Downloads `info` and makes it the update applied at the next start.
 fn fetch(um: &UpdateManager, info: UpdateInfo) {
     let v = info.TargetFullRelease.Version.clone();
@@ -534,7 +577,7 @@ fn fetch(um: &UpdateManager, info: UpdateInfo) {
     let pv = v.clone();
     let progress = std::thread::spawn(move || {
         for pct in rx {
-            set(State::Downloading(pv.clone(), pct.clamp(0, 100) as u8));
+            set(progress_state(&pv, pct));
         }
     });
     let result = um.download_updates(&info, Some(tx));
@@ -542,8 +585,11 @@ fn fetch(um: &UpdateManager, info: UpdateInfo) {
     match result {
         Ok(()) => {
             *PENDING.lock().unwrap() = Some(info);
+            // Ready first: the importance lookup is a network call of its own, and while it ran
+            // the card still said the update was downloading (issue 3319). The callers redraw
+            // once more when this returns, so an important update still gets its louder card.
+            set(State::Ready(v.clone()));
             learn_importance(&v);
-            set(State::Ready(v));
         }
         Err(e) => set(State::Failed(e.to_string())),
     }
@@ -570,11 +616,11 @@ pub fn spawn_checks(cx: &mut gpui_kit::App, changed: impl Fn(&mut gpui_kit::App)
             // a file manager stays open for days: a long gap meant releases waited a day to arrive
             // (GitHub allows 60 unauthenticated calls an hour; this is one call every two hours)
             wait = Duration::from_secs(2 * 3600);
-            let (auto, betas) = cx.update(|cx| {
+            let (auto, channel) = cx.update(|cx| {
                 let s = cx.global::<crate::settings::Settings>();
                 (s.auto_update, s.beta_updates)
             });
-            set_beta_updates(betas);
+            set_update_channel(channel);
             if !auto {
                 continue;
             }
@@ -780,6 +826,17 @@ pub fn ask_first_start(cx: &mut gpui_kit::App) {
     .detach();
 }
 
+
+/// The first question's text. While Smart App Control is on it ends with a line about the Open / Save dialogs: it blocks their
+/// unsigned DLL inside browsers (issue 4165). The tick is left as it is; the user decides.
+fn first_start_message() -> String {
+    let base = crate::t!("Evet derseniz rustyfiles varsayılan dosya yöneticiniz olur: masaüstündeki klasörler, Win+E, Geri Dönüşüm Kutusu ve başka programların \"Klasörde göster\" komutu rustyfiles'ta açılır. İstediğiniz zaman Ayarlar'dan ya da Ana Sayfa'daki Hızlı kurulum'dan değiştirebilirsiniz.").to_string();
+    if rf_win::smart_app_control::is_on() {
+        format!("{base}\n\n{}", crate::t!("Akıllı Uygulama Denetimi açık: \"Aç / Kaydet pencerelerinde rustyfiles\" işaretliyken tarayıcılarda indirmeler engellenebilir (rustyfiles imzalanana kadar)."))
+    } else {
+        base
+    }
+}
 fn first_start_question(dialogs: bool, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     use crate::prompt::{Button, Check, Kind};
     let tick = std::rc::Rc::new(std::cell::Cell::new(dialogs));
@@ -793,10 +850,7 @@ fn first_start_question(dialogs: bool, window: &mut gpui_kit::Window, cx: &mut g
     let check = Check { label: crate::t!("Aç / Kaydet pencerelerinde rustyfiles").into(), note: "".into(), on: tick };
     crate::prompt::show_with_checks(
         crate::t!("Klasörler rustyfiles'ta açılsın mı?"),
-        Some(
-            crate::t!("Evet derseniz rustyfiles varsayılan dosya yöneticiniz olur: masaüstündeki klasörler, Win+E, Geri Dönüşüm Kutusu ve başka programların \"Klasörde göster\" komutu rustyfiles'ta açılır. İstediğiniz zaman Ayarlar'dan ya da Ana Sayfa'daki Hızlı kurulum'dan değiştirebilirsiniz.")
-                .to_string(),
-        ),
+        Some(first_start_message()),
         Vec::new(),
         vec![check],
         vec![yes, later],
@@ -822,7 +876,7 @@ mod tests {
         }
     }
 
-    use super::{DAY_MS, RATE_LIMIT_WAIT, build_stamp, donate_answered, donate_due, is_beta, is_rate_limit, rate_limit_left, star_due, takes_betas, asks_at_first_start, ticks_dialogs, window_counts_as_a_start, within};
+    use super::{DAY_MS, RATE_LIMIT_WAIT, State, progress_state, build_stamp, donate_answered, donate_due, is_beta, is_rate_limit, rate_limit_left, star_due, newer_than_waiting, asks_at_first_start, ticks_dialogs, window_counts_as_a_start, within};
 
     #[test]
     fn the_first_question_ticks_the_open_save_dialogs_unless_the_user_turned_them_off() {
@@ -911,6 +965,16 @@ mod tests {
         assert!(body.contains("releases.win.json"));
     }
 
+    /// The patch step after a delta download has no percent: the card says the update is being
+    /// prepared instead of standing at the last download percent (issue 3319).
+    #[test]
+    fn the_patch_step_is_preparing_and_not_a_stuck_percent() {
+        assert_eq!(progress_state("1.3.0", velopack::PROGRESS_PREPARING), State::Preparing("1.3.0".into()));
+        assert_eq!(progress_state("1.3.0", 70), State::Downloading("1.3.0".into(), 70));
+        assert_eq!(progress_state("1.3.0", 100), State::Downloading("1.3.0".into(), 100));
+        assert_eq!(progress_state("1.3.0", 140), State::Downloading("1.3.0".into(), 100));
+    }
+
     #[test]
     fn a_beta_is_a_version_with_a_pre_release_part() {
         assert!(is_beta("0.7.0-beta.1"));
@@ -947,14 +1011,35 @@ mod tests {
     }
 
     #[test]
-    fn an_ordinary_copy_takes_betas_only_when_its_switch_is_on_and_a_beta_always_does() {
-        assert!(!takes_betas(false, "0.6.5"), "the installed copies of today: a beta is never downloaded by itself");
-        assert!(!takes_betas(false, "0.7.0"));
-        assert!(takes_betas(true, "0.7.0"));
-        assert!(takes_betas(false, "0.7.0-beta.1"), "installed by hand: the next betas and then the release");
-        assert!(takes_betas(true, "0.7.0-beta.1"));
-        // the default of the setting is off
-        assert!(!crate::settings::Settings::default().beta_updates);
+    fn channels_take_only_their_own_releases_and_a_test_build_keeps_its_channel() {
+        use crate::settings::UpdateChannel::{Canary, Nightly, Stable};
+        // Stable: full releases only, the installed copies of today never download a test build by themselves
+        assert!(Stable.accepts("1.3.0") && !Stable.accepts("1.3.0-beta.2") && !Stable.accepts("1.4.0-nightly.20261218.abc1234"));
+        // Canary: the betas and the release after them, never a nightly build
+        assert!(Canary.accepts("1.3.0") && Canary.accepts("1.3.0-beta.2") && !Canary.accepts("1.4.0-nightly.20261218.abc1234"));
+        // Nightly: everything, and until nightly builds exist it simply finds the canary and stable ones
+        assert!(Nightly.accepts("1.3.0") && Nightly.accepts("1.3.0-beta.2") && Nightly.accepts("1.4.0-nightly.20261218.abc1234"));
+        // a copy that is a test build follows at least its own channel, whatever the setting says
+        assert_eq!(Stable.effective("1.3.0"), Stable);
+        assert_eq!(Stable.effective("1.3.0-beta.2"), Canary, "installed by hand: the next betas and then the release");
+        assert_eq!(Stable.effective("1.4.0-nightly.20261218.abc1234"), Nightly);
+        assert_eq!(Canary.effective("1.3.0"), Canary);
+        assert_eq!(Nightly.effective("1.3.0"), Nightly);
+        // the old switch migrates: false is Stable, true is Canary, and both save back as the same boolean
+        let old: crate::settings::UpdateChannel = toml::Value::Boolean(true).try_into().unwrap();
+        assert_eq!(old, Canary);
+        let old: crate::settings::UpdateChannel = toml::Value::Boolean(false).try_into().unwrap();
+        assert_eq!(old, Stable);
+        assert_eq!(toml::Value::try_from(Canary).unwrap(), toml::Value::Boolean(true));
+        assert_eq!(toml::Value::try_from(Stable).unwrap(), toml::Value::Boolean(false));
+        assert_eq!(toml::Value::try_from(Nightly).unwrap().as_str(), Some("nightly"));
+        // the default of the setting is Stable
+        assert_eq!(crate::settings::Settings::default().beta_updates, Stable);
+        // version order across channels: a nightly of the next version beats this version's beta and release, and a
+        // channel switch never offers a downgrade because only a strictly newer version is an update
+        assert!(newer_than_waiting("1.4.0-nightly.20261218.abc1234", "1.3.0"));
+        assert!(newer_than_waiting("1.3.0", "1.3.0-beta.2"));
+        assert!(!newer_than_waiting("1.3.0", "1.4.0-nightly.20261218.abc1234"));
     }
 
     #[test]

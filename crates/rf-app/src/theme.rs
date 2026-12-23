@@ -13,6 +13,8 @@ pub struct Palette {
     pub titlebar_bg: Hsla,
     pub sidebar_bg: Hsla,
     pub content_bg: Hsla,
+    /// Optional address bar background from `theme.toml` (`address_bar_bg`, issue 4162); falls back to `content_bg`.
+    pub address_bar_bg: Option<Hsla>,
     pub address_bg: Hsla,
     pub toolbar_bg: Hsla,
     /// Opaque surface for menus, dialogs and inputs that float over other content.
@@ -144,6 +146,7 @@ impl Palette {
             titlebar_bg: hexa(0xEBEBEB, 0.0),
             sidebar_bg: hexa(0xFFFFFF, 0.0),
             content_bg: hexa(0xFFFFFF, 0.50),
+            address_bar_bg: None,
             address_bg: hexa(0x000000, 0.0),
             toolbar_bg: hexa(0x000000, 0.0),
             card_bg: hex(0xF9F9F9),
@@ -175,6 +178,7 @@ impl Palette {
             titlebar_bg: hexa(0x000000, 0.0),
             sidebar_bg: hexa(0x000000, 0.0),
             content_bg: hex(0x000000),
+            address_bar_bg: None,
             address_bg: hexa(0x000000, 0.0),
             toolbar_bg: hexa(0x000000, 0.0),
             card_bg: hex(0x0A0A0A),
@@ -206,6 +210,7 @@ impl Palette {
             // darker than Fluent's LayerFill (#3A3A3A 30%), close to Explorer's content pane
             // (~#1B1B1B over Mica): calmer, less desktop tint behind the files
             content_bg: hexa(0x141414, 0.45),
+            address_bar_bg: None,
             address_bg: hexa(0x000000, 0.0),
             toolbar_bg: hexa(0x000000, 0.0),
             card_bg: hex(0x2C2C2C),
@@ -346,6 +351,11 @@ impl Palette {
         self.window_bg = solid_window_bg(&self, black_popups());
         self
     }
+
+    /// Address bar background: `address_bar_bg` from `theme.toml` when set, else `content_bg` (issue 4162).
+    pub fn address_bar_fill(&self) -> Hsla {
+        self.address_bar_bg.unwrap_or(self.content_bg)
+    }
 }
 
 /// The plain window ground of the "Solid" material: Windows 11's own colour, or pure black on the Black theme.
@@ -463,6 +473,32 @@ pub fn main_window_material(wanted: WindowBackgroundAppearance) -> WindowBackgro
         WindowBackgroundAppearance::Blurred if !crate::settings::materials_available() => WindowBackgroundAppearance::Blurred,
         _ => window_material(wanted),
     }
+}
+
+/// Style an interactive popup. On Windows 10 the system cannot hide its border or round its corners (issue 4333).
+pub fn style_popup(window: &Window, cx: &mut App, dark: bool, small_corners: bool) -> isize {
+    let hwnd = crate::look::window::hwnd_of(window);
+    rf_win::window::set_dark_mode(hwnd, dark);
+    // GPUI 0.3.0 switches off the system border of every popup (`DWMWA_COLOR_NONE`). On Windows 11 that took the top line and the
+    // visible rounding off menus and flyouts, which had the system's border before. A popup that wants none sets it again after this
+    // call (issue 4925).
+    #[cfg(windows)]
+    if hwnd != 0 && rf_win::osver::build() >= 22000 {
+        rf_win::window::set_border_color(hwnd, 0xFFFF_FFFF);
+    }
+    #[cfg(windows)]
+    if hwnd != 0 && matches!(rf_win::osver::build(), 1..22000) {
+        let handle = window.window_handle();
+        // A frame change can call back into GPUI. Do it outside the update, and only while this popup is still open.
+        cx.spawn(async move |cx| {
+            if handle.update(cx, |_, w, _| crate::look::window::hwnd_of(w)).ok() == Some(hwnd) {
+                if let Err(e) = rf_win::window::fit_popup_frame(hwnd, if small_corners { 4 } else { 8 }) {
+                    log::warn!("popup frame: {e}");
+                }
+            }
+        }).detach();
+    }
+    hwnd
 }
 
 /// The material of a popup (a menu, a flyout, a drop-down list): real glass when it was opened from a window that shows glass,

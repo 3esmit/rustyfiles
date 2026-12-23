@@ -21,7 +21,7 @@
 
 use super::hover::Slot;
 use super::magnify::Frame;
-use super::layout::{ICON_REST, MARGIN_BOTTOM, MIDDLE_HEIGHT, MIDDLE_RESERVE, Rect, SIDE_HEIGHT, px};
+use super::layout::{ICON_REST, MIDDLE_HEIGHT, MIDDLE_RESERVE, Rect, SIDE_HEIGHT, margin_bottom, px};
 
 /// The thin dock's glass height: the side islands', so the three stand on one line and are one height.
 pub const THIN_HEIGHT: f32 = SIDE_HEIGHT;
@@ -32,7 +32,7 @@ pub const THIN_HEIGHT: f32 = SIDE_HEIGHT;
 pub const THIN_ICON: f32 = 26.0;
 /// What the application desktop toolbar reserves while the dock is thin: the thin glass and the margin above and below it, as the full
 /// band is the full glass and its margins (`layout::RESERVED_HEIGHT`).
-pub const THIN_RESERVED_HEIGHT: f32 = THIN_HEIGHT + 2.0 * MARGIN_BOTTOM;
+pub fn thin_reserved_height() -> f32 { THIN_HEIGHT + 2.0 * margin_bottom() }
 /// How far above the THIN glass the pointer still counts as near, dock units: the full glass (24 units higher) and the room above
 /// it that grown icons reach into (`layout::HEADROOM`). It must hold everything the island's own pointer region can hold, or the
 /// island's mouse events ("on the dock: near") and the look at the cursor ("outside the zone: away") would contradict each other
@@ -63,7 +63,7 @@ pub const DOCK_ABOVE: i32 = 2;
 /// hidden taskbar knows the work areas it set itself (`rf_shellguard::tbwork::plan_edge_held`), so it needs no band that is cut
 /// deeper than the strip to recognise its own.
 pub fn reserved_thickness(unit: f32, thin: bool) -> i32 {
-    if thin { px(THIN_RESERVED_HEIGHT, unit) } else { super::layout::reserved_thickness(unit) }
+    if thin { px(thin_reserved_height(), unit) } else { super::layout::reserved_thickness(unit) }
 }
 
 // ---------------------------------------------------------------- the numbers between thin and full
@@ -507,13 +507,15 @@ pub struct WinFacts {
     pub shell: bool,
     /// On the monitor the dock is on.
     pub on_dock_monitor: bool,
+    /// Layered and click-through, or drawn fully transparent: an overlay, nothing the user sees (`zoomwatch::see_through`).
+    pub see_through: bool,
 }
 
 /// Whether this window is a window the user can see that stands on the band on the dock's monitor, maximised or docked to the edge
 /// under the dock: the windows a taskbar button belongs to, by the same style rules as the task list (`tasklist::style_is_task`),
-/// visible, not minimised, not cloaked, not ours, not the shell's.
+/// visible, not minimised, not cloaked, not see-through, not ours, not the shell's.
 pub fn counts_as_maximized(f: &WinFacts) -> bool {
-    (f.zoomed || f.docked) && f.visible && !f.minimized && !f.cloaked && !f.own && !f.shell && f.on_dock_monitor && crate::tasklist::style_is_task(f.has_owner, f.ex_style)
+    (f.zoomed || f.docked) && f.visible && !f.minimized && !f.cloaked && !f.see_through && !f.own && !f.shell && f.on_dock_monitor && crate::tasklist::style_is_task(f.has_owner, f.ex_style)
 }
 
 /// Whether a window that is not maximised is DOCKED TO THE BAND'S EDGE UNDER THE DOCK: its rectangle ends at the work area's bottom
@@ -798,7 +800,7 @@ mod tests {
             let gain = (full - thin) as f32;
             assert!((gain - 24.0 * unit).abs() <= 1.0, "unit {unit}: {gain}");
             // the thin band is the thin glass and the margin above and below it, as the full band is the full glass and its margins
-            assert_eq!(thin, px(THIN_HEIGHT + 2.0 * MARGIN_BOTTOM, unit));
+            assert_eq!(thin, px(THIN_HEIGHT + 2.0 * margin_bottom(), unit));
         }
     }
 
@@ -1128,6 +1130,8 @@ mod tests {
             WinFacts { visible: false, ..win() },
             WinFacts { minimized: true, ..win() },
             WinFacts { cloaked: true, ..win() },
+            // an overlay spread over the screen (a tester's dock stayed thin over an empty desktop, 1.3.3-beta.1)
+            WinFacts { see_through: true, ..win() },
             WinFacts { on_dock_monitor: false, ..win() },
             WinFacts { own: true, ..win() },
             WinFacts { shell: true, ..win() },

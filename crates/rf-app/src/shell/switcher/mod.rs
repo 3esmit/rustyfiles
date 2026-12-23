@@ -88,6 +88,17 @@ pub fn open_preview(cx: &mut App) -> bool {
     open(OpenRequest::default(), cx)
 }
 
+/// Win+Tab with no Explorer (issue 4366): the first press opens the switcher to stay and every later press while it is open
+/// steps the selection forward. The keyboard layer takes each Win+Tab press before the switcher window can see the Tab key
+/// so a later press that only asked to open again left the selection where it was.
+pub fn open_task_view(cx: &mut App) -> bool {
+    if is_open(cx) {
+        apply_effect(Effect::Step { backwards: false }, cx);
+        return true;
+    }
+    open(OpenRequest::default(), cx)
+}
+
 /// Opens the switcher (does nothing when it is open). The windows are listed now, the panel is made on the monitor under the
 /// pointer and shown, and the pictures are registered once it is on the screen. False when it could not be opened (no monitor
 /// under the pointer, the window could not be made); true when it is open, already or now.
@@ -135,6 +146,11 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
     };
     let created_at = started.elapsed();
     let Ok(hwnd) = handle.update(cx, |v, _, _| v.hwnd()) else { return false };
+    if hooked {
+        // a hooked switcher stands over a full-screen program: a click on a card must still choose, never activate
+        // the switcher and take the foreground at the press (choosing activates the target itself)
+        rf_win::window::answer_no_activate(hwnd);
+    }
     cx.set_global(Active { handle, on_closed: req.on_closed });
     let counts = listing.counts;
     let took = listing.took;

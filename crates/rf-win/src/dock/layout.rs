@@ -58,6 +58,12 @@ pub fn edge_axes(rect: Rect, edge: DockEdge) -> Rect {
 /// (`RESERVED_HEIGHT`), so this is both gaps a maximized window's user sees: under the dock and between the dock and the window.
 /// (10, then 6, until a user asked twice for less room above and below the dock.)
 pub const MARGIN_BOTTOM: f32 = 4.0;
+static EDGE_GAP_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4080_0000); // 4.0
+/// The chosen distance of the islands from the edge the dock stands at, logical px (issue 4359): `MARGIN_BOTTOM` unless chosen.
+/// At 0 the glass stands flush with the screen edge, so a pointer thrown to the very edge lands on the dock.
+pub fn margin_bottom() -> f32 { f32::from_bits(EDGE_GAP_BITS.load(std::sync::atomic::Ordering::Relaxed)) }
+/// Sets that distance (logical px, 0 to 16).
+pub fn set_edge_gap(g: f32) { EDGE_GAP_BITS.store(g.clamp(0.0, 16.0).to_bits(), std::sync::atomic::Ordering::Relaxed); }
 /// Distance of the left and the right island from the work area's left and right edge, logical px.
 pub const MARGIN_SIDE: f32 = 12.0;
 /// The least gap kept between two neighbouring islands, logical px (the middle island gives way when the screen is too narrow).
@@ -89,7 +95,7 @@ pub const ICON_GAP: f32 = 10.0;
 pub const SEPARATOR_WIDTH: f32 = 1.0;
 /// What the application desktop toolbar reserves above the bottom of the work area: the middle island's height and a margin above
 /// it as big as the one below it, so a maximised window does not touch the dock. Logical px.
-pub const RESERVED_HEIGHT: f32 = MIDDLE_HEIGHT + 2.0 * MARGIN_BOTTOM;
+pub fn reserved_height() -> f32 { MIDDLE_HEIGHT + 2.0 * margin_bottom() }
 
 /// Room kept around every island's glass inside its window, logical px: the glass's anti aliased edge and the pixel the window region
 /// keeps beyond it must lie inside the window, and nothing more. This is all a window has by default, because of what the region does
@@ -169,7 +175,7 @@ pub fn side_height(tall: bool) -> f32 {
 /// [`islands`] with side islands `side_height` units high (see [`side_height`]). Nothing else moves: the bottoms stay on one line, the
 /// widths and the gaps are the same, so a taller side island only reaches higher.
 pub fn islands_with(work: Rect, scale: f32, widths: Widths, side_height: f32) -> Islands {
-    let bottom = work.bottom - px(MARGIN_BOTTOM, scale);
+    let bottom = work.bottom - px(margin_bottom(), scale);
     let (lw, mw, rw) = (px(widths.left, scale).max(0), px(widths.middle, scale).max(0), px(widths.right, scale).max(0));
     let (sh, mh) = (px(side_height, scale), px(MIDDLE_HEIGHT, scale));
     let side = px(MARGIN_SIDE, scale);
@@ -189,7 +195,7 @@ pub fn islands_with(work: Rect, scale: f32, widths: Widths, side_height: f32) ->
 }
 
 fn islands_sized_cross(work: Rect, scale: f32, side_scale: f32, widths: Widths, side_tall: bool, side_base: f32, apps_left: bool, left_centred: Option<f32>) -> Islands {
-    let bottom = work.bottom - px(MARGIN_BOTTOM, scale);
+    let bottom = work.bottom - px(margin_bottom(), scale);
     let (lw, mw, rw) = (px(widths.left, side_scale).max(0), px(widths.middle, scale).max(0), px(widths.right, side_scale).max(0));
     let mh = px(MIDDLE_HEIGHT, scale);
     let own_sh = px(side_base, side_scale);
@@ -363,7 +369,7 @@ pub fn middle_width(icon_sizes: &[f32], separators: usize) -> f32 {
 
 /// The band the application desktop toolbar asks for, device px thick.
 pub fn reserved_thickness(scale: f32) -> i32 {
-    px(RESERVED_HEIGHT, scale)
+    px(reserved_height(), scale)
 }
 
 /// The area the islands are placed in: the primary monitor's work area with the band our own toolbar took out of it put back (the

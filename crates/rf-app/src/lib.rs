@@ -2,11 +2,15 @@
 
 #[cfg(target_os = "linux")]
 extern crate rf_linux as rf_win;
+// the t! macro for the whole crate (it lives in rf-i18n): bare `t!` and `use crate::t;` both reach it
+pub(crate) use rf_i18n::t;
 #[cfg(target_os = "linux")]
 #[path = "shell/desktop/typeahead.rs"]
 pub mod desktop_typeahead;
 #[cfg(target_os = "linux")]
 mod linux_stubs;
+#[cfg(target_os = "linux")]
+mod xwayland;
 #[cfg(target_os = "linux")]
 pub use linux_stubs::{dock, shell, video_thumb};
 #[cfg(target_os = "linux")]
@@ -86,7 +90,9 @@ mod hover_tip;
 mod prop_chooser;
 mod hash_panel;
 mod i18n;
-mod i18n_en;
+// the English table is compiled in rf-i18n; rf-app's tests read it here
+#[cfg(test)]
+pub(crate) use rf_i18n::i18n_en;
 mod folder_history;
 mod folder_view;
 mod icons;
@@ -115,7 +121,6 @@ mod ui_stall;
 mod settings_find;
 mod places;
 mod settings;
-mod settings_merge;
 mod sidebar_groups;
 #[cfg(windows)]
 mod shellless;
@@ -167,13 +172,16 @@ mod recycle_settings_view;
 mod recycle_text;
 mod recycle_view;
 mod rtl;
+mod whats_new;
 pub(crate) mod toolbar_layout;
 mod theme;
 mod themes;
+mod theme_bundle;
 mod themes_market;
 mod thumb_cache;
 mod workspace;
 
+use crate::settings::SettingsExt as _;
 use std::path::PathBuf;
 
 use gpui_kit::component::TitleBar;
@@ -559,7 +567,11 @@ pub fn open_main_window_made(
     bounds: Option<WindowBounds>,
     cx: &mut App,
 ) -> bool {
-    open_main_window_handle(start.into(), ipc, bounds, cx).is_some()
+    let made = open_main_window_handle(start.into(), ipc, bounds, cx).is_some();
+    // (on Linux a window Wayland could not draw may be on its way through Xwayland: see `xwayland`)
+    #[cfg(target_os = "linux")]
+    let made = made || xwayland::switching();
+    made
 }
 
 /// A new main window for a key the running program caught itself (Win+E while rustyfiles is the default file manager), brought to
@@ -639,6 +651,13 @@ fn open_main_window_handle(
     bounds: Option<WindowBounds>,
     cx: &mut App,
 ) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
+    // (a window asked for meanwhile would open on no display server at all and draw nothing)
+    #[cfg(target_os = "linux")]
+    if xwayland::switching() {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    let again = ipc.is_none().then(|| (start.clone(), bounds));
     activate_main_services(cx);
     // (a window coming up while none is open is a start for the star and coffee strips' count, also when no process started for it)
     if !workspace::any_main_window(cx) {
@@ -661,10 +680,19 @@ fn open_main_window_handle(
         ..TitleBar::window_options()
     };
     match crate::look::window::open_root_window_now(options, cx, move |window, cx| cx.new(|cx| Workspace::new(start, ipc, window, cx))) {
-        Ok((handle, ws)) => Some((handle, ws)),
+        Ok((handle, ws)) => {
+            // (the first main window after an update opens the "What's new" tab; a window of a picker or a side process never comes here)
+            whats_new::offer(cx);
+            Some((handle, ws))
+        }
         Err(e) => {
             log::error!("open window: {e:#}");
             rf_win::handover::trace("open window: failed");
+            // Wayland without a Vulkan driver: the same window through Xwayland
+            #[cfg(target_os = "linux")]
+            if let Some((start, bounds)) = again {
+                xwayland::open_on_x11(start, bounds, cx);
+            }
             None
         }
     }
@@ -732,6 +760,11 @@ fn save_and_quit(cx: &mut App) {
         return;
     }
     rf_win::handover::trace("quit: leaving, requests are refused from now on");
+    // Windows that never went through `on_window_should_close` (restart, `quit_all`, a quit deferred by
+    // `quit_when_idle`) are still on screen for the settings save and the indexer's shutdown below
+    // (up to 2 s on this thread). Hide them now, after the gate: a held-back quit must not hide a
+    // window it is keeping (issue 3699).
+    workspace::hide_all_windows(cx);
     cx.global::<settings::Settings>().clone().save();
     // the search index keeps its place in the change journal (or its changes): the next start
     // then catches up instead of walking the drives; bounded, quitting must not hang on it
@@ -1107,6 +1140,24 @@ pub(crate) fn start_mark(step: &str) {
 }
 
 pub fn main() {
+    // Only the Dock's fixed switch takes this value. Remove it before starting any other process.
+    #[cfg(windows)]
+    let island_select = if std::env::args().nth(1).as_deref() == Some(dock::hyperisland::open::SELECT_ARG) {
+        let Ok(file) = std::env::var(dock::hyperisland::open::SELECT_ENV) else { return };
+        unsafe { std::env::remove_var(dock::hyperisland::open::SELECT_ENV) };
+        let path = std::path::Path::new(&file);
+        if !path.is_absolute() || file.chars().any(char::is_control) { return }
+        let Some((parent, name)) = workspace::selection_for(path) else { return };
+        Some((file, parent, name))
+    } else {
+        None
+    };
+    // `--directlook ...`: DirectLook, the preview, which runs in this program since it stopped being a copy of it of its own (63 MB
+    // of the Setup). Before everything else: it is a program of its own with its own start-up (look::app::main).
+    if std::env::args().nth(1).as_deref() == Some(look::app::DISPATCH_ARG) {
+        look::app::main();
+        return;
+    }
     // `--delete-shared-desktop <path>...`: the elevated copy that deletes items of the Public Desktop after Windows' administrator
     // prompt, and nothing else: before the wait for an older copy and every other start-up step (see rf_win::desktop::shared_delete)
     if std::env::args().nth(1).as_deref() == Some(rf_win::desktop::shared_delete::ARG) {
@@ -1324,12 +1375,18 @@ pub fn main() {
         log::warn!("--select: no such folder: {:?}", all_args.get(1..));
         std::process::exit(2);
     }
-    let arg = if select.is_some() { None } else { arg };
     if let Some(file) = &select {
         let p = PathBuf::from(file);
         start = p.parent().map(|d| Location::Path(d.to_path_buf()));
         *workspace::START_SELECT.lock().unwrap() = p.file_name().map(|n| n.to_string_lossy().into_owned());
     }
+    #[cfg(windows)]
+    if let Some((file, parent, name)) = island_select {
+        select = Some(file);
+        start = Some(parent);
+        *workspace::START_SELECT.lock().unwrap() = Some(name);
+    }
+    let arg = if select.is_some() { None } else { arg };
     // desktop icons (This PC, Recycle Bin) arrive as shell namespaces: those we show ourselves
     if let Some(loc) = arg.as_deref().and_then(Location::from_shell_name) {
         start = Some(loc);
@@ -1777,7 +1834,7 @@ pub fn main() {
             state_api::apply(on, cx);
         }
         // updates from GitHub Releases (installed copies only)
-        installer::set_beta_updates(cx.global::<settings::Settings>().beta_updates);
+        installer::set_update_channel(cx.global::<settings::Settings>().beta_updates);
         installer::spawn_checks(cx, |cx| cx.refresh_windows());
         // add-on updates: looked for in the background, offered in the status bar (or installed, when the user wants that)
         if !bar_preview {

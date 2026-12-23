@@ -146,10 +146,23 @@ pub fn eject(letter: char) -> anyhow::Result<()> {
         }
     }
     match refused {
-        Some((kind, who)) if who.is_empty() => anyhow::bail!("{letter}: {}", veto_words(kind)),
-        Some((kind, who)) => anyhow::bail!("{letter}: {}: {who}", veto_words(kind)),
+        Some((kind, who)) => anyhow::bail!("{}", refusal_text(letter, kind, &who)),
         None => anyhow::bail!("{letter}: Windows did not take the request"),
     }
+}
+
+/// The refusal as the person sees it. Windows names who refused: for a program or a service that is a name worth showing, but
+/// for a volume or a device it is the device's own instance id (`STORAGE\Volume\{fb8cf67e-...}#000000000C900000`), which says
+/// nothing to a person (issue 4225: the Eject message showed that raw id). A volume that vetoes is one with files or folders
+/// open on it, so that is said instead. Pure.
+pub fn refusal_text(letter: char, kind: i32, who: &str) -> String {
+    let device_id = who.contains('\\') && (who.contains('{') || who.contains('#') || who.contains('&'));
+    if device_id {
+        // (the id of the device goes to the log, see `eject`)
+        let kind = if who.to_ascii_uppercase().starts_with("STORAGE\\VOLUME") { 5 } else { kind };
+        return format!("{letter}: {}", veto_words(kind));
+    }
+    if who.is_empty() { format!("{letter}: {}", veto_words(kind)) } else { format!("{letter}: {}: {who}", veto_words(kind)) }
 }
 
 #[cfg(test)]
@@ -178,6 +191,20 @@ mod tests {
             assert!(disk_node(l).is_none());
             assert!(eject(l).is_err(), "nothing is asked of a drive that is not there");
         }
+    }
+
+    /// Issue 4225: the message showed `a device on it refused: STORAGE\Volume\{fb8cf67e-...}#000000000C900000`.
+    #[test]
+    fn a_refusal_names_a_program_but_never_a_device_id() {
+        let raw = r"STORAGE\Volume\{fb8cf67e-b194-11f1-be71-00a750820b21}#000000000C900000";
+        assert_eq!(refusal_text('I', 6, raw), "I: files or folders on it are still open");
+        assert!(!refusal_text('I', 6, raw).contains("STORAGE"));
+        // another kind of device id says the kind only
+        assert_eq!(refusal_text('I', 6, r"USB\VID_0BC2&PID_2038\MSFT30"), "I: a device on it refused");
+        // a program's or a service's name is kept
+        assert_eq!(refusal_text('I', 3, r"C:\tools\backup.exe"), r"I: a program refused: C:\tools\backup.exe");
+        assert_eq!(refusal_text('I', 4, "Windows Search"), "I: a Windows service refused: Windows Search");
+        assert_eq!(refusal_text('I', 5, ""), "I: files or folders on it are still open");
     }
 
     #[test]

@@ -71,7 +71,13 @@ pub fn find_anchor(foreground: isize) -> Anchor {
         return Anchor { rect, kind: AnchorKind::Caret };
     }
     if let Some(rect) = uia_field() {
-        return Anchor { rect, kind: AnchorKind::Field };
+        // (issue 4352: with no text field focused the focused element is the desktop or the whole
+        // window, and a panel placed under its left edge lands in the lower left corner. That is
+        // not a field to sit next to, so the pointer below is the better anchor.)
+        let screen_sized = monitor_at((rect.0 + rect.2) / 2, (rect.1 + rect.3) / 2).is_some_and(|(_, work)| covers_work_area(rect, work));
+        if !screen_sized {
+            return Anchor { rect, kind: AnchorKind::Field };
+        }
     }
     use windows::Win32::Foundation::POINT;
     let mut p = POINT::default();
@@ -79,6 +85,15 @@ pub fn find_anchor(foreground: isize) -> Anchor {
         return Anchor { rect: (p.x, p.y, p.x, p.y), kind: AnchorKind::Pointer };
     }
     Anchor { rect: (0, 0, 0, 0), kind: AnchorKind::Unknown }
+}
+
+/// Whether `rect` covers (nearly) the whole work area: the desktop or a maximised window standing
+/// in for a focused field, rather than a field itself. A large editor area stays a field because
+/// the window around it keeps it short of the full width or the full height.
+fn covers_work_area(rect: (i32, i32, i32, i32), work: (i32, i32, i32, i32)) -> bool {
+    let (w, h) = (i64::from(rect.2 - rect.0), i64::from(rect.3 - rect.1));
+    let (ww, wh) = (i64::from(work.2 - work.0), i64::from(work.3 - work.1));
+    ww > 0 && wh > 0 && w * 100 >= ww * 98 && h * 100 >= wh * 98
 }
 
 /// The caret of the window's UI thread, when the program uses the system caret (Notepad, the classic edit controls).
@@ -170,6 +185,18 @@ mod tests {
         assert_eq!(place(&caret(-100, 300, -98, 320), PANEL, work), (-360, 324));
         assert_eq!(place(&caret(-1900, 300, -1898, 320), PANEL, work).0, -1900);
         assert_eq!(place(&caret(-2000, 300, -1998, 320), PANEL, work).0, -1920, "an anchor left of the work area is pulled in");
+    }
+
+    #[test]
+    fn a_screen_sized_focused_element_is_not_a_field() {
+        // the desktop itself, taller than the work area by the taskbar, and a maximised window
+        assert!(covers_work_area((0, 0, 1920, 1080), WORK));
+        assert!(covers_work_area((0, 0, 1920, 1040), WORK));
+        // a large editor area inside a maximised window and an ordinary field stay fields
+        assert!(!covers_work_area((300, 80, 1920, 1000), WORK));
+        assert!(!covers_work_area((500, 300, 900, 330), WORK));
+        // the same on a second monitor left of the first
+        assert!(covers_work_area((-1920, 0, 0, 1080), (-1920, 0, 0, 1040)));
     }
 
     #[test]

@@ -27,6 +27,10 @@ pub struct TagStore {
     /// Key: lower-cased absolute path.
     pub items: BTreeMap<String, Tagged>,
     pub next_id: u32,
+    /// Set when `load` could not read an existing file (such as a lock or permission error)
+    /// so a later `save` does not overwrite the user's tags with an empty store.
+    #[serde(skip)]
+    unreadable: bool,
 }
 
 impl Default for TagStore {
@@ -48,6 +52,7 @@ impl Default for TagStore {
                 .collect(),
             items: BTreeMap::new(),
             next_id: defaults.len() as u32 + 1,
+            unreadable: false,
         }
     }
 }
@@ -236,7 +241,10 @@ impl TagStore {
             }
             Err(e) => {
                 log::warn!("tags load {}: {e}", path.display());
-                return Self::default();
+                return Self {
+                    unreadable: true,
+                    ..Self::default()
+                };
             }
         };
         match serde_json::from_str::<TagStore>(text.trim_start_matches('\u{feff}')) {
@@ -254,6 +262,12 @@ impl TagStore {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if self.unreadable {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "tags file could not be read; refusing to overwrite",
+            ));
+        }
         static LOCK: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
         let mut n = LOCK.lock();
         *n += 1;
@@ -494,6 +508,49 @@ mod tests {
         assert_eq!(s.tags_of(Path::new(r"C:\A")).to_vec(), [3]);
         s.forget(&[PathBuf::from(r"C:\A")]);
         assert!(s.items.is_empty(), "a delete takes away what it found");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_unreadable_store_is_not_overwritten_on_save() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rf-tags-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tags.json");
+
+        let mut original = TagStore::default();
+        let custom_id = original.add("Client", 0x123456);
+        original.toggle(&[PathBuf::from(r"C:\Work\keep.txt")], custom_id);
+        original.save(&file).unwrap();
+
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let mut loaded = TagStore::load(&file);
+        drop(lock);
+
+        assert!(loaded.items.is_empty());
+        loaded.toggle(&[PathBuf::from(r"C:\Work\new.txt")], 1);
+        let err = loaded.save(&file).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let recovered = TagStore::load(&file);
+        assert!(
+            recovered
+                .defs
+                .iter()
+                .any(|d| d.id == custom_id && d.name == "Client")
+        );
+        assert!(recovered.has(Path::new(r"C:\Work\keep.txt"), custom_id));
+        assert!(!recovered.has(Path::new(r"C:\Work\new.txt"), 1));
+        recovered.save(&file).unwrap();
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

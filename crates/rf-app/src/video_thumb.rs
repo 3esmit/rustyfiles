@@ -21,13 +21,13 @@
 //! idle for `IDLE_EXIT` ends by itself, and one whose stdin closes (this process gone) ends at once.
 //!
 //! FALLBACK. Every case below leaves that file's thumbnail to the shell, as before this module: a helper that cannot be started, dies,
-//! answers garbage or takes over `LIMIT` (it is killed then), and an answer of "nothing" (not a video it can do, a black first
+//! answers garbage or takes over `LIMIT` (it is killed then), and an answer of "nothing" (not a video it can do, a black or empty green first
 //! picture: that is a normal answer, not a failure). The next request starts a new helper. After `GIVE_UP_AFTER` failures in a row
 //! the video path is off for the rest of the run (logged), and a file that took a helper down is not tried again in this run.
 //!
 //! BLACK FIRST PICTURES. Many clips start with a fade or a black frame; a thumbnail of it is useless and Windows picks a frame
 //! further in. Frame 0 is what is made; if the whole thumbnail is nearly black the answer is "nothing" and the shell's choice is
-//! shown. Picking a later frame ourselves would be: seek to the sync sample nearest a tenth of the clip and decode from there.
+//! shown. The flat green of an empty decoded picture gets the same answer (issue 4224). Picking a later frame ourselves would be: seek to the sync sample nearest a tenth of the clip and decode from there.
 
 use std::collections::HashSet;
 use std::io::{self, Read, Write};

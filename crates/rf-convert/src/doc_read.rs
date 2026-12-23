@@ -810,7 +810,7 @@ fn html_inner(text: &str, base: Option<&Path>) -> Document {
     let mut blocks = Vec::new();
     html_blocks(&tree, &mut blocks, &Style::default(), false, &mut cx);
     let title = find_title(&tree).unwrap_or_default();
-    Document { title, blocks, notes: cx.lost.into_notes() }
+    Document { title, blocks, notes: cx.lost.into_notes(), ..Document::default() }
 }
 
 fn find_title(nodes: &[Node]) -> Option<String> {
@@ -1187,10 +1187,17 @@ pub fn docx(bytes: &[u8]) -> anyhow::Result<Document> {
     if zip_text(&mut cx.zip, "word/comments.xml").is_some_and(|t| t.contains("<w:comment ")) {
         cx.lost.other("comments are not carried");
     }
+    // the page the document was set on: the last section properties in the body carry its size, and Word
+    // writes a landscape page wider than it is tall with the orientation named beside it (issue 4060)
+    let landscape = doc.descendants().filter(|n| is_el(*n, "pgSz")).last().is_some_and(|pg| {
+        let w = attr(pg, "w").and_then(|v| v.parse::<u64>().ok());
+        let h = attr(pg, "h").and_then(|v| v.parse::<u64>().ok());
+        attr(pg, "orient") == Some("landscape") || matches!((w, h), (Some(w), Some(h)) if w > h)
+    });
     let title = zip_text(&mut cx.zip, "docProps/core.xml")
         .and_then(|t| xml(&t).ok().and_then(|d| d.descendants().find(|n| is_el(*n, "title")).and_then(|n| n.text().map(|s| s.trim().to_string()))))
         .unwrap_or_default();
-    Ok(Document { title, blocks, notes: cx.lost.into_notes() })
+    Ok(Document { title, blocks, landscape, notes: cx.lost.into_notes() })
 }
 
 /// A list being built while paragraphs of a list go by.
@@ -1549,7 +1556,7 @@ pub fn epub(bytes: &[u8]) -> anyhow::Result<Document> {
         lost.other.extend(l.other);
         blocks.extend(chunk);
     }
-    Ok(Document { title, blocks, notes: lost.into_notes() })
+    Ok(Document { title, blocks, notes: lost.into_notes(), ..Document::default() })
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -1601,11 +1608,20 @@ pub fn odt(bytes: &[u8]) -> anyhow::Result<Document> {
             cx.list_styles.insert(name, ordered);
         }
     }
+    // the page layout says whether the page is landscape, in words or in its width and height (issue 4060)
+    let landscape = style_docs.iter().any(|text| {
+        xml(text).is_ok_and(|d| {
+            d.descendants().filter(|n| is_el(*n, "page-layout-properties")).any(|p| {
+                let side = |name: &str| attr(p, name).and_then(|v| v.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse::<f64>().ok());
+                attr(p, "print-orientation") == Some("landscape") || matches!((side("page-width"), side("page-height")), (Some(w), Some(h)) if w > h)
+            })
+        })
+    });
     let body = doc.descendants().find(|n| is_el(*n, "text")).context("the document has no text")?;
     let mut blocks = Vec::new();
     odt_blocks(body, &mut blocks, None, &mut cx);
     let title = zip_text(&mut cx.zip, "meta.xml").and_then(|t| xml(&t).ok().and_then(|d| d.descendants().find(|n| is_el(*n, "title")).and_then(|n| n.text().map(|s| s.trim().to_string())))).unwrap_or_default();
-    Ok(Document { title, blocks, notes: cx.lost.into_notes() })
+    Ok(Document { title, blocks, landscape, notes: cx.lost.into_notes() })
 }
 
 fn odt_blocks(parent: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, list_style: Option<&str>, cx: &mut OdtCx) {

@@ -6,6 +6,7 @@
   <a href="README.de.md">Deutsch</a> ·
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
+  <a href="README.ar.md">العربية</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a>
@@ -375,7 +376,7 @@ scoop install rustyfiles/rustyfiles
 ```
 
 **便携版或 ARM64：** 便携版 zip 和 ARM64 安装程序（`rustyfiles-win-arm64-Setup.exe`）可在 [Releases](https://github.com/gelenmedya/rustyfiles/releases) 页面下载。
-需要 Windows 11（Windows 10 未经测试）。Linux 版正在 main 上推进，目前还没有 Linux 下载。
+推荐使用 Windows 11；rustyfiles 也能在 Windows 10 上运行，但在那里测试较少，部分 Windows 11 效果（如 Mica）会显示为纯色。从 1.3.2 起，同一页面还提供实验性的 Linux 软件包（.deb、.rpm 和 AppImage，支持 x86-64 和 ARM）。
 
 **在 rustyfiles 中打开文件夹和 <kbd>Win</kbd>+<kbd>E</kbd>：** 开启 设置 › 高级 › 设为默认文件管理器。你可以随时关闭它。
 

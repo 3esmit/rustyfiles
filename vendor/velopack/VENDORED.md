@@ -30,3 +30,8 @@ from a local folder feed into a scratch install: check, download (by delta throu
 `Update.exe` taken out of the package, and the update found as the one waiting for the restart. Run on 2026-12-19 from
 1.3.1-local.9 to 1.3.1-local.10 with zip 9.9.0: both ways pass, and the package rebuilt from the delta has all 14 entries
 (169,239,758 bytes) equal to the full package's. How to run it is in the test's comment.
+
+**Preparing step reported (rustyfiles issue 3319, PR 3345).** `manager::download_updates` sends `PROGRESS_PREPARING` (-1) on the
+progress channel where it used to send a fixed 70 when the delta packages have arrived and the full package is being built from
+them, so the update card can say "Preparing…" instead of leaving the last percent standing. The delta percent also counts the
+package just finished (`i + 1`), so the bar no longer lags one package behind.

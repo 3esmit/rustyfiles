@@ -194,7 +194,7 @@ mod tests {
                 pointer += 3.1;
             }
             assert!(worst * u / 2.0 <= px(layout::MIDDLE_RESERVE, u) as f32 + 1.0, "{size:?}: each side needs {} device px, the window keeps {}", worst * u / 2.0, px(layout::MIDDLE_RESERVE, u));
-            assert_eq!(layout::reserved_thickness(u), px(layout::RESERVED_HEIGHT, u));
+            assert_eq!(layout::reserved_thickness(u), px(layout::reserved_height(), u));
         }
     }
 

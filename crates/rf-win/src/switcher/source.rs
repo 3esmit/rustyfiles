@@ -117,6 +117,7 @@ fn facts_of(h: HWND) -> WindowFacts {
     if unsafe { GetWindowRect(h, &mut r) }.is_ok() {
         f.width = r.right - r.left;
         f.height = r.bottom - r.top;
+        f.seen_real = super::rules::seen_at_real_size(raw, f.width, f.height);
     }
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };

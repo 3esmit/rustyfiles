@@ -32,6 +32,11 @@ fn offered(mut cmds: Vec<Cmd>, terminal: bool) -> Vec<Cmd> {
         let ours = [crate::i18n::t("Terminalde aç"), crate::i18n::t("Terminalde yönetici olarak aç")];
         cmds.retain(|c| !ours.contains(&c.label));
     }
+    // (Linux has no administrator terminal to open: see `ctx_menu::with_admin_terminal`)
+    if cfg!(target_os = "linux") {
+        let admin = crate::i18n::t("Terminalde yönetici olarak aç");
+        cmds.retain(|c| c.label != admin);
+    }
     cmds
 }
 
@@ -574,7 +579,8 @@ mod tests {
     #[test]
     fn the_terminal_commands_are_offered_only_where_a_terminal_can_start() {
         let all = commands().len();
-        assert_eq!(offered(commands(), true).len(), all);
+        // (on Linux the administrator one is never offered: there is no such terminal)
+        assert_eq!(offered(commands(), true).len(), all - usize::from(cfg!(target_os = "linux")));
         let without = offered(commands(), false);
         assert_eq!(without.len(), all - 2);
         for key in ["Terminalde aç", "Terminalde yönetici olarak aç"] {

@@ -261,10 +261,21 @@ jobs:
   # Debian 11, RHEL/Alma/Rocky 9 and anything newer (built on Ubuntu 22.04 it needed 2.35 and did not install on RHEL 9; on the
   # runner's own Ubuntu it would need 2.39). It does not wait for the Windows build: only its upload below waits for the release
   # that build publishes.
+  # x86_64 and aarch64 (issue 3943) are built side by side, each natively on a runner of its own architecture inside the same
+  # Ubuntu 20.04 image. A failed aarch64 build does not hold the x86_64 packages back: the upload below takes whatever was built.
   linux:
-    runs-on: ubuntu-latest
+    name: linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     container: ubuntu:20.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Tools and headers
         env:
@@ -286,34 +297,46 @@ jobs:
           ./packaging/linux/build-rpm.sh
           # fixed names, like the Mac's .dmg: the version is in the release, and a '~' in a name would come out as '.' on GitHub
           mkdir dist
-          cp target/linux-deb/rustyfiles_*.deb dist/rustyfiles-linux-x86_64.deb
-          cp target/linux-rpm/rpmbuild/RPMS/x86_64/rustyfiles-*.rpm dist/rustyfiles-linux-x86_64.rpm
-          cp target/linux-appimage/rustyfiles-*-x86_64.AppImage dist/rustyfiles-linux-x86_64.AppImage
-          cd dist && sha256sum * > rustyfiles-linux-SHA256SUMS && cat rustyfiles-linux-SHA256SUMS
+          cp target/linux-deb/rustyfiles_*.deb dist/rustyfiles-linux-${{ matrix.arch }}.deb
+          cp target/linux-rpm/rpmbuild/RPMS/${{ matrix.arch }}/rustyfiles-*.rpm dist/rustyfiles-linux-${{ matrix.arch }}.rpm
+          cp target/linux-appimage/rustyfiles-*-${{ matrix.arch }}.AppImage dist/rustyfiles-linux-${{ matrix.arch }}.AppImage
       - name: Upload
         # v7.0.2, pinned to its commit
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: linux
+          name: linux-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
 
   linux-upload:
     # Added to the release the Windows upload made, once it is public: the release keeps its pre-release mark and stays the latest
-    # or not as it was. --clobber lets a rerun of this job replace the files.
+    # or not as it was. --clobber lets a rerun of this job replace the files. It runs when one architecture failed too, with the
+    # packages that were built; the checksum list is then made from what the release holds.
     needs: [release, linux]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Packages
         # v8.0.2, pinned to its commit
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: linux
+          pattern: linux-*
+          merge-multiple: true
           path: dist
       - name: Upload
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload ${{ github.ref_name }} dist/* --clobber --repo ${{ github.repository }}
+      - name: Checksums
+        # One list for every Linux package the release now holds, read back from the release: a rerun in which one architecture
+        # failed leaves that architecture's files from the earlier run on the release, and they stay in the list.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download ${{ github.ref_name }} --repo ${{ github.repository }} --dir onrelease \
+            --pattern 'rustyfiles-linux-*.deb' --pattern 'rustyfiles-linux-*.rpm' --pattern 'rustyfiles-linux-*.AppImage'
+          cd onrelease && sha256sum * > ../rustyfiles-linux-SHA256SUMS && cd .. && cat rustyfiles-linux-SHA256SUMS
+          gh release upload ${{ github.ref_name }} rustyfiles-linux-SHA256SUMS --clobber --repo ${{ github.repository }}
 
   winget:
     # Each release (never a beta) goes to winget too: the action opens the update pull request in microsoft/winget-pkgs from the

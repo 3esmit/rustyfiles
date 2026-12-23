@@ -110,6 +110,18 @@ fn kf_path(id: &GUID) -> Option<PathBuf> {
     }
 }
 
+/// Windows' Screenshots folder (where its own snips go), as the user has it: moved or not, made yet or not (`KF_FLAG_DONT_VERIFY`: the
+/// path of a folder Windows has not made yet, which the snip's save makes). `None` when Windows names none.
+pub fn screenshots_folder() -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_Screenshots, KF_FLAG_DONT_VERIFY};
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Screenshots, KF_FLAG_DONT_VERIFY, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.map(PathBuf::from).filter(|p| !p.as_os_str().is_empty())
+    }
+}
+
 /// Whether two paths name the same folder: the case and a closing backslash do not count. Pure.
 pub fn same_folder(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();

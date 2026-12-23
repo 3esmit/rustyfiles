@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
     OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -92,6 +92,17 @@ pub fn set_files(owner: HWND, paths: &[PathBuf], kind: Transfer) -> anyhow::Resu
         let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
         let h2 = alloc(&effect.to_le_bytes())?;
         SetClipboardData(fmt, Some(HANDLE(h2.0)))?;
+        // CorelDRAW needs the shell's single-file Unicode name to enable Paste.
+        if kind == Transfer::Copy && paths.len() == 1 {
+            let fmt = RegisterClipboardFormatW(w!("FileNameW"));
+            // Reuse the UTF-16 path, omitting the header and the file list's extra NUL.
+            let filename = &bytes[std::mem::size_of::<DROPFILES>()..bytes.len() - 2];
+            if fmt != 0 && let Ok(name) = alloc(filename)
+                && SetClipboardData(fmt, Some(HANDLE(name.0))).is_err()
+            {
+                let _ = GlobalFree(Some(name));
+            }
+        }
         // Without the item list Explorer's menus only offer a plain Paste: no "Paste shortcut" on the desktop or in a folder.
         // (best effort: a clipboard without it still pastes files)
         if let Some(cida) = shell_id_list(paths) {

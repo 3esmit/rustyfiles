@@ -147,6 +147,9 @@ pub enum Block {
 pub struct Document {
     pub title: String,
     pub blocks: Vec<Block>,
+    /// The source page was wider than it was tall (a landscape Word or OpenDocument page): a PDF made from it
+    /// is set on landscape A4 pages instead of portrait ones (issue 4060).
+    pub landscape: bool,
     /// What the reader could not keep (said once each, with counts).
     pub notes: Vec<String>,
 }

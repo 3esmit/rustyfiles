@@ -48,7 +48,6 @@ use rf_win::dock::startlist::{self, Cursor, Move, Row};
 use rf_win::dock::startpage::{self as page, Page, Spot};
 use rf_win::dock::startpins::{self, Loaded, PinFile, Plan};
 
-use super::backdrop::IslandGlass;
 use super::icons::{self, IconCache};
 use super::look::{Env, Palette};
 use super::search::{self, Entry, Files, Note, Selection};
@@ -167,7 +166,6 @@ pub(super) fn dims(cx: &App) -> page::Dims {
 }
 
 pub struct StartView {
-    island: Rc<RefCell<IslandGlass>>,
     hwnd: isize,
     popup: Option<PopupGlass>,
     _watch: Option<Task<()>>,
@@ -252,6 +250,8 @@ pub struct StartView {
     /// The keyboard is on "Evet" (it starts on "Hayır").
     confirm_yes: bool,
     _grace: Option<Task<()>>,
+    /// The power menu is to open as soon as the panel is on the screen (asked for from the desktop's Alt+F4, issue 4166).
+    power_on_shown: bool,
     /// Keyboard stops (Tab goes field, "Tümü" or "Geri", the gear, power).
     page_focus: FocusHandle,
     settings_focus: FocusHandle,
@@ -430,7 +430,7 @@ fn set_pin(pins: &mut PinFile, app: &AppEntry, pin: bool) -> bool {
 }
 
 impl StartView {
-    pub fn new(island: Rc<RefCell<IslandGlass>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder_for(FieldAt::Top)));
         let subs = vec![cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, _, cx| {
             if let InputEvent::Change = ev {
@@ -438,7 +438,6 @@ impl StartView {
             }
         })];
         let me = StartView {
-            island,
             hwnd: crate::look::window::hwnd_of(window),
             popup: None,
             _watch: None,
@@ -492,6 +491,7 @@ impl StartView {
             power_since: None,
             confirm_yes: false,
             _grace: None,
+            power_on_shown: false,
             page_focus: cx.focus_handle(),
             settings_focus: cx.focus_handle(),
             power_focus: cx.focus_handle(),
@@ -610,6 +610,18 @@ impl StartView {
         }
     }
 
+    /// The power menu opens as the panel does (the desktop's Alt+F4, issue 4166). Open already: it opens now; still coming up: it
+    /// opens when the panel is on the screen (`on_shown`), because opening starts from a clean state.
+    pub fn show_power_menu(&mut self, cx: &mut Context<Self>) {
+        if self.open() && self.shown {
+            self.app_menu = None;
+            self.power_hi = 0;
+            self.set_power(PowerMenu::Open, cx);
+        } else {
+            self.power_on_shown = true;
+        }
+    }
+
     /// Opens the text-box right-click menu for the search field at `screen_pos` (logical screen coords).
     pub fn open_field_menu(&mut self, screen_pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         if self.open() {
@@ -631,6 +643,10 @@ impl StartView {
         }
         self.sync_placeholder(window, cx);
         self.focus_field(window, cx);
+        if std::mem::take(&mut self.power_on_shown) {
+            self.power_hi = 0;
+            self.set_power(PowerMenu::Open, cx);
+        }
         cx.notify();
     }
 
@@ -649,6 +665,7 @@ impl StartView {
         self.app_menu = None;
         self.folder = None;
         self.power = PowerMenu::Closed;
+        self.power_on_shown = false;
         cx.notify();
     }
 
@@ -1779,7 +1796,7 @@ impl Render for StartView {
             self.icon_scale = scale;
             self.icons.clear();
         }
-        let (pal, _) = super::host::frame_palette(&self.island, window);
+        let pal = super::panel::palette(cx);
         let dark = pal.mix < 0.5;
         // The island's glass is growing into this panel (the setting "Paneller adalardan büyüyerek açılsın"): the motion decides what is seen
         // (the glass's shape, the content's opacity, the field's place) and the panel's own 120 ms easing stays out of it.

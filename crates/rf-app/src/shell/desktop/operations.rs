@@ -267,8 +267,33 @@ impl DesktopView {
         });
         cx.spawn(async move |this, cx| {
             let clip = rx.await.ok().flatten();
-            // (no files with paths: another program's virtual files, see `rf_win::vfiles`)
+            // (no files with paths: another program's virtual files, see `rf_win::vfiles`; and with none of those either, a picture or
+            // text becomes a file, as Ctrl+V in a folder does: asked for on Discord, 2026-12-20, a snip pasted onto the desktop)
             if clip.is_none() && !rf_win::vfiles::clipboard_has() {
+                let (ctx, crx) = oneshot::channel();
+                rf_win::sta::run_clipboard(move |owner| {
+                    let _ = ctx.send(rf_win::clipboard::get_content(owner).map_err(|e| log::warn!("desktop paste: {e:#}")).ok().flatten());
+                });
+                let Ok(Some(made)) = crx.await else { return };
+                if matches!(&made, rf_win::clipboard::Content::Text(t) if t.trim().is_empty()) {
+                    return;
+                }
+                let task = cx.update(|cx| crate::ops::write_pasted(made, dir, cx));
+                match task.await {
+                    Ok(path) => {
+                        crate::undo::push(crate::undo::UndoOp::Created { path: path.clone() });
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                        // (its rename box opens once the folder watcher has told the model about it, as for a new item)
+                        let _ = this.update(cx, |v, cx| {
+                            v.want_rename = name.as_ref().map(|n| (ItemId::user(n), Instant::now()));
+                            if let (Some(n), Some(at)) = (name, at) {
+                                v.near = Some(Near { ids: vec![ItemId::user(&n)], at, since: Instant::now() });
+                            }
+                            cx.notify();
+                        });
+                    }
+                    Err(e) => log::warn!("desktop paste as a file: {e:#}"),
+                }
                 return;
             }
             cx.update(|cx| match clip {
@@ -753,7 +778,7 @@ impl DesktopView {
         std::thread::spawn(move || {
             b.items.rescan();
             b.items.refresh_virtuals();
-            let _ = tx.unbounded_send(Msg::Wallpaper(Box::new(source::read_wallpaper(&b.infos))));
+            let _ = tx.unbounded_send(Msg::Wallpaper { wp: Box::new(source::read_wallpaper(&b.infos)), force: true });
             let _ = tx.unbounded_send(Msg::Changed(Vec::new()));
         });
         cx.notify();

@@ -126,6 +126,25 @@ pub fn invoke(ext: &str, id: &str, items: &[PathBuf]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The desktop's program for plain text (`text/plain`'s default, else the first one offered for it): what "Edit in text editor"
+/// (F4) starts when Settings names no editor, as Notepad is on Windows. Its name, for Settings.
+pub fn text_editor_name() -> Option<String> {
+    text_editor_in(&Dirs::from_env()).map(|e| e.name)
+}
+
+/// Opens `items` in the desktop's program for plain text ([`text_editor_name`]), whatever their own type is.
+pub fn open_in_text_editor(items: &[PathBuf]) -> anyhow::Result<()> {
+    let entry = text_editor_in(&Dirs::from_env()).ok_or_else(|| anyhow::anyhow!("no program for plain text"))?;
+    // (a program that takes one file at a time is started once for each: at most 20 of them, as Notepad on Windows)
+    let one_each = !(entry.exec.contains("%F") || entry.exec.contains("%U"));
+    let items = if one_each { &items[..items.len().min(20)] } else { items };
+    invoke(".txt", &entry.id, items)
+}
+
+fn text_editor_in(dirs: &Dirs) -> Option<Entry> {
+    apps_for(".txt", dirs).into_iter().next()
+}
+
 /// Where the desktop keeps its settings and data (XDG Base Directory), most important first.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Dirs {
@@ -586,6 +605,8 @@ mod tests {
         let names: Vec<String> = apps_for(".RS", &dirs).into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["Editor", "Pad", "IDE", "Viewer"]);
         assert!(apps_for(".unknown", &dirs).is_empty());
+        // (F4's text editor is plain text's first program: here the one the user added)
+        assert_eq!(text_editor_in(&dirs).map(|e| e.name).as_deref(), Some("Pad"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

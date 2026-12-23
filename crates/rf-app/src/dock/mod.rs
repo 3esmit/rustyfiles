@@ -202,6 +202,11 @@ pub fn focus_tray_strip(cx: &mut App) -> bool {
     tray_strip::focus_strip(cx)
 }
 
+/// Alt+F4 on our own desktop without Explorer (issue 4166): the Start panel with its power menu showing. False: Start could not open.
+pub fn open_power_menu(cx: &mut App) -> bool {
+    panel::open_start_power_menu(cx)
+}
+
 /// Whether a full-screen application is in front (the islands are hidden). The keyboard layer stands down then.
 pub fn is_fullscreen(cx: &App) -> bool {
     host::any_fullscreen(cx)

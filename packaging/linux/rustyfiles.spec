@@ -8,13 +8,13 @@ Summary:        A file manager that never waits on the disk
 License:        MIT
 URL:            https://github.com/gelenmedya/rustyfiles
 Source0:        rustyfiles
-Source1:        directlook
 Source2:        rustyfiles.desktop
 Source3:        rustyfiles.png
 Source4:        rustyfiles.svg
 Source5:        copyright
 
-BuildArch:      x86_64
+# The binaries are built beforehand for the machine that runs rpmbuild, so the package takes its architecture (issue 3943)
+ExclusiveArch:  x86_64 aarch64
 # Loaded at run time, so rpm does not find them by itself: the Vulkan loader and Wayland/EGL for drawing,
 # and a font (with none at all the window cannot start). File and font() names work on Fedora and openSUSE.
 Requires:       libvulkan.so.1()(64bit)
@@ -39,7 +39,6 @@ This package is the Linux port; Windows-only integrations are stubbed.
 rm -rf %{buildroot}
 install -d %{buildroot}%{_bindir}
 install -m 0755 %{SOURCE0} %{buildroot}%{_bindir}/rustyfiles
-install -m 0755 %{SOURCE1} %{buildroot}%{_bindir}/directlook
 install -d %{buildroot}%{_datadir}/applications
 install -m 0644 %{SOURCE2} %{buildroot}%{_datadir}/applications/rustyfiles.desktop
 install -d %{buildroot}%{_datadir}/icons/hicolor/256x256/apps
@@ -51,7 +50,6 @@ install -m 0644 %{SOURCE5} %{buildroot}%{_datadir}/doc/rustyfiles/copyright
 
 %files
 %{_bindir}/rustyfiles
-%{_bindir}/directlook
 %{_datadir}/applications/rustyfiles.desktop
 %{_datadir}/icons/hicolor/256x256/apps/rustyfiles.png
 %{_datadir}/icons/hicolor/scalable/apps/rustyfiles.svg

@@ -56,6 +56,27 @@ pub fn is_speck(width: i32, height: i32) -> bool {
     (1..=SPECK).contains(&width) && (1..=SPECK).contains(&height)
 }
 
+/// The windows seen at a real size (larger than [`is_speck`]) since the start, at most [`SEEN_REAL_MAX`] of them.
+static SEEN_REAL: std::sync::Mutex<Option<std::collections::HashSet<isize>>> = std::sync::Mutex::new(None);
+const SEEN_REAL_MAX: usize = 4096;
+
+/// Notes `hwnd`'s size now and says whether it has ever been seen at a real size. WHY (issue 4520): League of Legends in exclusive
+/// full screen does not minimize when it loses focus; it shrinks its window to 1 x 1 and stays shown, so the speck rule took the
+/// game out of the Dock and Alt+Tab while Windows kept it. A window that was a real one is still that window when it shrinks; a
+/// helper such as Raycast's is a speck from the start. Called where the windows are read; the rules themselves stay pure.
+pub fn seen_at_real_size(hwnd: isize, width: i32, height: i32) -> bool {
+    let mut seen = SEEN_REAL.lock().unwrap_or_else(|p| p.into_inner());
+    let set = seen.get_or_insert_with(Default::default);
+    if width > SPECK && height > SPECK {
+        if set.len() >= SEEN_REAL_MAX && !set.contains(&hwnd) {
+            set.clear();
+        }
+        set.insert(hwnd);
+        return true;
+    }
+    set.contains(&hwnd)
+}
+
 /// Window classes that are never switch targets.
 const NEVER_CLASSES: &[&str] = &[
     "Progman",
@@ -83,6 +104,8 @@ pub struct WindowFacts {
     pub class: String,
     pub width: i32,
     pub height: i32,
+    /// The window has been seen at a real size before ([`seen_at_real_size`]): a speck now is that window shrunk, not a helper.
+    pub seen_real: bool,
     /// The process the window should be attributed to (for a Store app's frame, the app's own process, not the frame host).
     pub pid: u32,
     /// One of our own shell windows.
@@ -199,7 +222,7 @@ pub fn pre(f: &WindowFacts, index: &HashMap<isize, &WindowFacts>) -> Pre {
     if !f.minimized && (f.width <= 0 || f.height <= 0) {
         return Pre::Skip(Why::ZeroSize);
     }
-    if !f.minimized && is_speck(f.width, f.height) {
+    if !f.minimized && is_speck(f.width, f.height) && !f.seen_real {
         return Pre::Skip(Why::NeverListed);
     }
     if f.cloak & CLOAKED_APP != 0 {
@@ -365,6 +388,26 @@ mod tests {
         speck.ex_style = 0x080C_0080;
         (speck.width, speck.height) = (2, 2);
         assert_eq!(list(&[speck, win(2, "a")]), vec![2]);
+    }
+
+    /// Issue 4520: League of Legends in exclusive full screen shrinks its window to 1 x 1 when it loses focus instead of minimizing
+    /// (shown, not iconic, not cloaked). It was seen at its real size before, so it stays listed; Raycast's speck never was.
+    #[test]
+    fn a_game_that_shrank_to_a_speck_stays_listed() {
+        let mut game = win(1, "League of Legends (TM) Client");
+        game.class = "RiotWindowClass".into();
+        (game.width, game.height, game.seen_real) = (1, 1, true);
+        assert_eq!(list(&[game, win(2, "a")]), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_window_seen_at_its_real_size_is_remembered() {
+        // (handles of its own, far from any real window's)
+        let h = 0x7FFF_0001;
+        assert!(!seen_at_real_size(h, 2, 2), "a speck from the start");
+        assert!(seen_at_real_size(h, 1920, 1080));
+        assert!(seen_at_real_size(h, 1, 1), "the same window shrunk");
+        assert!(!seen_at_real_size(h + 1, 1, 1), "another window");
     }
 
     #[test]

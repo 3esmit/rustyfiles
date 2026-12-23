@@ -1,7 +1,8 @@
 //! The GPUI view of the desktop: state, what arrives from the worker threads, and drawing. The mouse and keyboard are `input.rs`, the
 //! operations on files are `operations.rs`, the menus are `menus.rs`; all of them are `impl DesktopView`.
 //!
-//! COST. Nothing runs at rest: no timer, no per-frame work. The view repaints when something changed (a message from a worker, a
+//! COST. Nothing runs at rest: no timer, no per-frame work, unless the seasonal falling snow is on (`seasonal`): then one
+//! 33 ms timer asks for frames while the desktop is not covered by a full-screen program, and stops with the switch. The view repaints when something changed (a message from a worker, a
 //! mouse or key event, an icon that arrived). The wallpaper is one bitmap, made on a worker thread for the size it is shown at and
 //! uploaded once. Icons are asked of the shared `ImageCache` as they are drawn, which fetches them lazily and keeps them under its
 //! own budget, as the file list does. A label's line breaking is worked out once per (name, width, font size) and remembered.
@@ -49,7 +50,7 @@ pub(super) const STATUS_H: f32 = 26.0;
 pub(super) enum Msg {
     Loaded(Box<Loaded>),
     Changed(Vec<ItemChange>),
-    Wallpaper(Box<Wallpaper>),
+    Wallpaper { wp: Box<Wallpaper>, force: bool },
     VirtualNames(Vec<(VirtualKind, String)>),
 }
 
@@ -64,6 +65,45 @@ pub(super) struct Band {
     pub cur: (i32, i32),
     pub base: BTreeSet<ItemId>,
     pub additive: bool,
+}
+
+/// The rubber band after the button comes up: the rectangle it had, fading out instead of vanishing at once. The look follows
+/// KDE Plasma's desktop FolderView rubber band (behaviour only, no KDE code): Kirigami corner radius, the highlight colour as
+/// the border, that colour at 0.3 alpha as the fill, and an opacity fade over Kirigami's short duration with a cubic bezier
+/// of (0.4, 0, 1, 1), an ease-in that holds most of the band early and lets it go at the end.
+pub(super) struct BandFade {
+    pub rect: Rect,
+    pub started: Instant,
+}
+
+/// How long the released rubber band takes to fade (Kirigami's short duration).
+pub(super) const BAND_FADE_MS: f32 = 100.0;
+
+/// The corner radius of the rubber band (Kirigami's corner radius), never more than half the smaller side.
+fn band_radius(w: f32, h: f32) -> f32 {
+    4.0_f32.min(w / 2.0).min(h / 2.0).max(0.0)
+}
+
+/// How much of the rubber band is left `elapsed_ms` into its fade: 1 at the release, 0 at the end, along KDE's cubic bezier
+/// (0.4, 0, 1, 1). Pure.
+fn band_fade_left(elapsed_ms: f32) -> f32 {
+    let x = (elapsed_ms / BAND_FADE_MS).clamp(0.0, 1.0);
+    if x <= 0.0 {
+        return 1.0;
+    }
+    if x >= 1.0 {
+        return 0.0;
+    }
+    // invert the bezier's x(t) by bisection, then read y(t): the progress of the fade
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..24 {
+        let t = (lo + hi) / 2.0;
+        let bx = 1.2 * (1.0 - t).powi(2) * t + 3.0 * (1.0 - t) * t * t + t.powi(3);
+        if bx < x { lo = t } else { hi = t }
+    }
+    let t = (lo + hi) / 2.0;
+    let progress = 3.0 * (1.0 - t) * t * t + t.powi(3);
+    1.0 - progress
 }
 
 /// The box that shows where a dragged icon would land. It is ONE box that glides from cell to cell (the user, 2026-12-18: it was
@@ -216,6 +256,8 @@ pub struct DesktopView {
     /// The press now being handled fell on an icon's name, not on its picture (set by the name's own handler, which runs first).
     pub(super) label_hit: bool,
     pub(super) band: Option<Band>,
+    /// The released rubber band, fading out (`None` at rest: no timer, no frames asked for).
+    pub(super) band_fade: Option<BandFade>,
     pub(super) drag: Option<Drag>,
     /// Where the dragged icon would land, as the one box that glides there (`None`: no such box now).
     pub(super) landing: Option<Landing>,
@@ -259,6 +301,11 @@ pub struct DesktopView {
     /// Whether a file operation was running at the last Status Center change (the bin's icon is read again when this turns off).
     pub(super) ops_busy: bool,
     save_task: Option<Task<()>>,
+    /// The falling snow's frame timer (`seasonal`), running only while its switch and the season hold.
+    snow_task: Option<Task<()>>,
+    /// Whether a full-screen program covered this monitor at the last look, and when that look was (the snow pauses).
+    snow_covered: bool,
+    snow_checked: Option<Instant>,
     pub(super) load_note: Option<String>,
     pub(super) tx: mpsc::UnboundedSender<Msg>,
 }
@@ -344,7 +391,7 @@ impl DesktopView {
             let infos = loaded.backend.infos.clone();
             let _ = worker_tx.unbounded_send(Msg::Loaded(Box::new(loaded)));
             let wp = source::read_wallpaper(&infos);
-            let _ = worker_tx.unbounded_send(Msg::Wallpaper(Box::new(wp)));
+            let _ = worker_tx.unbounded_send(Msg::Wallpaper { wp: Box::new(wp), force: false });
             // (also for a scratch folder: its system icons, when the user chose to show them, carry the shell's own names too)
             let names = rf_win::sta::call(Duration::from_secs(5), || {
                 VirtualKind::ALL.iter().filter_map(|k| rf_win::shellfolder::display_name(&k.parsing_name()).map(|n| (*k, n))).collect::<Vec<_>>()
@@ -405,6 +452,7 @@ impl DesktopView {
             slow_serial: 0,
             label_hit: false,
             band: None,
+            band_fade: None,
             drag: None,
             landing: None,
             ext_hover: None,
@@ -432,9 +480,52 @@ impl DesktopView {
             ops_busy: false,
             ops_failure: 0,
             save_task: None,
+            snow_task: None,
+            snow_covered: false,
+            snow_checked: None,
             load_note: None,
             tx,
         }
+    }
+
+    /// The falling snow's timer, kept in line with its switch: started when the snow should fall, dropped when it should
+    /// not. The timer asks for a frame every 33 ms (about 30 a second, half the usual refresh: snow does not need more),
+    /// except while a full-screen program covers this monitor, looked at twice a second instead of every frame.
+    fn sync_snow(&mut self, cx: &mut Context<Self>) {
+        let want = crate::seasonal::desktop_snow_on(cx) && crate::settings::animations();
+        if !want {
+            self.snow_task = None;
+            return;
+        }
+        if self.snow_task.is_some() {
+            return;
+        }
+        self.snow_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(33)).await;
+                let more = this.update(cx, |v, cx| {
+                    if !crate::seasonal::desktop_snow_on(cx) || !crate::settings::animations() {
+                        v.snow_task = None;
+                        cx.notify();
+                        return false;
+                    }
+                    if v.cover.is_some() && v.snow_checked.is_none_or(|at| at.elapsed() >= Duration::from_millis(500)) {
+                        v.snow_checked = Some(Instant::now());
+                        v.snow_covered = v.backend.as_ref().and_then(|b| b.specs.get(b.canvas)).is_some_and(|spec| {
+                            let r = spec.rect;
+                            rf_win::dock::fullscreen::on_monitor(rf_win::dock::layout::Rect::new(r.left, r.top, r.right, r.bottom))
+                        });
+                    }
+                    if !v.snow_covered {
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Height of the strip under the canvas: the preview has one, the cover has none (it IS the desktop; a notice floats over it).
@@ -474,9 +565,10 @@ impl DesktopView {
         self.on_msg(Msg::Changed(changes), cx);
     }
 
-    /// The wallpaper setting changed (or was read for the first time).
-    pub fn wallpaper_changed(&mut self, wp: Wallpaper, cx: &mut Context<Self>) {
-        self.on_msg(Msg::Wallpaper(Box::new(wp)), cx);
+    /// The wallpaper setting changed (or was read for the first time). `rewritten` is true when a picture file was rewritten in place
+    /// at the same path (issue 4842).
+    pub fn wallpaper_changed(&mut self, wp: Wallpaper, rewritten: bool, cx: &mut Context<Self>) {
+        self.on_msg(Msg::Wallpaper { wp: Box::new(wp), force: rewritten }, cx);
     }
 
     /// The monitors changed (a resolution, a scale, a work area, a monitor added or removed): this view follows the monitor with the
@@ -562,10 +654,10 @@ impl DesktopView {
                 }
                 self.recompute(cx);
             }
-            Msg::Wallpaper(wp) => {
+            Msg::Wallpaper { wp, force } => {
                 let target = self.backend.as_ref().and_then(|b| b.infos.get(b.canvas).map(|m| (m.rect, m.device_key.clone(), b.canvas)));
                 let unchanged = self.wall_src.as_ref().zip(target).is_some_and(|(old, (rect, dev, canvas))| {
-                    wall::same_for_monitor(old, &wp, rect, &dev, canvas, self.cover.is_some())
+                    wall::keep_rendered(old, &wp, rect, &dev, canvas, self.cover.is_some(), force)
                 }) && (self.wall.is_some() || self.wall_asked.is_some());
                 self.wall_src = Some(*wp);
                 if !unchanged {
@@ -1019,7 +1111,9 @@ impl DesktopView {
                 .border_color(p.accent)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .child(crate::text_menu::input(inp).appearance(false).small().px_1().text_xs().text_center())
+                // left aligned like every other rename box: centred text left the input cursor and the selection
+                // standing away from the letters they belong to, most of all on a long name (issue 4660)
+                .child(crate::text_menu::input(inp).appearance(false).small().px_1().text_xs())
                 .into_any_element(),
             (None, Some(l)) => {
                 let lh = self.map.len(tl.line_h as f32);
@@ -1242,6 +1336,7 @@ impl Render for DesktopView {
             let settings = cx.global::<crate::settings::Settings>();
             (settings.show_extensions, settings.show_thumbnails, f32::from(settings.desktop_corner_radius))
         };
+        self.sync_snow(cx);
         let live_wallpaper = self.cover.is_some() && self.live_active;
         if live_wallpaper {
             self.drop_wallpaper(cx);
@@ -1265,6 +1360,10 @@ impl Render for DesktopView {
             Some(w) => img(w.image.clone()).absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).object_fit(ObjectFit::Fill).rounded(px(radius)).into_any_element(),
             None => div().absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).bg(rgb_of(bg)).rounded(px(radius)).into_any_element(),
         });
+        // the season's falling snow, over the wallpaper and under the icons; the time is the view's own clock, so the
+        // flakes are where they should be after a pause instead of jumping
+        let snow: Option<AnyElement> = (crate::seasonal::desktop_snow_on(cx) && crate::settings::animations())
+            .then(|| crate::seasonal::falling_snow(cx.global::<crate::settings::Settings>().snow(), self.boot.elapsed().as_secs_f32()));
         // (what shows behind a rounded corner: black, as a screen's own corner would be)
         let behind = (!live_wallpaper && radius > 0.0).then(|| div().absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).bg(gpui_kit::black()));
 
@@ -1329,15 +1428,43 @@ impl Render for DesktopView {
         self.refresh_hits();
         self.tell_window_where_the_icons_are();
 
-        // the rubber band
-        let band: Option<AnyElement> = self.band.as_ref().and_then(|b| {
-            let r = rect_of(b.start, b.cur);
-            if r.width() < 3 && r.height() < 3 {
-                return None;
-            }
-            let (x, y, w, h) = self.map.rect(r);
-            Some(div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).bg(Hsla { a: 0.22, ..p.accent }).border_1().border_color(p.selection_border).into_any_element())
-        });
+        // the rubber band, and its fade after the button comes up: rounded corners, the accent as border and at 0.3 as fill,
+        // as KDE Plasma's desktop selection rectangle is drawn; the fade asks for frames only while it lasts
+        let band: Option<AnyElement> = {
+            let live = self.band.as_ref().map(|b| (rect_of(b.start, b.cur), 1.0));
+            let fading = match (&self.band_fade, live.is_none()) {
+                (Some(f), true) => {
+                    let left = band_fade_left(f.started.elapsed().as_secs_f32() * 1000.0);
+                    if left > 0.0 {
+                        window.request_animation_frame();
+                        Some((f.rect, left))
+                    } else {
+                        self.band_fade = None;
+                        None
+                    }
+                }
+                _ => None,
+            };
+            live.or(fading).and_then(|(r, left)| {
+                if r.width() < 3 && r.height() < 3 {
+                    return None;
+                }
+                let (x, y, w, h) = self.map.rect(r);
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded(px(band_radius(w, h)))
+                        .bg(Hsla { a: 0.3 * left, ..p.accent })
+                        .border_1()
+                        .border_color(Hsla { a: 0.85 * left, ..p.accent })
+                        .into_any_element(),
+                )
+            })
+        };
 
         // window-level mouse listeners: a drag or a rubber band goes on while the pointer is outside the window (the window holds the
         // mouse from the press), which element listeners would not hear
@@ -1388,6 +1515,7 @@ impl Render for DesktopView {
             .child(events)
             .children(behind)
             .children(wallpaper)
+            .children(snow)
             .children(tiles)
             .children(outline)
             .children(ghosts)
@@ -1422,7 +1550,7 @@ impl Drop for DesktopView {
 
 #[cfg(test)]
 mod landing_tests {
-    use super::{Landing, landing_progress};
+    use super::{BAND_FADE_MS, Landing, band_fade_left, band_radius, landing_progress};
     use std::time::{Duration, Instant};
 
     /// The landing box glides: it starts where it was, is most of the way soon, and arrives; with no time to glide in it is there
@@ -1450,5 +1578,20 @@ mod landing_tests {
         b.head_for((0.0, 80.0), turn + Duration::from_millis(55), 110.0);
         let ((x, y), _) = b.at(turn + Duration::from_millis(55), 110.0);
         assert!(x == 100.0 && y > 60.0 && y < 80.0, "it turns from ({x}, {y})");
+    }
+
+    /// The released rubber band fades along KDE's bezier: whole at the release, gone at the end, most of it still there
+    /// at half time (the ease-in), and never back. Its corners round by 4 px, less on a thin band.
+    #[test]
+    fn the_released_rubber_band_fades_out_and_its_corners_round() {
+        assert_eq!(band_fade_left(0.0), 1.0);
+        assert_eq!(band_fade_left(BAND_FADE_MS), 0.0);
+        assert_eq!(band_fade_left(BAND_FADE_MS * 2.0), 0.0);
+        assert!(band_fade_left(BAND_FADE_MS / 2.0) > 0.5, "the ease-in holds it early");
+        let steps: Vec<f32> = (0..=10).map(|i| band_fade_left(BAND_FADE_MS * i as f32 / 10.0)).collect();
+        assert!(steps.windows(2).all(|w| w[0] >= w[1]), "never back: {steps:?}");
+        assert_eq!(band_radius(200.0, 100.0), 4.0);
+        assert_eq!(band_radius(200.0, 4.0), 2.0);
+        assert_eq!(band_radius(0.0, 100.0), 0.0);
     }
 }

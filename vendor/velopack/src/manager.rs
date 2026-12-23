@@ -14,6 +14,12 @@ use crate::{
     Error,
 };
 
+/// Sent on the progress channel of [`UpdateManager::download_updates`] when the delta packages have
+/// arrived and the full package is being built from them: that step reports no percent of its own
+/// and can take a minute, so the caller can say the update is being prepared instead of leaving
+/// the last download percent standing (rustyfiles issue 3319).
+pub const PROGRESS_PREPARING: i16 = -1;
+
 /// Configure how the update process should wait before applying updates.
 pub enum ApplyWaitMode {
     /// NOT RECOMMENDED: Will not wait for any process before continuing. This could result in the update process being
@@ -396,7 +402,8 @@ impl UpdateManager {
         UpdateInfo::new_delta(latest_remote.0.clone(), local_asset, remotes_greater_than_local)
     }
 
-    /// Downloads the specified updates to the local app packages directory. Progress is reported back to the caller via an optional Sender.
+    /// Downloads the specified updates to the local app packages directory. Progress is reported back to the caller via an optional Sender:
+    /// 0 to 100 while bytes arrive, and [`PROGRESS_PREPARING`] while delta packages are patched into the full one.
     /// This function will acquire a global update lock so may fail if there is already another update operation in progress.
     /// - If the update contains delta packages and the delta feature is enabled
     ///   this method will attempt to unpack and prepare them.
@@ -525,7 +532,7 @@ impl UpdateManager {
             fs::rename(&partial_file, &delta_file)?;
             debug!("Successfully downloaded file: '{}'", delta.FileName);
             if let Some(progress) = &progress {
-                let _ = progress.send(((i as f64 / update.DeltasToTarget.len() as f64) * 70.0) as i16);
+                let _ = progress.send((((i + 1) as f64 / update.DeltasToTarget.len() as f64) * 70.0) as i16);
             }
 
             args.push("--delta".into());
@@ -535,7 +542,7 @@ impl UpdateManager {
         info!("Applying {} patches to {:?}.", update.DeltasToTarget.len(), output_file);
 
         if let Some(progress) = &progress {
-            let _ = progress.send(70);
+            let _ = progress.send(PROGRESS_PREPARING);
         }
 
         let output = std::process::Command::new(self.inner.locator.get_update_path()).args(args).output()?;

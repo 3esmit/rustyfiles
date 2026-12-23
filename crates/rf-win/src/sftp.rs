@@ -627,12 +627,12 @@ pub fn new_file(dir_url: &str, name: &str) -> std::io::Result<()> {
 
 /// Downloads the file `url` to `dest`.
 pub fn download(url: &str, dest: &Path) -> std::io::Result<()> {
-    on_server(url, async |sftp, path| fetch(sftp, path, false, dest, 0, &mut Vec::new()).await)
+    on_server(url, async |sftp, path| fetch(sftp, path, false, dest, 0, &mut Vec::new(), &|| false).await)
 }
 
 /// Downloads `url` into the local folder `dest_dir` under its own name: a file, or a folder with all it holds. Returns what was made.
 pub fn download_into(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Result<PathBuf> {
-    download_checked(url, is_dir, dest_dir).map(|f| f.path)
+    download_checked(url, is_dir, dest_dir, &|| false).map(|f| f.path)
 }
 
 /// What [`download_checked`] made, and the server paths inside it that did not come down (#1716).
@@ -644,8 +644,9 @@ pub struct Fetched {
 /// [`download_into`], saying which items inside a folder were left out: a name Windows cannot use as it is, a second name that
 /// differs from one already written only in case (Windows takes them for one file, so the second would be written over the
 /// first), and a link to a folder. A cut deletes on the server only what came down whole. An item whose own name cannot be used,
-/// or that would land on an item already in `dest_dir`, is an error: it is not written under another name.
-pub fn download_checked(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Result<Fetched> {
+/// or that would land on an item already in `dest_dir`, is an error: it is not written under another name. Once `stop` says so the
+/// download ends with `Interrupted`, what came down so far left as it is.
+pub fn download_checked(url: &str, is_dir: bool, dest_dir: &Path, stop: &dyn Fn() -> bool) -> std::io::Result<Fetched> {
     let name = SftpUrl::parse(url).and_then(|u| u.path.rsplit('/').next().map(str::to_string)).unwrap_or_default();
     if !local_name_ok(&name) {
         let msg = if cfg!(windows) { "{name}: this name cannot be used on Windows" } else { "invalid name" };
@@ -658,7 +659,7 @@ pub fn download_checked(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Re
     }
     let left_out = on_server(url, async |sftp, path| {
         let mut left_out = Vec::new();
-        fetch(sftp, path, is_dir, &local, 0, &mut left_out).await.map(|()| left_out)
+        fetch(sftp, path, is_dir, &local, 0, &mut left_out, stop).await.map(|()| left_out)
     })?;
     Ok(Fetched { path: local, left_out })
 }
@@ -670,17 +671,36 @@ fn comes_down(name: &str, taken: &mut std::collections::HashSet<String>) -> bool
     local_name_ok(name) && taken.insert(if cfg!(windows) { name.to_lowercase() } else { name.to_string() })
 }
 
-async fn fetch(sftp: &SftpSession, path: String, is_dir: bool, local: &Path, depth: u32, left_out: &mut Vec<String>) -> std::io::Result<()> {
+async fn fetch(
+    sftp: &SftpSession,
+    path: String,
+    is_dir: bool,
+    local: &Path,
+    depth: u32,
+    left_out: &mut Vec<String>,
+    stop: &dyn Fn() -> bool,
+) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt;
+    let stopped = || std::io::Error::new(std::io::ErrorKind::Interrupted, "SFTP download stopped");
     if !is_dir {
         let mut from = sftp.open(path.as_str()).await.map_err(|e| sftp_error("SFTP download", &path, e))?;
+        // (its time on the server, for the copy: a copy dated today read as a new file, and sorted by date it was not where it was)
+        let mtime = from.metadata().await.ok().and_then(|m| m.mtime);
         // (inside a folder `create_new`: nothing is written over, so two names Windows takes for one cannot meet in one file; the
         // item itself may replace its own earlier copy, as an opened file does)
         let mut to = if depth == 0 { std::fs::File::create(local)? } else { std::fs::File::create_new(local)? };
         let mut buf = vec![0u8; 256 * 1024];
         loop {
+            if stop() {
+                return Err(stopped());
+            }
             let n = from.read(&mut buf).await.map_err(|e| sftp_error("SFTP download", &path, e))?;
             if n == 0 {
+                if let Some(t) = mtime
+                    && let Err(e) = to.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(u64::from(t)))
+                {
+                    log::debug!("sftp download {path}: its time not kept: {e}");
+                }
                 return Ok(());
             }
             std::io::Write::write_all(&mut to, &buf[..n])?;
@@ -719,7 +739,10 @@ async fn fetch(sftp: &SftpSession, path: String, is_dir: bool, local: &Path, dep
         } else {
             e.file_type().is_dir()
         };
-        Box::pin(fetch(sftp, inner, dir, &local.join(&name), depth + 1, left_out)).await?;
+        if stop() {
+            return Err(stopped());
+        }
+        Box::pin(fetch(sftp, inner, dir, &local.join(&name), depth + 1, left_out, stop)).await?;
     }
     Ok(())
 }
@@ -733,8 +756,20 @@ pub fn upload(local: &Path, dir_url: &str) -> std::io::Result<()> {
 /// Uploads the local file or folder `local` into the remote folder `dir_url` (a folder with all it holds; one that is already
 /// there is written into).
 pub fn upload_tree(local: &Path, dir_url: &str) -> std::io::Result<()> {
-    let name = local_name(local)?;
-    on_server(dir_url, async |sftp, path| put_tree(sftp, local, join(&path, &name), 0).await)
+    upload_tree_as(local, dir_url, &local_name(local)?)
+}
+
+/// [`upload_tree`] under the name `name` (a copy kept beside an item of the same name: "name (2).txt").
+pub fn upload_tree_as(local: &Path, dir_url: &str, name: &str) -> std::io::Result<()> {
+    if !safe_name(name) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("SFTP upload: {name}: not a name in one folder")));
+    }
+    on_server(dir_url, async |sftp, path| put_tree(sftp, local, join(&path, name), 0).await)
+}
+
+/// A file's time as SFTP carries it, whole seconds since 1970 in 32 bits: none for a time before 1970 or past 2106.
+fn unix_secs(t: std::time::SystemTime) -> Option<u32> {
+    t.duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| u32::try_from(d.as_secs()).ok())
 }
 
 fn local_name(local: &Path) -> std::io::Result<String> {
@@ -775,12 +810,28 @@ async fn put(sftp: &SftpSession, local: &Path, remote: String) -> std::io::Resul
         }
         to.write_all(&buf[..n]).await.map_err(|e| sftp_error("SFTP upload", &remote, e))?;
     }
+    // (the file's own time goes up with it, as the server's comes down: a server that refuses it keeps the upload, dated now)
+    if let Some(t) = from.metadata().and_then(|m| m.modified()).ok().and_then(unix_secs) {
+        let times = russh_sftp::protocol::FileAttributes { atime: Some(t), mtime: Some(t), ..Default::default() };
+        if let Err(e) = to.set_metadata(times).await {
+            log::debug!("sftp upload {remote}: its time not kept: {e}");
+        }
+    }
     to.shutdown().await.map_err(|e| sftp_error("SFTP upload", &remote, e))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_sftp_cannot_carry_is_not_sent() {
+        let at = |s: u64| std::time::UNIX_EPOCH + Duration::from_secs(s);
+        assert_eq!(unix_secs(at(1_600_000_000)), Some(1_600_000_000));
+        assert_eq!(unix_secs(at(u64::from(u32::MAX))), Some(u32::MAX));
+        assert_eq!(unix_secs(at(u64::from(u32::MAX) + 1)), None, "past 2106");
+        assert_eq!(unix_secs(std::time::UNIX_EPOCH - Duration::from_secs(1)), None, "before 1970");
+    }
 
     #[test]
     #[cfg(windows)]
@@ -907,11 +958,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dest);
         std::fs::create_dir_all(&dest).unwrap();
         for bad in ["CON", "aux.txt", "trailing."] {
-            let e = download_checked(&format!("sftp://u@127.0.0.1:9/d/{bad}"), false, &dest).err().expect(bad);
+            let e = download_checked(&format!("sftp://u@127.0.0.1:9/d/{bad}"), false, &dest, &|| false).err().expect(bad);
             assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{bad}: {e}");
         }
         std::fs::write(dest.join("File.txt"), b"UPPER").unwrap();
-        let e = download_checked("sftp://u@127.0.0.1:9/d/file.txt", false, &dest).err().expect("a name already there");
+        let e = download_checked("sftp://u@127.0.0.1:9/d/file.txt", false, &dest, &|| false).err().expect("a name already there");
         assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
         assert_eq!(std::fs::read(dest.join("File.txt")).unwrap(), b"UPPER", "the copy already there is not written over");
         assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1, "nothing is made under another name");
@@ -997,6 +1048,9 @@ mod tests {
         std::fs::create_dir_all(local.join("tree/inner")).unwrap();
         let body: Vec<u8> = (0..700_000u32).map(|i| (i * 7) as u8).collect();
         std::fs::write(local.join("big.bin"), &body).unwrap();
+        // (an old time, so a copy that took the time of its writing would show)
+        let then = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        std::fs::File::options().write(true).open(local.join("big.bin")).unwrap().set_modified(then).unwrap();
         std::fs::write(local.join("tree/inner/x.txt"), b"x").unwrap();
         upload(&local.join("big.bin"), &rw).expect("upload");
         upload_tree(&local.join("tree"), &rw).expect("upload a folder");
@@ -1004,6 +1058,13 @@ mod tests {
         let back = local.join("back.bin");
         download(&format!("{rw}/big.bin"), &back).expect("download");
         assert_eq!(std::fs::read(&back).unwrap(), body, "the file comes back as it went");
+        let there = list(&rw).unwrap().into_iter().find(|e| e.name.to_string() == "big.bin").unwrap().modified_ms;
+        assert_eq!(there, 1_600_000_000_000, "the upload keeps the file's time");
+        assert_eq!(std::fs::metadata(&back).unwrap().modified().unwrap(), then, "and the download keeps the server's");
+        // a download told to stop (a cut moved on the server by a paste meanwhile) ends at once
+        std::fs::create_dir_all(local.join("stopped")).unwrap();
+        let e = download_checked(&format!("{rw}/big.bin"), false, &local.join("stopped"), &|| true).err().expect("stopped");
+        assert_eq!(e.kind(), std::io::ErrorKind::Interrupted);
         let got = download_into(&format!("{rw}/tree"), true, &local.join("got")).expect("download a folder");
         assert_eq!(std::fs::read(got.join("inner/x.txt")).unwrap(), b"x");
         // New > file: made only where the name is free, never over a file made since the listing (#1716)

@@ -123,13 +123,14 @@ impl Workspace {
         self.preview_dock.sync_height(saved);
     }
 
-    /// Whether the pane has room in its place. At the right this is the rule the window always had (the list keeps its width).
+    /// Whether the pane has room in its place. At the right the list keeps its minimum width and the pane may be clamped below its saved width (issue 4479).
     /// `viewport_h` is read only for the bottom position (0 is fine for the right).
     pub(super) fn preview_room(&self, bottom: bool, stacked: bool, side_w: f32, viewport_h: f32) -> bool {
         if bottom {
             pp::bottom_fits(self.viewport_w - side_w - card_side(), self.preview_dock.area_h(viewport_h), stacked)
         } else {
-            pp::right_fits(self.viewport_w, side_w, self.preview_w)
+            // A width saved in a wider window must not hide the pane for good (issue 4479). The pane is shown at a clamped width.
+            pp::right_fits(self.viewport_w, side_w, self.preview_w.min(PREVIEW_MIN))
         }
     }
 
@@ -171,6 +172,7 @@ impl Workspace {
                 .border_t_1()
                 .border_color(p.divider)
                 .child(self.preview.clone())
+                .on_key_down(cx.listener(Self::preview_key))
                 .child(top_resize_handle("preview-resize-h", ResizePreviewBottom))
                 .into_any_element(),
         )

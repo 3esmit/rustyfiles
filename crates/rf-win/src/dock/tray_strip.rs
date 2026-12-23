@@ -135,7 +135,7 @@ pub struct Layout {
     /// Present icons in the overflow panel: the ones the user hid and the ones that did not fit, in the user's order.
     pub overflow: Vec<usize>,
     /// There is a chevron while the overflow panel holds something: an icon that did not fit the strip's room, or one the user hid. With
-    /// every icon on the strip and none hidden there is no chevron: nothing waits behind it. (An icon on the strip is hidden by dropping
+    /// every icon on the strip there is no chevron: nothing waits behind it. (An icon on the strip is hidden by dropping
     /// it on the chevron, so the panel always has a place to open when it holds anything.)
     pub chevron: bool,
 }
@@ -155,16 +155,21 @@ impl Layout {
 
 /// The strip for the present icons `all` (indexes, in the user's order), of which `hidden[i]` were hidden by the user, in a block at most
 /// `limit` logical px wide. The icons that do not fit are the LAST of the strip. The chevron stands when the overflow panel holds
-/// something: an icon that did not fit, or one the user hid. With every icon on the strip and none hidden (an [`UNCAPPED`] limit shows
-/// them all) there is no chevron: nothing waits behind it.
+/// something: an icon that did not fit, or one the user hid. An [`UNCAPPED`] limit is the all icons switch: every present icon stands
+/// in the strip even one that was never placed there and nothing waits in the panel so there is no chevron.
 pub fn layout(all: &[usize], hidden: &[bool], limit: f32) -> Layout {
     if all.is_empty() {
         return Layout::default();
     }
     let is_hidden = |i: usize| hidden.get(i).copied().unwrap_or(false);
     let cap = capacity(limit);
-    let visible: Vec<usize> = all.iter().copied().filter(|&i| !is_hidden(i)).take(cap).collect();
-    let overflow: Vec<usize> = all.iter().copied().filter(|&i| is_hidden(i) || !visible.contains(&i)).collect();
+    let show_all = limit.is_infinite();
+    let visible: Vec<usize> = all.iter().copied().filter(|&i| show_all || !is_hidden(i)).take(cap).collect();
+    let overflow: Vec<usize> = if show_all {
+        Vec::new()
+    } else {
+        all.iter().copied().filter(|&i| is_hidden(i) || !visible.contains(&i)).collect()
+    };
     let chevron = !overflow.is_empty();
     Layout { visible, overflow, chevron }
 }
@@ -981,13 +986,13 @@ mod tests {
         assert!(!l.chevron);
         assert_eq!(l.block_width(), 12.0 * CELL);
         assert_eq!(l.extra_width(), 12.0 * CELL + 2.0 * SEP_GAP + SEP_W);
-        // a hidden icon is still in the panel, and the chevron comes back for it
+        // a hidden or never placed icon also stands in the strip while the switch is on
         let mut hidden = vec![false; 12];
         hidden[3] = true;
         let l = layout(&ids(12), &hidden, UNCAPPED);
-        assert_eq!(l.visible, (0..12).filter(|&i| i != 3).collect::<Vec<_>>());
-        assert_eq!(l.overflow, vec![3]);
-        assert!(l.chevron);
+        assert_eq!(l.visible, ids(12));
+        assert!(l.overflow.is_empty());
+        assert!(!l.chevron);
         // an empty strip is still nothing
         assert_eq!(layout(&[], &[], UNCAPPED), Layout::default());
     }
