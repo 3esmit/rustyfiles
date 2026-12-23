@@ -129,10 +129,20 @@ pub enum TreeEvent {
     Menu(PathBuf),
     /// The menu key, Shift+F10: the sidebar's folder menu next to the row (the point), never Windows' classic menu.
     KeyMenu(PathBuf, Point<Pixels>),
+    /// F2, the Rename command: rename this folder (the same box as the sidebar menu's Rename).
+    Rename(PathBuf),
+    /// Delete, Shift+Delete, the Delete command: delete this folder (true: for good, past the Recycle Bin).
+    Delete(PathBuf, bool),
     /// Escape, Tab: give the focus back to the file list.
     Leave,
     /// The eject button of a USB stick's or a disc's root row: remove that drive safely.
     Eject(char),
+}
+
+/// The folder a tree Delete may take: the row's own folder, never a drive's root (the folder menu disables its
+/// Trash row there too). None for a root, so the key does nothing on one.
+fn delete_target(path: &Path) -> Option<PathBuf> {
+    path.parent().map(|_| path.to_path_buf())
 }
 
 enum Msg {
@@ -199,6 +209,10 @@ pub struct SidebarTree {
     home: Option<PathBuf>,
     /// The open folder and the follow setting the model was last told about.
     followed: Option<(Option<PathBuf>, bool)>,
+    /// The open place was Home at the last frame (issue 3186: see [`scroll_to_top_for_home`]).
+    was_home: bool,
+    /// Set when Home has just opened: the sidebar goes back to its top at the next paint, unless the pointer is over it.
+    to_top: bool,
     watchers: HashMap<String, DirWatch>,
     /// Typing a folder's first letters moves the keyboard to it, as in Explorer's tree and our file list (Discord, 2026-12-09).
     typed: crate::shell::desktop::typeahead::TypeSelect,
@@ -217,6 +231,10 @@ impl EventEmitter<TreeEvent> for SidebarTree {}
 pub struct Holder {
     view: Option<Entity<SidebarTree>>,
     scroll: ScrollHandle,
+    /// The rail's hover peek has a handle of its own (issue 3054): the rail and the peek are both painted, and one handle shared by
+    /// two lists of different heights (the peek's rows, headings and drive bars are taller than the rail's icons) took the height of
+    /// whichever was laid out last, so the wide list could not be scrolled to its end.
+    peek_scroll: ScrollHandle,
     /// The rail's hover peek draws a second sidebar; the rail itself shows no tree and neither does its peek.
     in_peek: bool,
     sub: Option<gpui_kit::Subscription>,
@@ -232,7 +250,7 @@ struct TreeBarDrag;
 
 impl Holder {
     pub(super) fn scroll_handle(&self) -> &ScrollHandle {
-        &self.scroll
+        if self.in_peek { &self.peek_scroll } else { &self.scroll }
     }
 
     pub(super) fn view(&self) -> Option<Entity<SidebarTree>> {
@@ -352,6 +370,8 @@ impl SidebarTree {
             selected_in_view: true,
             home: dirs::home_dir(),
             followed: None,
+            was_home: false,
+            to_top: false,
             typed: Default::default(),
             watchers: HashMap::new(),
             pending_watch: HashSet::new(),
@@ -394,12 +414,18 @@ impl SidebarTree {
     }
 
     /// Called by the window at every frame the section is drawn: the settings that shape the tree and the open folder.
-    pub fn sync(&mut self, cur: Option<&Path>, shown_elsewhere: bool, lens: Option<(u64, isize)>, cx: &mut Context<Self>) {
+    pub fn sync(&mut self, cur: Option<&Path>, home: bool, shown_elsewhere: bool, lens: Option<(u64, isize)>, cx: &mut Context<Self>) {
         if self.shown_elsewhere != shown_elsewhere || self.lens != lens {
             self.shown_elsewhere = shown_elsewhere;
             self.lens = lens;
             cx.notify();
         }
+        // Home is no folder, so the follow step has no row to scroll to and the sidebar stayed where the last folder had left it
+        if scroll_to_top_for_home(self.was_home, home, cx.global::<crate::settings::Settings>().sidebar_tree_follow) {
+            self.to_top = true;
+            cx.notify();
+        }
+        self.was_home = home;
         let s = cx.global::<crate::settings::Settings>();
         let filter = TreeFilter { show_hidden: s.show_hidden, show_system: s.show_system_files, dot_hidden: !s.show_dot_files };
         // (a place the sidebar already shows selected, a pinned Desktop, is not opened in the tree as well: Discord, 2026-11-29, a click
@@ -600,6 +626,20 @@ impl SidebarTree {
             }
             return;
         }
+        // F2 renames the folder the keyboard is on, as in Explorer's tree (Discord, 2026-12-16: the tree had no rename on the keyboard;
+        // the file list's F2 is bound to its own context, so it never reached a focused tree)
+        if key == "f2" && !m.shift {
+            cx.stop_propagation();
+            self.rename_cursor(cx);
+            return;
+        }
+        // Delete deletes the folder the keyboard is on and Shift+Delete deletes it for good (issue 3765: the
+        // delete actions are bound to the file list's own context, so a focused tree never heard the key)
+        if key == "delete" {
+            cx.stop_propagation();
+            self.delete_cursor(m.shift, cx);
+            return;
+        }
         // Plus and minus open and close the folder the cursor is on, as in Explorer's tree (issue 38). With or without Shift: "+" is a
         // shifted key on most layouts. (Tab and Escape hand the keyboard to the file list, below.)
         let typed = ev.keystroke.key_char.as_deref();
@@ -660,6 +700,27 @@ impl SidebarTree {
         };
         cx.stop_propagation();
         self.apply_key(k, cx);
+    }
+
+    /// Asks the window to rename the folder under the keyboard's row (a drive's root has no name to change: the window ignores it).
+    fn rename_cursor(&mut self, cx: &mut Context<Self>) {
+        if let Some(row) = self.model.cursor_row()
+            && let Some(path) = self.model.rows().get(row).and_then(|r| self.model.path_of(r.id)).map(Path::to_path_buf)
+        {
+            cx.emit(TreeEvent::Rename(path));
+        }
+    }
+
+    /// Asks the window to delete the folder under the keyboard's row, the way the folder menu's Trash row does.
+    /// A drive's root and the quiet error line under a folder are left alone.
+    fn delete_cursor(&mut self, permanent: bool, cx: &mut Context<Self>) {
+        if let Some(row) = self.model.cursor_row()
+            && let Some(r) = self.model.rows().get(row)
+            && r.kind == RowKind::Node
+            && let Some(path) = self.model.path_of(r.id).and_then(delete_target)
+        {
+            cx.emit(TreeEvent::Delete(path, permanent));
+        }
     }
 
     /// The keyboard came to the tree with Tab (issue 38: "the selected item should be made visible (jump to item) or if no item is
@@ -813,6 +874,7 @@ impl SidebarTree {
     fn render_row(&self, ix: usize, row: Row, frame: &Frame, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let Frame { mark, focused, now, aside } = *frame;
         let mut info = self.model.info(&row, now);
+        let is_open = info.selected;
         // (one selected row in the whole sidebar: see `shown_elsewhere`)
         info.selected &= !self.shown_elsewhere;
         let id = row.id;
@@ -968,6 +1030,8 @@ impl SidebarTree {
                     .size(px(16.))
                     .flex_shrink_0()
                     .child(match folder_picture.or(root_drive_icon) {
+                        // an animated pack icon plays only with an element id (scoped to this row's id)
+                        Some(picture) if picture.frame_count() > 1 => img(picture).size(px(16.)).id("anim-icon").into_any_element(),
                         Some(picture) => img(picture).size(px(16.)).into_any_element(),
                         None if windows_home => crate::icons::windows_home_icon(px(16.)),
                         None => Icon::new(Self::row_icon(root, expanded))
@@ -1038,12 +1102,14 @@ impl SidebarTree {
             // files and folders dropped here go into this folder, exactly as on any other sidebar row
             .drag_over::<ExternalPaths>({
                 let cue_dir = drop_dir.clone();
-                move |s, _, _, cx| s.bg(crate::spring_load::cue(&cue_dir, drop_bg, drop_border, cx)).border_1().border_color(drop_border)
+                let slot = crate::spring_load::Slot::Tree(cx.entity().entity_id(), id as usize);
+                move |s, _, _, cx| s.bg(crate::spring_load::cue(slot, &cue_dir, drop_bg, drop_border, cx)).border_1().border_color(drop_border)
             })
             .on_drag_move::<ExternalPaths>(crate::folder_view::drop_effect_over(drop_dir.clone()))
             // files held over a folder of the tree open it, as a click on it does
             .on_drag_move::<ExternalPaths>({
                 let (tree, dir) = (cx.entity().downgrade(), drop_dir.clone());
+                let slot = crate::spring_load::Slot::Tree(cx.entity().entity_id(), id as usize);
                 move |ev, window, cx| {
                     let open = {
                         let (tree, dir) = (tree.clone(), dir.clone());
@@ -1051,8 +1117,8 @@ impl SidebarTree {
                             let _ = tree.update(cx, |_, cx| cx.emit(TreeEvent::Navigate(dir.clone())));
                         }
                     };
-                    let inside = ev.bounds.contains(&ev.event.position);
-                    crate::spring_load::hover(&dir, ev, inside, window, cx, &open);
+                    let inside = ev.bounds.contains(&ev.event.position) && !is_open;
+                    crate::spring_load::hover(slot, &dir, ev, inside, window, cx, &open);
                 }
             })
             .on_drop(move |paths: &ExternalPaths, _, cx| drop_files(paths, drop_dir.clone(), cx))
@@ -1073,6 +1139,12 @@ impl Render for SidebarTree {
             if !sidebar.contains(&window.mouse_position()) {
                 self.goal = Some(Goal { row, centre: true, tries: 2 });
             }
+        }
+        // Home has just opened (a new tab, the Home button): the sidebar shows its top again, as the pointer-free rule above says for
+        // a scroll the user did not ask for with the wheel (issue 3186)
+        if std::mem::take(&mut self.to_top) && !self.scroll.bounds().contains(&window.mouse_position()) {
+            self.scroll.set_offset(point(self.scroll.offset().x, px(0.)));
+            self.goal = None;
         }
         self.apply_goal(cx);
         let n = self.model.rows().len();
@@ -1133,6 +1205,20 @@ impl Render for SidebarTree {
                 cx.stop_propagation();
                 cx.emit(TreeEvent::Leave);
             }))
+            // (the Rename command from the palette or a rebound key: the tree is the focus, so it is the tree's folder)
+            .on_action(cx.listener(|this, _: &crate::actions::RenameItem, _, cx| {
+                cx.stop_propagation();
+                this.rename_cursor(cx);
+            }))
+            // (the Delete commands from the palette or a rebound key: the tree is the focus, so it is the tree's folder)
+            .on_action(cx.listener(|this, _: &crate::actions::DeleteItems, _, cx| {
+                cx.stop_propagation();
+                this.delete_cursor(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::DeletePermanently, _, cx| {
+                cx.stop_propagation();
+                this.delete_cursor(true, cx);
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
             // (a sideways turn only: the turn up and down is the sidebar's)
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
@@ -1140,6 +1226,7 @@ impl Render for SidebarTree {
                     ScrollDelta::Pixels(d) => f32::from(d.x),
                     // (a line of the wheel is one level: a notch, three lines here, moved the tree 144 px at 48 a line, most of its way)
                     ScrollDelta::Lines(l) => l.x * INDENT,
+                    // (a wheel set to one screen at a time: a page is one notch, three levels)
                 };
                 // (taken here, or the sidebar would scroll up or down by it as well: seen in a test copy)
                 if dx.abs() > 0.01 && this.slide_by(-dx, cx) {
@@ -1216,8 +1303,17 @@ impl Workspace {
             // from the keyboard: not the physical Shift key's classic menu, and next to the row, not at the mouse
             TreeEvent::KeyMenu(path, at) => self.sidebar_menu_at(path.clone(), false, *at, window, cx),
             TreeEvent::Leave => {
+                // (Settings → "tab_focus_cycle": the round goes on from the tree to the left pane)
+                if cx.global::<crate::settings::Settings>().tab_focus_cycle {
+                    self.set_active_pane(false, cx);
+                }
                 self.focus_active(window, cx);
                 self.active_tab().clone().update(cx, |v, cx| v.keyboard_entered(cx));
+            }
+            TreeEvent::Rename(path) => self.rename_place(path.clone(), window, cx),
+            // the same delete the folder menu's Trash row runs, question and all
+            TreeEvent::Delete(path, permanent) => {
+                self.active_tab().clone().update(cx, |v, cx| v.delete_paths(vec![path.clone()], *permanent, window, cx));
             }
             TreeEvent::Eject(letter) => self.eject_drive(*letter, window, cx),
         }
@@ -1260,7 +1356,7 @@ impl Workspace {
             self.sidebar_lens_claimed.set(true);
             (crate::glass::key_of(cur), self.glass_hwnd)
         });
-        view.update(cx, |t, cx| t.sync(path.as_deref(), shown_elsewhere, lens, cx));
+        view.update(cx, |t, cx| t.sync(path.as_deref(), matches!(cur, Location::Home), shown_elsewhere, lens, cx));
         // (room for the sideways bar under the last row, so that the bar never covers a folder)
         let bar = view.read(cx).sideways_state().is_some();
         col.track_scroll(&self.side_tree.scroll).child(
@@ -1366,6 +1462,13 @@ impl Workspace {
     }
 }
 
+/// Whether the sidebar goes back to its top: Home has just come to the front (it was not the open place at the last frame) and the
+/// tree follows the open folder. Home is no folder, so the follow step has no row to scroll to and the sidebar stayed wherever the
+/// last folder had left it, out of sight of Home and the pins at the top (issue 3186). Pure.
+fn scroll_to_top_for_home(was_home: bool, home: bool, follow: bool) -> bool {
+    follow && home && !was_home
+}
+
 #[cfg(test)]
 mod tests {
     // (not `super::*`: the window module's glob imports bring GPUI's own `test` attribute along)
@@ -1377,6 +1480,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Issue 3765: Delete in the tree takes the folder the keyboard is on, and a drive's root is never taken.
+    #[test]
+    fn tree_delete_takes_a_folder_and_never_a_drive_root() {
+        use super::delete_target;
+        use std::path::Path;
+        assert_eq!(delete_target(Path::new(r"D:\joker")), Some(PathBuf::from(r"D:\joker")));
+        assert_eq!(delete_target(Path::new(r"D:\")), None);
+        assert_eq!(delete_target(Path::new(r"\\server\share\folder")), Some(PathBuf::from(r"\\server\share\folder")));
+    }
+
+    /// Issue 3186: a tab that opens on Home scrolls the sidebar back to its top once, not at every frame, and only while the tree follows.
+    #[test]
+    fn the_sidebar_goes_back_to_its_top_when_home_opens() {
+        use super::scroll_to_top_for_home;
+        assert!(scroll_to_top_for_home(false, true, true), "a folder was open, now Home");
+        assert!(!scroll_to_top_for_home(true, true, true), "Home stays open: the user's scrolling is left alone");
+        assert!(!scroll_to_top_for_home(false, false, true), "another folder or place: the follow step decides");
+        assert!(!scroll_to_top_for_home(false, true, false), "with the follow setting off the sidebar is never moved");
     }
 
     /// A folder's children stand to the right of it at every depth a tree is opened to, by the same step.

@@ -9,6 +9,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gpui_kit::component::scroll::Scrollbar;
+use rf_core::format::Relative;
 use rf_win::dock::clock;
 use rf_win::dock::startrecent::{self, Pick, Source, When};
 use rf_win::toasts::{self, Ago};
@@ -43,15 +45,16 @@ pub(super) fn avatar_px(scale: f32) -> u32 {
     (AVATAR * scale.max(1.0)).ceil() as u32
 }
 
-/// The second line of a recommended entry: how long ago a document was opened ("5 dk önce", "dün", the date), "Son eklenen" for an
-/// app. `date` is the date already written in the user's own format.
+/// The second line of a recommended entry: how long ago a document was opened ("5 dakika önce", "dün", the date), "Son eklenen" for
+/// an app. `date` is the date already written in the user's own format. The counted ones are the file list's own texts
+/// ([`rf_core::format::ago`]): the place of the number and of "ago" differs between languages ("vor 5 Min.", "منذ 5 دقائق").
 pub(super) fn rec_line(when: When, date: &str, w: Words) -> String {
     let tr = w.tr;
     match when {
         When::Added => tr("Son eklenen").to_string(),
         When::Ago(Ago::Now) => tr("Az önce").to_string(),
-        When::Ago(Ago::Minutes(n)) => format!("{n} {} {}", tr("dk"), tr("önce")),
-        When::Ago(Ago::Hours(n)) => format!("{n} {} {}", tr("sa"), tr("önce")),
+        When::Ago(Ago::Minutes(n)) => rf_core::format::ago(Relative::Minute, i64::from(n)),
+        When::Ago(Ago::Hours(n)) => rf_core::format::ago(Relative::Hour, i64::from(n)),
         When::Ago(Ago::Yesterday) => tr("dün").to_string(),
         When::Ago(Ago::Date) => date.to_string(),
     }
@@ -91,7 +94,7 @@ impl StartView {
     /// Starts reading the recommended entries for this opening (the setting is read now). The entries of the last opening are put away
     /// first: a file that was deleted since must not be shown, not even for the moment the reading takes.
     pub(super) fn load_recs(&mut self, cx: &mut Context<Self>) {
-        self.recs_wanted = cx.global::<Settings>().dock_start_recommended;
+        self.recs_wanted = !self.overview && cx.global::<Settings>().dock_start_recommended;
         self.recs.clear();
         self._recs_task = None;
         if !self.recs_wanted {
@@ -161,10 +164,9 @@ impl StartView {
     // ------------------------------------------------------------------ the buttons that change the page
 
     /// "Tümü" (home to all apps) or "Geri" (back): a small soft button with a chevron and a keyboard stop.
-    fn page_button(&self, id: &'static str, label: &'static str, back: bool, pal: Palette, theme: ThemePalette, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn page_button(&self, id: &'static str, label: &'static str, back: bool, pal: Palette, theme: ThemePalette, cx: &mut Context<Self>, activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> Stateful<Div> {
         let (hover, pressed, ring) = (pal.hover_fill().hsla(), pal.pressed_fill().hsla(), theme.accent);
         let secondary = pal.text_secondary().hsla();
-        let target = if back { Page::Home } else { Page::All };
         h_flex()
             .id(id)
             .h(px(28.))
@@ -183,7 +185,7 @@ impl StartView {
             .when(back, |d| d.child(Icon::new(L::ChevronLeft).size(px(12.)).text_color(secondary)))
             .child(div().text_size(px(12.)).child(label))
             .when(!back, |d| d.child(Icon::new(L::ChevronRight).size(px(12.)).text_color(secondary)))
-            .on_click(cx.listener(move |this, _, window, cx| this.set_page(target, window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| activate(this, window, cx)))
     }
 
     // ------------------------------------------------------------------ the home page
@@ -257,7 +259,8 @@ impl StartView {
         // (the window is taller than the panel by the gap and the island's row while the island's glass has grown into it: `grow_host.rs`)
         // (and a panel that has given up its own bottom row to the island's row has the height it had: the layout counts the row back in)
         let panel_h = f32::from(window.viewport_size().height) - crate::dock::grow_host::extra_bottom(cx) + crate::dock::grow_host::own_row_given_up(cx);
-        let layout = page::home_layout(page::page_room(panel_h, self.notice.is_some()), pins, for_layout);
+        let room = page::page_room(panel_h, self.notice.is_some());
+        let layout = if self.overview { page::overview_layout_in(self.dims, room, pins) } else { page::home_layout_in(self.dims, room, pins, for_layout) };
         self.layout = layout;
         self.grid_page = page::clamp_page(self.grid_page, layout.pages);
         if let Some(Spot::Rec(j)) = self.spot
@@ -286,7 +289,7 @@ impl StartView {
                 }
             }
         }));
-        if pins == 0 {
+        if pins == 0 && !self.overview {
             grid = grid.child(div().h(px(44.)).flex().items_center().text_color(secondary).child(t!("Henüz sabitlenmiş uygulama yok. Bir uygulamaya sağ tıklayıp (ya da Menü tuşuna basıp) “Başlat'a sabitle”yi seçin.")));
         }
         // where the pointer is on the grid is known from its bounds of the last frame (a drag judges the slots by them)
@@ -313,7 +316,7 @@ impl StartView {
                 grid = grid.child(tile.absolute().left(px(col * CELL_W)).top(px(row * page::TILE_H)));
             }
         } else {
-            for row in shown.chunks(page::COLS) {
+            for row in shown.chunks(self.dims.cols) {
                 let mut line = h_flex().h(px(page::TILE_H)).flex_shrink_0();
                 for &i in row {
                     let Some(tile) = self.grid_tile(i, pal, theme, cx) else { continue };
@@ -418,9 +421,12 @@ impl StartView {
             .size_full()
             .px(px(PAD))
             .when(folder_open, |d| d.opacity(0.08))
-            .child(h_flex().h(px(page::HEAD_H)).flex_shrink_0().items_center().justify_between().child(heading(t!("Sabitlenenler"), text)).child(self.page_button("start-all", t!("Tümü"), false, pal, theme, cx)))
-            .child(grid)
+            .when(!self.overview || pins > 0, |d| d
+                .child(h_flex().h(px(page::HEAD_H)).flex_shrink_0().items_center().justify_between().child(heading(t!("Sabitlenenler"), text))
+                    .when(!self.overview, |h| h.child(self.page_button("start-all", t!("Tümü"), false, pal, theme, cx, |this, window, cx| this.set_page(Page::All, window, cx)))))
+                .child(grid))
             .children(recommended)
+            .when(self.overview, |d| d.child(self.apps_section(pal, theme, true, pins > 0, cx)))
             .into_any_element()
     }
 
@@ -431,12 +437,16 @@ impl StartView {
             let text = if self.apps_failed && !self.loading { t!("Uygulama listesi okunamadı. Yeniden denemek için paneli kapatıp açın.") } else { t!("Uygulamalar yükleniyor…") };
             return div().px(px(PAD)).text_color(pal.text_secondary().hsla()).child(text).into_any_element();
         }
+        div().size_full().flex().flex_col().px(px(PAD)).child(self.apps_section(pal, theme, false, false, cx)).into_any_element()
+    }
+
+    fn apps_section(&self, pal: Palette, theme: ThemePalette, overview: bool, after_pins: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let n = self.rows.len();
         let list = uniform_list(
             "start-all-apps",
             n,
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                let pal = this.island.borrow().palette(super::super::backdrop::now_ms());
+                let pal = super::super::panel::palette(cx);
                 let theme = theme_of(pal);
                 let (hover, sel_fill) = (pal.hover_fill().hsla(), theme.selection);
                 let wanted: Vec<(usize, Row)> = range.filter_map(|r| this.rows.get(r).cloned().map(|row| (r, row))).collect();
@@ -453,6 +463,9 @@ impl StartView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text_secondary().hsla())
                             .child(h)
+                            .when(overview, |d| d.rounded(px(6.))
+                                .hover(move |s| s.bg(hover)).cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| this.open_alphabet(window, cx))))
                             .into_any_element(),
                         Row::App(ai) => {
                             let Some(app) = this.apps.get(ai).cloned() else { return div().h(px(ROW_H)).into_any_element() };
@@ -490,13 +503,50 @@ impl StartView {
         .flex_1()
         .min_h_0();
 
+        let button = if overview {
+            self.page_button("start-index", "A–Z", false, pal, theme, cx, |this, window, cx| this.open_alphabet(window, cx))
+        } else {
+            self.page_button("start-back", t!("Geri"), true, pal, theme, cx, |this, window, cx| this.set_page(Page::Home, window, cx))
+        };
         v_flex()
-            .size_full()
-            .px(px(PAD))
-            .child(h_flex().h(px(page::HEAD_H)).flex_shrink_0().items_center().justify_between().child(heading(t!("Tüm uygulamalar"), pal.text().hsla())).child(self.page_button("start-back", t!("Geri"), true, pal, theme, cx)))
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .when(after_pins, |d| d.mt(px(page::SECTION_GAP)))
+            .child(h_flex().h(px(page::HEAD_H)).flex_shrink_0().items_center().justify_between().child(heading(t!("Tüm uygulamalar"), pal.text().hsla())).child(button))
             .child(div().h(px(8.)).flex_shrink_0())
-            .child(list)
+            .child(v_flex().relative().flex_1().min_h_0()
+                .child(list)
+                .when(cx.global::<crate::settings::Settings>().show_scrollbar, |d| {
+                    d.child(Scrollbar::vertical(&self.list_scroll).id("start-apps-scrollbar").mode(crate::folder_view::scrollbar_mode()))
+                }))
             .child(div().h(px(12.)).flex_shrink_0())
+    }
+
+    pub(super) fn render_alphabet(&self, pal: Palette, theme: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+        let (hover, text, secondary) = (pal.hover_fill().hsla(), pal.text().hsla(), pal.text_secondary().hsla());
+        let cells = startlist::jump_index(&self.rows, self.turkish);
+        let mut grid = v_flex().items_center().w_full().py(px(16.));
+        for (line, items) in cells.chunks(INDEX_COLS).enumerate() {
+            let mut row = h_flex().w(px(44. * INDEX_COLS as f32)).flex_shrink_0();
+            for (column, &(label, target)) in items.iter().enumerate() {
+                let i = line * INDEX_COLS + column;
+                let cell = div().id(("start-index-cell", i)).size(px(44.)).flex().items_center().justify_center().rounded(px(6.));
+                row = row.child(if let Some(target) = target {
+                    cell.text_color(text).cursor_pointer().hover(move |s| s.bg(hover))
+                        .when(self.alphabet == Some(i), |d| d.bg(theme.selection))
+                        .child(label.to_string())
+                        .on_click(cx.listener(move |this, _, window, cx| this.jump_to_header(target, window, cx)))
+                } else {
+                    cell.text_color(secondary.opacity(0.55)).child(label.to_string())
+                });
+            }
+            grid = grid.child(row);
+        }
+        v_flex().size_full().px(px(PAD))
+            .child(h_flex().h(px(page::HEAD_H)).flex_shrink_0().items_center().justify_between().child(heading(t!("Tüm uygulamalar"), text))
+                .child(self.page_button("start-index-back", t!("Geri"), true, pal, theme, cx, |this, window, cx| this.close_alphabet(window, cx))))
+            .child(div().id("start-alphabet").flex_1().min_h_0().overflow_y_scroll().child(grid))
             .into_any_element()
     }
 
@@ -534,10 +584,6 @@ mod tests {
     #[test]
     fn the_second_line_of_a_recommended_entry_is_said_in_both_languages() {
         let say = |w, lang: Words| rec_line(w, "12.11.2026", lang);
-        assert_eq!(say(When::Ago(Ago::Minutes(5)), TR), "5 dk önce");
-        assert_eq!(say(When::Ago(Ago::Minutes(5)), EN), "5 min ago");
-        assert_eq!(say(When::Ago(Ago::Hours(3)), TR), "3 sa önce");
-        assert_eq!(say(When::Ago(Ago::Hours(3)), EN), "3 h ago");
         assert_eq!(say(When::Ago(Ago::Now), TR), "Az önce");
         assert_eq!(say(When::Ago(Ago::Now), EN), "Just now");
         assert_eq!(say(When::Ago(Ago::Yesterday), TR), "dün");
@@ -548,9 +594,38 @@ mod tests {
         assert_eq!(say(When::Added, EN), "Recently added");
     }
 
+    /// The counted lines are the file list's own "… ago" texts, because the place of the number and of "ago" is the language's: the
+    /// translated words in the Turkish order said "5 Min. her" in German and "5 د منذ" in Arabic.
+    #[test]
+    fn a_counted_line_puts_the_number_where_the_language_does() {
+        let mut wrong = Vec::new();
+        for (code, ago, want) in [
+            ("tr", Ago::Minutes(5), "5 dakika önce"),
+            ("tr", Ago::Hours(3), "3 saat önce"),
+            ("en", Ago::Minutes(5), "5 min ago"),
+            ("en", Ago::Hours(3), "3 h ago"),
+            ("ar", Ago::Minutes(1), "منذ دقيقة"),
+            ("ar", Ago::Minutes(5), "منذ 5 دقائق"),
+            ("ar", Ago::Hours(2), "منذ ساعتين"),
+            ("ar", Ago::Hours(15), "منذ 15 ساعة"),
+            ("de-DE", Ago::Minutes(5), "vor 5 Min."),
+            ("fr-FR", Ago::Hours(3), "il y a 3 h"),
+            ("he-IL", Ago::Minutes(5), "לפני 5 דק׳"),
+            ("ja-JP", Ago::Minutes(5), "5 分前"),
+        ] {
+            crate::i18n::set(crate::i18n::Lang::from_code(code));
+            let got = rec_line(When::Ago(ago), "12.11.2026", Words::current());
+            if got != want {
+                wrong.push(format!("{code} {ago:?}: {got:?}, not {want:?}"));
+            }
+        }
+        crate::i18n::set(crate::i18n::Lang::Tr);
+        assert!(wrong.is_empty(), "the Start panel's counted lines:\n{}", wrong.join("\n"));
+    }
+
     #[test]
     fn the_panels_words_have_english_pairs() {
-        for key in ["Önerilenler", "Tümü", "Geri", "Sabitlenenler", "Tüm uygulamalar", "Son eklenen", "Az önce", "önce", "dk", "sa", "dün", "Başlat'ta önerilenler"] {
+        for key in ["Önerilenler", "Tümü", "Geri", "Sabitlenenler", "Tüm uygulamalar", "Son eklenen", "Az önce", "dk", "sa", "dün", "Başlat'ta önerilenler"] {
             assert!(crate::i18n_en::EN.iter().any(|(k, _)| *k == key), "no English pair for {key:?}");
         }
     }
@@ -573,6 +648,18 @@ mod tests {
         let back = Settings::parse_lenient_pub(&toml::to_string_pretty(&off).unwrap()).unwrap();
         assert!(!back.dock_start_recommended, "off survives a save and a load");
         assert!(Settings::parse_lenient_pub("dock_start_recommended = 3\n").unwrap().dock_start_recommended, "a wrong value falls back to the default");
+    }
+
+    #[test]
+    fn the_start_overview_is_opt_in() {
+        use crate::settings::Settings;
+        assert!(!Settings::default().dock_start_app_overview);
+        assert!(!Settings::parse_lenient_pub("dock_start_recommended = true\n").unwrap().dock_start_app_overview);
+        assert!(Settings::parse_lenient_pub("dock_start_app_overview = true\n").unwrap().dock_start_app_overview);
+        // the panel's size: 100 % unless chosen, kept through a save and a load
+        assert_eq!(Settings::default().dock_start_size, 100);
+        assert_eq!(Settings::parse_lenient_pub("theme = \"dark\"\n").unwrap().dock_start_size, 100);
+        assert_eq!(Settings::parse_lenient_pub("dock_start_size = 130\n").unwrap().dock_start_size, 130);
     }
 
     #[test]

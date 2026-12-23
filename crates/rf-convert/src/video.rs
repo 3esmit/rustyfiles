@@ -378,12 +378,8 @@ impl VideoJob {
 /// extension), and gives its path. Never opens an existing file: the name is taken with create-new, so two conversions running at once
 /// cannot pick the same one. Like [`crate::write_new`], for a result too big to hold in memory that a helper process writes itself.
 pub fn reserve_new(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
-        _ => (name, ""),
-    };
     for n in 1u32.. {
-        let path = if n == 1 { dir.join(name) } else { dir.join(format!("{stem} ({n}){ext}")) };
+        let path = dir.join(crate::candidate_name(name, n));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(_) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

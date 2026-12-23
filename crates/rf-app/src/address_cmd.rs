@@ -39,6 +39,9 @@ use super::*;
 enum Outcome {
     /// A place that exists (maybe the typed name inside the open folder): go there.
     Go(PathBuf),
+    /// A FILE that exists (typed path): as Explorer does, the tab goes to the folder it is in, selects the file and opens it as a
+    /// double-click on its row would (`FolderView::open_file_after_load`). Archives that open as folders here stay `Go`.
+    File(PathBuf),
     /// No place and no program: the field does what it did before.
     Neither,
     /// A program was started (or Windows is still starting it, or the user declined its own prompt: nothing to show).
@@ -48,11 +51,101 @@ enum Outcome {
 }
 
 impl Workspace {
+    /// Linux: connects the network address `uri` through GVfs, off the UI thread, signed in with `password` when there is one,
+    /// and opens the folder GVfs shows it at; the sidebar's network places are read again to list it. A place that wants a
+    /// login asks for the password, and asks again when the server refused it.
+    #[cfg(target_os = "linux")]
+    pub(super) fn connect_network_place(&mut self, uri: String, password: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let u = uri.clone();
+        let work = cx.background_spawn(async move {
+            let limit = Duration::from_secs(30);
+            match password {
+                Some(pw) => rf_win::gvfs::mount_with_password(&u, &pw, limit),
+                None => rf_win::gvfs::mount(&u, limit),
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |ws, window, cx| match result {
+                Ok(dir) => {
+                    ws.places.update(cx, |p, cx| p.refresh(cx));
+                    ws.navigate(Location::Path(dir), window, cx);
+                }
+                Err(e) if rf_win::gvfs::wants_login(&e) => ws.ask_network_password(uri, rf_win::gvfs::login_refused(&e), window, cx),
+                Err(e) => crate::prompt::notice(crate::t!("Could not connect to the network place"), format!("{e:#}"), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Linux: the password of the network place `uri`, for the user GVfs signs in as (the address's, or the login's);
+    /// `refused`: the last one was not accepted. Cancel or Escape leaves the place unconnected.
+    #[cfg(target_os = "linux")]
+    fn ask_network_password(&mut self, uri: String, refused: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::prompt::{Button, Kind};
+        let msg = if refused {
+            crate::t!("The password was not accepted. Try again.")
+        } else {
+            crate::t!("This place asks for a password. It is used for this connection only and is not saved. To sign in as another user, put the name in the address: smb://name@server/share")
+        };
+        let me = cx.entity().downgrade();
+        crate::prompt::show_secret(
+            format!("{} — {}", crate::t!("Parola"), rf_win::gvfs::login_target(&uri)),
+            Some(msg.to_string()),
+            crate::t!("Parola").to_string(),
+            vec![
+                Button::new(crate::t!("Tamam"), Kind::Primary, move |text, window, cx| {
+                    let pw = text.unwrap_or_default();
+                    if pw.is_empty() {
+                        return Err(crate::t!("Parola boş olamaz").to_string());
+                    }
+                    let uri = uri.clone();
+                    let _ = me.update(cx, |ws, cx| ws.connect_network_place(uri, Some(pw), window, cx));
+                    Ok(())
+                }),
+                Button::cancel(),
+            ],
+            window,
+            cx,
+        );
+    }
+
+    /// Linux: disconnects the network place GVfs shows at `dir`, off the UI thread; the tabs in it go Home.
+    #[cfg(target_os = "linux")]
+    pub(super) fn disconnect_network_place(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let d = dir.clone();
+        let work = cx.background_spawn(async move { rf_win::gvfs::unmount(&d, Duration::from_secs(30)) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.places.update(cx, |p, cx| p.refresh(cx));
+                match result {
+                    Ok(()) => {
+                        if matches!(ws.active_tab().read(cx).location(), Location::Path(p) if p.starts_with(&dir)) {
+                            ws.navigate(Location::Home, window, cx);
+                        }
+                    }
+                    Err(e) => crate::prompt::notice(crate::t!("Could not disconnect the network place"), format!("{e:#}"), window, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     /// The address field's Enter. `from_completion`: the text is a completion that was picked in the list (arrow keys), which is a
     /// place by construction and never a command.
     ///
     /// Called by the Enter handler of the address field only.
     pub(super) fn enter_address_text(&mut self, text: String, from_completion: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Linux: a network address (smb://server/share, dav://host/) is connected through GVfs first, off the UI thread, and
+        // the folder GVfs shows it at is opened (sftp:// is rustyfiles' own, as on Windows)
+        #[cfg(target_os = "linux")]
+        if rf_win::gvfs::is_uri(&text) {
+            self.focus_active(window, cx);
+            self.connect_network_place(text.trim().to_string(), None, window, cx);
+            cx.notify();
+            return;
+        }
         let Some(loc) = parse_location(&text) else {
             self.focus_active(window, cx);
             cx.notify();
@@ -93,11 +186,15 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // The look at the disk is also what tells a typed FILE from a folder (Explorer opens the file), so it does not depend on the
+        // setting: with `address_commands` off only the starting of programs is dropped (`resolve_and_run`).
+        let commands = cx.global::<crate::settings::Settings>().address_commands;
+        let browse_archives = cx.global::<crate::settings::Settings>().browse_archives;
         let command_possible = command_possible(
             matches!(loc, Location::Path(_)),
             from_completion,
             self.picker.is_some(),
-            cx.global::<crate::settings::Settings>().address_commands,
+            true,
             &text,
             typed.is_relative() && open_dir.is_some(),
         );
@@ -108,7 +205,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let work = cx.background_spawn(async move { resolve_and_run(&text, &typed, open_dir.as_deref()) });
+        let work = cx.background_spawn(async move { resolve_and_run(&text, &typed, open_dir.as_deref(), commands, browse_archives) });
         self.focus_active(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = work.await;
@@ -129,6 +226,11 @@ impl Workspace {
         };
         match outcome {
             Outcome::Go(p) => go(self, Location::Path(p), window, cx),
+            Outcome::File(file) => {
+                let Some(dir) = file.parent().map(Path::to_path_buf) else { return go(self, Location::Path(file), window, cx) };
+                go(self, Location::Path(dir), window, cx);
+                tab.update(cx, |v, cx| v.open_file_after_load(file, cx));
+            }
             Outcome::Neither => go(self, typed, window, cx),
             Outcome::Started => {}
             Outcome::Failed(why) => {
@@ -236,12 +338,21 @@ fn working_dir(open_dir: Option<&Path>) -> PathBuf {
     open_dir.filter(|d| d.is_dir()).map(Path::to_path_buf).or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from(r"C:\"))
 }
 
+/// A typed path that names a file is opened (Explorer), unless it is an archive that opens as a folder here: that one keeps going
+/// there, as a double-click on it does (`FolderView::open_entry`).
+fn opens_as_file(p: &Path, is_file: bool, browse_archives: bool) -> bool {
+    is_file && !(browse_archives && crate::archive_view::is_browsable(p) && !crate::archive_view::runs_as_program(p))
+}
+
 /// Place or command or neither, and the starting itself. Runs on a worker thread.
-fn resolve_and_run(text: &str, typed: &Path, open_dir: Option<&Path>) -> Outcome {
+fn resolve_and_run(text: &str, typed: &Path, open_dir: Option<&Path>, commands: bool, browse_archives: bool) -> Outcome {
     let began = Instant::now();
     match addrcmd::decide(text, &place_readings(typed, open_dir), &|p| path_exists_in_time(p, began)) {
-        Intent::Place(p) => Outcome::Go(p),
+        Intent::Place(p) => {
+            if opens_as_file(&p, path_is_file_in_time(&p, began), browse_archives) { Outcome::File(p) } else { Outcome::Go(p) }
+        }
         Intent::Neither => Outcome::Neither,
+        Intent::Command(_) if !commands => Outcome::Neither,
         Intent::Command(readings) => {
             let dir = working_dir(open_dir);
             let Some(found) = runcmd::find(&readings, &dir) else { return Outcome::Neither };
@@ -317,6 +428,52 @@ mod tests {
         assert!(!parse.contains("address_cmd") && !parse.contains("runcmd") && !parse.contains("spawn"));
     }
 
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rf-addr-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn run(text: &str, open_dir: Option<&std::path::Path>, commands: bool) -> super::Outcome {
+        let Some(super::Location::Path(typed)) = super::parse_location(text) else { panic!("not a path: {text}") };
+        super::resolve_and_run(text, &typed, open_dir, commands, true)
+    }
+
+    #[test]
+    fn a_typed_file_is_opened_a_typed_folder_is_entered_a_missing_path_is_left_alone() {
+        use super::Outcome as O;
+        let d = scratch("decide");
+        std::fs::write(d.join("note.txt"), b"x").unwrap();
+        std::fs::write(d.join("a b.txt"), b"x").unwrap();
+        std::fs::write(d.join("pack.zip"), b"PK").unwrap();
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let s = |p: &str| d.join(p).to_string_lossy().into_owned();
+        assert!(matches!(run(&s("note.txt"), None, true), O::File(p) if p == d.join("note.txt")));
+        // the setting `address_commands` off does not change that
+        assert!(matches!(run(&s("note.txt"), None, false), O::File(_)));
+        // quoted, trailing spaces, forward slashes
+        assert!(matches!(run(&format!("\"{}\"", s("a b.txt")), None, true), O::File(p) if p == d.join("a b.txt")));
+        assert!(matches!(run(&format!("  {}  ", s("note.txt")), None, true), O::File(_)));
+        assert!(matches!(run(&s("note.txt").replace('\\', "/"), None, true), O::File(_)));
+        // relative to the open folder
+        assert!(matches!(run("note.txt", Some(&d), true), O::File(p) if p == d.join("note.txt")));
+        assert!(matches!(run("sub\\..\\note.txt", Some(&d), true), O::File(p) if p == d.join("note.txt")));
+        // a folder is entered, as before
+        assert!(matches!(run(&s("sub"), None, true), O::Go(p) if p == d.join("sub")));
+        // an archive that opens as a folder here still does
+        assert!(matches!(run(&s("pack.zip"), None, true), O::Go(_)));
+        // a path that does not exist keeps its message
+        assert!(matches!(run(&s("nope.txt"), None, true), O::Neither));
+        // environment variables
+        // SAFETY: only this test uses the variable
+        unsafe { std::env::set_var("RF_ADDR_TEST_DIR", &d) };
+        assert!(matches!(run("%RF_ADDR_TEST_DIR%\\note.txt", None, true), O::File(_)));
+        // a web address is never opened or started
+        assert!(matches!(run("https://example.com/a.txt", None, true), O::Neither));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn the_address_field_looks_at_the_disk_only_when_it_may() {
         use super::command_possible as ok;
@@ -373,14 +530,14 @@ mod tests {
         std::fs::create_dir_all(root.join("cmd")).unwrap();
         std::fs::create_dir_all(root.join("docs")).unwrap();
         // a folder of the same name as the program wins
-        assert!(matches!(super::resolve_and_run("cmd", std::path::Path::new("cmd"), Some(&root)), super::Outcome::Go(p) if p == root.join("cmd")));
-        assert!(matches!(super::resolve_and_run("docs", std::path::Path::new("docs"), Some(&root)), super::Outcome::Go(p) if p == root.join("docs")));
+        assert!(matches!(super::resolve_and_run("cmd", std::path::Path::new("cmd"), Some(&root), true, true), super::Outcome::Go(p) if p == root.join("cmd")));
+        assert!(matches!(super::resolve_and_run("docs", std::path::Path::new("docs"), Some(&root), true, true), super::Outcome::Go(p) if p == root.join("docs")));
         // an absolute place that exists
-        assert!(matches!(super::resolve_and_run(&root.to_string_lossy(), &root, None), super::Outcome::Go(p) if p == root));
+        assert!(matches!(super::resolve_and_run(&root.to_string_lossy(), &root, None, true, true), super::Outcome::Go(p) if p == root));
         // neither a place nor a program: nothing is started
-        assert!(matches!(super::resolve_and_run("no-such-thing-rustyfiles", std::path::Path::new("no-such-thing-rustyfiles"), Some(&root)), super::Outcome::Neither));
-        assert!(matches!(super::resolve_and_run("https://example.com", std::path::Path::new("https://example.com"), Some(&root)), super::Outcome::Neither));
-        assert!(matches!(super::resolve_and_run(r"Z:\no\such\dir", std::path::Path::new(r"Z:\no\such\dir"), None), super::Outcome::Neither));
+        assert!(matches!(super::resolve_and_run("no-such-thing-rustyfiles", std::path::Path::new("no-such-thing-rustyfiles"), Some(&root), true, true), super::Outcome::Neither));
+        assert!(matches!(super::resolve_and_run("https://example.com", std::path::Path::new("https://example.com"), Some(&root), true, true), super::Outcome::Neither));
+        assert!(matches!(super::resolve_and_run(r"Z:\no\such\dir", std::path::Path::new(r"Z:\no\such\dir"), None, true, true), super::Outcome::Neither));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -85,10 +85,23 @@ pub fn engage(dir: &Path) {
 
 /// The hide is no longer wanted: the noted value goes back and the note goes. Nothing is done without a note.
 pub fn release(dir: &Path) {
+    release_with(dir, get, set);
+}
+
+fn release_with(dir: &Path, get: impl FnOnce() -> Option<bool>, set: impl FnOnce(bool) -> bool) {
     let Some(before) = noted(dir) else { return };
-    if get().is_some() && get() != Some(before) && !set(before) {
-        log::warn!("taskbar auto-hide: the user's value could not be put back; the note is kept for the next try");
-        return;
+    match get() {
+        // Explorer did not answer, so the noted value was not put back: keep the note for the next try instead of
+        // forgetting the user's own setting while auto-hide may still be on.
+        None => {
+            log::warn!("taskbar auto-hide: Explorer did not answer; the note is kept for the next try");
+            return;
+        }
+        Some(now) if now != before && !set(before) => {
+            log::warn!("taskbar auto-hide: the user's value could not be put back; the note is kept for the next try");
+            return;
+        }
+        Some(_) => {}
     }
     let _ = std::fs::remove_file(note(dir));
 }
@@ -104,6 +117,26 @@ mod tests {
         assert_eq!(super::noted(&dir), Some(true));
         std::fs::write(dir.join(super::NOTE_FILE), "0\n").unwrap();
         assert_eq!(super::noted(&dir), Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_keeps_the_note_when_explorer_does_not_answer() {
+        let dir = std::env::temp_dir().join(format!("rf-autohide-release-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(super::NOTE_FILE), "0").unwrap();
+        super::release_with(&dir, || None, |_| panic!("nothing is set without an answer"));
+        assert_eq!(super::noted(&dir), Some(false), "the user's value is still noted for the next try");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_removes_the_note_once_the_value_is_back() {
+        let dir = std::env::temp_dir().join(format!("rf-autohide-release-back-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(super::NOTE_FILE), "0").unwrap();
+        super::release_with(&dir, || Some(true), |on| !on);
+        assert_eq!(super::noted(&dir), None, "the note goes once the noted value is restored");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

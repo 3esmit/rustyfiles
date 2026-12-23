@@ -315,6 +315,11 @@ impl Item {
 
     /// Shown at all: the dialogs need their DLL beside the program, the administrator switch a feature that uses it.
     fn offered(self, n: &Now) -> bool {
+        // Linux has no Explorer to replace or catch, no dock or HyperGlass, no Windows dialogs, archive page or start-up entry:
+        // a switch for one of them did nothing there
+        if cfg!(target_os = "linux") && self != Item::Background {
+            return false;
+        }
         match self {
             Item::Dialogs => n.has_dialog_dll || n.dialogs,
             Item::Admin => crate::admin_helper::OFFERED || n.admin,
@@ -391,7 +396,7 @@ fn turn(item: Item, on: bool, cx: &mut App) {
         }
         Item::Dialogs => in_background(cx, move || {
             let classes = rf_win::dialog_reg::CLASSES;
-            let r = if on { crate::dialog_registration(crate::DialogReg::Enable).map(|_| ()) } else { rf_win::dialog_reg::disable(classes) };
+            let r = crate::set_file_dialogs(on);
             if let Err(e) = r {
                 log::warn!("file dialogs: {e:#}");
             }
@@ -413,18 +418,34 @@ fn turn(item: Item, on: bool, cx: &mut App) {
     }
 }
 
-/// Whether Home shows Quick setup.
+/// The first start's question answered with Yes (`installer::ask_first_start`): what the rows of Quick setup do, in one go.
+pub(crate) fn open_folders_in_rustyfiles(dialogs: bool, cx: &mut App) {
+    turn(Item::FileManager, true, cx);
+    turn(Item::CatchExplorer, true, cx);
+    if dialogs {
+        turn(Item::Dialogs, true, cx);
+    }
+}
+
+/// Whether Home shows Quick setup: not when it was closed, nor when it would be empty (on Linux, with running in the
+/// background on, nothing is left in it).
 pub fn quick_setup_shown(cx: &App) -> bool {
-    !cx.global::<Settings>().quick_setup_closed
+    let s = cx.global::<Settings>();
+    !s.quick_setup_closed && !shown_items(s, &now()).is_empty()
+}
+
+/// The rows Quick setup shows.
+fn shown_items(s: &Settings, n: &Now) -> Vec<Item> {
+    // running in the background is on by default: its row is shown only while it is off, or it would be turned off by people who
+    // take a switch that is on already for one they do not need (the user, 2026-12-11)
+    ITEMS.into_iter().filter(|i| i.offered(n) && !(*i == Item::Background && s.run_in_background)).collect()
 }
 
 /// Quick setup, at the top of Home: what makes the most of rustyfiles, each a click away; closed with its ✕.
 pub fn quick_setup(p: &Palette, width: f32, cx: &App) -> AnyElement {
     let s = cx.global::<Settings>();
     let n = now();
-    // running in the background is on by default: its row is shown only while it is off, or it would be turned off by people who
-    // take a switch that is on already for one they do not need (the user, 2026-12-11)
-    let items: Vec<Item> = ITEMS.into_iter().filter(|i| i.offered(&n) && !(*i == Item::Background && s.run_in_background)).collect();
+    let items = shown_items(s, &n);
     let done = items.iter().filter(|i| i.is_on(s, &n)).count();
     let cols = if width >= 900. { 2 } else { 1 };
     let mut grid = div().grid().grid_cols(cols).gap_x_4().gap_y_1();

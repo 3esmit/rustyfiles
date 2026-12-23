@@ -6,8 +6,25 @@
 
 #![cfg(target_os = "linux")]
 
+mod ops;
+pub mod collate;
+pub mod convert_documents;
+mod devices;
+mod inotify;
+pub mod lockers;
+pub mod gvfs;
+// SFTP (issue 1379) and the translator of the shared crates' texts (issue 1225): the Windows build's own code, which is plain
+// Rust. The stubs that stood here left SFTP out and showed those texts in Turkish.
+#[path = "../../rf-win/src/sftp.rs"]
+pub mod sftp;
+#[path = "../../rf-win/src/tr.rs"]
+pub mod tr;
+pub mod openwith;
 pub mod platform;
+pub mod recent;
+pub mod search;
 mod stubs;
+mod thumbnails;
 
 pub use platform::*;
 pub use stubs::*;
@@ -15,6 +32,25 @@ pub use stubs::*;
 pub use platform::drives::{Drive, DriveKind, list_drives};
 pub use platform::known::{KnownFolder, known_folders};
 pub use platform::listing::{ListError, list_dir, stat_entry};
+
+/// Whether `program` is in a folder of $PATH (the desktop's helpers, such as notify-send, are optional).
+pub(crate) fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
+}
+
+pub fn has_subfolder(dir: &std::path::Path) -> Option<bool> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+pub fn explorer_age_ms() -> Option<u64> {
+    None
+}
 
 /// Milliseconds since process start (used by `RUSTYFILES_TRACE_START`).
 pub fn process_age_ms() -> u64 {
@@ -79,10 +115,14 @@ mod tests {
     }
 
     #[test]
-    fn default_fm_is_noop_stub() {
-        assert!(!default_fm::is_enabled(""));
-        assert!(default_fm::enable("rustyfiles", "").is_err());
-        assert!(default_fm::take_over_folders("rustyfiles", "").is_err());
-        assert!(default_fm::disable("").is_ok());
+    fn default_fm_off_removes_only_our_name() {
+        let ours = "[Default Applications]\ninode/directory=com.rustyfiles.linux.desktop\ntext/plain=nvim.desktop\n";
+        assert_eq!(default_fm::without_us(ours), "[Default Applications]\ntext/plain=nvim.desktop\n");
+        let shared = "[Default Applications]\ninode/directory=com.rustyfiles.linux.desktop;thunar.desktop;\n";
+        assert_eq!(default_fm::without_us(shared), "[Default Applications]\ninode/directory=thunar.desktop;\n");
+        let other = "[Default Applications]\ninode/directory=thunar.desktop\n";
+        assert_eq!(default_fm::without_us(other), other);
+        let entry = default_fm::entry_text("/usr/bin/rustyfiles");
+        assert!(entry.contains("MimeType=inode/directory;") && entry.contains("Exec=\"/usr/bin/rustyfiles\" %U"));
     }
 }

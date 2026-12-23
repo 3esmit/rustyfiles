@@ -47,8 +47,8 @@ pub struct Rule {
     pub freq: Freq,
     pub interval: u32,
     pub count: Option<u32>,
-    /// The last day an occurrence may fall on (UNTIL, as a date).
-    pub until: Option<NaiveDate>,
+    /// The last day an occurrence may fall on (UNTIL, read as a whole day on the PC's own date).
+    pub until: Option<When>,
     /// WEEKLY: the days of the week (empty: the start's own).
     pub by_day: Vec<Weekday>,
 }
@@ -62,8 +62,8 @@ pub struct Event {
     /// For a whole-day event: the day after its last (as DTEND says it); `None`: one day, or a timed event's own day.
     pub end_day: Option<NaiveDate>,
     pub rule: Option<Rule>,
-    /// Days whose occurrence is left out (EXDATE, and the days a RECURRENCE-ID moved away).
-    pub except: Vec<NaiveDate>,
+    /// Occurrences left out (EXDATE, and the ones a RECURRENCE-ID moved away).
+    pub except: Vec<When>,
 }
 
 /// One day of an event in a range ([`occurrences`]).
@@ -84,7 +84,7 @@ const MAX_STEPS: u32 = 50_000;
 /// The events of an iCalendar text. Lines that can't be read are skipped; an event without a start is left out.
 pub fn parse(text: &str) -> Vec<Event> {
     let mut events = Vec::new();
-    let mut moved: Vec<(String, NaiveDate)> = Vec::new();
+    let mut moved: Vec<(String, When)> = Vec::new();
     let mut cur: Option<Draft> = None;
     for line in unfold(text) {
         let Some((name, params, value)) = split_property(&line) else { continue };
@@ -139,8 +139,8 @@ struct Draft {
     end_day: Option<NaiveDate>,
     duration_days: Option<i64>,
     rule: Option<Rule>,
-    except: Vec<NaiveDate>,
-    recurrence_id: Option<NaiveDate>,
+    except: Vec<When>,
+    recurrence_id: Option<When>,
     cancelled: bool,
 }
 
@@ -168,18 +168,19 @@ impl Draft {
             "EXDATE" => {
                 for part in value.split(',') {
                     if let Some(w) = when(params, part) {
-                        self.except.push(w.local(0).0);
+                        self.except.push(w);
                     }
                 }
             }
-            "RECURRENCE-ID" => self.recurrence_id = when(params, value).map(|w| w.local(0).0),
+            "RECURRENCE-ID" => self.recurrence_id = when(params, value),
             _ => {}
         }
     }
 
     fn apply_duration(&mut self) {
         if let (Some(When::Day(d)), Some(n)) = (self.start, self.duration_days) {
-            self.end_day = Some(d + Duration::days(n));
+            // a duration too big to name a day with is a broken feed's: the event keeps its own day
+            self.end_day = Duration::try_days(n).and_then(|n| d.checked_add_signed(n));
         }
     }
 }
@@ -206,8 +207,11 @@ pub fn occurrences(events: &[Event], from: NaiveDate, to: NaiveDate, offset_minu
         match &e.rule {
             None => push(first_day),
             Some(r) => {
-                for start in starts(first_day, r, to) {
-                    if !e.except.contains(&start) && start + Duration::days(span - 1) >= from {
+                // (a limit written in UTC is on the PC's own day, as the occurrences are: its UTC date can be the next one)
+                let except: Vec<NaiveDate> = e.except.iter().map(|w| w.local(offset_minutes).0).collect();
+                let until = r.until.map(|u| u.local(offset_minutes).0);
+                for start in starts(first_day, r, until, to) {
+                    if !except.contains(&start) && start + Duration::days(span - 1) >= from {
                         push(start);
                     }
                 }
@@ -218,11 +222,11 @@ pub fn occurrences(events: &[Event], from: NaiveDate, to: NaiveDate, offset_minu
     out
 }
 
-/// The starts of a rule's occurrences from `first`, up to `to` (or its UNTIL / COUNT).
-fn starts(first: NaiveDate, r: &Rule, to: NaiveDate) -> Vec<NaiveDate> {
+/// The starts of a rule's occurrences from `first`, up to `to` (or `until`, its UNTIL's day, or its COUNT).
+fn starts(first: NaiveDate, r: &Rule, until: Option<NaiveDate>, to: NaiveDate) -> Vec<NaiveDate> {
     let mut out = Vec::new();
     let interval = r.interval.max(1);
-    let last = r.until.map_or(to, |u| u.min(to));
+    let last = until.map_or(to, |u| u.min(to));
     let mut made = 0u32;
     let full = |made: u32| r.count.is_some_and(|c| made >= c);
     match r.freq {
@@ -233,12 +237,13 @@ fn starts(first: NaiveDate, r: &Rule, to: NaiveDate) -> Vec<NaiveDate> {
             days.sort_unstable();
             days.dedup();
             for step in 0..MAX_STEPS {
-                let week = week0 + Duration::weeks(i64::from(step) * i64::from(interval));
+                // an interval too big to count with lands past any day that can be named, so the series is over
+                let Some(week) = Duration::try_weeks(i64::from(step) * i64::from(interval)).and_then(|w| week0.checked_add_signed(w)) else { break };
                 if week > last {
                     break;
                 }
                 for &d in &days {
-                    let day = week + Duration::days(i64::from(d));
+                    let Some(day) = week.checked_add_signed(Duration::days(i64::from(d))) else { return out };
                     if day < first {
                         continue;
                     }
@@ -252,15 +257,21 @@ fn starts(first: NaiveDate, r: &Rule, to: NaiveDate) -> Vec<NaiveDate> {
         }
         _ => {
             for step in 0..MAX_STEPS {
-                let n = step * interval;
+                let n = i64::from(step) * i64::from(interval);
                 let day = match r.freq {
-                    Freq::Daily => Some(first + Duration::days(i64::from(n))),
-                    Freq::Weekly => Some(first + Duration::weeks(i64::from(n))),
+                    Freq::Daily => Duration::try_days(n).and_then(|n| first.checked_add_signed(n)),
+                    Freq::Weekly => Duration::try_weeks(n).and_then(|n| first.checked_add_signed(n)),
                     Freq::Monthly => add_months(first, n),
                     Freq::Yearly => add_months(first, n * 12),
                 };
-                // (the 31st in a month without one, the 29th of February in a year without it: that month has no occurrence)
-                let Some(day) = day else { continue };
+                // (the 31st in a month without one, the 29th of February in a year without it: that month has no occurrence;
+                // a step too big to name a day with is past the range, so a daily or weekly series is over)
+                let Some(day) = day else {
+                    if matches!(r.freq, Freq::Daily | Freq::Weekly) {
+                        break;
+                    }
+                    continue;
+                };
                 if day > last || full(made) {
                     break;
                 }
@@ -273,9 +284,9 @@ fn starts(first: NaiveDate, r: &Rule, to: NaiveDate) -> Vec<NaiveDate> {
 }
 
 /// The same day of the month `n` months later; `None` when that month has no such day.
-fn add_months(d: NaiveDate, n: u32) -> Option<NaiveDate> {
-    let total = d.year() * 12 + d.month0() as i32 + n as i32;
-    NaiveDate::from_ymd_opt(total.div_euclid(12), total.rem_euclid(12) as u32 + 1, d.day())
+fn add_months(d: NaiveDate, n: i64) -> Option<NaiveDate> {
+    let total = i64::from(d.year()) * 12 + i64::from(d.month0()) + n;
+    NaiveDate::from_ymd_opt(i32::try_from(total.div_euclid(12)).ok()?, total.rem_euclid(12) as u32 + 1, d.day())
 }
 
 /// Lines joined where the text folded them (a line that begins with a space or a tab goes on the one before).
@@ -327,7 +338,8 @@ fn when(params: &str, value: &str) -> Option<When> {
     let v = value.trim();
     let date_only = params.to_ascii_uppercase().contains("VALUE=DATE") && !params.to_ascii_uppercase().contains("VALUE=DATE-TIME");
     if date_only || v.len() == 8 {
-        return NaiveDate::parse_from_str(&v[..8.min(v.len())], "%Y%m%d").ok().map(When::Day);
+        // (the first eight bytes, when they end on a character: a broken value need not)
+        return NaiveDate::parse_from_str(v.get(..8.min(v.len()))?, "%Y%m%d").ok().map(When::Day);
     }
     let (body, utc) = match v.strip_suffix(['Z', 'z']) {
         Some(b) => (b, true),
@@ -345,7 +357,7 @@ fn whole_days(v: &str) -> Option<i64> {
         return None;
     }
     if let Some(w) = body.strip_suffix('W') {
-        return w.parse::<i64>().ok().map(|w| w * 7);
+        return w.parse::<i64>().ok().and_then(|w| w.checked_mul(7));
     }
     body.strip_suffix('D')?.parse::<i64>().ok()
 }
@@ -368,7 +380,7 @@ fn rule(v: &str) -> Option<Rule> {
             }
             "INTERVAL" => interval = val.trim().parse().unwrap_or(1),
             "COUNT" => count = val.trim().parse().ok(),
-            "UNTIL" => until = when("", val).map(|w| w.local(0).0),
+            "UNTIL" => until = when("", val),
             "BYDAY" => {
                 by_day = val
                     .split(',')
@@ -450,6 +462,19 @@ BEGIN:VEVENT\nSUMMARY:monthly on the 31st\nDTSTART;VALUE=DATE:20260131\nRRULE:FR
         assert_eq!(year.iter().filter(|o| o.summary.starts_with("monthly")).count(), 7, "only the months with a 31st");
     }
 
+    #[test]
+    fn a_series_in_utc_skips_and_ends_on_the_pcs_own_days() {
+        // daily at 21:00 on the PC's clock; at UTC-5 that is 02:00 UTC the next day, so its UTC limits name the day after
+        let text = "BEGIN:VEVENT\nUID:w\nSUMMARY:Choir\nDTSTART;TZID=America/New_York:20261201T210000\n\
+RRULE:FREQ=DAILY;UNTIL=20261206T045959Z\nEXDATE:20261203T020000Z\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:w\nSUMMARY:Choir (moved)\nRECURRENCE-ID:20261204T020000Z\nDTSTART;TZID=America/New_York:20261210T210000\nEND:VEVENT\n";
+        let dec = occurrences(&parse(text), d(2026, 12, 1), d(2026, 12, 31), -300);
+        let of = |name: &str| dec.iter().filter(|o| o.summary == name).map(|o| o.day).collect::<Vec<_>>();
+        // the 2nd left out, the 3rd moved to the 10th, and the 5th the last (UNTIL is 23:59:59 that evening)
+        assert_eq!(of("Choir"), [d(2026, 12, 1), d(2026, 12, 4), d(2026, 12, 5)]);
+        assert_eq!(of("Choir (moved)"), [d(2026, 12, 10)]);
+    }
+
     /// A real calendar file named by RF_ICS_FILE (a published calendar saved to disk): every event read, the days of its first year
     /// printed. `cargo test -p rf-core ical -- --ignored --nocapture`.
     #[test]
@@ -467,7 +492,12 @@ BEGIN:VEVENT\nSUMMARY:monthly on the 31st\nDTSTART;VALUE=DATE:20260131\nRRULE:FR
     #[test]
     fn broken_text_never_panics() {
         for t in ["", "BEGIN:VEVENT", "BEGIN:VEVENT\nDTSTART:garbage\nEND:VEVENT", "BEGIN:VEVENT\nDTSTART;VALUE=DATE:2026\nRRULE:FREQ=DAILY;INTERVAL=0\nEND:VEVENT",
-            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nDTEND;VALUE=DATE:29991231\nRRULE:FREQ=WEEKLY;BYDAY=XX,2MO\nEND:VEVENT", "END:VEVENT\nSUMMARY:x"] {
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nDTEND;VALUE=DATE:29991231\nRRULE:FREQ=WEEKLY;BYDAY=XX,2MO\nEND:VEVENT", "END:VEVENT\nSUMMARY:x",
+            // a date value that is not ASCII, a rule interval and a duration too big to count with
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:€€€\nEND:VEVENT",
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nRRULE:FREQ=DAILY;INTERVAL=4294967295\nEND:VEVENT",
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nRRULE:FREQ=YEARLY;INTERVAL=4294967295\nEND:VEVENT",
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nDURATION:P999999999999999999W\nEND:VEVENT"] {
             let e = parse(t);
             let _ = occurrences(&e, d(2026, 1, 1), d(2026, 12, 31), 0);
         }

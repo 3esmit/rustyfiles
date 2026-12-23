@@ -31,7 +31,11 @@ Short rules for a tool that writes code here (and for the person driving it). Th
 - **Layout.** `crates/rf-app` is the interface (GPUI), `rf-win` everything that talks to Windows,
   `rf-core`, `rf-archive` and `rf-nearby` are shared with the macOS app, `rf-dialog` is the DLL that
   runs inside other programs for Open/Save, `rf-shellguard` watches the Explorer replacement,
-  `rf-convert` is the converter's core (pure Rust: what turns into what, and the writing). The
+  `rf-convert` is the converter's core (pure Rust: what turns into what, and the writing),
+  `rf-i18n` the interface languages (`t!`; the English pairs stay in `crates/rf-app/src/i18n_en.rs`
+  and the locale files in `crates/rf-app/locales`), `rf-settings` the settings' values, defaults and file (what a change does
+  in the program stays in rf-app's `settings.rs`). DirectLook runs inside `rustyfiles.exe`
+  (`--directlook`); `rf-launcher` builds the small `directlook.exe` that starts it. The
   macOS app (`macos/`, `crates/rf-mac`) is outside the Windows workspace and builds on a Mac only:
   if you change a public type in a shared crate, search `crates/rf-mac` for its uses.
 - **Nothing waits on the interface thread.** Disk, shell and network calls run on a background
@@ -71,6 +75,9 @@ cargo run -p rf-app --bin rustyfiles -- C:\some\folder
 - **Title of the pull request:** the same style.
 - **Body:** what was wrong and why, what you changed, and how you tried it (Windows version, the
   steps, a picture for anything visible). Link the issue.
+- **Try it, and show it.** As far as you can, run the change on a real window and do what the issue
+  describes; put a screenshot (a short GIF for anything that moves) in the pull request. A change we
+  have seen working is reviewed much sooner than one that only compiles.
 - **Say what you did not try.** "Compiles and the tests pass" is not "works": if the change was never
   run on a real window, write that. An honest "untested on Windows 10" is worth more than a
   confident summary.

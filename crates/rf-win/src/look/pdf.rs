@@ -13,8 +13,12 @@ use windows::core::HSTRING;
 
 use crate::thumbs::Bgra;
 
-/// Widest page we render (physical pixels); wider requests are capped.
+/// Widest page we render for the screen (physical pixels); wider requests are capped.
 pub const MAX_WIDTH: u32 = 4096;
+
+/// Widest page drawn to be saved as a picture (issue 3407: at 600 dpi an A4 page is 4961 px wide, and the screen's 4096 cut it
+/// short without a word). The converter keeps the picture's total pixels within a budget of its own, see `convert_documents`.
+pub const MAX_EXPORT_WIDTH: u32 = 16_384;
 
 /// An open PDF.
 pub struct Pdf {
@@ -51,8 +55,10 @@ fn ensure_apartment() {
 impl Pdf {
     pub fn open(path: &Path, password: Option<&str>) -> anyhow::Result<Pdf> {
         ensure_apartment();
+        // (every failure is logged with its code: "can't be read as a PDF" was all a reporter saw for every PDF, issue 4565)
         let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))
             .and_then(|op| op.join())
+            .inspect_err(|e| log::warn!("pdf: Windows did not give the file {}: {e:?}", path.display()))
             .with_context(|| path.display().to_string())?;
         let opened = match password {
             Some(p) => PdfDocument::LoadFromFileWithPasswordAsync(&file, &HSTRING::from(p)).and_then(|op| op.join()),
@@ -62,7 +68,10 @@ impl Pdf {
             Ok(doc) => Ok(Pdf { doc }),
             // 0x8007052B ERROR_WRONG_PASSWORD
             Err(e) if e.code().0 as u32 == 0x8007_052B => Err(PdfError::Password.into()),
-            Err(_) => Err(PdfError::Unreadable.into()),
+            Err(e) => {
+                log::warn!("pdf: Windows' PDF engine did not open {}: {e:?}", path.display());
+                Err(PdfError::Unreadable.into())
+            }
         }
     }
 
@@ -78,10 +87,15 @@ impl Pdf {
 
     /// Renders page `index` (0-based) `width` pixels wide, on white.
     pub fn render(&self, index: u32, width: u32) -> anyhow::Result<Bgra> {
+        self.render_up_to(index, width, MAX_WIDTH)
+    }
+
+    /// [`render`](Self::render) with another widest width: pictures made from the pages ([`MAX_EXPORT_WIDTH`]).
+    pub fn render_up_to(&self, index: u32, width: u32, widest: u32) -> anyhow::Result<Bgra> {
         let page = self.doc.GetPage(index)?;
         let stream = InMemoryRandomAccessStream::new()?;
         let opts = PdfPageRenderOptions::new()?;
-        opts.SetDestinationWidth(width.clamp(16, MAX_WIDTH))?;
+        opts.SetDestinationWidth(width.clamp(16, widest))?;
         page.RenderWithOptionsToStreamAsync(&stream, &opts)?.join()?;
         let size = u32::try_from(stream.Size()?).map_err(|_| anyhow!("page image too large"))?;
         let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;

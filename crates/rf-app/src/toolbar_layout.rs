@@ -20,14 +20,14 @@ pub const GAP: &str = "gap";
 
 /// The left group in the ordinary look, as it always stood.
 /// (the three selection commands, issue 406, and the View menu's switches, issue 405, are off unless asked for, as Undo and Redo)
-pub const DEFAULT: [&str; 27] = [
-    "new", "newfolder", SEP, "cut", "copy", "paste", "rename", "share", "delete", "props", "edit", "terminal", "terminaladmin", "hidden", "extensions", "dual", "shelf", "refresh",
+pub const DEFAULT: [&str; 28] = [
+    "new", "newfolder", SEP, "cut", "copy", "paste", "rename", "share", "ferry", "delete", "props", "edit", "terminal", "terminaladmin", "hidden", "extensions", "dual", "shelf", "refresh",
     "undo", "redo", "selectall", "selectnone", "invertsel", "selectsame", "compress", "extract", "more",
 ];
 
 /// The left group in the Windows File Explorer look (Sort and View stand in it there, Properties at its end).
-pub const DEFAULT_EXPLORER: [&str; 30] = [
-    "new", "newfolder", SEP, "cut", "copy", "paste", "rename", "share", "delete", "edit", "terminal", "terminaladmin", "hidden", "extensions", "dual", "shelf", "refresh", "undo",
+pub const DEFAULT_EXPLORER: [&str; 31] = [
+    "new", "newfolder", SEP, "cut", "copy", "paste", "rename", "share", "ferry", "delete", "edit", "terminal", "terminaladmin", "hidden", "extensions", "dual", "shelf", "refresh", "undo",
     "redo", "selectall", "selectnone", "invertsel", "selectsame", "compress", "extract", SEP, "sort", "view", "more", "props",
 ];
 
@@ -119,6 +119,14 @@ pub fn tidy<T>(items: Vec<Option<T>>) -> Vec<Option<T>> {
     out
 }
 
+/// Whether the View button menu leaves out the switch `key` because that item is already pinned as a button of the command bar
+/// (discussion 2971): "hidden", "extensions", "dual" and "shelf" stand on the bar through `toolbar_extra`, and offering them in the
+/// menu too shows the same option twice. With the bar hidden nothing is pinned on it, so the menu keeps every switch (as the More
+/// menu does, issue 402).
+pub fn view_item_pinned(show_toolbar: bool, toolbar_extra: &[String], key: &str) -> bool {
+    show_toolbar && toolbar_extra.iter().any(|k| k == key)
+}
+
 /// How a button is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Look {
@@ -184,6 +192,26 @@ pub fn icon_px(size: crate::settings::ToolbarIconSize) -> f32 {
         crate::settings::ToolbarIconSize::Small => 14.0,
         crate::settings::ToolbarIconSize::Medium => 16.0,
         crate::settings::ToolbarIconSize::Large => 20.0,
+    }
+}
+
+#[cfg(test)]
+mod view_item_pinned_tests {
+    use super::view_item_pinned;
+
+    /// Discussion 2971: a View menu switch whose item is pinned to the toolbar is left out; unpinned, it is in the menu again.
+    #[test]
+    fn pinned_view_items_are_left_out_and_unpinned_ones_stay() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let all = ["hidden", "extensions", "dual", "shelf"];
+        for key in all {
+            assert!(!view_item_pinned(true, &s(&[]), key), "{key} unpinned: in the menu");
+            assert!(view_item_pinned(true, &s(&[key]), key), "{key} pinned: left out of the menu");
+        }
+        let pinned = s(&["hidden", "extensions", "dual", "shelf"]);
+        assert!(all.iter().all(|k| view_item_pinned(true, &pinned, k)), "all four pinned: all four left out");
+        assert!(!view_item_pinned(true, &pinned, "preview"), "a key that is not one of the four is not affected");
+        assert!(!view_item_pinned(false, &pinned, "hidden"), "the bar hidden: nothing is pinned on it, the menu keeps the switch");
     }
 }
 

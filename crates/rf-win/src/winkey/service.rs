@@ -65,6 +65,12 @@ pub type Deliver = Arc<dyn Fn(Posted) + Send + Sync>;
 pub trait KeyProbe: Send + Sync {
     /// Whether the key is down right now.
     fn down(&self, vk: u32) -> bool;
+    /// Whether the window in front belongs to a program the hook gets no keys from: one that runs elevated while this process does
+    /// not, or whose token this process may not read. Its keys reach the keyboard's state and never the hook, so a held key there
+    /// is no sign of a lost hook.
+    fn front_out_of_reach(&self) -> bool {
+        false
+    }
 }
 
 /// `GetAsyncKeyState`.
@@ -75,6 +81,10 @@ impl KeyProbe for SystemProbe {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
         // SAFETY: a plain query of the keyboard state.
         (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
+    }
+
+    fn front_out_of_reach(&self) -> bool {
+        crate::single_instance::front_out_of_reach()
     }
 }
 
@@ -171,6 +181,14 @@ pub struct KeyService<F: KeyFeed> {
     win_e: bool,
     /// Win+1 .. Win+9 are wanted (see `set_digits`).
     digits: bool,
+    /// Win+S and Win+Q are wanted (see `set_search`).
+    search: bool,
+    /// Win+A and Win+N are wanted (see `set_panels`).
+    panels: (bool, bool),
+    /// Ctrl+Shift+Esc is wanted (see `set_task_manager`).
+    task_manager: bool,
+    /// Alt+` is left to the program in front (see `set_grave_left`).
+    grave_left: bool,
     mask_failures_logged: u32,
     /// Consecutive beats at which the chord was held and the keyboard said Alt was up.
     chord_strikes: u8,
@@ -209,6 +227,10 @@ impl<F: KeyFeed> KeyService<F> {
             combos: false,
             win_e: false,
             digits: false,
+            search: false,
+            panels: (false, false),
+            task_manager: false,
+            grave_left: false,
             mask_failures_logged: 0,
             chord_strikes: 0,
             unanswered_strikes: 0,
@@ -245,7 +267,7 @@ impl<F: KeyFeed> KeyService<F> {
     /// removes everything when both are off. An error is a hook that could not be installed; the service keeps trying at its beats
     /// (within the limits above) as long as a setting is on.
     pub fn set_wanted(&mut self, win_key: bool, own_switcher: bool) -> anyhow::Result<()> {
-        if !win_key && !own_switcher && !self.win_e {
+        if !win_key && !own_switcher && !self.win_e && !self.task_manager {
             self.stop_because("both settings are off");
             return Ok(());
         }
@@ -263,6 +285,10 @@ impl<F: KeyFeed> KeyService<F> {
             shared.set_combos(self.combos);
             shared.set_win_e(self.win_e);
             shared.set_digits(self.digits);
+            shared.set_search(self.search);
+            shared.set_panels(self.panels.0, self.panels.1);
+            shared.set_task_manager(self.task_manager);
+            shared.set_grave_left(self.grave_left);
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let dispatcher = spawn_dispatcher(shared.clone(), stop.clone(), self.deliver.clone());
             // (the first beat, so that the hook does not start out failing open for a quarter of a second)
@@ -293,6 +319,50 @@ impl<F: KeyFeed> KeyService<F> {
         self.digits = on;
         if let Some(r) = &self.running {
             r.shared.set_digits(on);
+        }
+    }
+
+    /// Win+S and Win+Q open the dock's search (true) instead of Windows'. Works with the Windows key's layer, like the digits.
+    pub fn set_search(&mut self, on: bool) {
+        self.search = on;
+        if let Some(r) = &self.running {
+            r.shared.set_search(on);
+        }
+    }
+
+    /// Win+A and Win+N open the dock's control centre and notifications (true each) instead of Windows' Quick Settings and notification
+    /// panel. Works with the Windows key's layer, like the digits.
+    pub fn set_panels(&mut self, control_centre: bool, notifications: bool) {
+        self.panels = (control_centre, notifications);
+        if let Some(r) = &self.running {
+            r.shared.set_panels(control_centre, notifications);
+        }
+    }
+
+    /// Ctrl+Shift+Esc opens the interface's task manager (true) instead of Windows'. Needs no other switch: call before
+    /// [`set_wanted`](Self::set_wanted), which starts the hook for it, like [`set_win_e`](Self::set_win_e).
+    pub fn set_task_manager(&mut self, on: bool) {
+        self.task_manager = on;
+        if let Some(r) = &self.running {
+            r.shared.set_task_manager(on);
+        }
+    }
+
+    /// Alt+` is left to the program in front (true) instead of opening the switcher with the front app's windows. Kept across a
+    /// restart of the hook, like the other switches.
+    pub fn set_grave_left(&mut self, on: bool) {
+        self.grave_left = on;
+        if let Some(r) = &self.running {
+            r.shared.set_grave_left(on);
+        }
+    }
+
+    /// The clipboard panel is open (`true`): its arrows, Enter, Esc and Delete are taken by the layer and posted as `Posted::ClipKey`,
+    /// for a lease the heartbeat renews. `false` when it closes. Does nothing while the layer is not running.
+    pub fn set_clip_open(&mut self, on: bool) {
+        if let Some(r) = &self.running {
+            let now = r.shared.clock().now_ms();
+            r.shared.set_clip_open(on, now.saturating_add(super::shared::CLIP_LEASE_MS));
         }
     }
 
@@ -351,6 +421,13 @@ impl<F: KeyFeed> KeyService<F> {
             Some(Why::ThreadEnded)
         } else if stalled {
             Some(Why::Stall)
+        } else if self.probe.front_out_of_reach() {
+            // A program of a higher integrity level is in front (an elevated game, an installer): Windows gives the hook none of its
+            // keys, so Alt or the Windows key held there disagrees with the layer while the hook is fine. Counted as a lost hook, a game
+            // where Alt is held now and then installed it again five times within a minute and the layer was off for five minutes,
+            // Alt+Tab with it (FiveM, Discord 2026-12-14).
+            self.watchdog.clear();
+            None
         } else if self.watchdog.step(shared.believed(), actual) {
             Some(Why::Disagreement)
         } else if self.unanswered_strikes >= 2 {
@@ -373,6 +450,7 @@ impl<F: KeyFeed> KeyService<F> {
         if self.chord_strikes == 2 {
             log::warn!("keys: Alt was let go where the hook could not see it; the switcher is closed");
             shared.close_current_chord();
+            self.watchdog.clear();
             (self.deliver)(Posted::Lost);
         }
     }
@@ -418,8 +496,12 @@ impl<F: KeyFeed> KeyService<F> {
         self.installs.push(now);
         self.canary.stop();
         let (l, r) = (self.probe.down(VK_LWIN), self.probe.down(VK_RWIN));
-        let mut layer = KeyLayer::new(shared.clone(), self.mask.clone(), l, r).with_probe(self.probe.clone());
-        shared.set_believed(read_tracked(self.probe.as_ref()));
+        let (lalt, ralt) = (self.probe.down(VK_LMENU), self.probe.down(VK_RMENU));
+        let mut layer = KeyLayer::new(shared.clone(), self.mask.clone(), l, r).with_alt_held(lalt, ralt).with_probe(self.probe.clone());
+        shared.set_chord_held(false);
+        let _ = shared.take_reset();
+        let _ = shared.take_forget_alt();
+        shared.set_believed(Tracked { win: l || r, alt: lalt || ralt });
         // every event the hook is called for is counted in the shared state, against the canary's count at the beats
         let counted = shared.clone();
         let started = self.feed.start_raw(Box::new(move |k| {
@@ -523,6 +605,10 @@ mod tests {
     impl KeyProbe for SharedProbe {
         fn down(&self, vk: u32) -> bool {
             self.0.down(vk)
+        }
+
+        fn front_out_of_reach(&self) -> bool {
+            self.0.front_out_of_reach()
         }
     }
 
@@ -698,6 +784,20 @@ mod tests {
     }
 
     #[test]
+    fn a_key_held_in_a_window_the_hook_cannot_reach_is_no_lost_hook() {
+        let mut r = rig();
+        r.svc.set_wanted(true, true).unwrap();
+        r.clock.set(1_300);
+        assert_eq!(r.svc.heartbeat(false), Beat::Fine);
+        r.probe.set_out_of_reach(true);
+        r.probe.set(VK_LMENU, true); // Alt held in an elevated game: the keyboard shows it, the hook never saw it
+        for t in [3_500u64, 3_750, 4_000, 4_250] {
+            r.clock.set(t);
+            assert_eq!(r.svc.heartbeat(false), Beat::Fine, "at {t}");
+        }
+    }
+
+    #[test]
     fn a_long_stall_installs_the_hook_again() {
         let mut r = rig();
         r.svc.set_wanted(true, true).unwrap();
@@ -759,11 +859,12 @@ mod tests {
 
     #[test]
     fn a_chord_left_open_with_alt_up_on_the_keyboard_is_closed_after_two_beats_and_stops_swallowing() {
-        // Alt went down and came up where the hook cannot see (a window of a higher integrity level), and a Tab was seen in between
-        // with the "Alt is down" flag: the chord opens as held and its Alt release never comes. The keyboard says Alt is up.
+        // Alt went down, Tab opened the chord as held, and then Alt came up where the hook cannot see (a window of a higher
+        // integrity level): the Alt release never comes, while the keyboard says Alt is up.
         let mut r = rig();
         r.svc.set_wanted(false, true).unwrap();
         r.svc.heartbeat(false);
+        r.svc.feed_mut().push_raw(VK_LMENU, 0x38, LLKHF_ALTDOWN, true);
         assert!(r.svc.feed_mut().push_raw(VK_TAB, 0x0F, LLKHF_ALTDOWN, true), "opens");
         r.svc.feed_mut().push_raw(VK_TAB, 0x0F, LLKHF_ALTDOWN, false);
         r.clock.set(1_300);
@@ -775,6 +876,36 @@ mod tests {
         assert_eq!(got.last(), Some(&Posted::Lost), "{got:?}");
         // the chord is over without waiting for the interface: the arrow now passes
         assert!(!r.svc.feed_mut().push_raw(0x25, 0x4B, LLKHF_ALTDOWN, true));
+    }
+
+    #[test]
+    fn closing_a_held_chord_after_a_missed_alt_release_resyncs_believed_alt_without_reinstalling() {
+        let mut r = rig();
+        r.svc.set_wanted(false, true).unwrap();
+        r.svc.heartbeat(false);
+        r.svc.feed_mut().push_raw(VK_LMENU, 0x38, LLKHF_ALTDOWN, true);
+        r.probe.set(VK_LMENU, true);
+        assert!(r.svc.feed_mut().push_raw(VK_TAB, 0x0F, LLKHF_ALTDOWN, true), "opens");
+        r.svc.feed_mut().push_raw(VK_TAB, 0x0F, LLKHF_ALTDOWN, false);
+        // Wait for the dispatcher thread to deliver the opening Chord before watch_chord posts Lost on the main thread.
+        assert_eq!(wait_for(&r.got, 1).len(), 1);
+        // Alt is released where the hook does not see it.
+        r.probe.set(VK_LMENU, false);
+        for t in [1_300u64, 1_550, 1_800, 2_050] {
+            r.clock.set(t);
+            assert_eq!(r.svc.heartbeat(false), Beat::Fine, "at {t}");
+        }
+        assert!(!r.svc.shared().unwrap().believed().alt);
+        let got = wait_for(&r.got, 2);
+        assert_eq!(got.last(), Some(&Posted::Lost), "{got:?}");
+        // A later Alt press must still be tracked by the layer so holding it does not trigger Disagreement.
+        r.svc.feed_mut().push_raw(VK_LMENU, 0x38, LLKHF_ALTDOWN, true);
+        r.probe.set(VK_LMENU, true);
+        assert!(r.svc.shared().unwrap().believed().alt);
+        for t in [2_300u64, 2_550, 2_800] {
+            r.clock.set(t);
+            assert_eq!(r.svc.heartbeat(false), Beat::Fine, "at {t}");
+        }
     }
 
     #[test]
@@ -949,6 +1080,54 @@ mod tests {
             assert_eq!(r.svc.heartbeat(false), Beat::Fine, "at {t}");
         }
         assert_eq!(r.canary.lock().started(), 1, "the canary was not churned while the keyboard was quiet");
+    }
+
+    #[test]
+    fn reinstalling_while_a_chord_was_held_clears_stale_chord_state_so_no_phantom_lost_fires() {
+        let mut r = rig();
+        r.svc.set_wanted(false, true).unwrap();
+        r.svc.heartbeat(false);
+        r.svc.feed_mut().push_raw(VK_LMENU, 0x38, LLKHF_ALTDOWN, true);
+        r.probe.set(VK_LMENU, true);
+        assert!(r.svc.feed_mut().push_raw(VK_TAB, 0x0F, LLKHF_ALTDOWN, true));
+        assert!(r.svc.shared().unwrap().chord_held());
+        let _ = wait_for(&r.got, 1);
+        r.got.lock().clear();
+        // Force a reinstall (e.g. thread ended) while Alt is already released.
+        r.probe.set(VK_LMENU, false);
+        r.svc.feed_mut().stop();
+        r.clock.set(1_000 + MIN_GAP_MS + 10);
+        assert_eq!(r.svc.heartbeat(false), Beat::Reinstalled(Why::ThreadEnded));
+        assert!(!r.svc.shared().unwrap().chord_held(), "fresh layer starts with chord closed");
+        let _ = wait_for(&r.got, 1);
+        r.got.lock().clear();
+        // Subsequent beats with Alt up must NOT fire a phantom second Posted::Lost.
+        for t in [3_500u64, 3_750, 4_000] {
+            r.clock.set(t);
+            assert_eq!(r.svc.heartbeat(false), Beat::Fine, "at {t}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(r.got.lock().is_empty(), "unexpected phantom posts: {:?}", r.got.lock());
+    }
+
+    #[test]
+    fn reinstalling_while_alt_is_held_seeds_alt_so_releasing_it_does_not_loop_reinstalls() {
+        let mut r = rig();
+        r.svc.set_wanted(false, true).unwrap();
+        r.svc.heartbeat(false);
+        r.probe.set(VK_LMENU, true);
+        r.svc.feed_mut().stop();
+        r.clock.set(1_000 + MIN_GAP_MS + 10);
+        assert_eq!(r.svc.heartbeat(false), Beat::Reinstalled(Why::ThreadEnded));
+        assert!(r.svc.shared().unwrap().believed().alt);
+        // User releases Alt afterwards: the seeded layer must observe the release and clear believed.alt.
+        r.probe.set(VK_LMENU, false);
+        r.svc.feed_mut().push_raw(VK_LMENU, 0x38, 0, false);
+        assert!(!r.svc.shared().unwrap().believed().alt);
+        for t in [5_500u64, 5_750, 6_000] {
+            r.clock.set(t);
+            assert_eq!(r.svc.heartbeat(false), Beat::Fine, "at {t}");
+        }
     }
 
     #[test]

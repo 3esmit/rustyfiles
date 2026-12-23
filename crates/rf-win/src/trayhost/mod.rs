@@ -34,6 +34,7 @@
 //! What the tests never do (scanned in `scans` below): create a window, send or post a message, broadcast, start the host.
 
 pub mod adopt;
+pub mod appbar_server;
 pub mod clicks;
 pub mod core;
 pub mod fakes;
@@ -67,6 +68,7 @@ mod scans {
     fn sources() -> Vec<(&'static str, &'static str)> {
         vec![
             ("adopt.rs", include_str!("adopt.rs")),
+            ("appbar_server.rs", include_str!("appbar_server.rs")),
             ("own_icons.rs", include_str!("own_icons.rs")),
             ("clicks.rs", include_str!("clicks.rs")),
             ("core.rs", include_str!("core.rs")),
@@ -148,7 +150,7 @@ mod scans {
             let first = call.split(',').next().unwrap_or("").trim();
             assert!(["h", "me", "child"].contains(&first), "SetWindowPos on `{first}`");
         }
-        assert_eq!(calls, 3, "the raise, the window mirror and the child mirror");
+        assert_eq!(calls, 4, "the raise, the window mirror, the child mirror and the band in shell mode");
         // one ShowWindow, on our own window, only for the visible option
         assert_eq!(win.matches("ShowWindow(").count(), 1);
         assert!(win.contains("ShowWindow(hwnd, SW_SHOWNOACTIVATE)"));
@@ -159,8 +161,10 @@ mod scans {
         }
         // Explorer's windows are only ever sent messages that came to ours (the tray's through the relay, the taskband's as they
         // came to our taskband window), never a message of our own making
-        assert_eq!(win.matches("SendMessageTimeoutW(").count(), 2);
+        // the relay's wait, the relay's no-wait (a message that arrives while the thread waits), and the taskband's
+        assert_eq!(win.matches("SendMessageTimeoutW(").count(), 3);
         assert!(win.contains("SendMessageTimeoutW(h, raw.msg, WPARAM(raw.wparam), LPARAM(raw.lparam)"));
+        assert!(win.contains("SendMessageTimeoutW(h, raw.msg, WPARAM(raw.wparam), LPARAM(raw.lparam), SMTO_ABORTIFHUNG, 0, None)"));
         assert!(win.contains("SendMessageTimeoutW(hwnd_of(explorer), msg, wp, lp,"));
         assert!(win.contains("PostMessageW(Some(hwnd_of(explorer)), msg, wp, lp)"));
         // the broadcast is one call

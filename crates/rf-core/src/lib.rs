@@ -1,5 +1,6 @@
 //! rf-core: platform-independent model for rustyfiles (entries, sorting, filtering, navigation).
 
+pub mod cliphist;
 pub mod ical;
 pub mod addrcmd;
 pub mod entry;
@@ -14,7 +15,9 @@ pub mod navtree;
 pub mod openrules;
 pub mod organize;
 pub mod panecompare;
+pub mod treecompare;
 pub mod previewpane;
+pub mod freedesktop_trash;
 pub mod recycle_bin;
 pub mod propcols;
 pub mod rename;
@@ -62,3 +65,5 @@ pub fn read_config(path: &std::path::Path) -> std::io::Result<String> {
 pub mod desktop;
 pub mod textload;
 pub mod wintags;
+#[cfg(kani)]
+mod proofs;

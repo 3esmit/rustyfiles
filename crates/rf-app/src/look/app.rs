@@ -2,11 +2,14 @@
 //! rustyfiles'tan iletiler (`ipc::Msg`) ve isteğe bağlı sistem geneli klavye kancasıyla çalışır.
 //! rustyfiles'ın `settings.toml`'undan yalnız dil ve temayı okur, hiç yazmaz.
 
+use crate::settings::SettingsExt as _;
+#[cfg(target_os = "linux")]
+use crate::gpui_platform_windows;
 use gpui_kit::*;
 
 use super::config::LookSettings;
 use super::ipc::{Msg, ToApp, app_name};
-use super::{LookManager, ShowOpts};
+use super::{LookManager, ShowOpts, ToggleAction};
 
 /// Açılış argümanları: `--msg <ileti>` (rustyfiles), `--look <yol> [top,pin]` (komut satırı),
 /// `--background` (Windows'la başlama, ön ısıtma).
@@ -127,14 +130,13 @@ fn sync_tray(cx: &App) {
 fn handle(msg: Msg, cx: &mut App) {
     match msg {
         Msg::Show(p, o) => LookManager::show(p, o, cx),
-        Msg::Toggle(p) => {
-            if LookManager::is_visible(cx) {
-                LookManager::close(cx);
-            } else {
+        Msg::Toggle(p) => match LookManager::toggle_action_for(cx) {
+            ToggleAction::Close => LookManager::close(cx),
+            ToggleAction::Open | ToggleAction::Raise => {
                 super::system::app_source(cx);
                 super::system::show_filtered(p, ShowOpts::default(), cx);
             }
-        }
+        },
         Msg::Follow(p) => {
             if LookManager::is_visible(cx) {
                 LookManager::switch(p, cx);
@@ -167,14 +169,43 @@ fn handle(msg: Msg, cx: &mut App) {
         }
         Msg::Wake => {}
         Msg::TrayAgain => sync_tray(cx),
+        // (with a preview on screen it stays: closing that preview finds rustyfiles gone and leaves then, issue 440)
+        Msg::ParentGone => {
+            if !cx.global::<LookSettings>().stays_alone() && !LookManager::is_visible(cx) {
+                log::info!("look: the rustyfiles that started DirectLook has ended, and nothing else needs it: leaving");
+                handle(Msg::Quit, cx);
+            }
+        }
     }
 }
 
-/// directlook.exe
+/// The rustyfiles that started DirectLook (`--parent <pid>`, see `ipc::send`) is waited for on a thread of its own; when it ends,
+/// DirectLook leaves too unless it serves the whole system or shows a preview. Issue 440 made it leave when a preview closed with
+/// rustyfiles gone, but one that had shown nothing stayed for good after rustyfiles crashed or was ended (seven stayed behind seven
+/// ended test copies, 2026-12-13).
+fn watch_parent(args: &[String], tx: futures::channel::mpsc::UnboundedSender<Msg>) {
+    let Some(pid) = parent_of(args) else { return };
+    let _ = std::thread::Builder::new().name("look-parent".into()).spawn(move || {
+        rf_win::single_instance::wait_for_process(pid);
+        let _ = tx.unbounded_send(Msg::ParentGone);
+    });
+}
+
+/// The pid after `--parent`.
+fn parent_of(args: &[String]) -> Option<u32> {
+    let at = args.iter().position(|a| a == super::ipc::PARENT_ARG)?;
+    args.get(at + 1)?.parse().ok()
+}
+
+/// The first argument of rustyfiles.exe that runs DirectLook in it (rf-launcher's directlook.exe passes it on).
+pub const DISPATCH_ARG: &str = "--directlook";
+
+/// DirectLook: `rustyfiles.exe --directlook ...` (see [`DISPATCH_ARG`]).
 pub fn main() {
     // (not in the installation folder: see `rf_win::ownfolder`)
     rf_win::ownfolder::leave();
     crate::install_panic_log();
+    rf_win::fp_guard::install();
     rf_win::shell::suppress_critical_error_dialogs();
     rf_win::thumbs::keep_gdiplus_alive();
     // Into rustyfiles.log too, as the app's own lines (the file takes lines from several processes). WHY (issue 660): DirectLook has no
@@ -185,7 +216,9 @@ pub fn main() {
         .init();
     crate::background::DIRECTLOOK_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
 
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+    // (the tray icon is DirectLook's own: resource 2 of rustyfiles.exe, see rustyfiles.rc)
+    rf_win::tray::set_icon_resource(2);
+    let raw: Vec<String> = std::env::args().skip(1).skip_while(|a| a == DISPATCH_ARG).collect();
     let first = parse_args(&raw.iter().map(String::as_str).collect::<Vec<_>>());
     let _instance = match rf_win::single_instance::acquire_app(&app_name(), &first.encode()) {
         rf_win::single_instance::Role::Forwarded => return,
@@ -193,6 +226,7 @@ pub fn main() {
     };
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<Msg>();
     let _ = AGAIN.set(tx.clone());
+    watch_parent(&raw, tx.clone());
     {
         let tx = tx.clone();
         rf_win::single_instance::serve_app(&app_name(), move |m| {
@@ -208,6 +242,7 @@ pub fn main() {
 
     // (DirectLook opens on the card: the fast start is for the file manager's own window only, see `fast_start::before_app`)
     crate::fast_start::before_app(false);
+    gpui_platform_windows::hybrid::set_mode(crate::settings::start_renderer_mode(false));
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         rf_win::shell::mark_ui_thread();
         gpui_kit::init(cx);
@@ -221,6 +256,23 @@ pub fn main() {
         sync_tray(cx);
         // önizleme penceresi kapanınca DirectLook çalışmayı sürdürür (arka planda bekler)
         cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+        // A drive that is about to be ejected: a preview of a file on it closes (issue 4225: Windows' event log named directlook.exe
+        // beside rustyfiles.exe as holding the disk; the file shown, its folder's watch and the working directory are handles on it).
+        // The working directory is left by `rf_win::removal` itself.
+        {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<(char, std::sync::mpsc::Sender<()>)>();
+            rf_win::removal::start(move |letter, ack| {
+                let _ = tx.unbounded_send((letter, ack));
+            });
+            cx.spawn(async move |cx| {
+                use futures::StreamExt;
+                while let Some((letter, ack)) = rx.next().await {
+                    cx.update(|cx| LookManager::release_drive(letter, cx));
+                    let _ = ack.send(());
+                }
+            })
+            .detach();
+        }
         cx.on_window_closed(|cx, _| {
             if !LookManager::is_visible(cx) {
                 let stays = cx.global::<LookSettings>().stays_alone();
@@ -274,9 +326,21 @@ pub fn main() {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{PngSaves, parse_args};
+    use super::{PngSaves, parent_of, parse_args};
     use crate::look::ShowOpts;
     use crate::look::ipc::Msg;
+
+    /// The rustyfiles that started DirectLook is named after `--parent`, behind the message or `--background`; a start from Windows
+    /// or the command line has none, and the first argument still decides the message.
+    #[test]
+    fn the_parent_is_read_after_its_flag() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parent_of(&args(&["--background", "--parent", "4242"])), Some(4242));
+        assert_eq!(parent_of(&args(&["--msg", "x", "--parent", "7"])), Some(7));
+        assert_eq!(parent_of(&args(&["--background"])), None);
+        assert_eq!(parent_of(&args(&["--parent"])), None);
+        assert_eq!(parse_args(&["--background", "--parent", "4242"]), Msg::Wake);
+    }
 
     #[test]
     fn a_picker_quit_waits_for_every_pending_png_save() {

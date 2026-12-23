@@ -335,6 +335,11 @@ mod com {
                 .or_else(|| st.default_folder.clone())
                 .or(file_dir)
                 .or_else(|| unsafe { self.real.GetFolder() }.ok().and_then(|item| item_path(&item)));
+            // a folder that has gone (a drive that is not connected, a folder deleted since the app remembered it) would make the
+            // picker fail to open: start in the nearest folder that exists, as Windows' own dialog does (issue 589)
+            let folder = folder.and_then(|f| {
+                crate::proto::nearest_existing_folder(std::path::Path::new(&f), &|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned())
+            });
             Request {
                 mode,
                 multi: st.options.0 & FOS_ALLOWMULTISELECT.0 != 0,
@@ -439,9 +444,12 @@ mod com {
             // Windows' dialog tells its event sinks that its first folder is in place (OnFolderChange) as it opens. Firefox's input
             // protection (FileDialogInputProtector) refuses any OnFileOk that comes before that, or within its delay after it, with
             // S_FALSE: without this every pick in Firefox was refused (issue 116). Told now, before the user is asked.
+            // An app that takes a folder too is not told: after a folder change the JetBrains runtime takes a cancelled dialog
+            // for use the folder that was open, so cancelling in GoLand opened the starting folder as a project (issue 4300).
             {
                 let sinks: Vec<IFileDialogEvents> = self.st.borrow().sinks.iter().map(|(_, s)| s.clone()).collect();
-                if !sinks.is_empty()
+                if req.folder_label.is_empty()
+                    && !sinks.is_empty()
                     && let Ok(me) = self.to_interface::<IFileOpenDialog>().cast::<IFileDialog>()
                 {
                     for s in &sinks {
@@ -466,25 +474,33 @@ mod com {
                 crate::log(&format!("show: no answer from rustyfiles ({:?}), Windows' dialog", req.mode));
                 return unsafe { self.real.Show(Some(owner)) };
             };
-            if resp.windows {
-                // "Use Windows' dialog for this app": this time already (later ones are not wrapped at all, see the factory)
-                crate::log("show: the user chose Windows' dialog for this app");
-                return unsafe { self.real.Show(Some(owner)) };
-            }
-            if !resp.ok || resp.paths.is_empty() {
-                crate::log("show: cancelled");
-                return Err(ERROR_CANCELLED.to_hresult().into());
+            // A cancel is only the user's dismissal, and a success with no path is no answer at all (see `proto::pick_end`):
+            // neither may drop a selection as ERROR_CANCELLED (issue 2251).
+            match crate::proto::pick_end(Some(&resp), false) {
+                crate::proto::PickEnd::Windows => {
+                    if resp.windows {
+                        // "Use Windows' dialog for this app": this time already (later ones are not wrapped at all, see the factory)
+                        crate::log("show: the user chose Windows' dialog for this app");
+                    } else {
+                        crate::log("show: the answer named no file, Windows' dialog");
+                    }
+                    return unsafe { self.real.Show(Some(owner)) };
+                }
+                crate::proto::PickEnd::Cancelled => {
+                    crate::log("show: cancelled");
+                    return Err(ERROR_CANCELLED.to_hresult().into());
+                }
+                _ => {}
             }
             crate::log(&format!("show: {:?} picked {} item(s), {} event sink(s)", req.mode, resp.paths.len(), self.st.borrow().sinks.len()));
             {
                 let mut st = self.st.borrow_mut();
                 st.type_index = resp.filter_index.max(1);
                 st.file_name = std::path::Path::new(&resp.paths[0]).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                st.result = Some(resp.paths);
+                st.result = Some(resp.paths.clone());
             }
-            // The app may still refuse the choice: only S_FALSE from OnFileOk does that (it ends
-            // our dialog as cancelled). Anything else accepts, as in Windows' dialog: Chrome's
-            // sinks answer E_NOTIMPL, which windows-rs would report as an error.
+            // The app may still refuse the choice: only S_FALSE from OnFileOk does that. Anything else accepts, as in Windows'
+            // dialog: Chrome's sinks answer E_NOTIMPL, which windows-rs would report as an error.
             let me: IFileDialog = self.to_interface::<IFileOpenDialog>().cast()?;
             let sinks: Vec<IFileDialogEvents> = self.st.borrow().sinks.iter().map(|(_, s)| s.clone()).collect();
             // The folder the pick was made in is told first, as Windows' dialog tells every folder it goes to (OnFolderChanging).
@@ -504,6 +520,7 @@ mod com {
                     let _ = unsafe { (Interface::vtable(s).OnFolderChanging)(Interface::as_raw(s), Interface::as_raw(&me), Interface::as_raw(&item)) };
                 }
             }
+            let mut refused = false;
             for s in sinks {
                 let ok = || unsafe { (Interface::vtable(&s).OnFileOk)(Interface::as_raw(&s), Interface::as_raw(&me)) };
                 let mut hr = ok();
@@ -516,12 +533,18 @@ mod com {
                 }
                 if hr == S_FALSE {
                     crate::log("show: the app refused the choice in OnFileOk (S_FALSE)");
-                    self.st.borrow_mut().result = None;
-                    return Err(ERROR_CANCELLED.to_hresult().into());
+                    refused = true;
+                    break;
                 }
                 if hr != S_OK {
                     crate::log(&format!("show: OnFileOk answered {hr:?}, taken as accepted"));
                 }
+            }
+            if crate::proto::pick_end(Some(&resp), refused) == crate::proto::PickEnd::Refused {
+                // Windows' dialog stays open on a refusal: the pick is not ended as the user's cancel
+                self.st.borrow_mut().result = None;
+                crate::log("show: the app refused the pick, Windows' dialog");
+                return unsafe { self.real.Show(Some(owner)) };
             }
             Ok(())
         }
@@ -1256,17 +1279,79 @@ mod com {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        /// Issue 4300: an app that takes a folder too (the JetBrains runtime) is never told a folder
+        /// change before the picker. After that one it takes a cancelled dialog for use the folder
+        /// that was open. A plain app is still told, as Firefox needs it (issue 116).
+        #[implement(IFileDialogEvents)]
+        struct FolderTaker {
+            folder_changes: std::rc::Rc<std::cell::Cell<usize>>,
+            takes_folder: bool,
+        }
+
+        #[allow(non_snake_case)]
+        impl IFileDialogEvents_Impl for FolderTaker_Impl {
+            fn OnFileOk(&self, _: Ref<IFileDialog>) -> Result<()> {
+                Ok(())
+            }
+            fn OnFolderChanging(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<()> {
+                Ok(())
+            }
+            fn OnFolderChange(&self, _: Ref<IFileDialog>) -> Result<()> {
+                self.folder_changes.set(self.folder_changes.get() + 1);
+                Ok(())
+            }
+            fn OnSelectionChange(&self, pfd: Ref<IFileDialog>) -> Result<()> {
+                if self.takes_folder {
+                    let d = pfd.ok()?;
+                    let path = unsafe { d.GetCurrentSelection()?.GetDisplayName(SIGDN_FILESYSPATH)?.to_string()? };
+                    let label = if std::path::Path::new(&path).is_dir() { w!("Select Folder") } else { w!("Open") };
+                    unsafe { d.SetOkButtonLabel(label)? };
+                }
+                Ok(())
+            }
+            fn OnShareViolation(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<FDE_SHAREVIOLATION_RESPONSE> {
+                Ok(FDESVR_DEFAULT)
+            }
+            fn OnTypeChange(&self, _: Ref<IFileDialog>) -> Result<()> {
+                Ok(())
+            }
+            fn OnOverwrite(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<FDE_OVERWRITE_RESPONSE> {
+                Ok(FDEOR_DEFAULT)
+            }
+        }
+
+        #[test]
+        fn a_cancelled_pick_tells_no_folder_change_to_an_app_that_takes_a_folder() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            for (takes_folder, told) in [(true, 0), (false, 1)] {
+                let dialog: IFileOpenDialog = Dialog::new(false).unwrap().into();
+                let folder_changes = std::rc::Rc::new(std::cell::Cell::new(0));
+                let sink: IFileDialogEvents = FolderTaker { folder_changes: folder_changes.clone(), takes_folder }.into();
+                unsafe { dialog.Advise(&sink).unwrap() };
+                CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: false, paths: Vec::new(), filter_index: 1, windows: false }));
+                let shown = unsafe { dialog.Show(None) };
+                assert!(shown.is_err(), "a cancel stays a cancel");
+                assert_eq!(folder_changes.get(), told, "takes a folder: {takes_folder}");
+            }
+        }
+
         #[test]
         fn request_extracts_folder_from_absolute_file_name() {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             }
             let d = Dialog::new(true).unwrap();
-            let full_file = std::path::PathBuf::from(r"C:\Projects\AE\project.aep");
+            // a folder that exists: a folder that has gone starts in the nearest one that does (issue 589)
+            let folder = std::env::temp_dir().join(format!("rf-dialog-folder-{}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            let full_file = folder.join("project.aep");
             d.st.borrow_mut().file_name = full_file.to_string_lossy().into_owned();
             let req = d.request(HWND::default());
-            assert_eq!(req.folder, Some(r"C:\Projects\AE".to_string()));
+            assert_eq!(req.folder, Some(folder.to_string_lossy().into_owned()));
             assert_eq!(req.file_name, "project.aep");
+            let _ = std::fs::remove_dir_all(&folder);
         }
     }
 
@@ -1281,7 +1366,13 @@ mod com {
     ///   XAML's, while our window was up and the app's thread waited in Show). The same calls made by a plain program here pick and
     ///   return normally, so it is something of Terminal's XAML while its UI thread pumps inside our Show. Until that is found, Terminal
     ///   keeps Windows' dialog.
-    const UNTOUCHED: [&str; 3] = ["PickerHost.exe", "SLDWORKS.exe", "WindowsTerminal.exe"];
+    /// * dia.exe: Dia from the Store showed no dialog at all on an upload button while the wrapper was in between (issue 2979). Edge
+    ///   on the same PC opened rustyfiles fine. The reporter put dia.exe on the Windows dialog list by hand and uploads worked again.
+    ///   Until the wrapper works inside Dia it keeps the Windows dialog.
+    /// * reaper.exe: REAPER closed with no crash log on Ctrl+S in a new project while the dialog was on (1.3.0-beta.1, Windows 11 24H2
+    ///   26100.9711, Discord "Reaper crash when this setting is on", 2026-12-16), and saved normally with the dialog off. REAPER is not
+    ///   here to find where it fails, so until then it keeps the Windows dialog.
+    const UNTOUCHED: [&str; 5] = ["PickerHost.exe", "SLDWORKS.exe", "WindowsTerminal.exe", "dia.exe", "reaper.exe"];
 
     /// Modules other programs put into every app that hook Windows' dialog object: where one is loaded, the app gets Windows' own
     /// class straight from comdlg32.dll (not even our factory), so the object it hooks is the one it expects.

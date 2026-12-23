@@ -99,15 +99,26 @@ impl NoticeView {
     pub fn begin(&mut self, cx: &mut Context<Self>) {
         self.started = Instant::now();
         if self.popup.is_none() && self.hwnd != 0 {
-            crate::glass::keep_out_of_capture(self.hwnd);
-            self.popup = Some(PopupGlass::start_panel(self.hwnd, self.dark));
+            // (the Dock panels' way, as the Alt+Tab switcher took in issue 2249: with the Dock's "Solid background" there is no glass
+            // and no capture exclusion either, so the notice shows in recordings like the other panels; issue 2349)
+            if !crate::dock::look::plain() {
+                crate::glass::keep_out_of_capture(self.hwnd);
+            }
+            self.popup = Some(PopupGlass::start_dock_panel(self.hwnd, self.dark));
             self._watch = Some(glass_watch::watch(cx, |t: &mut NoticeView| t.popup.as_mut()));
         }
         let timer = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(200)).await;
-                // (a reading holds the notice like a save: its answer is shown on it)
-                let Ok(over) = this.update(cx, |t, _| plan::notice_expired(t.started.elapsed().as_millis() as u64, t.hovered, t.saving || t.reading())) else { break };
+                // (a reading holds the notice like a save: its answer is shown on it. The toolkit's hover can stay on when the notice
+                // comes up under a pointer that then leaves without a move over it, and the notice then stayed for good: Discord,
+                // 2026-12-19/20, the fix hypersnip 0.1.3 got; so the pointer's place is asked as well)
+                let Ok(over) = this.update(cx, |t, _| {
+                    let hovered = t.hovered && rf_win::snip::place::cursor_over(t.hwnd);
+                    plan::notice_expired(t.started.elapsed().as_millis() as u64, hovered, t.saving || t.reading())
+                }) else {
+                    break;
+                };
                 if over {
                     cx.update(super::close_notice);
                     break;
@@ -218,7 +229,7 @@ impl NoticeView {
 impl Render for NoticeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = Look::of(Palette { mix: if self.dark { 0.0 } else { 1.0 } });
-        let fill = glass_watch::panel_fill(self.dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
+        let fill = glass_watch::dock_panel_fill(self.dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
         let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
         let headline = plan::headline(&self.outcome);
         let text_line = self.text.as_ref().and_then(text_headline);
@@ -228,6 +239,7 @@ impl Render for NoticeView {
         let mark = if good { L::Check } else { L::X };
         h_flex()
             .id("snip-notice")
+            .font_family(super::ui_font(cx))
             .size_full()
             .bg(fill)
             .px(px(12.))

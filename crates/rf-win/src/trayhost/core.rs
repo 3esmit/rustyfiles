@@ -62,6 +62,9 @@ pub struct Core {
     clock: Box<dyn Clock>,
     /// Log lines still allowed for requests about icons the host never saw ([`UNKNOWN_LINES`] at the start).
     unknown_lines_left: AtomicU32,
+    /// Answers the taskbar's own questions of `SHAppBarMessage` when there is no Explorer to pass them to (shell mode, issue 4468).
+    /// Given by the window code ([`Core::set_appbar_server`]); the tests give none, so they never read this PC's screen.
+    appbar: std::sync::OnceLock<Box<dyn super::appbar_server::AppBarServer + Send + Sync>>,
 }
 
 /// How many requests about unknown icons are described in the log in one run: enough to name every owner of a first run (it counted
@@ -79,7 +82,12 @@ struct Own {
 
 impl Core {
     pub fn new(shared: Arc<Shared>, cfg: CoreConfig, relay: Box<dyn Relay>, pixels: Box<dyn IconPixels>, owners: Arc<dyn OwnerSend>, clock: Box<dyn Clock>) -> Core {
-        Core { shared, cfg, relay, pixels, owners, clock, unknown_lines_left: AtomicU32::new(UNKNOWN_LINES) }
+        Core { shared, cfg, relay, pixels, owners, clock, unknown_lines_left: AtomicU32::new(UNKNOWN_LINES), appbar: std::sync::OnceLock::new() }
+    }
+
+    /// See the `appbar` field. Set once, before the window exists.
+    pub fn set_appbar_server(&self, server: Box<dyn super::appbar_server::AppBarServer + Send + Sync>) {
+        let _ = self.appbar.set(server);
     }
 
     pub fn config(&self) -> CoreConfig {
@@ -124,7 +132,16 @@ impl Core {
             }
         };
         // Step 3: our own handling. The sender is still waiting for our return, so its picture is still there.
-        let own = self.guarded(|| self.own_step(early_parse.unwrap_or_else(|| parse_copydata(dw_data, bytes)), verdict)).flatten();
+        let parsed = early_parse.unwrap_or_else(|| parse_copydata(dw_data, bytes));
+        // (shell mode: nobody else can tell a program where the taskbar is; issue 4468)
+        let served = match (&relayed, &parsed) {
+            (Relayed::NoTarget, Ok(TrayRequest::AppBar(req))) if !self.cfg.log_only => match self.appbar.get() {
+                Some(server) => self.guarded(|| super::appbar_server::answer(server.as_ref(), req)).flatten(),
+                None => None,
+            },
+            _ => None,
+        };
+        let own = self.guarded(|| self.own_step(parsed, verdict)).flatten();
         match relayed {
             // The one answer of Explorer's that is not passed back: its NO to an add of an icon it already has, when that icon is
             // NEW to us. The start broadcast makes every running program add its icon again; for the program that add is the first
@@ -133,8 +150,11 @@ impl Core {
             // unknown here, the icon got the messages of version 0, and its menu never opened (issue 22). Told "yes", the program
             // goes on to `NIM_SETVERSION`, which Explorer accepts for the icon it holds, and both lists agree.
             Relayed::Done(Outcome::Delivered(0)) if own.is_some_and(|o| o.new_icon) && !self.cfg.answer_first_add_as_explorer => 1,
+            // A forward that did not wait (a message delivered while this thread already waited for Explorer) has no answer
+            // from Explorer: the sender gets what a tray of our own would say, as if there were no Explorer at all.
+            Relayed::Done(Outcome::Posted) => isize::from(own.is_some_and(|o| o.answer)),
             Relayed::Done(outcome) => reply_for(outcome),
-            Relayed::NoTarget => isize::from(own.is_some_and(|o| o.answer)),
+            Relayed::NoTarget => served.unwrap_or_else(|| isize::from(own.is_some_and(|o| o.answer))),
         }
     }
 
@@ -600,6 +620,18 @@ mod tests {
             r.core.on_copydata(DW_NOTIFY_ICON, &block(&req(Nim::Modify, d)), raw());
             assert_eq!(r.core.shared.snapshot().icons[0].tip, "later", "{o:?}");
         }
+    }
+
+    #[test]
+    fn a_message_passed_on_without_waiting_is_answered_by_the_model() {
+        // A nested relay passes the message on without waiting (relay.rs), so Explorer's answer never comes back.
+        let r = rig(Some(200), CoreConfig::default());
+        r.relay.set_outcome(Outcome::Posted);
+        let add = icon_block(Nim::Add, 1, 1, nif::MESSAGE, 0);
+        assert_eq!(r.core.on_copydata(DW_NOTIFY_ICON, &add, raw()), 1, "a new icon: the add worked at this tray");
+        assert_eq!(r.core.on_copydata(DW_NOTIFY_ICON, &add, raw()), 0, "the same icon again");
+        assert_eq!(r.core.on_copydata(DW_NOTIFY_ICON, &icon_block(Nim::Modify, 1, 1, nif::TIP, 0), raw()), 1);
+        assert_eq!(r.core.on_copydata(DW_NOTIFY_ICON, &icon_block(Nim::Modify, 9, 9, nif::TIP, 0), raw()), 0);
     }
 
     #[test]

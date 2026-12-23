@@ -1,0 +1,64 @@
+# cargo-deny: what the dependency tree may hold. Run `cargo deny check` (CI runs it on every pull request).
+# Why: rustyfiles is MIT, so a crate that is only GPL or AGPL must never come in by accident (a dependency of a dependency
+# included); known vulnerable crate versions are caught before a release; and a crate pulled in twice in two versions is shown.
+
+[graph]
+# the Windows build and the others the code is built for (the Linux port and the macOS app share crates)
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+]
+all-features = false
+
+[advisories]
+# vulnerabilities always fail; a crate whose author stopped maintaining it is listed below once it was looked at
+ignore = [
+    # ttf-parser: unmaintained, no successor release; it comes in through GPUI's text stack (cosmic-text, fontdb) and resvg
+    { id = "RUSTSEC-2026-0192", reason = "no maintained replacement yet; pulled in by gpui and resvg" },
+    # chrono: unmaintained, no successor release; date formatting in rf-core, rf-archive and the app
+    { id = "RUSTSEC-2026-0543", reason = "no maintained replacement yet; replacing it is its own change" },
+]
+
+[licenses]
+# permissive licenses, and MPL-2.0 (copyleft per file only: our code stays MIT). No GPL, LGPL-only or AGPL.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+    "CC0-1.0",
+    "BSL-1.0",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+    "bzip2-1.0.6",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+# the workspace's own crates are not published
+ignore = true
+
+[bans]
+# two versions of one crate cost build time and size: shown, not failed
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = [
+    "https://github.com/gelenmedya/rf-gpui",
+    "https://github.com/storytold/filmcraft",
+    # GPUI's own git dependencies (font loading, the Linux input method)
+    "https://github.com/zed-industries/font-kit",
+    "https://github.com/zed-industries/xim-rs.git",
+]

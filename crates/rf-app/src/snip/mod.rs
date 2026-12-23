@@ -123,9 +123,52 @@ fn work_end(cx: &mut App) {
 /// `--snip`: the process is only this. Called once the application runs.
 pub fn run_standalone(cx: &mut App) {
     STANDALONE.store(true, Ordering::Relaxed);
-    start(cx);
+    // (the hand-over to HyperSnip is decided here and now: this process has nothing else to do, and `start`'s hand-over runs on a task
+    // that `ended` below would not wait for, so the process ended before HyperSnip was started)
+    if cx.try_global::<Settings>().is_some_and(|s| s.hypersnip_snip) && hand_to_hypersnip() {
+        cx.quit();
+        return;
+    }
+    start_own(cx);
     // (nothing started: nothing to wait for)
     ended(cx);
+}
+
+/// Win+Shift+S as a registered hotkey too, while the keyboard layer takes the Windows-key chords (no Explorer is the shell).
+///
+/// WHY: the layer's hook runs without administrator rights, and Windows does not give such a hook the keys pressed while a program
+/// running as administrator is in front (UIPI). With Explorer the shell that only meant Windows' own snipping tool answered; with no
+/// Explorer nothing did, and Win+Shift+S did nothing over an elevated window. A hotkey registered with Windows is answered whatever
+/// is in front. The two never both fire: when the hook sees the chord it swallows the S, and Windows never matches the hotkey.
+/// Registering waits for the hotkey thread's answer, so it is done off the interface thread.
+pub fn set_backup_hotkey(on: bool, cx: &mut App) {
+    static WANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let want = if on { 2 } else { 1 };
+    if WANT.swap(want, std::sync::atomic::Ordering::Relaxed) == want {
+        return;
+    }
+    if on {
+        static ROUTED: std::sync::Once = std::sync::Once::new();
+        ROUTED.call_once(|| {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+            rf_win::hotkey::set_third_handler(move || {
+                let _ = tx.unbounded_send(());
+            });
+            cx.spawn(async move |cx| {
+                use futures::StreamExt;
+                while rx.next().await.is_some() {
+                    log::info!("win+shift+s: the registered hotkey answered (the keyboard hook did not see the chord)");
+                    cx.update(start);
+                }
+            })
+            .detach();
+        });
+    }
+    let _ = std::thread::Builder::new().name("snip-hotkey".into()).spawn(move || {
+        if let Err(e) = rf_win::hotkey::set_third(on.then_some("win-shift-s")) {
+            log::warn!("win+shift+s could not be registered as a hotkey: {e:?}");
+        }
+    });
 }
 
 /// Starts a snip after `wait` (the control centre's button: its panel is put away first, so that it is not in the picture).
@@ -137,9 +180,59 @@ pub fn start_after(wait: Duration, cx: &mut App) {
     .detach();
 }
 
-/// Starts a snip: the screen is captured on a thread, then the overlay opens. An overlay that is already up is closed and the snip
-/// begins again; nothing is done while a picture is being taken or a copy is being made.
+/// A snip is being handed to HyperSnip (its program is being looked for and started): a second press meanwhile is not a second
+/// hand-over.
+static HANDING: AtomicBool = AtomicBool::new(false);
+
+/// HyperSnip's id in `addons.json`.
+pub const HYPERSNIP_ADDON: &str = "hypersnip";
+
+/// Starts a snip. With the HyperSnip add-on installed (and its switch on, as it is once installed) the snip is HyperSnip's: Win+Shift+S,
+/// the control centre's button and `--snip` all start `hypersnip.exe --snip`, which asks a running HyperSnip or takes one snip itself.
+/// Looking for the program and starting it happen off the interface thread; if either fails the built-in snip runs as before, so the
+/// keys never do nothing.
 pub fn start(cx: &mut App) {
+    let wanted = cx.try_global::<Settings>().is_some_and(|s| s.hypersnip_snip);
+    if !wanted {
+        return start_own(cx);
+    }
+    if HANDING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let handed = cx.background_executor().spawn(async { hand_to_hypersnip() }).await;
+        cx.update(|cx| {
+            HANDING.store(false, Ordering::Relaxed);
+            if !handed {
+                start_own(cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Starts `hypersnip.exe --snip` when the add-on is installed; false when it is not, or did not start.
+fn hand_to_hypersnip() -> bool {
+    let Some(exe) = crate::addons::program(HYPERSNIP_ADDON) else {
+        // (a warning, not a note: the switch is on, so the user expects HyperSnip, and the log must say why the built-in came)
+        log::warn!("snip: HyperSnip is not installed where rustyfiles looks ({:?}), the built-in snip runs", crate::addons::root());
+        return false;
+    };
+    match std::process::Command::new(&exe).arg("--snip").spawn() {
+        Ok(_) => {
+            log::info!("snip: handed to HyperSnip");
+            true
+        }
+        Err(e) => {
+            log::warn!("snip: HyperSnip did not start ({e}), the built-in snip runs");
+            false
+        }
+    }
+}
+
+/// The built-in snip: the screen is captured on a thread, then the overlay opens. An overlay that is already up is closed and the
+/// snip begins again; nothing is done while a picture is being taken or a copy is being made.
+fn start_own(cx: &mut App) {
     let had_session = close_session(cx).is_some();
     if busy_for_start(cx) {
         log::info!("snip: one is already going on");
@@ -200,6 +293,11 @@ fn fail(why: &str, monitors: &[Monitor], cx: &mut App) {
     open_notice(finish::Made::failed(why), on, monitors, cx);
 }
 
+/// Whether a capture or an interactive snip overlay is currently active.
+pub fn active(cx: &App) -> bool {
+    CAPTURING.load(Ordering::Relaxed) || cx.has_global::<Session>()
+}
+
 /// A snip may start unless a picture is being taken, an overlay is up or a copy is being made (a notice does not hold one back).
 fn busy_for_start(cx: &App) -> bool {
     CAPTURING.load(Ordering::Relaxed) || WORKING.load(Ordering::Relaxed) > 0 || cx.has_global::<Session>()
@@ -258,7 +356,7 @@ fn begin(captured: Captured, cx: &mut App) {
         let (x, y, w, h) = crate::shell::cover::logical_bounds(m.rect, m.scale);
         let opts = hidden_popup(x, y, w, h, display_of(m, &infos, cx), WindowBackgroundAppearance::Opaque);
         let (st, image) = (state.clone(), sources[i].image.clone());
-        match cx.open_window(opts, move |_, cx| cx.new(|cx| OverlayView::new(i, st, image, cx))) {
+        match cx.open_window_sync(opts, move |_, cx| cx.new(|cx| OverlayView::new(i, st, image, cx))) {
             Ok(h) => {
                 if let Ok(hwnd) = h.update(cx, |_, window, _| crate::look::window::hwnd_of(window)) {
                     placed.push((hwnd, m.rect));
@@ -279,7 +377,7 @@ fn begin(captured: Captured, cx: &mut App) {
     let toolbar_hwnd_and_handle = {
         let opts = hidden_popup(bx, by, bw, bh, display_of(&monitors[on], &infos, cx), WindowBackgroundAppearance::Transparent);
         let st = state.clone();
-        match cx.open_window(opts, move |window, cx| cx.new(|cx| ToolbarView::new(st, window, cx))) {
+        match cx.open_window_sync(opts, move |window, cx| cx.new(|cx| ToolbarView::new(st, window, cx))) {
             Ok(h) => h.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).ok().map(|hwnd| (hwnd, h)),
             Err(e) => {
                 log::warn!("snip: the toolbar could not be made: {e:#}");
@@ -297,7 +395,9 @@ fn begin(captured: Captured, cx: &mut App) {
         log::warn!("snip: the Escape hook could not be installed; Escape cancels but also reaches the program underneath");
     }
     let started = Instant::now();
-    let mut guard = plan::SessionWatch::new(rf_win::snip::place::foreground(), rf_win::snip::place::screen_signature());
+    let fg0 = rf_win::snip::place::foreground();
+    let fg0_ours = fg0 != 0 && rf_win::snip::place::is_ours(fg0);
+    let mut guard = plan::SessionWatch::new_with_ours(fg0, fg0_ours, rf_win::snip::place::screen_signature());
     let esc = cx.spawn(async move |cx| {
         let mut watch = plan::EscWatch::default();
         loop {
@@ -314,7 +414,8 @@ fn begin(captured: Captured, cx: &mut App) {
                 // nothing else ends an overlay nobody is looking at
                 let fg = rf_win::snip::place::foreground();
                 let ours = fg != 0 && rf_win::snip::place::is_ours(fg);
-                if let Some(why) = guard.check(started.elapsed().as_millis() as u64, fg, ours, rf_win::snip::place::screen_signature()) {
+                let dragging = cx.try_global::<Session>().is_some_and(|s| s.state.read(cx).model.dragging());
+                if let Some(why) = guard.check_drag(started.elapsed().as_millis() as u64, fg, ours, dragging, rf_win::snip::place::screen_signature()) {
                     log::info!("snip: ended by the watch: {why:?}");
                     cancel(cx);
                     return false;
@@ -391,6 +492,20 @@ pub fn cancel(cx: &mut App) {
     }
 }
 
+/// The typeface the snip's windows write in: the one chosen in Settings (as the file manager's windows do), else the component
+/// theme's. In the Dock's process that theme is the Dock's own (Segoe UI Variable), so the setting is read first (2026-12-15: "the
+/// snip does not have rustyfiles' chosen font").
+pub(crate) fn ui_font(cx: &App) -> gpui::SharedString {
+    crate::themes::font()
+        .or_else(|| cx.try_global::<Settings>().and_then(|s| s.font.clone()))
+        .map(|f| {
+            // (the built-in Inal Sans is loaded only where it is asked for; this process may not have applied the app's theme)
+            crate::ui_font::prepare(&f, cx);
+            f.into()
+        })
+        .unwrap_or_else(|| gpui_kit::component::theme::Theme::global(cx).font_family.clone())
+}
+
 /// The user took `region` (device px of the virtual screen): the overlay goes away at once and the rest happens on a thread.
 fn take(region: Rect, cx: &mut App) {
     let Some(session) = close_session(cx) else { return };
@@ -401,6 +516,9 @@ fn take(region: Rect, cx: &mut App) {
     drop(session);
     let on = plan::notice_monitor(&region, &monitors);
     let autosave = cx.try_global::<Settings>().is_some_and(|s| s.snip_autosave);
+    if cx.try_global::<Settings>().is_some_and(|s| s.snip_sound) {
+        rf_win::sound::shutter();
+    }
     work_begin();
     let (tx, rx) = futures::channel::oneshot::channel();
     let spawned = std::thread::Builder::new().name("rf-snip-copy".into()).spawn(move || {
@@ -436,7 +554,7 @@ fn open_notice(made: finish::Made, on: usize, monitors: &[Monitor], cx: &mut App
     let rect = plan::notice_rect(m, &work);
     let (x, y, w, h) = crate::shell::cover::logical_bounds(rect, m.scale);
     let opts = hidden_popup(x, y, w, h, display_of(m, &infos, cx), WindowBackgroundAppearance::Transparent);
-    let handle = match cx.open_window(opts, move |window, cx| cx.new(|cx| NoticeView::new(made, window, cx))) {
+    let handle = match cx.open_window_sync(opts, move |window, cx| cx.new(|cx| NoticeView::new(made, window, cx))) {
         Ok(h) => h,
         Err(e) => {
             log::warn!("snip: the notice could not be made: {e:#}");
@@ -487,6 +605,13 @@ pub fn settings_cards(p: &crate::theme::Palette, s: &Settings) -> Vec<AnyElement
             Some(t!("Kapalıyken alıntı yalnızca panoya kopyalanır; bildirimdeki Kaydet düğmesi onu elle kaydeder. Açıkken her alıntı ayrıca Ekran alıntısı YYYY-AA-GG SSddss.png adıyla kaydedilir. Ekran alıntısı Explorer çalışmıyorken Win+Shift+S ile (Windows tuşu anahtarı açıkken), Dock'un denetim merkezindeki düğmeyle ya da rustyfiles.exe --snip ile başlar.")),
             crate::settings_view::sw("snip-autosave", p, s.snip_autosave, |s, v| s.snip_autosave = v),
         ),
+        crate::settings_view::card(
+            p,
+            L::Camera,
+            t!("Alıntı alınınca ses çal"),
+            Some(t!("Bir alan seçip bırakınca kısa, yumuşak bir ses duyulur.")),
+            crate::settings_view::sw("snip-sound", p, s.snip_sound, |s, v| s.snip_sound = v),
+        ),
     ]
 }
 
@@ -514,6 +639,7 @@ mod tests {
     fn the_settings_card_is_off_by_default_and_changes_its_own_field() {
         let mut s = Settings::default();
         assert!(!s.snip_autosave, "nothing changes for a user who does not ask");
+        assert!(s.snip_sound, "the snip sound is on until turned off");
         s.snip_autosave = true;
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["snip_autosave"], true);

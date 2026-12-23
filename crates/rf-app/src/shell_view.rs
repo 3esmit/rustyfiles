@@ -1,7 +1,9 @@
 //! Shell folders without a file-system path (an MTP phone, Phone Link's mobile devices):
 //! copying items out and the notice for what a first, read-only version leaves out.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rf_win::shellfolder::ShellChild;
 
@@ -11,13 +13,6 @@ use crate::t;
 pub fn read_only_notice(cx: &mut gpui_kit::App) {
     crate::status_center::start(cx, t!("Bu klasör salt okunur").to_string(), |_| {
         Err(anyhow::anyhow!(t!("Telefon gibi cihazlardaki öğeler burada değiştirilemez; kopyalayıp başka bir klasöre yapıştırabilirsiniz.")))
-    });
-}
-
-/// The same for an SFTP server, whose first version only browses (issue 1379): opening, copying and changing come with transfers.
-pub fn sftp_read_only_notice(cx: &mut gpui_kit::App) {
-    crate::status_center::start(cx, t!("This SFTP folder can only be browsed").to_string(), |_| {
-        Err(anyhow::anyhow!(t!("Opening, copying and changing files on an SFTP server come in a later version.")))
     });
 }
 
@@ -163,9 +158,53 @@ pub fn copy_ftp(cx: &mut gpui_kit::App, items: Vec<(String, bool)>, cut: bool) {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let dest = crate::archive_view::temp_root().join(format!("ftp-{stamp:x}"));
         std::fs::create_dir_all(&dest)?;
+        // What did not come down stays where it is: a cut deletes on the server only the items that arrived whole (#1716: a folder
+        // holding `File.txt` and `file.txt`, or a name Windows cannot use, was deleted though part of it never arrived).
         let mut real = Vec::new();
+        let mut fetched = Vec::new();
+        let mut whole = Vec::new();
+        let mut not_here: Vec<String> = Vec::new();
+        // An SFTP cut can be pasted on its own server before its items are all down: the paste moves them there at once and this
+        // download stops (`take_pending_server_cut`; #1716: a large folder cut to be moved on the server came down whole first).
+        let moved = Arc::new(AtomicBool::new(false));
+        if cut && seq != 0 && items.iter().all(|(u, _)| rf_win::sftp::is_sftp(Path::new(u))) {
+            let urls = items.iter().map(|(u, _)| u.clone()).collect();
+            pending_cuts().lock().unwrap().push(PendingCut { urls, seq, moved: moved.clone() });
+        }
+        let stop = || moved.load(Ordering::SeqCst);
+        let mut failed = None;
         for (url, is_dir) in &items {
-            real.push(rf_win::ftp::download_into(url, *is_dir, &dest)?);
+            match rf_win::remote::download_checked(url, *is_dir, &dest, &stop) {
+                Ok(f) => {
+                    if f.left_out.is_empty() {
+                        whole.push((url.clone(), *is_dir));
+                    }
+                    not_here.extend(f.left_out);
+                    fetched.push(url.clone());
+                    real.push(f.path);
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::AlreadyExists) => not_here.push(e.to_string()),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        pending_cuts().lock().unwrap().retain(|c| !Arc::ptr_eq(&c.moved, &moved));
+        if stop() {
+            // (moved on the server by a paste: what came down is not needed)
+            let _ = std::fs::remove_dir_all(&dest);
+            return Ok(true);
+        }
+        if let Some(e) = failed {
+            return Err(e.into());
+        }
+        let left = (!not_here.is_empty()).then(|| {
+            let what = if cut { t!("Not copied, left on the server:") } else { t!("Not copied:") };
+            anyhow::anyhow!("{what} {}", not_here.join(", "))
+        });
+        if real.is_empty() {
+            return Err(left.unwrap_or_else(|| anyhow::anyhow!("clipboard")));
         }
         if rf_win::clipboard::sequence() != seq {
             return Ok(true);
@@ -178,17 +217,81 @@ pub fn copy_ftp(cx: &mut gpui_kit::App, items: Vec<(String, bool)>, cut: bool) {
         });
         let ours = rx.recv().map_err(|_| anyhow::anyhow!("clipboard"))??;
         if cut {
+            // (an SFTP cut pasted on the same server is moved there instead, `take_server_cut`: then nothing is deleted here)
+            // (a move on the server takes each item whole, so all that was fetched may go; the copies on this PC may lack a part)
+            if fetched.iter().all(|u| rf_win::sftp::is_sftp(Path::new(u))) {
+                server_cuts().lock().unwrap().push(ServerCut { copies: real.clone(), urls: fetched, moved: moved.clone() });
+            }
             std::thread::spawn(move || {
+                let copies = real.clone();
+                let flag = moved.clone();
                 delete_once_moved(real, ours, move || {
-                    for (url, is_dir) in &items {
-                        rf_win::ftp::delete(url, *is_dir)?;
+                    if flag.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    for (url, is_dir) in &whole {
+                        rf_win::remote::delete(url, *is_dir)?;
                     }
                     Ok(())
-                })
+                });
+                server_cuts().lock().unwrap().retain(|c| c.copies != copies);
             });
         }
-        Ok(true)
+        // (the rest is on the clipboard; the status line names what is not)
+        left.map_or(Ok(true), Err)
     });
+}
+
+/// An SFTP cut whose items are still coming down: the addresses, the clipboard's sequence number once the cut emptied it (anything
+/// copied since changes it, and the cut is not what a paste pastes any more), and whether a paste moved the items on the server.
+struct PendingCut {
+    urls: Vec<String>,
+    seq: u32,
+    moved: Arc<AtomicBool>,
+}
+
+fn pending_cuts() -> &'static Mutex<Vec<PendingCut>> {
+    static CUTS: OnceLock<Mutex<Vec<PendingCut>>> = OnceLock::new();
+    CUTS.get_or_init(Default::default)
+}
+
+/// A paste into the SFTP folder `dir_url` while the last thing cut, on that same server, is still coming down: the items' addresses,
+/// and the cut is taken (its download stops and leaves nothing on the clipboard). The paste moves the items on the server.
+pub fn take_pending_server_cut(dir_url: &str) -> Option<Vec<String>> {
+    let now = rf_win::clipboard::sequence();
+    let mut cuts = pending_cuts().lock().unwrap();
+    let i = cuts.iter().position(|c| c.seq == now && !c.moved.load(Ordering::SeqCst) && c.urls.iter().all(|u| rf_win::sftp::same_server(u, dir_url)))?;
+    let cut = cuts.remove(i);
+    cut.moved.store(true, Ordering::SeqCst);
+    Some(cut.urls)
+}
+
+/// An SFTP cut waiting for its paste: the temp `copies` on the clipboard, the items' addresses, and whether a paste on the same
+/// server moved the items there itself (then the originals are not deleted).
+struct ServerCut {
+    copies: Vec<PathBuf>,
+    urls: Vec<String>,
+    moved: Arc<AtomicBool>,
+}
+
+fn server_cuts() -> &'static Mutex<Vec<ServerCut>> {
+    static CUTS: OnceLock<Mutex<Vec<ServerCut>>> = OnceLock::new();
+    CUTS.get_or_init(Default::default)
+}
+
+/// A paste of `pasted` (the clipboard's files) into the SFTP folder `dir_url`: when they are the copies of a cut made on that same
+/// server, the items' addresses, and the cut is taken: from now on its originals are not deleted by the copies going away. The
+/// paste then moves the items on the server (`rf_win::sftp::move_into`) and removes the copies.
+pub fn take_server_cut(pasted: &[PathBuf], dir_url: &str) -> Option<Vec<String>> {
+    let cuts = server_cuts().lock().unwrap();
+    let cut = cuts.iter().find(|c| {
+        c.copies.len() == pasted.len()
+            && c.copies.iter().all(|p| pasted.contains(p))
+            && c.urls.iter().all(|u| rf_win::sftp::same_server(u, dir_url))
+            && !c.moved.load(Ordering::SeqCst)
+    })?;
+    cut.moved.store(true, Ordering::SeqCst);
+    Some(cut.urls.clone())
 }
 
 /// Waits (up to an hour) for a paste to move the temp `copies` of a cut away, then deletes the originals (`delete_originals`). Gives up
@@ -237,6 +340,26 @@ fn copy_to_temp(items: &[ShellChild]) -> anyhow::Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A paste on the server where items were cut, while they still come down, takes the cut once; on another server, or after
+    /// something else was copied, it does not (#1716).
+    #[test]
+    fn a_cut_still_coming_down_is_moved_by_a_paste_on_its_own_server_only() {
+        let now = rf_win::clipboard::sequence();
+        let moved = Arc::new(AtomicBool::new(false));
+        let stale = Arc::new(AtomicBool::new(false));
+        let urls = vec!["sftp://me@pending-test/a/big".to_string()];
+        pending_cuts().lock().unwrap().push(PendingCut { urls: vec!["sftp://me@stale-test/x".into()], seq: now.wrapping_add(1), moved: stale.clone() });
+        pending_cuts().lock().unwrap().push(PendingCut { urls: urls.clone(), seq: now, moved: moved.clone() });
+        assert_eq!(take_pending_server_cut("sftp://me@stale-test/y"), None, "something was copied since that cut");
+        assert_eq!(take_pending_server_cut("sftp://me@other-test/b"), None, "another server");
+        assert!(!moved.load(Ordering::SeqCst));
+        assert_eq!(take_pending_server_cut("sftp://me@pending-test/b"), Some(urls), "its own server");
+        assert!(moved.load(Ordering::SeqCst), "the download is told to stop");
+        assert_eq!(take_pending_server_cut("sftp://me@pending-test/b"), None, "taken once");
+        pending_cuts().lock().unwrap().retain(|c| !Arc::ptr_eq(&c.moved, &stale));
+        assert!(!stale.load(Ordering::SeqCst));
+    }
 
     /// Items inside a `.zip` have no file-system path, like a phone's: `copy_to_temp` pulls them
     /// out into a temp folder and returns real files; items with a path pass through.

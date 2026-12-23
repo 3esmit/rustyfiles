@@ -502,9 +502,15 @@ enum Sent {
 }
 
 fn open_pipe(w: &[u16], access: u32) -> Result<HANDLE, HRESULT> {
-    unsafe {
+    let h = unsafe {
         CreateFileW(PCWSTR(w.as_ptr()), access, FILE_SHARE_NONE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None).map_err(|e| e.code())
+    }?;
+    // a pipe of this name served by another account is no first instance of ours: nothing goes to it (`server_is_this_user`)
+    if !crate::single_instance::server_is_this_user(h) {
+        let _ = unsafe { CloseHandle(h) };
+        return Err(windows::Win32::Foundation::E_FAIL);
     }
+    Ok(h)
 }
 
 /// Lets the first instance (the server of the pipe) take the foreground. This process was started by whoever is in front (Explorer,

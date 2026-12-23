@@ -11,6 +11,9 @@
 //!   panel's height, [`step_home`] moves the keyboard cursor through the grid and the recommended entries, [`WheelPager`] turns the
 //!   wheel's smooth stream of small steps into one page at a time.
 //! * THE PANEL'S SIZE. 642 x 720 logical px at most; [`panel_height`] never lets it be taller than the room above the island.
+//!   Settings can make the panel a percent of that ([`dims`]): its width goes by whole columns of tiles (a tile keeps its size, more
+//!   or fewer stand side by side), its height by the percent, and a taller panel shows more rows. The functions ending in `_in` take
+//!   those measures; the ones without are the panel at 100 %.
 
 use super::startlist::Move;
 
@@ -56,6 +59,39 @@ pub const ROWS: usize = 3;
 /// The pinned grid's rows when there is nothing recommended and the grid takes the room.
 pub const ROWS_ROOMY: usize = 5;
 
+/// A pinned tile's width: what six of them and the two sides make of the panel's width.
+pub const CELL_W: f32 = (PANEL_W - 2.0 * SIDE_PAD) / COLS as f32;
+
+/// The sizes Settings offers, percent. One step is one column of tiles (a column is 15.2 % of the panel's width).
+pub const SIZE_CHOICES: [u8; 6] = [70, 85, 100, 115, 130, 145];
+
+/// The panel's measures at the size the user chose.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dims {
+    /// The pinned grid's width in tiles.
+    pub cols: usize,
+    /// The panel's width: the columns and the two sides.
+    pub w: f32,
+    /// The panel's height when the screen has the room for it.
+    pub max_h: f32,
+    /// Rows of tiles a panel taller than 720 has room for beyond the usual ones.
+    pub extra_rows: usize,
+}
+
+/// The panel as it always was: 100 %.
+pub const DIMS: Dims = Dims { cols: COLS, w: PANEL_W, max_h: PANEL_MAX_H, extra_rows: 0 };
+
+/// The panel's measures at `percent` of its usual size (held to 70..=145; a value Settings does not offer, written into the file
+/// by hand, goes to the nearest whole column). The height is the percent itself; the width is whole columns, never under four.
+pub fn dims(percent: u8) -> Dims {
+    let (lo, hi) = (SIZE_CHOICES[0], SIZE_CHOICES[SIZE_CHOICES.len() - 1]);
+    let p = f32::from(percent.clamp(lo, hi)) / 100.0;
+    let cols = ((COLS as f32 * p).round() as usize).max(4);
+    let max_h = (PANEL_MAX_H * p).round();
+    let extra_rows = ((max_h - PANEL_MAX_H) / TILE_H).floor().max(0.0) as usize;
+    Dims { cols, w: cols as f32 * CELL_W + 2.0 * SIDE_PAD, max_h, extra_rows }
+}
+
 /// What the panel spends on its frame whatever it shows: the top, the search field, the gap under it, the line and the bottom row.
 const CHROME_H: f32 = TOP_PAD + SEARCH_H + SECTION_GAP + DIVIDER_H + FOOTER_H;
 
@@ -70,7 +106,12 @@ pub fn room_above(glass_top: i32, work_top: i32, scale: f32, gap: f32) -> f32 {
 /// The panel's height for `room` logical px above the island: 720 where there is room, else all the room (never more: a panel that is
 /// taller than the room above the island would cover it, or leave the screen). At least 1.
 pub fn panel_height(room: f32) -> f32 {
-    if room.is_nan() { PANEL_MAX_H } else { room.clamp(1.0, PANEL_MAX_H) }
+    panel_height_in(DIMS, room)
+}
+
+/// [`panel_height`] for a panel of the size `d`: its own height where there is room, else all the room.
+pub fn panel_height_in(d: Dims, room: f32) -> f32 {
+    if room.is_nan() { d.max_h } else { room.clamp(1.0, d.max_h) }
 }
 
 // ---------------------------------------------------------------- the pages
@@ -175,9 +216,16 @@ pub fn page_room(h: f32, notice: bool) -> f32 {
 /// gives up a row (down to two), then "Önerilenler" (down to one row), then the grid down to one row, and last "Önerilenler" itself.
 /// Without recommended entries the grid takes the room, up to five rows, as many as the pins need.
 pub fn home_layout(h: f32, pins: usize, recs: usize) -> HomeLayout {
+    home_layout_in(DIMS, h, pins, recs)
+}
+
+/// [`home_layout`] for a panel of the size `d`: its columns, and on a panel taller than usual as many more rows of tiles as the
+/// pins need and the extra height holds (the grid never has fewer rows than the usual panel's for that).
+pub fn home_layout_in(d: Dims, h: f32, pins: usize, recs: usize) -> HomeLayout {
     let body = (h - CHROME_H).max(0.0);
     let mut rec_rows = recs.min(REC_MAX).div_ceil(REC_COLS);
-    let mut rows = if rec_rows == 0 { pins.div_ceil(COLS).clamp(ROWS, ROWS_ROOMY) } else { ROWS };
+    let most = if rec_rows == 0 { ROWS_ROOMY } else { ROWS } + d.extra_rows;
+    let mut rows = pins.div_ceil(d.cols).clamp(ROWS, most);
     while pinned_cost(rows) + rec_cost(rec_rows) > body {
         if rows > 2 {
             rows -= 1;
@@ -191,8 +239,21 @@ pub fn home_layout(h: f32, pins: usize, recs: usize) -> HomeLayout {
             break;
         }
     }
-    let per_page = rows * COLS;
+    let per_page = rows * d.cols;
     HomeLayout { rows, per_page, pages: pins.div_ceil(per_page).max(1), rec_rows }
+}
+
+/// Page the pins rather than squeezing the alphabetical list out of the overview.
+pub fn overview_layout(h: f32, pins: usize) -> HomeLayout {
+    overview_layout_in(DIMS, h, pins)
+}
+
+/// [`overview_layout`] for a panel of the size `d`.
+pub fn overview_layout_in(d: Dims, h: f32, pins: usize) -> HomeLayout {
+    let max_rows = ((h - CHROME_H - HEAD_H * 2.0 - SECTION_GAP - 126.0) / TILE_H).floor().clamp(0.0, 2.0 + d.extra_rows as f32) as usize;
+    let rows = pins.div_ceil(d.cols).min(max_rows.max(1));
+    let per_page = rows.max(1) * d.cols;
+    HomeLayout { rows, per_page, pages: pins.div_ceil(per_page).max(1), rec_rows: 0 }
 }
 
 /// The page a pinned app (its index among the pins) is on.
@@ -226,7 +287,14 @@ pub enum Spot {
 /// Page Down and Page Up turn the grid's pages; Left and Right run along the pins page after page, and between the two columns of
 /// the recommended entries.
 pub fn step_home(cur: Option<Spot>, mv: Move, page: usize, per_page: usize, pins: usize, recs: usize) -> Option<Spot> {
-    let per_page = per_page.max(COLS);
+    step_home_in(COLS, cur, mv, page, per_page, pins, recs)
+}
+
+/// [`step_home`] in a grid `cols` tiles wide.
+#[allow(clippy::too_many_arguments)]
+pub fn step_home_in(cols: usize, cur: Option<Spot>, mv: Move, page: usize, per_page: usize, pins: usize, recs: usize) -> Option<Spot> {
+    let cols = cols.max(1);
+    let per_page = per_page.max(cols);
     let first = || if pins > 0 { Some(Spot::Pin(page_range(page, per_page, pins).start)) } else if recs > 0 { Some(Spot::Rec(0)) } else { None };
     let Some(cur) = cur else {
         return match mv {
@@ -245,14 +313,14 @@ pub fn step_home(cur: Option<Spot>, mv: Move, page: usize, per_page: usize, pins
             Some(match mv {
                 Move::Left => Spot::Pin(i.saturating_sub(1)),
                 Move::Right => Spot::Pin((i + 1).min(pins - 1)),
-                Move::Up => Spot::Pin(if i % per_page >= COLS { i - COLS } else { i }),
+                Move::Up => Spot::Pin(if i % per_page >= cols { i - cols } else { i }),
                 Move::Down => {
-                    if (i / COLS + 1) * COLS < page_end {
+                    if (i / cols + 1) * cols < page_end {
                         // (a partial last row: its last tile)
-                        Spot::Pin((i + COLS).min(page_end - 1))
+                        Spot::Pin((i + cols).min(page_end - 1))
                     } else if recs > 0 {
                         // under the grid's left half the left column, under its right half the right one
-                        Spot::Rec(if recs > 1 && (i % COLS) >= COLS / 2 { 1 } else { 0 })
+                        Spot::Rec(if recs > 1 && (i % cols) >= cols / 2 { 1 } else { 0 })
                     } else {
                         Spot::Pin(i)
                     }
@@ -287,8 +355,8 @@ pub fn step_home(cur: Option<Spot>, mv: Move, page: usize, per_page: usize, pins
                         // the grid's bottom row of the shown page, under the column the entry was in
                         let start = page_range(page, per_page, pins).start;
                         let end = (start + per_page).min(pins);
-                        let bottom = start + (per_page / COLS - 1) * COLS;
-                        Spot::Pin((bottom + (j % REC_COLS) * (COLS / 2) + COLS / 4).min(end - 1))
+                        let bottom = start + (per_page / cols - 1) * cols;
+                        Spot::Pin((bottom + (j % REC_COLS) * (cols / 2) + cols / 4).min(end - 1))
                     } else {
                         Spot::Rec(j)
                     }
@@ -388,6 +456,15 @@ mod tests {
         assert_eq!(room_above(100, 60, 1.0, 8.0), 32.0);
         assert_eq!(room_above(50, 60, 1.0, 8.0), 0.0, "no room is no negative room");
         assert_eq!(room_above(500, 0, 0.0, 8.0), 492.0, "a scale that was not read is 100 %");
+    }
+
+    #[test]
+    fn overview_pages_pins_to_keep_the_apps_visible() {
+        assert_eq!(overview_layout(720.0, 0).rows, 0);
+        let normal = overview_layout(720.0, 23);
+        assert_eq!((normal.rows, normal.per_page, normal.pages, normal.rec_rows), (2, 12, 2, 0));
+        let short = overview_layout(400.0, 23);
+        assert_eq!((short.rows, short.per_page, short.pages), (1, 6, 4));
     }
 
     #[test]
@@ -654,5 +731,46 @@ mod tests {
         assert!(with_notice.height() < whole.height());
         // at 720 the slack covers it and nothing changes
         assert_eq!(home_layout(page_room(720.0, true), 30, 6), home_layout(720.0, 30, 6));
+    }
+
+    /// Settings' size of the panel (`dims`): the width goes by whole columns, a taller panel shows more rows when the pins need them,
+    /// and 100 % answers as the panel always did.
+    #[test]
+    fn the_panel_at_another_size_goes_by_whole_columns_and_shows_more_rows() {
+        assert_eq!(dims(100), DIMS);
+        // one step of Settings is one column, and the width is the percent to within one in a hundred
+        assert_eq!(SIZE_CHOICES.map(|p| dims(p).cols), [4, 5, 6, 7, 8, 9]);
+        for p in SIZE_CHOICES {
+            let d = dims(p);
+            assert!((d.w / PANEL_W * 100.0 - f32::from(p)).abs() < 1.0, "{p} %: {} wide", d.w);
+            assert_eq!(d.max_h, (PANEL_MAX_H * f32::from(p) / 100.0).round());
+        }
+        // a value written by hand: held to what is offered, and to the nearest column
+        assert_eq!(dims(0), dims(70));
+        assert_eq!(dims(255), dims(145));
+        assert_eq!(dims(120).cols, 7);
+        for (h, pins, recs) in [(720.0, 0, 6), (720.0, 40, 0), (500.0, 13, 4), (300.0, 2, 6)] {
+            assert_eq!(home_layout_in(DIMS, h, pins, recs), home_layout(h, pins, recs));
+            assert_eq!(overview_layout_in(DIMS, h, pins), overview_layout(h, pins));
+        }
+        // 130 %: eight columns, 936 high, room for two more rows: taken when the pins need them, not otherwise
+        let d = dims(130);
+        assert_eq!((d.cols, d.max_h, d.extra_rows), (8, 936.0, 2));
+        let few = home_layout_in(d, d.max_h, 10, 6);
+        assert_eq!((few.rows, few.per_page, few.rec_rows), (3, 24, 3));
+        let many = home_layout_in(d, d.max_h, 60, 6);
+        assert_eq!((many.rows, many.per_page, many.pages, many.rec_rows), (5, 40, 2, 3));
+        assert!(many.height() <= d.max_h);
+        // 70 %: four columns, 504 high: the page still fits and still shows both sections
+        let d = dims(70);
+        let small = home_layout_in(d, d.max_h, 10, 6);
+        assert_eq!((small.rows, small.per_page, small.pages, small.rec_rows), (2, 8, 2, 1));
+        assert!(small.height() <= d.max_h);
+        // the keyboard moves by the grid's own width
+        assert_eq!(step_home_in(8, Some(Spot::Pin(1)), Move::Down, 0, 24, 30, 0), Some(Spot::Pin(9)));
+        assert_eq!(step_home_in(4, Some(Spot::Pin(5)), Move::Up, 0, 12, 30, 0), Some(Spot::Pin(1)));
+        // the room above the island still wins
+        assert_eq!(panel_height_in(dims(130), 2000.0), 936.0);
+        assert_eq!(panel_height_in(dims(130), 800.0), 800.0);
     }
 }

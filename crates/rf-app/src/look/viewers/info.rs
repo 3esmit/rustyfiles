@@ -350,7 +350,7 @@ impl Render for InfoView {
             }
         }
         if let Some(e) = &self.entry {
-            if e.modified_ms > 0 {
+            if e.modified_ms != 0 {
                 lines.push(line(&p, t!("Değiştirme"), format::datetime(e.modified_ms)));
             }
         }

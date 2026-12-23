@@ -18,6 +18,7 @@ impl StartView {
     /// `size` is the picture's side, `text` the name's size and `gap` the space between them, logical px.
     pub(super) fn account(&self, size: f32, text: f32, gap: f32, pal: Palette) -> Div {
         let initial = self.user.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+        let letter = size * 13.0 / 28.0;
         let picture = match &self.avatar {
             // (the radius is on the picture itself: a parent's overflow_hidden clips to a rectangle and would leave it square)
             Some(img) => div().size(px(size)).flex_shrink_0().child(gpui_kit::img(img.clone()).size(px(size)).rounded_full()).into_any_element(),
@@ -29,9 +30,11 @@ impl StartView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(size * 13.0 / 28.0))
+                .text_size(px(letter))
                 .text_color(pal.text_secondary().hsla())
-                .child(initial)
+                // Centring puts the line's ascent and descent in the middle, not the capital: in Segoe UI a capital stands 0.064 em
+                // low (ascent 1.079, descent 0.251, capitals 0.700 em), so it is lifted by that much (issue 2332, measured by svqeh).
+                .child(div().relative().top(px(-letter * 0.064)).child(initial))
                 .into_any_element(),
         };
         h_flex().flex_1().min_w_0().gap(px(gap)).items_center().child(picture).child(div().min_w_0().truncate().text_size(px(text)).child(self.user.clone()))
@@ -132,8 +135,12 @@ impl StartView {
         let w = layout.field_width(grow);
         let k = layout.field_k;
         let secondary = pal.text_secondary().hsla();
-        let word = self.input.read(cx).value().is_empty().then(|| {
-            div().absolute().left_0().top_0().bottom_0().flex().items_center().text_size(px(14. * k)).text_color(secondary).child(placeholder_for(FieldAt::Bottom))
+        // The word stands only where the field has room for it (issue 4995). As a round button
+        // the field is only as wide as the logo and the word ran out of the pill and under the
+        // pinned launchers.
+        let word_text = placeholder_for(FieldAt::Bottom);
+        let word = (self.input.read(cx).value().is_empty() && search_word_fits(w / k, word_text)).then(|| {
+            div().absolute().left_0().top_0().bottom_0().flex().items_center().text_size(px(14. * k)).text_color(secondary).child(word_text)
         });
         h_flex()
             .absolute()
@@ -145,6 +152,7 @@ impl StartView {
             .gap(px(plan::FIELD_GAP * k))
             .items_center()
             .rounded_full()
+            .overflow_hidden()
             .bg(pal.field_fill().hsla())
             .opacity(alpha)
             .child(Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).flex_shrink_0().text_color(secondary))
@@ -157,5 +165,26 @@ impl StartView {
                         .child(gpui_kit::component::Sizable::with_size(crate::text_menu::input(&self.input).appearance(false), gpui_kit::component::Size::Size(px(16. * k)))),
                 ),
             )
+    }
+}
+
+/// Whether the search word fits in a field of `field_units` dock units (issue 4995). The room
+/// left for text is the field less its two pads and the search picture and the gap after it.
+/// A letter is counted at the full text size so the word never stands wider than its room.
+fn search_word_fits(field_units: f32, word: &str) -> bool {
+    let room = field_units - 2.0 * plan::FIELD_PAD_X - plan::FIELD_ICON - plan::FIELD_GAP;
+    word.chars().count() as f32 * 14.0 <= room
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_word_fits;
+    use crate::dock::plan;
+
+    #[test]
+    fn the_search_word_stands_in_the_field_and_not_in_the_round_button() {
+        assert!(!search_word_fits(plan::SEARCH_BUTTON, "Rechercher"), "the round button holds the picture alone");
+        assert!(!search_word_fits(120.0, "Rechercher"), "a field still widening holds no word it cannot fit");
+        assert!(search_word_fits(plan::SEARCH_W, "Rechercher"), "the full field holds the word");
     }
 }

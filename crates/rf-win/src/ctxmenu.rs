@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, E_POINTER, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::System::Com::{CoTaskMemFree, IServiceProvider, IServiceProvider_Impl};
+use windows::Win32::System::Com::{IDataObject, CoTaskMemFree, IServiceProvider, IServiceProvider_Impl};
 use windows::Win32::System::Ole::IObjectWithSite;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
@@ -35,6 +35,14 @@ pub enum MenuOutcome {
     /// The shell's own command was NOT run: it opens File Explorer itself, which the Explorer catch then closes, so File Explorer
     /// flashed up for a moment before rustyfiles (Discord, 2026-12-07).
     OpenLocation(PathBuf),
+    /// "New > Folder" of the shell's own New menu, chosen in a folder's menu that the app has its own rows for. The shell's command
+    /// was NOT run: it makes the folder but has no list of ours to open a rename box in, so the app makes it (issue 2544: with the
+    /// classic Windows menu, a new folder from the right-click New menu came without its name box).
+    NewFolder,
+    /// An item of the shell's own New menu that makes a file ("New > Text Document", a Word document...), chosen in a folder's menu
+    /// that the app has its own rows for. Windows' command ran and made the file named here, but it has no list of ours to open a
+    /// rename box in, so the app opens its own (issue 2544: New > Folder did, New > Text Document did not).
+    NewFile(PathBuf),
 }
 
 /// App-provided entries shown above the shell's items. `id` is returned in `MenuOutcome::Custom`.
@@ -73,7 +81,12 @@ fn folder(path: &Path) -> anyhow::Result<IShellFolder> {
 }
 
 fn menu_for_items(owner: HWND, items: &[PathBuf]) -> anyhow::Result<IContextMenu> {
-    let Some(parent) = items.first().and_then(|p| p.parent()) else { return ui_object_for_items(owner, items) };
+    // A network share (`\\server\share`) or a drive root has no `Path::parent`, and through the folder there was then no menu at all
+    // ("no parent"): the share's menu had no "Show more options" and no "Map network drive…" (issue 4689). One goes through its parent
+    // in the shell (the server, This PC), several through the desktop with their full ID lists.
+    let Some(parent) = items.first().and_then(|p| p.parent()) else {
+        return if items.len() == 1 { menu_for_one(owner, &items[0]) } else { menu_across_folders(owner, items) };
+    };
     if items.iter().all(|p| p.parent() == Some(parent)) {
         match ui_object_for_items(owner, items) {
             Ok(cm) => return Ok(cm),
@@ -148,6 +161,13 @@ fn ui_object_for_items<T: Interface>(owner: HWND, items: &[PathBuf]) -> anyhow::
     let desktop = unsafe { windows::Win32::UI::Shell::SHGetDesktopFolder()? };
     let full: Vec<*const ITEMIDLIST> = abs.iter().map(|p| p.0 as *const _).collect();
     Ok(unsafe { desktop.GetUIObjectOf(owner, &full, None)? })
+}
+
+/// The shell's data object for `items` (their `CF_HDROP`, the shell's own formats): what an
+/// `IAssocHandler::Invoke` (see `crate::openwith`) and a context menu are built from. Call on a
+/// shell STA thread.
+pub fn data_object_for(items: &[PathBuf]) -> anyhow::Result<IDataObject> {
+    ui_object_for_items(HWND::default(), items)
 }
 
 /// Bound through the item's real parent in the shell namespace, so drive roots (`C:\`,
@@ -407,11 +427,29 @@ static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// The folder a command of `target`'s menu runs in, as Explorer gives it: the items' folder, or the folder itself for its empty area.
 /// Without it a command line that works on the current folder ("Run with PowerShell", a script reading files beside it) ran in
 /// rustyfiles' own working folder (issue 290).
+///
+/// A single selected folder is its own: a registry verb written for folder items takes the selected folder from `%V`
+/// ("Open with Code", "Open with Zed"), and the shell can expand `%V` from this directory instead of from the item. With the
+/// folder above it there, those verbs opened the folder being viewed rather than the selected one (issue 4387). Files, several
+/// items and a folder's empty area keep the folder that contains them.
 fn working_dir(target: &ShellTarget) -> Option<PathBuf> {
+    // (the metadata is read only for a one-item selection: a single file's folder, or a folder itself. When it cannot be read
+    // there is no directory to name — guessing the folder above it was the wrong folder of issue 4387.)
+    let one = |p: &Path| match std::fs::metadata(p) {
+        Ok(meta) if meta.is_dir() => Some(p.to_path_buf()),
+        Ok(_) => p.parent().map(Path::to_path_buf),
+        Err(e) => {
+            log::debug!("working_dir: {p:?}: {e}; no directory");
+            None
+        }
+    };
     match target {
-        ShellTarget::Items(items) => items.first().and_then(|p| p.parent()).map(Path::to_path_buf),
-        // (a drive root has no parent: it is its own folder)
-        ShellTarget::One(item) => Some(item.parent().map_or_else(|| item.clone(), Path::to_path_buf)),
+        ShellTarget::Items(items) => match items.as_slice() {
+            [item] => one(item),
+            _ => items.first().and_then(|p| p.parent()).map(Path::to_path_buf),
+        },
+        // (a drive root has no parent and is its own folder: metadata says so, as for any folder)
+        ShellTarget::One(item) => one(item),
         ShellTarget::Background(dir) => Some(dir.clone()),
     }
 }
@@ -531,27 +569,31 @@ pub fn build_deferring(owner: HWND, target: &ShellTarget) -> anyhow::Result<(u64
 /// Fills the submenus [`build_deferring`] left for later in session `session`: (their [`ShellItem::deferred`] number, their
 /// items). Call on the shell STA thread, after `build_deferring`.
 pub fn fill_deferred(session: u64) -> anyhow::Result<Vec<(u8, Vec<ShellItem>)>> {
-    SESSIONS.with(|v| {
+    // The session's parts are copied out and SESSIONS is let go before any handler runs: a handler that pumps messages (the same
+    // reason `keep_session` drops outside the borrow) can re-enter `build` and `keep_session`, and that borrow_mut panicked with
+    // "already borrowed" while this one was held (issue 4630, right click on an app of shell:AppsFolder, "Show more options").
+    let (cm, deferred, ext) = SESSIONS.with(|v| {
         let v = v.borrow();
         let s = v.iter().find(|s| s.id == session).ok_or_else(|| anyhow::anyhow!("menu session expired"))?;
-        let cm3: Option<IContextMenu3> = s.cm.cast().ok();
-        let cm2: Option<IContextMenu2> = s.cm.cast().ok();
-        let mut out = Vec::new();
-        for (k, &(pos, sub)) in s.deferred.iter().enumerate() {
-            unsafe {
-                init_submenu(cm3.as_ref(), cm2.as_ref(), sub, pos);
-                let mut children = read_menu(&s.cm, cm3.as_ref(), cm2.as_ref(), sub, 1, None);
-                trim_separators(&mut children);
-                if let Some(ext) = &s.ext {
-                    unplate_app_icons(&mut children, ext);
-                }
-                out.push((k as u8, children));
+        Ok::<_, anyhow::Error>((s.cm.clone(), s.deferred.clone(), s.ext.clone()))
+    })?;
+    let cm3: Option<IContextMenu3> = cm.cast().ok();
+    let cm2: Option<IContextMenu2> = cm.cast().ok();
+    let mut out = Vec::new();
+    for (k, &(pos, sub)) in deferred.iter().enumerate() {
+        unsafe {
+            init_submenu(cm3.as_ref(), cm2.as_ref(), sub, pos);
+            let mut children = read_menu(&cm, cm3.as_ref(), cm2.as_ref(), sub, 1, None);
+            trim_separators(&mut children);
+            if let Some(ext) = &ext {
+                unplate_app_icons(&mut children, ext);
             }
+            out.push((k as u8, children));
         }
-        // a submenu filled now may have loaded handlers of its own: kept loaded as well (issue 605)
-        crate::extpin::pin_loaded();
-        Ok(out)
-    })
+    }
+    // a submenu filled now may have loaded handlers of its own: kept loaded as well (issue 605)
+    crate::extpin::pin_loaded();
+    Ok(out)
 }
 
 /// Lets a submenu that fills itself when it opens (Send to, Open with…) do so.
@@ -572,6 +614,56 @@ unsafe fn init_submenu(
     }
 }
 
+/// Verbs of the rows that are greyed out for a reason of their own (nothing to paste, read-only…), not because their state is
+/// still to come: a menu with only those greyed rows is not waited for.
+const PLAIN_GREY_VERBS: &[&str] = &["cut", "copy", "paste", "pastelink", "delete", "rename", "undelete", "link"];
+
+/// Whether a greyed-out leaf row may be one whose state is still to come (see `build_ex`).
+fn needs_state_wait(items: &[ShellItem]) -> bool {
+    items.iter().any(|i| {
+        if i.separator {
+            return false;
+        }
+        if i.children.is_empty() && i.deferred.is_none() {
+            i.id != 0 && !i.enabled && !PLAIN_GREY_VERBS.contains(&i.verb.to_ascii_lowercase().as_str())
+        } else {
+            needs_state_wait(&i.children)
+        }
+    })
+}
+
+/// Copies the `enabled` of the rows of `fresh` (same menu read again) onto `items`, by command id.
+fn apply_states(items: &mut [ShellItem], fresh: &[ShellItem]) {
+    for i in items.iter_mut() {
+        if i.id != 0 {
+            if let Some(f) = fresh.iter().find(|f| f.id == i.id) {
+                i.enabled = f.enabled;
+            }
+        }
+        if !i.children.is_empty() {
+            let kids: Vec<&ShellItem> = fresh.iter().filter(|f| f.label == i.label).flat_map(|f| f.children.iter()).collect();
+            let kids: Vec<ShellItem> = kids.into_iter().cloned().collect();
+            apply_states(&mut i.children, &kids);
+        }
+    }
+}
+
+/// Lets the messages of this thread run for `ms` milliseconds, so handlers that post their work here can finish it.
+fn pump_messages_for(ms: u64) {
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while std::time::Instant::now() < end {
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn trim_separators(items: &mut Vec<ShellItem>) {
     while items.first().is_some_and(|c| c.separator) {
         items.remove(0);
@@ -581,19 +673,31 @@ fn trim_separators(items: &mut Vec<ShellItem>) {
     }
 }
 
+/// Flags for `IContextMenu::QueryContextMenu`.
+///
+/// `CMF_ASYNCVERBSTATE` is only passed on Windows 11: Explorer asks for it so Windows omits commands registered for Windows 11's
+/// new menu (e.g. Bandizip's "Bandizip >" over its own classic rows). On Windows 10 there is no new menu, so omitting the flag
+/// lets `DefContextMenu` compute `IExplorerCommand` states synchronously without putting items in greyed out first.
+fn query_flags(can_rename: bool, extended: bool, is_win11: bool) -> u32 {
+    let mut flags = CMF_NORMAL | CMF_EXPLORE;
+    if is_win11 {
+        flags |= CMF_ASYNCVERBSTATE;
+    }
+    if can_rename {
+        flags |= CMF_CANRENAME;
+    }
+    if extended {
+        flags |= CMF_EXTENDEDVERBS;
+    }
+    flags
+}
+
 fn build_ex(owner: HWND, target: &ShellTarget, extended: bool, defer: bool) -> anyhow::Result<(u64, Vec<ShellItem>)> {
     let (cm, can_rename, site) = context_menu_for(owner, target)?;
     unsafe {
         let hmenu = CreatePopupMenu()?;
-        // CMF_ASYNCVERBSTATE as Explorer asks: without it, Windows also puts into the classic menu the commands a program registers
-        // for Windows 11's new menu (Bandizip's "Bandizip >" over its own classic rows), which the new menu's list already has
-        let mut flags = CMF_NORMAL | CMF_EXPLORE | CMF_ASYNCVERBSTATE;
-        if can_rename {
-            flags |= CMF_CANRENAME;
-        }
-        if extended {
-            flags |= CMF_EXTENDEDVERBS;
-        }
+        let is_win11 = crate::osver::is_win11();
+        let flags = query_flags(can_rename, extended, is_win11);
         if let Err(e) = cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, flags).ok() {
             let _ = DestroyMenu(hmenu);
             return Err(e.into());
@@ -607,6 +711,22 @@ fn build_ex(owner: HWND, target: &ShellTarget, extended: bool, defer: bool) -> a
         init_submenu(cm3.as_ref(), cm2.as_ref(), hmenu, 0);
         let mut deferred = Vec::new();
         let mut items = read_menu(&cm, cm3.as_ref(), cm2.as_ref(), hmenu, 0, defer.then_some(&mut deferred));
+        // A command asked for with CMF_ASYNCVERBSTATE is put in greyed out and gets its real state a moment later, from the
+        // handler's own thread, on the live menu: File Explorer shows the menu long enough to see it, a menu read once does not.
+        // Notepad++'s "Edit with Notepad++" stayed grey this way on some PCs (issues 1713, 1793, 2599). Poll in short steps and
+        // return as soon as all greyed-out async items have updated.
+        if is_win11 && !items.is_empty() && needs_state_wait(&items) {
+            const STEP_MS: u64 = 25;
+            // (a row that never leaves grey holds the whole menu back this long)
+            const MAX_WAIT_MS: u64 = 300;
+            let mut waited = 0;
+            while waited < MAX_WAIT_MS && needs_state_wait(&items) {
+                pump_messages_for(STEP_MS);
+                waited += STEP_MS;
+                let fresh = read_menu(&cm, cm3.as_ref(), cm2.as_ref(), hmenu, 0, None);
+                apply_states(&mut items, &fresh);
+            }
+        }
         let ext = open_with_ext(target);
         if let Some(ext) = &ext {
             unplate_app_icons(&mut items, ext);
@@ -625,7 +745,7 @@ pub fn invoke(owner: HWND, session: u64, id: u32, screen: (i32, i32)) -> anyhow:
     let Some(s) = take_session(session) else {
         anyhow::bail!("menu session expired");
     };
-    let r = invoke_offset(owner, &s.cm, s.dir.as_deref(), &s.items, id - 1, screen);
+    let r = invoke_offset(owner, &s.cm, s.dir.as_deref(), &s.items, id - 1, screen, false);
     drop(s);
     crate::extpin::pin_loaded();
     r
@@ -683,11 +803,31 @@ pub fn invoke_default(owner: HWND, target: &ShellTarget) -> anyhow::Result<()> {
         let r = if id == u32::MAX || id == 0 {
             Err(anyhow::anyhow!("the shell menu has no default command"))
         } else {
-            invoke_offset(owner, &cm, dir.as_deref(), &[], id - 1, (0, 0)).map(|_| ())
+            invoke_offset(owner, &cm, dir.as_deref(), &[], id - 1, (0, 0), false).map(|_| ())
         };
         let _ = DestroyMenu(hmenu);
         crate::extpin::pin_loaded();
         r
+    }
+}
+
+/// Windows Terminal's "Open in Terminal" in the classic menu: its stable and Preview builds' command classes.
+pub fn is_windows_terminal_verb(verb: &str) -> bool {
+    const WT: [&str; 2] = ["{9f156763-7844-4dc4-b2b1-901f640f5155}", "{02db545a-3e20-46de-83a5-1329b1e88b6b}"];
+    WT.iter().any(|v| v.eq_ignore_ascii_case(verb.trim()))
+}
+
+/// Takes the shell's top-level rows whose verb `hide` names out of `hmenu` (the shell's ids are 1..=0x7FFF, offset id - 1).
+fn remove_verbs(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU, cm: &IContextMenu, hide: fn(&str) -> bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{DeleteMenu, GetMenuItemCount, GetMenuItemID, MF_BYPOSITION};
+    unsafe {
+        let n = GetMenuItemCount(Some(hmenu));
+        for pos in (0..n.max(0)).rev() {
+            let id = GetMenuItemID(hmenu, pos);
+            if (1..=0x7FFF).contains(&id) && hide(&verb_of(cm, (id - 1) as usize)) {
+                let _ = DeleteMenu(hmenu, pos as u32, MF_BYPOSITION);
+            }
+        }
     }
 }
 
@@ -734,10 +874,43 @@ fn is_shortcut(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
 }
 
-fn invoke_offset(owner: HWND, cm: &IContextMenu, dir: Option<&Path>, items: &[PathBuf], offset: u32, (x, y): (i32, i32)) -> anyhow::Result<MenuOutcome> {
+/// Whether the shell's own "New > Folder" is the app's to carry out: a folder's menu (no items) that the app added its own rows to.
+fn new_folder_is_ours(verb: &str, items: &[PathBuf], own_rows: bool) -> bool {
+    own_rows && items.is_empty() && verb.eq_ignore_ascii_case("NewFolder")
+}
+
+/// The extension of the file a command makes when it is an item of the shell's New menu that makes a file, chosen in a folder's menu
+/// that the app added its own rows to (as [`new_folder_is_ours`]). Windows gives those items the extension as their verb (".txt",
+/// ".docx"; the folder and the shortcut wizard are "NewFolder" and "NewLink"; measured on Windows 11 26300).
+fn new_file_ext<'a>(verb: &'a str, items: &[PathBuf], own_rows: bool) -> Option<&'a str> {
+    let ext = verb.strip_prefix('.')?;
+    (own_rows && items.is_empty() && !ext.is_empty() && !ext.contains(['.', '/', '\\'])).then_some(ext)
+}
+
+/// The names of the files in `dir` that end in `.ext`, in any letter case (none when the folder cannot be read).
+fn names_with_ext(dir: &Path, ext: &str) -> std::collections::HashSet<std::ffi::OsString> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Default::default() };
+    rd.flatten()
+        .map(|e| e.file_name())
+        .filter(|n| Path::new(n).extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)))
+        .collect()
+}
+
+/// The file a New item made: the one name `after` has that `before` did not. None when there is none, or more than one (another
+/// program wrote into the folder meanwhile): no rename box then, rather than one on the wrong file.
+fn made_file(before: &std::collections::HashSet<std::ffi::OsString>, after: std::collections::HashSet<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    let mut new = after.into_iter().filter(|n| !before.contains(n));
+    let one = new.next()?;
+    new.next().is_none().then_some(one)
+}
+
+fn invoke_offset(owner: HWND, cm: &IContextMenu, dir: Option<&Path>, items: &[PathBuf], offset: u32, (x, y): (i32, i32), own_rows: bool) -> anyhow::Result<MenuOutcome> {
     let verb = verb_of(cm, offset as usize);
     if verb.eq_ignore_ascii_case("rename") {
         return Ok(MenuOutcome::Rename);
+    }
+    if dir.is_some() && new_folder_is_ours(&verb, items, own_rows) {
+        return Ok(MenuOutcome::NewFolder);
     }
     // ("opencontaining" is the verb Windows gives a shortcut's "Open file location", measured on Windows 11 26300)
     if verb.eq_ignore_ascii_case("opencontaining")
@@ -760,9 +933,16 @@ fn invoke_offset(owner: HWND, cm: &IContextMenu, dir: Option<&Path>, items: &[Pa
         ptInvoke: POINT { x, y },
         ..Default::default()
     };
-    unsafe { cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO) }
-        .map(|_| MenuOutcome::Invoked(verb))
-        .map_err(Into::into)
+    // A New item that makes a file: the names before the command, to find the file it makes. Windows makes it before InvokeCommand
+    // returns (measured), and names it in the user's language ("New Text Document.txt", "... (2).txt"), so it is found, not guessed.
+    let new_file = dir.zip(new_file_ext(&verb, items, own_rows)).map(|(d, ext)| (d, ext.to_owned(), names_with_ext(d, ext)));
+    unsafe { cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO) }?;
+    if let Some((d, ext, before)) = new_file
+        && let Some(name) = made_file(&before, names_with_ext(d, &ext))
+    {
+        return Ok(MenuOutcome::NewFile(d.join(name)));
+    }
+    Ok(MenuOutcome::Invoked(verb))
 }
 
 /// Parses a Win32 menu item label such as `"&Open\tCtrl+O"` or `"반디집(&G)"` into
@@ -1012,20 +1192,17 @@ fn run_menu(
 ) -> anyhow::Result<MenuOutcome> {
     unsafe {
         let hmenu = CreatePopupMenu()?;
-        // CMF_ASYNCVERBSTATE as Explorer asks: without it, Windows also puts into the classic menu the commands a program registers
-        // for Windows 11's new menu (Bandizip's "Bandizip >" over its own classic rows), which the new menu's list already has
-        let mut flags = CMF_NORMAL | CMF_EXPLORE | CMF_ASYNCVERBSTATE;
-        if can_rename {
-            flags |= CMF_CANRENAME;
-        }
-        if extended {
-            flags |= CMF_EXTENDEDVERBS;
-        }
+        let flags = query_flags(can_rename, extended, crate::osver::is_win11());
         if let Err(e) = cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, flags).ok() {
             let _ = DestroyMenu(hmenu);
             return Err(e.into());
         }
         insert_extras(hmenu, extra);
+        // inalterm chosen as rustyfiles' terminal: Windows Terminal's own "Open in Terminal" goes, our row (named inalterm) stays
+        // (user, 2026-12-23: "the old context menu should not show Terminal when inalterm is the default, inalterm instead")
+        if crate::shell::is_inalterm_selected() {
+            remove_verbs(hmenu, cm, is_windows_terminal_verb);
+        }
         crate::extpin::pin_loaded();
 
         let cm2: Option<IContextMenu2> = cm.cast().ok();
@@ -1063,7 +1240,7 @@ fn run_menu(
         } else if id >= EXTRA_BASE {
             Ok(MenuOutcome::Custom(id - EXTRA_BASE))
         } else {
-            invoke_offset(owner, cm, dir, items, id - 1, (x, y))
+            invoke_offset(owner, cm, dir, items, id - 1, (x, y), !extra.is_empty())
         };
         let _ = DestroyMenu(hmenu);
         // (submenus filled while it was open and the command itself may have loaded more)
@@ -1183,6 +1360,73 @@ pub fn show_simple(owner: HWND, screen: (i32, i32), items: &[ExtraItem]) -> Opti
 
 #[cfg(test)]
 mod tests {
+
+    /// Issue 2544: the shell's New > Folder is the app's only in a folder's menu (no items) where the app has rows of its own.
+    #[test]
+    fn the_shells_new_folder_is_ours_only_in_a_folders_own_menu() {
+        let none: [std::path::PathBuf; 0] = [];
+        assert!(super::new_folder_is_ours("NewFolder", &none, true));
+        assert!(super::new_folder_is_ours("newfolder", &none, true));
+        assert!(!super::new_folder_is_ours("NewFolder", &none, false), "a menu with no rows of the app's: the shell's stays");
+        assert!(!super::new_folder_is_ours("NewFolder", &[std::path::PathBuf::from("C:/a")], true), "an item's menu has no New");
+        assert!(!super::new_folder_is_ours("NewLink", &none, true));
+    }
+
+    /// Issue 2544: a New item that makes a file is known by its verb, the extension, in a folder's menu with the app's rows.
+    #[test]
+    fn a_new_file_item_is_known_by_its_extension_verb() {
+        let none: [std::path::PathBuf; 0] = [];
+        assert_eq!(super::new_file_ext(".txt", &none, true), Some("txt"));
+        assert_eq!(super::new_file_ext(".docx", &none, true), Some("docx"));
+        assert_eq!(super::new_file_ext(".txt", &none, false), None, "a menu with no rows of the app's");
+        assert_eq!(super::new_file_ext(".txt", &[std::path::PathBuf::from("C:/a")], true), None, "an item's menu has no New");
+        for verb in ["NewFolder", "NewLink", "open", "", ".", "..", ".tar.gz", "./x", ".\\x"] {
+            assert_eq!(super::new_file_ext(verb, &none, true), None, "{verb:?}");
+        }
+    }
+
+    /// The file a New item made is the one new name; none when nothing new came, or when two did (someone else wrote meanwhile).
+    #[test]
+    fn the_made_file_is_the_one_new_name() {
+        let set = |names: &[&str]| names.iter().map(std::ffi::OsString::from).collect::<std::collections::HashSet<_>>();
+        let before = set(&["New Text Document.txt", "notes.txt"]);
+        assert_eq!(super::made_file(&before, set(&["New Text Document.txt", "notes.txt", "New Text Document (2).txt"])), Some("New Text Document (2).txt".into()));
+        assert_eq!(super::made_file(&set(&[]), set(&["Nuevo documento de texto.txt"])), Some("Nuevo documento de texto.txt".into()));
+        assert_eq!(super::made_file(&before, before.clone()), None);
+        assert_eq!(super::made_file(&before, set(&["New Text Document.txt"])), None, "a file gone is not a file made");
+        assert_eq!(super::made_file(&before, set(&["New Text Document.txt", "notes.txt", "a.txt", "b.txt"])), None);
+    }
+
+    fn leaf(id: u32, verb: &str, enabled: bool) -> ShellItem {
+        ShellItem { id, label: format!("row{id}"), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled, separator: false, children: Vec::new(), deferred: None }
+    }
+
+    #[test]
+    fn query_flags_uses_async_verb_state_only_on_win11() {
+        let win10 = super::query_flags(false, false, false);
+        assert_eq!(win10 & super::CMF_ASYNCVERBSTATE, 0);
+        assert_ne!(win10 & super::CMF_EXPLORE, 0);
+
+        let win11 = super::query_flags(true, true, true);
+        assert_ne!(win11 & super::CMF_ASYNCVERBSTATE, 0);
+        assert_ne!(win11 & super::CMF_CANRENAME, 0);
+        assert_ne!(win11 & super::CMF_EXTENDEDVERBS, 0);
+    }
+
+    #[test]
+    fn state_wait_only_for_unexplained_grey_rows() {
+        assert!(!needs_state_wait(&[leaf(1, "open", true), leaf(2, "paste", false)]));
+        assert!(needs_state_wait(&[leaf(1, "open", true), leaf(2, "", false)]));
+    }
+
+    #[test]
+    fn fresh_states_are_applied_by_id() {
+        let mut items = vec![leaf(1, "", false), leaf(2, "open", true)];
+        assert!(needs_state_wait(&items));
+        apply_states(&mut items, &[leaf(1, "", true), leaf(2, "open", true)]);
+        assert!(items[0].enabled && items[1].enabled);
+        assert!(!needs_state_wait(&items));
+    }
     #[test]
     fn only_a_single_shortcut_is_looked_into_for_open_file_location() {
         assert!(super::is_shortcut(std::path::Path::new("C:/Users/a/Desktop/Tool.lnk")));
@@ -1414,6 +1658,26 @@ mod tests {
         assert!(!is_opaque(&icon(&[255, 0], false)));
         assert!(!is_opaque(&icon(&[255, 128], false)));
         assert!(!is_opaque(&icon(&[255, 255], true)), "a check-mark mask is tinted, not replaced");
+    }
+
+    /// Issue 4689: a network share (`\\server\share`) and a drive root have no `Path::parent`; their menu is built through their
+    /// parent in the shell (the server, This PC), so they have Windows' rows ("Show more options", "Map network drive…") too.
+    /// `\\localhost\C$` stands for a share: every PC has it, and the menu is built without opening it.
+    #[test]
+    fn a_share_and_a_drive_root_have_windows_menu() {
+        use super::{ShellTarget, build};
+        use std::path::PathBuf;
+        for p in [r"\\localhost\C$", r"C:\"] {
+            let p = PathBuf::from(p);
+            assert!(p.parent().is_none(), "{} has no parent of its own", p.display());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let item = p.clone();
+            crate::sta::run(move |owner| {
+                let _ = tx.send(build(owner, &ShellTarget::Items(vec![item]), false).map(|(_, v)| v.len()).map_err(|e| format!("{e:#}")));
+            });
+            let rows = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+            assert!(rows.as_ref().is_ok_and(|n| *n > 0), "{}: {rows:?}", p.display());
+        }
     }
 }
 
@@ -1825,5 +2089,178 @@ mod background_cascading_menus {
         let (nested_children, ext_children) = rx.recv().unwrap().unwrap();
         assert_eq!(nested_children, vec!["Classic Child One"]);
         assert_eq!(ext_children, vec!["Extended Child One"]);
+    }
+
+    /// Issue 4387 (pure): a folder selected on its own is the command's working directory, so a folder verb's `%V` gets that
+    /// folder. A file, several items and a folder's empty area keep the folder that contains them.
+    #[test]
+    fn a_single_selected_folder_is_the_commands_working_directory() {
+        use super::{ShellTarget, working_dir};
+        let dir_guard = TempDirGuard::new("working-dir");
+        let parent = dir_guard.0.join("parent");
+        let folder = parent.join("my app");
+        let other = parent.join("other");
+        let file = parent.join("notes.txt");
+        for d in [&folder, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(working_dir(&ShellTarget::Items(vec![folder.clone()])), Some(folder.clone()), "a single folder is its own");
+        assert_eq!(working_dir(&ShellTarget::One(folder.clone())), Some(folder.clone()), "a single folder is its own");
+        assert_eq!(working_dir(&ShellTarget::Items(vec![file.clone()])), Some(parent.clone()), "a file's folder holds it");
+        assert_eq!(working_dir(&ShellTarget::One(file.clone())), Some(parent.clone()), "a file's folder holds it");
+        assert_eq!(working_dir(&ShellTarget::Items(vec![file.clone(), folder.clone()])), Some(parent.clone()), "several items keep the folder");
+        assert_eq!(working_dir(&ShellTarget::Items(vec![folder.clone(), other])), Some(parent.clone()), "several folders keep the folder");
+        assert_eq!(working_dir(&ShellTarget::Background(folder.clone())), Some(folder.clone()), "the empty area is its folder");
+        assert_eq!(working_dir(&ShellTarget::Items(Vec::new())), None);
+        let missing = parent.join("gone");
+        assert_eq!(working_dir(&ShellTarget::Items(vec![missing.clone()])), None, "an unreadable item names no directory");
+        assert_eq!(working_dir(&ShellTarget::One(missing)), None, "an unreadable item names no directory");
+    }
+
+    /// Manual HKCU end-to-end test for issue 4387: a folder item's shell verb ("Open with Code", "Open with Zed": a
+    /// `Directory\shell` command that uses `%V`) gets the selected folder itself — in `%V`, in `%1` and as its working directory
+    /// — instead of the folder being viewed. Writes a uniquely named HKCU verb and removes it, with its script, at the end.
+    /// `cargo test -p rf-win a_folder_items_shell_verb_gets_the_selected_folder -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn a_folder_items_shell_verb_gets_the_selected_folder() {
+        let pid = std::process::id();
+        let n = UNIQUE.fetch_add(1, Ordering::Relaxed);
+        let verb = format!("RustyFilesTest4387{pid}_{n}");
+        let label = format!("RustyFiles 4387 test {pid}_{n}");
+        let base = format!(r"Software\Classes\Directory\shell\{verb}");
+        let _reg = RegTreeGuard(base.clone());
+
+        let dir_guard = TempDirGuard::new("4387");
+        let parent = dir_guard.0.clone();
+        // (a long name, so that this folder has no 8.3 short name to be handed around in its place on CI's temp folder)
+        let selected = parent.join("a fairly long folder name my app 子 dépôt");
+        std::fs::create_dir_all(&selected).unwrap();
+        let script = parent.join("record.ps1");
+        // (a UTF-8 BOM: Windows PowerShell 5.1 reads a script without one in the ANSI code page; the paths used here are non-ASCII)
+        let body = [
+            "\u{feff}",
+            concat!(
+                "param([string]$v, [string]$one)\r\n",
+                "$text = $v + \"`n\" + $one + \"`n\" + (Get-Location).Path\r\n",
+                "[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'invoked.txt'), $text, [Text.UTF8Encoding]::new($false))\r\n",
+            ),
+        ]
+        .concat();
+        std::fs::write(&script, body).unwrap();
+        let marker = parent.join("invoked.txt");
+        let cmd = format!(
+            "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\" \"%V\" \"%1\"",
+            script.display()
+        );
+        let k = windows_registry::CURRENT_USER.create(&base).unwrap();
+        k.set_string("MUIVerb", &label).unwrap();
+        windows_registry::CURRENT_USER.create(&format!(r"{base}\command")).unwrap().set_string("", &cmd).unwrap();
+
+        let label_for_sta = label.clone();
+        let selected_for_sta = selected.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::sta::run(move |owner| {
+            let res = (|| -> anyhow::Result<()> {
+                let (session, items) = super::build(owner, &super::ShellTarget::Items(vec![selected_for_sta]), false)?;
+                let mut guard = SessionGuard(Some(session));
+                let row = items
+                    .iter()
+                    .find(|it| it.label == label_for_sta)
+                    .ok_or_else(|| anyhow::anyhow!("{label_for_sta:?} is not in the folder's menu: {:?}", items.iter().map(|i| i.label.clone()).collect::<Vec<_>>()))?;
+                anyhow::ensure!(row.id != 0, "the test verb has no command id");
+                let id = row.id;
+                super::invoke(owner, guard.take(), id, (0, 0))?;
+                Ok(())
+            })();
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let text = loop {
+            if let Ok(text) = std::fs::read_to_string(&marker)
+                && text.lines().count() >= 3
+            {
+                break text;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("the folder verb's command did not write {}", marker.display());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        // (%V is what a folder verb's command asks for, %1 is the item itself. On this Windows 11 build %V was the selected folder
+        // with the old working directory too; there it is the working-directory line that failed before this change.)
+        let got = |i: usize| canon(Path::new(lines[i].trim_end_matches(['\\', '/']))).unwrap();
+        let want = canon(&selected).unwrap();
+        assert_eq!(got(0), want, "%V is the selected folder; the command wrote {text:?}");
+        assert_eq!(got(1), want, "%1 is the selected folder; the command wrote {text:?}");
+        assert_eq!(got(2), want, "the command's working directory is the selected folder; the command wrote {text:?}");
+    }
+
+    /// Issue 2544: the shell's New > Text Document, run from a folder's own menu as the classic menu runs it, makes its file and
+    /// reports that file, so the app can open its rename box on it. Skipped where Windows' New menu has no Text Document.
+    #[test]
+    fn the_shells_new_text_document_reports_the_file_it_made() {
+        use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::Shell::{CMF_NORMAL, IContextMenu3};
+        use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID, GetSubMenu, WM_INITMENUPOPUP};
+        use windows::core::Interface;
+
+        let dir_guard = TempDirGuard::new("newtxt");
+        let dir = dir_guard.0.clone();
+        std::fs::write(dir.join("New Text Document.txt"), b"").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::sta::run(move |owner| {
+            let res = (|| -> anyhow::Result<Option<super::MenuOutcome>> {
+                let (cm, _site) = super::menu_for_background(owner, &dir)?;
+                unsafe {
+                    let hmenu = CreatePopupMenu()?;
+                    cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL).ok()?;
+                    let cm3: IContextMenu3 = cm.cast()?;
+                    // (the New menu is filled when it opens, as Windows fills it)
+                    let mut txt = None;
+                    for i in 0..GetMenuItemCount(Some(hmenu)) {
+                        let sub = GetSubMenu(hmenu, i);
+                        if sub.is_invalid() {
+                            continue;
+                        }
+                        let mut r = LRESULT(0);
+                        let _ = cm3.HandleMenuMsg2(WM_INITMENUPOPUP, WPARAM(sub.0 as usize), LPARAM(i as isize), Some(&mut r));
+                        for j in 0..GetMenuItemCount(Some(sub)) {
+                            let id = GetMenuItemID(sub, j);
+                            if id != u32::MAX && id > 0 && super::verb_of(&cm, (id - 1) as usize) == ".txt" {
+                                txt = Some(id);
+                            }
+                        }
+                    }
+                    let out = match txt {
+                        Some(id) => Some(super::invoke_offset(owner, &cm, Some(&dir), &[], id - 1, (0, 0), true)?),
+                        None => None,
+                    };
+                    let _ = DestroyMenu(hmenu);
+                    Ok(out)
+                }
+            })();
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        let Some(outcome) = rx.recv().unwrap().unwrap() else {
+            eprintln!("this Windows has no New > Text Document: skipped");
+            return;
+        };
+        let super::MenuOutcome::NewFile(made) = outcome else { panic!("{outcome:?}") };
+        assert!(made.is_file(), "{}", made.display());
+        assert_eq!(made.parent(), Some(dir_guard.0.as_path()));
+        assert_ne!(made.file_name().unwrap(), "New Text Document.txt", "the file that was there before is not the new one");
+        assert!(made.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")));
+    }
+
+    #[test]
+    fn windows_terminal_s_classic_verb_is_known() {
+        assert!(super::is_windows_terminal_verb("{9F156763-7844-4DC4-B2B1-901F640F5155}"));
+        assert!(super::is_windows_terminal_verb("{02db545a-3e20-46de-83a5-1329b1e88b6b}"));
+        assert!(!super::is_windows_terminal_verb("open"));
     }
 }

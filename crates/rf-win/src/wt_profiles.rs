@@ -29,12 +29,17 @@ pub struct Profile {
     pub name: String,
     /// What `wt.exe -p` is given: the profile's GUID (with braces), or its name for one that has none.
     pub id: String,
+    /// `wt.exe -p <name>` opens this one: no other has the name. Windows Terminal takes the first of a name, hidden ones too.
+    pub unique_name: bool,
     /// `px` x `px` straight BGRA; `None`: no picture could be read (or the icon is an emoji).
     pub icon: Option<Bgra>,
 }
 
 /// The package families of Windows Terminal, the release first.
 const FAMILIES: &[&str] = &["Microsoft.WindowsTerminal_8wekyb3d8bbwe", "Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe"];
+
+/// The `source` of a profile made for a WSL distribution: by Windows Terminal, or by WSL itself (its newer versions).
+const WSL_SOURCES: &[&str] = &["Windows.Terminal.Wsl", "Microsoft.WSL"];
 
 /// The profiles of the Windows Terminal `wt.exe` starts, in the order of its menu, with their icons at `px` px. Empty when Windows
 /// Terminal has no settings to read.
@@ -45,6 +50,7 @@ pub fn profiles(px: u32) -> Vec<Profile> {
     let (mut list, disabled) = parse_list(&text);
     merge_fragments(&mut list, &fragments());
     let installed = Installed::look();
+    let repeated = repeated_names(&list);
     list.into_iter()
         .filter(|p| !p.hidden && !p.name.trim().is_empty() && !disabled.iter().any(|d| Some(d) == p.source.as_ref()) && installed.shows(p))
         .map(|p| {
@@ -59,9 +65,61 @@ pub fn profiles(px: u32) -> Vec<Profile> {
                     let line = p.commandline.clone().or_else(|| built_in.and_then(|d| d.commandline.clone()))?;
                     program_icon(&line, px)
                 });
-            Profile { id: p.guid.clone().unwrap_or_else(|| p.name.clone()), name: p.name, icon }
+            let unique_name = !repeated.contains(&p.name);
+            Profile { id: p.guid.clone().unwrap_or_else(|| p.name.clone()), name: p.name, unique_name, icon }
         })
         .collect()
+}
+
+/// The profile (as `wt.exe -p` takes it) of the WSL distribution `dir` is in. `None` leaves the `chosen` one (empty: the default):
+/// for a folder outside WSL, and where Windows Terminal has no profile for the distribution.
+pub(crate) fn for_wsl_folder(dir: &Path, chosen: &str) -> Option<String> {
+    let distribution = wsl_distribution_of(dir)?;
+    let (text, _) = settings_text()?;
+    wsl_profile(&text, &fragments(), &distribution, chosen)
+}
+
+/// `Ubuntu` for `\\wsl.localhost\Ubuntu\home` or `\\wsl$\Ubuntu`. From the name only: the disk is not asked.
+fn wsl_distribution_of(dir: &Path) -> Option<String> {
+    let s = dir.to_str()?;
+    let (host, rest) = s.strip_prefix(r"\\")?.split_once('\\')?;
+    if !host.eq_ignore_ascii_case("wsl.localhost") && !host.eq_ignore_ascii_case("wsl$") {
+        return None;
+    }
+    rest.split('\\').next().filter(|d| !d.is_empty()).map(str::to_string)
+}
+
+/// The profile made for `distribution`, out of the settings' `text` and the fragments. Not in place of a `chosen` profile that was
+/// written by hand to start WSL: that one is a WSL shell already, with the user's own options.
+fn wsl_profile(text: &str, fragments: &[Raw], distribution: &str, chosen: &str) -> Option<String> {
+    let (mut list, disabled) = parse_list(text);
+    merge_fragments(&mut list, fragments);
+    let made_for_wsl = |p: &Raw| p.source.as_deref().is_some_and(|s| WSL_SOURCES.contains(&s));
+    let chosen = if chosen.is_empty() { crate::shell::wt_default_profile(text).unwrap_or_default() } else { chosen };
+    let chosen = list.iter().find(|p| p.guid.as_ref().is_some_and(|g| g.eq_ignore_ascii_case(chosen)) || p.name == chosen);
+    if chosen.is_some_and(|p| !made_for_wsl(p) && p.commandline.as_deref().is_some_and(starts_wsl)) {
+        return None;
+    }
+    list.iter()
+        .find(|p| !p.hidden && made_for_wsl(p) && !disabled.iter().any(|d| Some(d) == p.source.as_ref()) && p.name.eq_ignore_ascii_case(distribution))
+        .map(|p| p.guid.clone().unwrap_or_else(|| p.name.clone()))
+}
+
+/// Whether the program of a profile's command line is `wsl.exe`.
+fn starts_wsl(commandline: &str) -> bool {
+    let line = commandline.trim();
+    let program = match line.strip_prefix('"') {
+        Some(rest) => rest.split('"').next(),
+        None => line.split_whitespace().next(),
+    };
+    let name = program.unwrap_or_default().rsplit(['\\', '/']).next().unwrap_or_default();
+    name.eq_ignore_ascii_case("wsl.exe") || name.eq_ignore_ascii_case("wsl")
+}
+
+/// The names more than one profile has, the hidden ones counted.
+fn repeated_names(list: &[Raw]) -> std::collections::HashSet<String> {
+    let mut seen = std::collections::HashSet::new();
+    list.iter().filter(|p| !seen.insert(p.name.as_str())).map(|p| p.name.clone()).collect()
 }
 
 /// `settings.json`'s text and the package family it belongs to (`None`: the unpackaged build).
@@ -229,7 +287,7 @@ impl Installed {
     fn shows(&self, p: &Raw) -> bool {
         match p.source.as_deref() {
             Some("Windows.Terminal.VisualStudio") => self.vs.as_ref().is_none_or(|vs| vs.iter().any(|v| names_version(&p.name, v))),
-            Some("Windows.Terminal.Wsl" | "Microsoft.WSL") => self.wsl.iter().any(|d| d.eq_ignore_ascii_case(&p.name)),
+            Some(s) if WSL_SOURCES.contains(&s) => self.wsl.iter().any(|d| d.eq_ignore_ascii_case(&p.name)),
             Some("Windows.Terminal.PowershellCore") => self.pwsh,
             _ => true,
         }
@@ -382,9 +440,45 @@ mod tests {
         assert_eq!(list[0].guid.as_deref(), Some("{61c54bbd-c2c6-5271-96e7-009a87ff44bf}"));
         assert!(list[1].hidden);
         assert_eq!(disabled, ["Windows.Terminal.Azure"]);
+        let twice = r#"{"profiles": [{"name": "Ubuntu", "hidden": true}, {"name": "Ubuntu"}, {"name": "cmd"}]}"#;
+        assert_eq!(repeated_names(&parse_list(twice).0), ["Ubuntu".to_string()].into(), "a hidden one takes the name too");
         let old = r#"{"profiles": [{"name": "cmd", "icon": "ms-appx:///ProfileIcons/x.png"}]}"#;
         assert_eq!(parse_list(old).0[0].icon.as_deref(), Some("ms-appx:///ProfileIcons/x.png"));
         assert!(parse_list("not json").0.is_empty());
+    }
+
+    #[test]
+    fn a_wsl_folder_names_its_distribution() {
+        let of = |p: &str| wsl_distribution_of(Path::new(p));
+        assert_eq!(of(r"\\wsl.localhost\Ubuntu\home\me").as_deref(), Some("Ubuntu"));
+        assert_eq!(of(r"\\WSL$\Debian").as_deref(), Some("Debian"));
+        assert_eq!(of(r"\\wsl.localhost\"), None);
+        assert_eq!(of(r"\\nas\Ubuntu\home"), None);
+        assert_eq!(of(r"C:\wsl.localhost\Ubuntu"), None);
+    }
+
+    #[test]
+    fn a_wsl_folder_opens_with_its_distributions_profile() {
+        let text = r#"{"defaultProfile": "{mine}", "disabledProfileSources": [], "profiles": {"list": [
+            {"name": "Windows PowerShell", "guid": "{ps}", "commandline": "powershell.exe"},
+            {"name": "Ubuntu", "guid": "{look-alike}", "commandline": "cmd.exe"},
+            {"name": "Ubuntu", "guid": "{old}", "source": "Windows.Terminal.Wsl", "hidden": true},
+            {"name": "Ubuntu", "guid": "{ubuntu}", "source": "Microsoft.WSL"},
+            {"name": "Debian", "guid": "{debian}", "source": "Windows.Terminal.Wsl"},
+            {"name": "Mine", "guid": "{mine}", "commandline": "\"C:\\Windows\\System32\\wsl.exe\" -d Ubuntu -- fish"},
+        ]}}"#;
+        let pick = |text: &str, distribution: &str, chosen: &str| wsl_profile(text, &[], distribution, chosen);
+        assert_eq!(pick(text, "ubuntu", "{PS}").as_deref(), Some("{ubuntu}"), "not the hidden one, nor another profile of the name");
+        assert_eq!(pick(text, "Debian", "{ubuntu}").as_deref(), Some("{debian}"), "another distribution's profile gives way");
+        assert_eq!(pick(text, "Arch", "{ps}"), None, "no profile for it");
+        // a profile written by hand that starts WSL stays, chosen by its id or its name, or as the default one
+        for chosen in ["{mine}", "Mine", ""] {
+            assert_eq!(pick(text, "Ubuntu", chosen), None, "{chosen}");
+        }
+        let off = text.replace(r#"Sources": []"#, r#"Sources": ["Windows.Terminal.Wsl"]"#);
+        assert_eq!(pick(&off, "Debian", "{ps}"), None, "Windows Terminal does not have the profiles of a source turned off");
+        let fragment = Raw { name: "Arch".into(), guid: Some("{arch}".into()), source: Some("Microsoft.WSL".into()), ..Default::default() };
+        assert_eq!(wsl_profile(text, &[fragment], "Arch", "{ps}").as_deref(), Some("{arch}"));
     }
 
     #[test]

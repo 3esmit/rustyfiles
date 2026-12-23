@@ -245,6 +245,7 @@ pub fn with_process_ids(tasks: Vec<Task>, mut lookup: impl FnMut(u32) -> Option<
             if t.app_id.is_none() {
                 t.app_id = seen.entry(t.pid).or_insert_with(|| lookup(t.pid)).clone();
             }
+            use_store_id(&mut t, store_id);
             t
         })
         .collect()
@@ -257,6 +258,41 @@ pub fn with_process_ids(tasks: Vec<Task>, mut lookup: impl FnMut(u32) -> Option<
 pub fn running_groups() -> Vec<(String, Vec<Task>)> {
     let tasks = with_process_ids(tasklist::tasks(), process_aumid);
     tasklist::grouped(with_implicit_ids(tasks, shortcut_ids_of, id_in_use))
+}
+
+/// A Store desktop app can use a runtime id or no id at all (#3961, #2524). Start uses the manifest entry instead.
+/// Check the installed package and the exact executable, never just a publisher or a file name. Cache by versioned
+/// path so window events do not keep reading the manifest. Called only on the task and pin workers.
+pub(super) fn store_id(exe: &std::path::Path) -> Option<String> {
+    let root = exe.ancestors().find(|p| p.parent().and_then(|d| d.file_name()).is_some_and(|s| s.eq_ignore_ascii_case("WindowsApps")))?;
+    let full = root.file_name()?.to_str()?;
+    if !full.contains('_') { return None; }
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<std::path::PathBuf, Option<String>>>> = std::sync::LazyLock::new(Default::default);
+    if let Some(id) = CACHE.lock().ok()?.get(exe) {
+        return id.clone();
+    }
+    let resolve = || {
+        let installed = super::iconload::package_path(full)?;
+        if !installed.as_os_str().eq_ignore_ascii_case(root.as_os_str()) { return None; }
+        let relative = exe.strip_prefix(root).ok()?.to_str()?.replace('/', "\\");
+        let xml = std::fs::read_to_string(installed.join("AppxManifest.xml")).ok()?;
+        crate::apps::manifest_app_id(full, &relative, &xml, true)
+    };
+    let id = resolve();
+    CACHE.lock().ok()?.insert(exe.to_owned(), id.clone());
+    id
+}
+
+/// Keep explicit package entries, browser sites and commands with their own relaunch target separate.
+fn use_store_id(t: &mut Task, resolve: impl FnOnce(&std::path::Path) -> Option<String>) {
+    let Some(exe) = &t.exe else { return };
+    if t.relaunch.is_some() || t.app_id.as_deref().is_some_and(|id| {
+        super::model::looks_packaged(id) || super::model::is_web_app(&id.to_ascii_lowercase())
+            || exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("firefox.exe"))
+    }) { return; }
+    if let Some(id) = resolve(exe) {
+        t.app_id = Some(id);
+    }
 }
 
 #[cfg(test)]
@@ -272,6 +308,45 @@ mod tests {
     // AppUserModelID, their processes' packages have the ids on the right.
     const TELEGRAM: &str = "TelegramMessengerLLP.TelegramDesktop_t4vj0pshhgkwm!Telegram.TelegramDesktop.Store";
     const WHATSAPP: &str = "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App";
+
+    #[test]
+    fn store_desktop_windows_keep_the_start_pin_and_logo_even_after_closing() {
+        use super::super::{model::{self, DockItem, IconSource, Launch, PinnedApp}, ownpins};
+        const ID: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
+        let exe = r"C:\Program Files\WindowsApps\OpenAI.Codex_1.2.3.4_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+        let logo = IconSource::Packaged(ID.into());
+        let pin = PinnedApp { name: "ChatGPT".into(), aumid: Some(ID.to_lowercase()), exe: None, launch: Launch::Packaged(ID.into()), icon: logo.clone() };
+        let mut tasks = vec![task(1, 10, exe, None), task(2, 10, exe, Some("desktop.runtime"))];
+        for t in &mut tasks {
+            use_store_id(t, |_| Some(ID.into()));
+        }
+        let groups = tasklist::grouped(tasks);
+        let items = model::merge(&[pin], groups.clone(), 2);
+        let apps: Vec<_> = items.iter().filter_map(|i| if let DockItem::App(a) = i { Some(a) } else { None }).collect();
+        assert_eq!(apps.len(), 1);
+        assert!(apps[0].pinned && apps[0].active && apps[0].windows.len() == 2);
+        assert_eq!(apps[0].icon, logo);
+        let running = model::merge(&[], groups, 1);
+        let DockItem::App(a) = &running[0] else { panic!() };
+        let saved = ownpins::pin_from_app(a).unwrap().to_pinned();
+        assert_eq!(saved.launch, Launch::Packaged(ID.into()));
+        let closed = model::merge(&[saved], vec![], 0);
+        let DockItem::App(a) = &closed[0] else { panic!() };
+        assert!(!a.running());
+        assert_eq!(a.icon, logo);
+    }
+
+    #[test]
+    fn store_lookup_respects_sites_other_entries_and_shared_executables() {
+        for id in ["MSEdge._crx_123", "Other_family!App", "Firefox:taskbartab"] {
+            let mut t = task(1, 10, "host.exe", Some(id));
+            use_store_id(&mut t, |_| panic!("already identified"));
+        }
+        let xml = r#"<Package><Applications><Application Id="One" Executable="app/host.exe"/><Application Id="Two" Executable="app\HOST.exe"/></Applications></Package>"#;
+        let full = "Sample.App_1.2.3.4_x64__publisherid";
+        assert_eq!(crate::apps::manifest_app_id(full, r"app\host.exe", xml, true), None);
+        assert_eq!(crate::apps::manifest_app_id(full, r"other\host.exe", xml, true), None);
+    }
 
     #[test]
     fn a_window_without_an_id_takes_its_process_s_and_one_with_an_id_keeps_it() {

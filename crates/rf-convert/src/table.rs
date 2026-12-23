@@ -363,11 +363,11 @@ fn excel_date(dt: &calamine::ExcelDateTime) -> Cell {
     Cell::Date(Stamp { year, month, day, hour, minute, second, time })
 }
 
-/// The rows of a CSV or TSV file. Text as `text::decode_text` reads it, or as Windows-1254 (the Turkish ANSI Excel used to write)
-/// when it is no UTF-8; the separator is `forced` or guessed from the first lines (`;` `,` tab `|`); an Excel `sep=;` first line is
+/// The rows of a CSV or TSV file, its text as `text::decode_text` reads it (Windows-1254, the Turkish ANSI Excel used to write,
+/// when it is no UTF-8); the separator is `forced` or guessed from the first lines (`;` `,` tab `|`); an Excel `sep=;` first line is
 /// honoured and dropped.
 pub fn parse_csv(bytes: &[u8], forced: Option<char>) -> Result<Vec<Vec<Cell>>> {
-    let text = decode_table_text(bytes);
+    let text = crate::text::decode_text(bytes);
     let mut text = text.as_str();
     let mut sep = forced;
     if let Some(rest) = text.strip_prefix("sep=") {
@@ -393,26 +393,6 @@ pub fn parse_csv(bytes: &[u8], forced: Option<char>) -> Result<Vec<Vec<Cell>>> {
 /// A quoted field is text: `"007"`, `"2024-05-01"` were quoted by someone who meant text; an empty `""` stays empty.
 fn quoted_cell(f: &str) -> Cell {
     if f.is_empty() { Cell::Empty } else { Cell::Text(f.to_string()) }
-}
-
-fn decode_table_text(bytes: &[u8]) -> String {
-    let utf8_ok = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) || std::str::from_utf8(bytes).is_ok();
-    if utf8_ok {
-        return crate::text::decode_text(bytes);
-    }
-    // not UTF-8: the Turkish ANSI page (Windows-1254), whose few differences from Latin-1 are the Turkish letters
-    bytes
-        .iter()
-        .map(|&b| match b {
-            0xD0 => 'Ğ',
-            0xDD => 'İ',
-            0xDE => 'Ş',
-            0xF0 => 'ğ',
-            0xFD => 'ı',
-            0xFE => 'ş',
-            b => b as char,
-        })
-        .collect()
 }
 
 /// The separator the first lines use most, evenly: the one with the highest count that is the same in the first lines.
@@ -743,6 +723,12 @@ mod tests {
         // Windows-1254: İ ş ğ ı
         let rows = parse_csv(&[0xDD, b';', 0xFE, b'\n', 0xF0, b';', 0xFD], None).unwrap();
         assert_eq!(text_rows(&rows), [["İ", "ş"], ["ğ", "ı"]]);
+    }
+
+    #[test]
+    fn a_windows_1254_csv_keeps_its_euro_sign_and_curly_quotes() {
+        let rows = parse_csv(&[0x80, b'5', b';', 0x93, b'a', 0x94, b'\n', 0x96, b';', 0x92, b's', b'\n'], None).unwrap();
+        assert_eq!(text_rows(&rows), [["\u{20ac}5", "\u{201c}a\u{201d}"], ["\u{2013}", "\u{2019}s"]]);
     }
 
     #[test]

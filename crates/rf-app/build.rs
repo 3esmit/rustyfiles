@@ -42,37 +42,46 @@ fn build_info() {
     }
 }
 
-/// `locales/<code>.json` (UI translations, `{"<id>": "text"}`) embedded as
-/// `LOCALES: &[(code, json)]`, sorted by code. Files starting with "_" are not locales.
-fn locales() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
-    println!("cargo:rerun-if-changed={}", dir.display());
-    let mut found: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "json"))
-        .filter_map(|p| {
-            let code = p.file_stem()?.to_str()?.to_string();
-            (!code.starts_with('_')).then_some((code, p))
-        })
-        .collect();
-    found.sort();
-    // A `static`, not a `const`: a const is written out again where it is used, and the release build came to hold every translation
-    // twice (6.8 MB more in rustyfiles.exe and in directlook.exe, seen in 0.9.8 against 0.9.4, and a start some 14 ms longer: issue 289).
-    let mut out = String::from("pub static LOCALES: &[(&str, &str)] = &[\n");
-    for (code, path) in &found {
-        out += &format!("    ({code:?}, include_str!({:?})),\n", path.display().to_string());
+
+/// A debug build gets a main-thread stack of 8 MB instead of the linker's 1 MB.
+///
+/// WHY (issue 3304). Unoptimized, three frames of the first render (`Workspace::render` and the sidebar's two) take about 0.9 MB
+/// between them, so the debug program overflowed its stack while drawing the first frame and ended before a window showed: the
+/// command in AGENTS.md for trying a change did nothing. It is not a recursion, and the optimized builds keep those frames small,
+/// so they are left as they are.
+fn debug_stack() {
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") && std::env::var("OPT_LEVEL").as_deref() == Ok("0") {
+        println!("cargo:rustc-link-arg-bin=rustyfiles=/STACK:8388608");
     }
-    out += "];\n";
-    let dest = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("locales.rs");
-    std::fs::write(dest, out).expect("write locales.rs");
+}
+
+/// The libraries the program loads only when the first call into them is made (`/DELAYLOAD`), not while the process is made.
+///
+/// WHY. The program is linked against 50 libraries (Direct3D, DirectWrite, Media Foundation, GDI+, WinINet, UI Automation...), and the
+/// loader maps and starts each of them before `main` runs, in every process of it. That was 12 of the 59 ms and a third of the CPU of
+/// a start that only hands a folder to the running window and ends: most of those libraries are first used by the window itself, in
+/// the process that stays. Only what the loader needs anyway (kernel32, ntdll) and what every early step calls (advapi32 for the
+/// registry, user32, the random numbers of std) stays out of the list.
+fn delay_load() {
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        return;
+    }
+    const LIBRARIES: &[&str] = &[
+        "oleaut32", "ws2_32", "netapi32", "version", "combase", "shell32", "ole32", "icuuc", "comctl32", "shlwapi", "userenv", "uiautomationcore", "bcrypt",
+        "gdiplus", "gdi32", "api-ms-win-core-winrt-error-l1-1-0", "winmm", "api-ms-win-core-winrt-l1-1-0", "imm32", "api-ms-win-shcore-scaling-l1-1-1",
+        "dwmapi", "dcomp", "dxgi", "d3d11", "dwrite", "pdh", "iphlpapi", "dxva2", "psapi", "wlanapi", "mpr", "powrprof", "d3dcompiler_47", "propsys",
+        "oleacc", "mfplat", "setupapi", "cfgmgr32", "mf", "mfreadwrite", "wininet", "crypt32", "wintrust", "winhttp", "rstrtmgr", "secur32",
+    ];
+    println!("cargo:rustc-link-arg-bin=rustyfiles=delayimp.lib");
+    for dll in LIBRARIES {
+        println!("cargo:rustc-link-arg-bin=rustyfiles=/DELAYLOAD:{dll}.dll");
+    }
 }
 
 fn main() {
     build_info();
-    locales();
+    delay_load();
+    debug_stack();
     println!("cargo:rerun-if-changed=rustyfiles.rc");
     println!("cargo:rerun-if-changed=directlook.rc");
     println!("cargo:rerun-if-changed=assets/rustyfiles.ico");
@@ -91,7 +100,8 @@ fn main() {
         let _ = std::fs::create_dir_all(&out_assets);
         let _ = std::fs::copy(dir.join("assets/rustyfiles.ico"), out_assets.join("rustyfiles.ico"));
         let _ = std::fs::copy(dir.join("assets/directlook.ico"), out_assets.join("directlook.ico"));
-        for (rc, bin) in [("rustyfiles.rc", "rustyfiles"), ("directlook.rc", "directlook")] {
+        // (DirectLook has no program of its own any more: it runs in rustyfiles.exe; directlook.exe is rf-launcher's small stub)
+        for (rc, bin) in [("rustyfiles.rc", "rustyfiles")] {
             let text = std::fs::read_to_string(dir.join(rc)).expect("read .rc")
                 .replace("0,1,0,0", &commas)
                 .replace("\"0.1.0\"", &format!("\"{ver}\""));

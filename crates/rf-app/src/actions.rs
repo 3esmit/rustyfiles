@@ -15,6 +15,7 @@ gpui_kit::actions!(
         GoHome,
         Refresh,
         OpenSelected,
+        OpenInDirectLook,
         SelectNext,
         SelectPrev,
         SelectFirst,
@@ -66,6 +67,8 @@ gpui_kit::actions!(
         DownloadFromLink,
         ShowContextMenu,
         CopyPath,
+        CopyName,
+        CopyNameWithoutExtension,
         OpenWith,
         SelectLeft,
         SelectRight,
@@ -81,11 +84,15 @@ gpui_kit::actions!(
         ComparePanes,
         /// The files of the same name, size and time in the two compared panes read and compared byte by byte.
         CompareContents,
+        /// The subfolders of the two compared panes compared too, or no longer: a folder with something different inside is marked,
+        /// and opening it in one pane opens it in the other.
+        CompareSubfolders,
         /// The active pane of a compared tab selects what is worth copying to the other one (missing there, newer, or not the same).
         SelectCompareDifferences,
         ToggleCommandPalette,
         SearchFolderHistory,
         SearchTabs,
+        QuickJump,
         GoSettings,
         GoRecycleBin,
         ViewColumns,
@@ -107,6 +114,7 @@ gpui_kit::actions!(
         ToggleFullscreen,
         ToggleAlwaysOnTop,
         ToggleCompactOverlay,
+        ToggleSingleClick,
         GoToFolderAlias,
         RotateRight,
         RotateLeft,
@@ -118,6 +126,9 @@ gpui_kit::actions!(
         OpenInIde,
         ToggleTheme,
         CloseAllTabs,
+        // (the two rows of a tab's menu as commands, so that a key can be given to them: issue 3950)
+        CloseTabsToRight,
+        CloseTabsToLeft,
         SplitPaneSideBySide,
         SplitPaneStacked,
         CloseActivePane,
@@ -149,6 +160,8 @@ pub const TREE_CTX: &str = "FolderTree";
 /// The question dialog's key context: Tab and Shift+Tab move between its buttons there (bound here for the same reason as the
 /// tree's Tab: the root's Tab binding would take the key first).
 pub const DIALOG_CTX: &str = "Dialog";
+/// The Open / Save window's name box: Tab and Shift+Tab there (for the same reason).
+pub const PICK_NAME_CTX: &str = "PickName";
 
 /// Where our own bindings (the built-in ones and the user's) lie in the app's list of bindings: [`rebind`] takes exactly these
 /// out before it binds anew, and leaves the component library's alone.
@@ -300,6 +313,18 @@ impl ParentBackspace {
     }
 }
 
+/// History navigation shortcuts: Alt+Left/Right plus hardware browser Back/Forward keys
+/// (`VK_BROWSER_BACK` / `VK_BROWSER_FORWARD` on Windows, `XF86Back` / `XF86Forward` on Linux),
+/// which older mice and multimedia keyboards send instead of `XBUTTON1` / `XBUTTON2` (issue 4578).
+fn nav_bindings() -> [KeyBinding; 4] {
+    [
+        KeyBinding::new("alt-left", GoBack, None),
+        KeyBinding::new("alt-right", GoForward, None),
+        KeyBinding::new("back", GoBack, None),
+        KeyBinding::new("forward", GoForward, None),
+    ]
+}
+
 fn bind(cx: &mut App) {
     let f = Some(FOLDER_CTX);
     bind_defaults(cx, [KeyBinding::new("tab", LeaveTree, Some(TREE_CTX))]);
@@ -310,11 +335,18 @@ fn bind(cx: &mut App) {
         KeyBinding::new("tab", FocusNextPane, Some(FOLDER_CTX)),
         KeyBinding::new("shift-tab", FocusPrevPane, Some(FOLDER_CTX)),
         KeyBinding::new("shift-tab", FocusPrevPane, Some(TREE_CTX)),
+        KeyBinding::new("tab", FocusNextPane, Some(PICK_NAME_CTX)),
+        KeyBinding::new("shift-tab", FocusPrevPane, Some(PICK_NAME_CTX)),
     ]);
     bind_defaults(cx, [KeyBinding::new("tab", DialogNext, Some(DIALOG_CTX)), KeyBinding::new("shift-tab", DialogPrev, Some(DIALOG_CTX))]);
+    // Issue 2037: the library binds Ctrl+C and Ctrl+V in text boxes but not the old Windows chords, so those fell through
+    // to the file list and copied or pasted files while the address bar, rename box or search box had the keyboard.
     bind_defaults(cx, [
-        KeyBinding::new("alt-left", GoBack, None),
-        KeyBinding::new("alt-right", GoForward, None),
+        KeyBinding::new("ctrl-insert", gpui_kit::base::input::Copy, Some("Input")),
+        KeyBinding::new("shift-insert", gpui_kit::base::input::Paste, Some("Input")),
+    ]);
+    bind_defaults(cx, nav_bindings());
+    bind_defaults(cx, [
         KeyBinding::new("alt-up", GoUp, None),
         KeyBinding::new("alt-home", GoHome, None),
         // Backspace goes back only from the list itself (issue 171: "after deleting letters rustyfiles navigates up"): a text box
@@ -325,6 +357,8 @@ fn bind(cx: &mut App) {
         KeyBinding::new("f5", Refresh, None),
         KeyBinding::new("ctrl-r", Refresh, None),
         KeyBinding::new("enter", OpenSelected, f),
+        // the file under the cursor in DirectLook, the app's own viewer, whatever program Enter would give it to
+        KeyBinding::new("ctrl-enter", OpenInDirectLook, f),
         KeyBinding::new("down", SelectNext, f),
         KeyBinding::new("up", SelectPrev, f),
         KeyBinding::new("home", SelectFirst, f),
@@ -388,6 +422,7 @@ fn bind(cx: &mut App) {
         KeyBinding::new("f1", ToggleCommandPalette, None),
         KeyBinding::new("ctrl-p", SearchFolderHistory, None),
         KeyBinding::new("ctrl-shift-a", SearchTabs, None),
+        KeyBinding::new("ctrl-g", QuickJump, None),
         KeyBinding::new("ctrl-,", GoSettings, None),
         KeyBinding::new("ctrl-t", NewTab, None),
         KeyBinding::new("ctrl-n", NewWindow, None),
@@ -481,7 +516,7 @@ fn bind_layout_shifted(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // (not `super::*`: gpui's `test` macro would take the place of `#[test]`)
-    use super::{BackspaceDecision, DuplicateItems, FOLDER_CTX, NewTab, ParentBackspace, ZoomIn, parent_backspace_target, short_name, types_text, without_customized};
+    use super::{BackspaceDecision, DuplicateItems, FOLDER_CTX, NewTab, ParentBackspace, ZoomIn, nav_bindings, parent_backspace_target, short_name, types_text, without_customized};
     use rf_core::Location;
     use gpui_kit::{KeyBinding, Keystroke, OperatingSystem};
 
@@ -597,8 +632,29 @@ mod tests {
         for keys in ["f", "F", "shift-f", "1", "-", "shift--", "/", "space", "shift-space", "ğ"] {
             assert!(types_text(keys), "{keys}");
         }
-        for keys in ["ctrl-f", "alt-f", "ctrl-shift-n", "win-e", "ctrl--", "f2", "f12", "delete", "enter", "shift-f10", "ctrl-k ctrl-f", "g g", ""] {
+        for keys in ["ctrl-f", "alt-f", "ctrl-shift-n", "win-e", "ctrl--", "f2", "f12", "delete", "enter", "shift-f10", "ctrl-k ctrl-f", "g g", "back", "forward", ""] {
             assert!(!types_text(keys), "{keys}");
         }
+    }
+
+    #[test]
+    fn browser_back_and_forward_keys_bind_to_history_navigation() {
+        let bindings = nav_bindings();
+        for os in [OperatingSystem::Windows, OperatingSystem::Linux] {
+            let back = Keystroke::parse_with_os("back", os).unwrap();
+            let forward = Keystroke::parse_with_os("forward", os).unwrap();
+            assert!(
+                bindings.iter().any(|b| matches!(b.keystrokes(), [k] if back.should_match(k)) && short_name(b.action().name()) == "GoBack"),
+                "browser back key must trigger GoBack on {os:?}"
+            );
+            assert!(
+                bindings.iter().any(|b| matches!(b.keystrokes(), [k] if forward.should_match(k)) && short_name(b.action().name()) == "GoForward"),
+                "browser forward key must trigger GoForward on {os:?}"
+            );
+        }
+        let custom = ["GoBack".to_string()].into_iter().collect();
+        let remaining = without_customized(bindings, &custom);
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|b| short_name(b.action().name()) == "GoForward"));
     }
 }

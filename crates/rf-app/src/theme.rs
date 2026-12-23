@@ -13,6 +13,8 @@ pub struct Palette {
     pub titlebar_bg: Hsla,
     pub sidebar_bg: Hsla,
     pub content_bg: Hsla,
+    /// Optional address bar background from `theme.toml` (`address_bar_bg`, issue 4162); falls back to `content_bg`.
+    pub address_bar_bg: Option<Hsla>,
     pub address_bg: Hsla,
     pub toolbar_bg: Hsla,
     /// Opaque surface for menus, dialogs and inputs that float over other content.
@@ -44,6 +46,16 @@ pub struct Palette {
 
 fn hex(c: u32) -> Hsla {
     rgb(c).into()
+}
+
+/// `c` moved `t` (0..=1) of the way to `to`, channel by channel (0xRRGGBB).
+#[cfg(target_os = "linux")]
+fn mix_rgb(c: u32, to: u32, t: f32) -> u32 {
+    let ch = |s: u32| {
+        let (a, b) = (((c >> s) & 255) as f32, ((to >> s) & 255) as f32);
+        ((a + (b - a) * t).round() as u32).min(255) << s
+    };
+    ch(16) | ch(8) | ch(0)
 }
 
 fn hexa(c: u32, a: f32) -> Hsla {
@@ -81,6 +93,8 @@ fn reread_system_accent() -> bool {
 pub fn follow_system_accent(cx: &mut App) {
     use futures::StreamExt as _;
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+    #[cfg(target_os = "linux")]
+    let wal_tx = tx.clone();
     let watch = rf_win::desktop::regnotify::watch_keys_with(
         &[r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"],
         false,
@@ -88,11 +102,28 @@ pub fn follow_system_accent(cx: &mut App) {
             let _ = tx.unbounded_send(());
         }),
     );
+    // Linux (issue 2): pywal writes the theme's colours to ~/.cache/wal when the wallpaper changes; the accent follows it at once:
+    // the colour read last is forgotten as soon as pywal is done writing (100 ms without a write), and read again
+    #[cfg(target_os = "linux")]
+    let wal = {
+        let tx = wal_tx;
+        std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join(".cache/wal"))
+            .filter(|d| d.is_dir())
+            .and_then(|d| rf_win::watch::watch_dir(&d, std::time::Duration::from_millis(100), move || {
+                rf_win::accent::forget();
+                let _ = tx.unbounded_send(());
+            }).ok())
+    };
     cx.spawn(async move |cx| {
         let _watch = watch;
+        #[cfg(target_os = "linux")]
+        let _wal = wal;
         while rx.next().await.is_some() {
-            // (Windows writes several values in a row: one look after they settle)
-            cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+            // (Windows writes several values in a row: one look after they settle; on Linux the watch already waited for that)
+            if !cfg!(target_os = "linux") {
+                cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+            }
             while rx.try_recv().is_ok() {}
             if reread_system_accent() {
                 log::info!("theme: Windows' accent colour changed");
@@ -115,6 +146,7 @@ impl Palette {
             titlebar_bg: hexa(0xEBEBEB, 0.0),
             sidebar_bg: hexa(0xFFFFFF, 0.0),
             content_bg: hexa(0xFFFFFF, 0.50),
+            address_bar_bg: None,
             address_bg: hexa(0x000000, 0.0),
             toolbar_bg: hexa(0x000000, 0.0),
             card_bg: hex(0xF9F9F9),
@@ -146,6 +178,7 @@ impl Palette {
             titlebar_bg: hexa(0x000000, 0.0),
             sidebar_bg: hexa(0x000000, 0.0),
             content_bg: hex(0x000000),
+            address_bar_bg: None,
             address_bg: hexa(0x000000, 0.0),
             toolbar_bg: hexa(0x000000, 0.0),
             card_bg: hex(0x0A0A0A),
@@ -177,6 +210,7 @@ impl Palette {
             // darker than Fluent's LayerFill (#3A3A3A 30%), close to Explorer's content pane
             // (~#1B1B1B over Mica): calmer, less desktop tint behind the files
             content_bg: hexa(0x141414, 0.45),
+            address_bar_bg: None,
             address_bg: hexa(0x000000, 0.0),
             toolbar_bg: hexa(0x000000, 0.0),
             card_bg: hex(0x2C2C2C),
@@ -212,11 +246,39 @@ impl Palette {
         Hsla { a: self.hover.a + self.stripe().a, ..self.hover }
     }
 
+    pub fn dialog_button_hover(&self) -> Hsla {
+        Hsla { a: 0.18, ..self.text }
+    }
+
+    pub fn dialog_button_pressed(&self) -> Hsla {
+        Hsla { a: 0.28, ..self.text }
+    }
+
+    pub fn dialog_colored_border(&self) -> Hsla {
+        Hsla { a: 0.6, ..self.accent_text }
+    }
+
+    pub fn dialog_primary_hover(&self, style: StyleRefinement) -> StyleRefinement {
+        style.bg(self.dialog_colored_button(self.accent, false))
+    }
+
+    pub fn dialog_colored_button(&self, background: Hsla, pressed: bool) -> Hsla {
+        let tint = Hsla { h: 0., s: 0., l: if self.accent_text.l > 0.5 { 0. } else { 1. }, a: if pressed { 0.42 } else { 0.28 } };
+        let base: Rgba = background.into();
+        base.blend(tint.into()).into()
+    }
+
     pub fn for_window(window: &Window) -> Self {
         let mut p = match crate::settings::theme_override() {
             crate::settings::ThemePref::Light => Self::light(),
             crate::settings::ThemePref::Dark => Self::dark(),
             crate::settings::ThemePref::Black => Self::black(),
+            // Linux: the desktop's own setting (KDE, pywal, GNOME: rf_win::accent), since without a settings portal GPUI says light
+            #[cfg(target_os = "linux")]
+            crate::settings::ThemePref::System => {
+                if rf_win::accent::apps_use_dark() { Self::dark() } else { Self::light() }
+            }
+            #[cfg(not(target_os = "linux"))]
             crate::settings::ThemePref::System => match window.appearance() {
                 WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::dark(),
                 _ => Self::light(),
@@ -232,8 +294,28 @@ impl Palette {
             apply_explorer_light(&mut p, window.is_window_active(), material);
         }
         if crate::settings::solid_backdrop() {
-            // "Solid" material: Windows 11's plain window color instead of Mica
-            p.window_bg = if p.dark { hex(0x202020) } else { hex(0xF3F3F3) };
+            // "Solid" material: Windows 11's plain window color instead of Mica. The Black theme stays pure black:
+            // its bars and rail are clear, so a grey window ground showed through them as a tinted band (issue 2768)
+            p.window_bg = solid_window_bg(&p, crate::settings::theme_override() == crate::settings::ThemePref::Black);
+        }
+        // Linux (issue 2): no Mica or Acrylic is painted behind the window there; the window is see-through and the compositor's blur
+        // (Hyprland, KWin) shows through it instead, so the window's own tint carries the material: nearly opaque for Mica, clearer
+        // for Mica Alt and Acrylic, clearest for Glass
+        #[cfg(target_os = "linux")]
+        if !crate::settings::solid_backdrop() {
+            use crate::settings::BackdropPref;
+            let a = match crate::settings::backdrop_kind() {
+                BackdropPref::Mica => 0.84,
+                BackdropPref::MicaAlt => 0.74,
+                BackdropPref::Acrylic => 0.62,
+                BackdropPref::Glass => 0.45,
+                BackdropPref::Solid => 1.0,
+            };
+            // the grey takes a little of the desktop's accent (the pywal / KDE / GNOME colour), as Windows' Mica takes a little of the
+            // wallpaper: a new theme changes the window's colour too, not only its folders and buttons
+            let (grey, share) = if p.dark { (0x202020, 0.14) } else { (0xF3F3F3, 0.08) };
+            let base = system_accent().map_or(grey, |acc| mix_rgb(grey, acc.base(), share));
+            p.window_bg = Hsla { a, ..hex(base) };
         }
         // the user's theme folder: its colours over these (issues 93 and 94)
         crate::themes::apply(&mut p);
@@ -266,8 +348,24 @@ impl Palette {
     /// one the "Solid" material has. For the Open / Save window: it opens over another program's window, and a see-through material showed that program
     /// and the desktop through the file list.
     pub fn matte(mut self) -> Self {
-        self.window_bg = if self.dark { hex(0x202020) } else { hex(0xF3F3F3) };
+        self.window_bg = solid_window_bg(&self, black_popups());
         self
+    }
+
+    /// Address bar background: `address_bar_bg` from `theme.toml` when set, else `content_bg` (issue 4162).
+    pub fn address_bar_fill(&self) -> Hsla {
+        self.address_bar_bg.unwrap_or(self.content_bg)
+    }
+}
+
+/// The plain window ground of the "Solid" material: Windows 11's own colour, or pure black on the Black theme.
+fn solid_window_bg(p: &Palette, black_theme: bool) -> Hsla {
+    if black_theme {
+        hex(0x000000)
+    } else if p.dark {
+        hex(0x202020)
+    } else {
+        hex(0xF3F3F3)
     }
 }
 
@@ -320,6 +418,36 @@ pub fn cleartype_material(wanted: WindowBackgroundAppearance) -> WindowBackgroun
     if cleartype_solid() { WindowBackgroundAppearance::Opaque } else { window_material(wanted) }
 }
 
+/// The material of the Properties window. On Linux there are no system materials, so [`cleartype_material`] is always opaque, yet the
+/// main window still shows Acrylic as a plain see-through window (`main_window_material`); Properties follows it, or it stayed solid
+/// beside a see-through main window. Windows keeps asking [`cleartype_material`] (Windows 10 has Acrylic in the main window only, issue 78).
+pub fn properties_material() -> WindowBackgroundAppearance {
+    if properties_acrylic() { WindowBackgroundAppearance::Blurred } else { cleartype_material(WindowBackgroundAppearance::MicaBackdrop) }
+}
+
+/// Whether Properties is see-through now: see [`properties_material`].
+pub fn properties_acrylic() -> bool {
+    properties_acrylic_for(cfg!(target_os = "linux"), crate::settings::backdrop_kind(), black_popups())
+}
+
+/// Pure check behind [`properties_acrylic`]. The Black theme stays opaque, as in the main window.
+fn properties_acrylic_for(linux: bool, kind: crate::settings::BackdropPref, black: bool) -> bool {
+    linux && !black && kind == crate::settings::BackdropPref::Acrylic
+}
+
+/// Whether the Properties and HyperDownload windows get HyperGlass now: the same switch as the main window (the Glass material, or
+/// `RUSTYFILES_GLASS=1` for one run), never in the Black theme, and only where the engine runs (Windows). They open on Mica and
+/// turn see-through once the engine has drawn (`glass_watch::WindowGlass`).
+pub fn window_glass() -> bool {
+    let kind = if crate::glass::forced() { crate::settings::BackdropPref::Glass } else { crate::settings::backdrop_kind() };
+    window_glass_for(cfg!(windows), kind, crate::settings::glass_available(), black_popups())
+}
+
+/// Pure check behind [`window_glass`].
+fn window_glass_for(windows: bool, kind: crate::settings::BackdropPref, available: bool, black: bool) -> bool {
+    windows && available && !black && kind == crate::settings::BackdropPref::Glass
+}
+
 /// Whether [`cleartype_material`] makes windows opaque now.
 pub fn cleartype_solid() -> bool {
     crate::settings::solid_cleartype() && crate::settings::solid_backdrop()
@@ -347,6 +475,32 @@ pub fn main_window_material(wanted: WindowBackgroundAppearance) -> WindowBackgro
     }
 }
 
+/// Style an interactive popup. On Windows 10 the system cannot hide its border or round its corners (issue 4333).
+pub fn style_popup(window: &Window, cx: &mut App, dark: bool, small_corners: bool) -> isize {
+    let hwnd = crate::look::window::hwnd_of(window);
+    rf_win::window::set_dark_mode(hwnd, dark);
+    // GPUI 0.3.0 switches off the system border of every popup (`DWMWA_COLOR_NONE`). On Windows 11 that took the top line and the
+    // visible rounding off menus and flyouts, which had the system's border before. A popup that wants none sets it again after this
+    // call (issue 4925).
+    #[cfg(windows)]
+    if hwnd != 0 && rf_win::osver::build() >= 22000 {
+        rf_win::window::set_border_color(hwnd, 0xFFFF_FFFF);
+    }
+    #[cfg(windows)]
+    if hwnd != 0 && matches!(rf_win::osver::build(), 1..22000) {
+        let handle = window.window_handle();
+        // A frame change can call back into GPUI. Do it outside the update, and only while this popup is still open.
+        cx.spawn(async move |cx| {
+            if handle.update(cx, |_, w, _| crate::look::window::hwnd_of(w)).ok() == Some(hwnd) {
+                if let Err(e) = rf_win::window::fit_popup_frame(hwnd, if small_corners { 4 } else { 8 }) {
+                    log::warn!("popup frame: {e}");
+                }
+            }
+        }).detach();
+    }
+    hwnd
+}
+
 /// The material of a popup (a menu, a flyout, a drop-down list): real glass when it was opened from a window that shows glass,
 /// else Windows' Acrylic, else none (and then [`popup_fill`] is its surface).
 pub fn popup_material(liquid: bool) -> WindowBackgroundAppearance {
@@ -356,8 +510,8 @@ pub fn popup_material(liquid: bool) -> WindowBackgroundAppearance {
     if liquid { WindowBackgroundAppearance::Transparent } else { window_material(WindowBackgroundAppearance::Blurred) }
 }
 
-/// What a popup paints behind its content on a Windows that gives it no Acrylic: the plain colour Windows 11 itself uses for a
-/// flyout without transparency. `None` where the Acrylic is the surface and the popup paints nothing.
+/// What a popup paints behind its content: on a Windows that gives it no Acrylic, the plain colour Windows 11 itself uses for a
+/// flyout without transparency; over the Acrylic, that colour a little see-through.
 pub fn popup_fill(p: &Palette) -> Option<Hsla> {
     if black_popups() {
         return Some(p.window_bg);
@@ -365,13 +519,11 @@ pub fn popup_fill(p: &Palette) -> Option<Hsla> {
     if !crate::settings::materials_available() {
         return Some(if p.dark { hex(0x2C2C2C) } else { hex(0xF9F9F9) });
     }
-    // Light: Windows' own light menus put a dense near-white layer over their Acrylic (luminosity ~0.85). The bare system Acrylic is
-    // thin in light, so a menu over dark windows or a dark wallpaper came out grey and darker than the app (user, 2026-12-03).
-    (!p.dark).then(|| {
-        let mut c = hex(0xF9F9F9);
-        c.a = 0.8;
-        c
-    })
+    // Windows' own menus lay a dense layer of their colour over the Acrylic (luminosity ~0.85 in light, ~0.96 in dark): the bare
+    // Acrylic is thin and takes the tint of what is behind it (user, 2026-12-03).
+    let mut c = if p.dark { hex(0x2C2C2C) } else { hex(0xF9F9F9) };
+    c.a = 0.8;
+    Some(c)
 }
 
 /// The alpha of `window_bg` and `content_bg` over a window that shows glass, for the surface value (0..=100) of the HyperGlass
@@ -416,6 +568,14 @@ pub fn kind_color(cat: crate::icons::Category, dark: bool) -> Hsla {
         Text => 0x7D8FB3,
         Other => 0x8E8E93,
     };
+    // Linux (issue 2): folders wear the desktop's accent (KDE, pywal, GNOME, or the one chosen in Settings), so they change with
+    // the theme instead of staying yellow
+    #[cfg(target_os = "linux")]
+    if matches!(cat, Folder) {
+        if let Some(a) = system_accent() {
+            return hex(if dark { a.light2() } else { a.dark1() });
+        }
+    }
     let mut h = hex(c);
     if !dark && matches!(cat, Folder) {
         h.l *= 0.92;
@@ -457,6 +617,26 @@ pub const ROW_H: Pixels = px(30.);
 pub const TITLEBAR_H: Pixels = px(40.);
 
 /// The file manager window's tab row: [`TITLEBAR_H`], or 32 with "Compact window" (the tabs are 28 high and stand at its bottom).
+/// `top` laid over `base` at `amount` (0..=1) of its opacity, as one layer is painted over another: the accent washes of the window's
+/// top (`Settings::accent_active_tab` and its neighbours). A clear `base` (a bar over Mica) gets the wash alone, so the backdrop still
+/// shows through it.
+pub fn wash(base: Hsla, top: Hsla, amount: f32) -> Hsla {
+    let (b, t) = (base.to_rgb(), top.to_rgb());
+    let a = amount.clamp(0., 1.) * t.a;
+    let out = a + b.a * (1. - a);
+    if out <= 0. {
+        return base;
+    }
+    let ch = |tc: f32, bc: f32| (tc * a + bc * b.a * (1. - a)) / out;
+    Rgba { r: ch(t.r, b.r), g: ch(t.g, b.g), b: ch(t.b, b.b), a: out }.into()
+}
+
+/// How strong the accent wash of the window's top is: light, so it tints rather than paints (a stronger one was found too much), and a
+/// little stronger in the dark theme, where a pale wash disappears.
+pub fn accent_wash_amount(p: &Palette) -> f32 {
+    if p.dark { 0.12 } else { 0.08 }
+}
+
 pub fn titlebar_h() -> Pixels {
     if crate::settings::compact_window() { px(32.) } else { TITLEBAR_H }
 }
@@ -495,7 +675,90 @@ pub fn command_bar_h(explorer: bool) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Palette, apply_explorer_light, glass_bar_wash, glass_washes};
+    use super::{Palette, apply_explorer_light, glass_bar_wash, glass_washes, hex, properties_acrylic_for, solid_window_bg, window_glass_for};
+
+    #[test]
+    fn other_windows_get_glass_only_for_the_glass_material_on_windows_outside_black() {
+        use crate::settings::BackdropPref as B;
+        assert!(window_glass_for(true, B::Glass, true, false));
+        // no engine (Linux), the plain-fallback switch, or the Black theme: the window keeps its Mica as before
+        assert!(!window_glass_for(false, B::Glass, true, false));
+        assert!(!window_glass_for(true, B::Glass, false, false));
+        assert!(!window_glass_for(true, B::Glass, true, true));
+        for kind in [B::Mica, B::MicaAlt, B::Acrylic, B::Solid] {
+            assert!(!window_glass_for(true, kind, true, false));
+        }
+    }
+
+    #[test]
+    fn properties_is_see_through_only_for_acrylic_on_linux() {
+        use crate::settings::BackdropPref as B;
+        assert!(properties_acrylic_for(true, B::Acrylic, false));
+        assert!(!properties_acrylic_for(true, B::Acrylic, true));
+        assert!(!properties_acrylic_for(true, B::Mica, false));
+        assert!(!properties_acrylic_for(true, B::Solid, false));
+        assert!(!properties_acrylic_for(false, B::Acrylic, false));
+    }
+
+    #[test]
+    fn primary_dialog_hover_does_not_cover_the_fill_or_focus_ring() {
+        use gpui_kit::{StyleRefinement, Styled};
+        for p in [Palette::light(), Palette::dark(), Palette::black()] {
+            let hover = p.dialog_primary_hover(StyleRefinement::default());
+            assert!(hover.background.is_some());
+            assert!(hover.border_color.is_none());
+            let focused = p.dialog_primary_hover(StyleRefinement::default().border_color(p.text));
+            assert_eq!(focused.border_color, Some(p.text));
+        }
+    }
+
+    #[test]
+    fn dialog_button_hover_is_visible_on_dialog_surfaces() {
+        use gpui_kit::{Rgba, rgb};
+        let mut custom = Palette::light();
+        custom.card_bg = rgb(0xe7d8c6).into();
+        custom.text = rgb(0x303f70).into();
+        for p in [Palette::light(), Palette::dark(), Palette::black(), custom] {
+            let surface: Rgba = p.card_bg.into();
+            for base in [surface, surface.blend(p.hover.into())] {
+                let normal = base.blend(p.hover.into());
+                let hover = base.blend(p.dialog_button_hover().into());
+                let pressed = base.blend(p.dialog_button_pressed().into());
+                let difference = |a: Rgba, b: Rgba| (a.r - b.r).abs().max((a.g - b.g).abs()).max((a.b - b.b).abs());
+                assert!(difference(normal, hover) >= 0.06, "{normal:?} -> {hover:?}");
+                assert!(difference(hover, pressed) >= 0.04, "{hover:?} -> {pressed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn colored_dialog_buttons_show_hover_and_keep_text_contrast() {
+        use gpui_kit::Rgba;
+        let luminance = |c: Rgba| {
+            let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+        };
+        let contrast = |a: Rgba, b: Rgba| {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for p in [Palette::light(), Palette::dark(), Palette::black()] {
+            let text: Rgba = p.accent_text.into();
+            for color in [p.accent, p.danger] {
+                let base: Rgba = color.into();
+                let hover: Rgba = p.dialog_colored_button(color, false).into();
+                let pressed: Rgba = p.dialog_colored_button(color, true).into();
+                let hover_border = hover.blend(p.dialog_colored_border().into());
+                let keyboard_border = hover.blend(p.text.into());
+                let difference = |a: Rgba, b: Rgba| (a.r - b.r).abs().max((a.g - b.g).abs()).max((a.b - b.b).abs());
+                assert!(difference(base, hover) >= 0.06, "{base:?} -> {hover:?}");
+                assert!(difference(hover, pressed) >= 0.03, "{hover:?} -> {pressed:?}");
+                assert!(difference(hover, hover_border) >= 0.10, "{hover:?} -> {hover_border:?}");
+                assert!(difference(hover_border, keyboard_border) >= 0.10, "{hover_border:?} vs {keyboard_border:?}");
+                assert!(contrast(hover, text) >= contrast(base, text) - 0.01);
+            }
+        }
+    }
 
     #[test]
     fn light_explorer_look_keeps_bars_and_tabs_translucent_over_materials() {
@@ -524,6 +787,13 @@ mod tests {
         assert_ne!(solid_active.titlebar_bg, solid_inactive.titlebar_bg);
         assert_ne!(solid_active.tab_active, solid_inactive.tab_active);
         assert_eq!(solid_active.address_bg.a, 1.0);
+    }
+
+    #[test]
+    fn solid_material_keeps_the_black_theme_pure_black() {
+        assert_eq!(solid_window_bg(&Palette::black(), true), hex(0x000000));
+        assert_eq!(solid_window_bg(&Palette::dark(), false), hex(0x202020));
+        assert_eq!(solid_window_bg(&Palette::light(), false), hex(0xF3F3F3));
     }
 
     #[test]

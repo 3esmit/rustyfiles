@@ -41,7 +41,6 @@ pub struct Palette {
 
 impl Palette {
     /// A palette at rest in the dark look (`true`) or the light one.
-    #[cfg(test)]
     pub fn of(dark: bool) -> Palette {
         Palette { mix: if dark { 0.0 } else { 1.0 } }
     }
@@ -131,8 +130,11 @@ impl Env {
 }
 
 static PLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static APP_THEME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static POPUP_NO_GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Settings > Dock > "Solid background" (issue 113): the islands paint an opaque fill and have no glass.
+/// Settings > Dock > "Solid background" (issue 113), or the One bar following an app theme that has no glass (OLED black, the Solid material):
+/// the islands and popups paint an opaque fill and detach HyperGlass.
 pub fn plain() -> bool {
     PLAIN.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -141,36 +143,132 @@ pub fn set_plain(on: bool) {
     PLAIN.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The island's own fill, painted only while the glass is not running (starting, failed): dark 0x1C1C1E at 72 %, light 0xF5F5F7 at
-/// 78 %, so the dock is never invisible.
+const OPACITY_UNSET: u8 = u8::MAX;
+static OPACITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(OPACITY_UNSET);
+
+/// Optional dock island opacity override (`0..=100`, or `None` when untouched).
+pub fn opacity() -> Option<u8> {
+    let v = OPACITY.load(std::sync::atomic::Ordering::Relaxed);
+    (v != OPACITY_UNSET).then_some(v.min(100))
+}
+
+pub fn set_opacity(v: Option<u8>) {
+    let raw = v.map_or(OPACITY_UNSET, |n| n.min(100));
+    OPACITY.store(raw, std::sync::atomic::Ordering::Relaxed);
+}
+
+const TEXT_UNSET: u32 = u32::MAX;
+static TEXT_COLOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(TEXT_UNSET);
+
+/// Settings > Dock > "Text colour": one colour, 0xRRGGBB, for the Dock's text in every look (`None`: the look's own).
+pub fn text_color() -> Option<u32> {
+    let v = TEXT_COLOR.load(std::sync::atomic::Ordering::Relaxed);
+    (v != TEXT_UNSET).then_some(v & 0xFF_FFFF)
+}
+
+pub fn set_text_color(c: Option<u32>) {
+    TEXT_COLOR.store(c.map_or(TEXT_UNSET, |c| c & 0xFF_FFFF), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The chosen text colour, fully opaque, or the look's own. Both the text and the secondary text take it: the user asked for the
+/// whole Dock's text in one colour (the titles of windows behind others and the clock's date are the secondary text).
+fn chosen_or(chosen: Option<u32>, own: impl FnOnce() -> Tint) -> Tint {
+    chosen.map_or_else(own, |rgb| Tint::new(rgb, 1.0))
+}
+
+/// Settings > Dock > "One bar follows the app's theme" is on and the style is One bar: islands and popups take RustyFiles' theme palette.
+pub fn follows_app_theme() -> bool {
+    APP_THEME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_follows_app_theme(on: bool) {
+    APP_THEME.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// True while the dock follows the app's theme and RustyFiles' Appearance material is not HyperGlass (`BackdropPref::Glass`),
+/// so dock popups (Start, Tray overflow, etc.) use RustyFiles' themed surface instead of HyperGlass refraction.
+pub fn popup_no_glass() -> bool {
+    POPUP_NO_GLASS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_popup_no_glass(on: bool) {
+    POPUP_NO_GLASS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn tint_of(c: Hsla) -> Tint {
+    let r = c.to_rgb();
+    let rgb = ((r.r.clamp(0.0, 1.0) * 255.0).round() as u32) << 16
+        | ((r.g.clamp(0.0, 1.0) * 255.0).round() as u32) << 8
+        | ((r.b.clamp(0.0, 1.0) * 255.0).round() as u32);
+    Tint::new(rgb, r.a.clamp(0.0, 1.0))
+}
+
+fn fallback_fill_for(dark: bool, glass_available: bool, plain: bool, opacity: Option<u8>) -> Tint {
+    let rgb = if dark { 0x1C1C1E } else { 0xF5F5F7 };
+    if plain {
+        let alpha = opacity.map_or(1.0, |v| f32::from(v.min(100)) / 100.0);
+        return Tint::new(rgb, alpha);
+    }
+    let alpha = if !glass_available { 1.0 } else if dark { 0.72 } else { 0.78 };
+    Tint::new(rgb, alpha)
+}
+
+/// The island's own fill, painted while the glass is not running (starting, failed) or "solid background" is on.
+/// Keeps "solid background" fully opaque unless the user explicitly adjusted the opacity slider.
 pub fn fallback_fill(dark: bool) -> Tint {
-    // (when glass is turned off via `RUSTYFILES_NO_BACKDROP` or the "solid background" switch this fill is the island's look for good,
-    // so make it opaque)
-    let plain = !crate::settings::glass_available() || plain();
-    if dark { Tint::new(0x1C1C1E, if plain { 1.0 } else { 0.72 }) } else { Tint::new(0xF5F5F7, if plain { 1.0 } else { 0.78 }) }
+    if follows_app_theme() {
+        let plain = !crate::settings::glass_available() || plain();
+        let p = app_theme(dark);
+        let (rgb, _) = solid_bar_rgb(&p);
+        let alpha = if plain { opacity().map_or(1.0, |v| f32::from(v.min(100)) / 100.0) } else { 0.82 };
+        return Tint::new(rgb, alpha);
+    }
+    fallback_fill_for(dark, crate::settings::glass_available(), plain(), opacity())
 }
 
 pub fn text(dark: bool) -> Tint {
-    if dark { Tint::new(0xFFFFFF, 0.94) } else { Tint::new(0x1A1A1A, 0.92) }
+    chosen_or(text_color(), || {
+        if follows_app_theme() {
+            return tint_of(app_theme(dark).text);
+        }
+        if dark { Tint::new(0xFFFFFF, 0.94) } else { Tint::new(0x1A1A1A, 0.92) }
+    })
 }
 
 pub fn text_secondary(dark: bool) -> Tint {
-    if dark { Tint::new(0xFFFFFF, 0.70) } else { Tint::new(0x000000, 0.62) }
+    chosen_or(text_color(), || {
+        if follows_app_theme() {
+            return tint_of(app_theme(dark).text_secondary);
+        }
+        if dark { Tint::new(0xFFFFFF, 0.70) } else { Tint::new(0x000000, 0.62) }
+    })
 }
 
 /// The search field: white at 10 % on the dark glass, a dark veil of the same weight on the light one (white on light glass would
 /// not show).
 pub fn field_fill(dark: bool) -> Tint {
+    if follows_app_theme() {
+        let t = tint_of(app_theme(dark).tile_bg);
+        if t.alpha > 0.01 {
+            return t;
+        }
+    }
     if dark { Tint::new(0xFFFFFF, 0.10) } else { Tint::new(0x000000, 0.07) }
 }
 
 /// A button under the pointer.
 pub fn hover_fill(dark: bool) -> Tint {
+    if follows_app_theme() {
+        return tint_of(app_theme(dark).hover);
+    }
     if dark { Tint::new(0xFFFFFF, 0.10) } else { Tint::new(0x000000, 0.08) }
 }
 
 /// A button being pressed.
 pub fn pressed_fill(dark: bool) -> Tint {
+    if follows_app_theme() {
+        return tint_of(app_theme(dark).pressed);
+    }
     if dark { Tint::new(0xFFFFFF, 0.16) } else { Tint::new(0x000000, 0.13) }
 }
 
@@ -216,14 +314,70 @@ pub fn placeholder_fill(dark: bool) -> Tint {
     if dark { Tint::new(0xFFFFFF, 0.14) } else { Tint::new(0x000000, 0.10) }
 }
 
+/// Resolves RustyFiles' active theme palette (Light / Dark / OLED Black / custom `theme.toml` + custom accent)
+/// for the dock while it follows the app's theme, without needing a GPUI `Window`.
+pub fn app_theme(system_dark: bool) -> crate::theme::Palette {
+    let mut p = match crate::settings::theme_override() {
+        crate::settings::ThemePref::Light => crate::theme::Palette::light(),
+        crate::settings::ThemePref::Dark => crate::theme::Palette::dark(),
+        crate::settings::ThemePref::Black => crate::theme::Palette::black(),
+        crate::settings::ThemePref::System => {
+            if system_dark { crate::theme::Palette::dark() } else { crate::theme::Palette::light() }
+        }
+    };
+    crate::themes::apply(&mut p);
+    p
+}
+
+/// Converts a GPUI `Hsla` to packed `0xRRGGBB` (composited over `base_rgb` when translucent).
+pub fn hsla_to_rgb_over(c: Hsla, base_rgb: u32) -> u32 {
+    let rgba = c.to_rgb();
+    let a = rgba.a.clamp(0.0, 1.0);
+    let mix = |fg: f32, shift: u32| -> u32 {
+        let bg = ((base_rgb >> shift) & 0xFF) as f32 / 255.0;
+        ((fg * a + bg * (1.0 - a)).clamp(0.0, 1.0) * 255.0).round() as u32
+    };
+    (mix(rgba.r, 16) << 16) | (mix(rgba.g, 8) << 8) | mix(rgba.b, 0)
+}
+
+/// Packed `(fill_rgb, border_rgb)` for the One bar's solid backdrop from RustyFiles' active theme palette.
+pub fn solid_bar_rgb(p: &crate::theme::Palette) -> (u32, u32) {
+    let base = if p.dark { 0x1C1C1E } else { 0xF3F3F3 };
+    let fill = if crate::settings::theme_override() == crate::settings::ThemePref::Black {
+        0x000000
+    } else {
+        hsla_to_rgb_over(p.card_bg, base)
+    };
+    let border = hsla_to_rgb_over(p.border, fill);
+    (fill, border)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chosen text colour is drawn fully opaque in every look; without one the look's own colour stays, its opacity too.
+    #[test]
+    fn a_chosen_text_colour_wins_and_is_opaque() {
+        let own = Tint::new(0xFFFFFF, 0.70);
+        assert_eq!(chosen_or(Some(0xFFFFFF), || own), Tint::new(0xFFFFFF, 1.0));
+        assert_eq!(chosen_or(Some(0x0078D4), || own), Tint::new(0x0078D4, 1.0));
+        assert_eq!(chosen_or(None, || own), own);
+    }
 
     #[test]
     fn the_fallback_fill_is_the_one_the_design_names() {
         assert_eq!(fallback_fill(true), Tint::new(0x1C1C1E, 0.72));
         assert_eq!(fallback_fill(false), Tint::new(0xF5F5F7, 0.78));
+    }
+
+    #[test]
+    fn solid_background_stays_opaque_until_opacity_is_set() {
+        assert_eq!(fallback_fill_for(true, true, true, None), Tint::new(0x1C1C1E, 1.0));
+        assert_eq!(fallback_fill_for(false, true, true, None), Tint::new(0xF5F5F7, 1.0));
+        assert_eq!(fallback_fill_for(true, true, true, Some(40)), Tint::new(0x1C1C1E, 0.40));
+        assert_eq!(fallback_fill_for(false, true, true, Some(0)), Tint::new(0xF5F5F7, 0.0));
+        assert_eq!(fallback_fill_for(true, false, false, None), Tint::new(0x1C1C1E, 1.0));
     }
 
     #[test]

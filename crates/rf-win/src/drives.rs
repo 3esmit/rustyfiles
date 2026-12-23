@@ -250,6 +250,25 @@ pub fn is_network_path(p: &std::path::Path) -> bool {
     matches!((c.next(), c.next()), (Some(l), Some(':')) if l.is_ascii_alphabetic() && kind_of(l) == DriveKind::Network)
 }
 
+/// The free and the total bytes of the drive at `root`, read alone (no name, no file system): the sidebar reads them again now and
+/// then, as they move without a drive coming or going (issue 2331). None when the drive cannot say (no media, a volume that cannot
+/// be read).
+pub fn space_of(root: &std::path::Path) -> Option<(u64, u64)> {
+    let w = wide(root);
+    let (mut free, mut total) = (0u64, 0u64);
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), Some(&mut total), None) }.ok()?;
+    Some((free, total))
+}
+
+/// The label and the file system of the volume at `root`. None while the volume cannot be read.
+pub fn label_and_fs_of(root: &std::path::Path) -> Option<(String, String)> {
+    let w = wide(root);
+    let mut label = [0u16; 261];
+    let mut fs = [0u16; 261];
+    unsafe { GetVolumeInformationW(PCWSTR(w.as_ptr()), Some(&mut label), None, None, None, Some(&mut fs)) }.ok()?;
+    Some((from_wide(&label), from_wide(&fs)))
+}
+
 /// A drive with its name, file system and sizes (none for an empty DVD tray or a volume that cannot be read).
 fn volume_of(letter: char, kind: DriveKind) -> Drive {
     let root = format!("{letter}:\\");
@@ -258,8 +277,8 @@ fn volume_of(letter: char, kind: DriveKind) -> Drive {
     let mut fs = [0u16; 261];
     let asked = unsafe { GetVolumeInformationW(PCWSTR(w.as_ptr()), Some(&mut label), None, None, None, Some(&mut fs)) };
     let has_vol = asked.is_ok();
-    // (only "not ready" is an empty slot: a card that can't be read, unformatted say, is listed so that it can be formatted)
-    let no_media = kind == DriveKind::Removable && asked.is_err_and(|e| e.code() == windows::Win32::Foundation::ERROR_NOT_READY.to_hresult());
+    // (only "not ready" / "no media" is an empty slot: a card that can't be read, unformatted say, is listed so that it can be formatted)
+    let no_media = kind == DriveKind::Removable && asked.as_ref().is_err_and(|e| is_no_media_hresult(e.code()));
     let (mut free, mut total) = (0u64, 0u64);
     if has_vol {
         unsafe {
@@ -268,6 +287,23 @@ fn volume_of(letter: char, kind: DriveKind) -> Drive {
     }
     let external = kind == DriveKind::Fixed && external_bus(letter);
     Drive { root: PathBuf::from(root), letter, label: from_wide(&label), kind, total, free, fs: from_wide(&fs), external, no_media }
+}
+
+fn is_no_media_hresult(code: windows::core::HRESULT) -> bool {
+    code == windows::Win32::Foundation::ERROR_NOT_READY.to_hresult()
+        || code == windows::Win32::Foundation::ERROR_NO_MEDIA_IN_DRIVE.to_hresult()
+}
+
+/// Whether the optical or removable drive `letter` currently has no media loaded, checked with one
+/// `GetVolumeInformationW` call. Used when `FindFirstFileExW` on a drive root fails with an ambiguous
+/// error such as `ERROR_INVALID_PARAMETER` (87) from a virtual or legacy optical/removable driver.
+pub(crate) fn has_no_media(letter: char) -> bool {
+    let root = format!("{letter}:\\");
+    let w = wide(&root);
+    unsafe { GetVolumeInformationW(PCWSTR(w.as_ptr()), None, None, None, None, None) }.is_err_and(|e| {
+        let c = e.code();
+        is_no_media_hresult(c) || c == windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult()
+    })
 }
 
 /// Whether drive `letter`'s disk sits on an outside bus: USB (7), IEEE 1394 (4), SD (12) or MMC (13). One query of the volume,

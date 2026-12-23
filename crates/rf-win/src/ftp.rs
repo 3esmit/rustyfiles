@@ -8,7 +8,7 @@ use std::path::Path;
 use rf_core::Entry;
 use windows::Win32::Networking::WinInet::{
     FTP_TRANSFER_TYPE_BINARY, FtpCreateDirectoryW, FtpDeleteFileW, FtpFindFirstFileW, FtpGetFileW, FtpPutFileW, FtpRemoveDirectoryW,
-    FtpRenameFileW, INTERNET_DEFAULT_FTP_PORT,
+    FtpRenameFileW, FtpSetCurrentDirectoryW, INTERNET_DEFAULT_FTP_PORT,
     INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_PASSIVE, INTERNET_FLAG_RELOAD, INTERNET_OPEN_TYPE_PRECONFIG,
     INTERNET_SERVICE_FTP, InternetCloseHandle, InternetConnectW, InternetFindNextFileW, InternetOpenW,
 };
@@ -256,10 +256,19 @@ fn fetch(conn: &Handle, path: &str, is_dir: bool, local: &Path, depth: u32) -> s
 /// Uploads the local file or folder `local` into the remote directory `dir_url` (a folder with all it holds; one that is already
 /// there is written into).
 pub fn upload_tree(local: &Path, dir_url: &str) -> std::io::Result<()> {
-    if !local.is_dir() {
-        return upload(local, dir_url);
-    }
     let name = local.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, crate::tr::tr("dosya adı yok")))?.to_string_lossy().into_owned();
+    upload_tree_as(local, dir_url, &name)
+}
+
+/// [`upload_tree`] under the name `name` (a copy kept beside an item of the same name: "name (2).txt").
+pub fn upload_tree_as(local: &Path, dir_url: &str, name: &str) -> std::io::Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("FTP upload: {name}: not a name in one folder")));
+    }
+    if !local.is_dir() {
+        return upload_as(local, dir_url, name);
+    }
+    let name = name.to_string();
     if let Err(e) = make_dir(dir_url, &name) {
         // (already there: written into; anything else shows when its files fail)
         log::debug!("ftp mkdir {name}: {e}");
@@ -271,8 +280,27 @@ pub fn upload_tree(local: &Path, dir_url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What to hand WinINet to list the folder at `path`: the folder to change into first (if any) and the search pattern. A folder
+/// whose name has a space is listed through `FtpSetCurrentDirectoryW` and the pattern `*` (issue 3243: `"{path}/*"` with a space in
+/// it came back as ERROR_NO_MORE_FILES, which `list_on` took for an empty folder, though the server had the files).
+fn list_plan(path: &str) -> (Option<&str>, String) {
+    if path == "/" {
+        (None, "/*".to_string())
+    } else if path.contains(' ') {
+        (Some(path), "*".to_string())
+    } else {
+        (None, format!("{path}/*"))
+    }
+}
+
 fn list_on(conn: &Handle, path: &str) -> std::io::Result<Vec<Entry>> {
-    let pattern = wide(if path == "/" { "/*".to_string() } else { format!("{path}/*") });
+    let (cd, pattern) = list_plan(path);
+    // (if the change fails the old way is tried, so that a server that refuses CWD for this folder lists as it did before)
+    let pattern = match cd.map(|dir| wide(dir)) {
+        Some(dir) if unsafe { FtpSetCurrentDirectoryW(conn.0, PCWSTR(dir.as_ptr())) }.is_ok() => wide(pattern),
+        Some(_) => wide(format!("{path}/*")),
+        None => wide(pattern),
+    };
     let mut data = WIN32_FIND_DATAW::default();
     let find = Handle(unsafe {
         FtpFindFirstFileW(conn.0, PCWSTR(pattern.as_ptr()), Some(&mut data), INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, None)
@@ -319,10 +347,15 @@ pub fn download(url: &str, dest: &Path) -> std::io::Result<()> {
 
 /// Uploads a local file into the remote directory `dir_url`.
 pub fn upload(local: &Path, dir_url: &str) -> std::io::Result<()> {
-    let u = FtpUrl::parse(dir_url).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, crate::tr::tr("geçersiz FTP adresi")))?;
     let name = local.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, crate::tr::tr("dosya adı yok")))?;
+    upload_as(local, dir_url, &name.to_string_lossy())
+}
+
+/// Uploads a local file into the remote directory `dir_url` under the name `name`.
+fn upload_as(local: &Path, dir_url: &str, name: &str) -> std::io::Result<()> {
+    let u = FtpUrl::parse(dir_url).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, crate::tr::tr("geçersiz FTP adresi")))?;
     let (_s, conn) = connect(&u)?;
-    let remote_path = if u.path == "/" { format!("/{}", name.to_string_lossy()) } else { format!("{}/{}", u.path, name.to_string_lossy()) };
+    let remote_path = if u.path == "/" { format!("/{name}") } else { format!("{}/{name}", u.path) };
     let remote = wide(&remote_path);
     let l = wide(local);
     unsafe { FtpPutFileW(conn.0, PCWSTR(l.as_ptr()), PCWSTR(remote.as_ptr()), FTP_TRANSFER_TYPE_BINARY, None) }
@@ -339,6 +372,14 @@ mod tests {
         assert_eq!(child_url("ftp://h/", "x"), "ftp://h/x");
         assert_eq!(join("/", "x"), "/x");
         assert_eq!(join("/a", "x"), "/a/x");
+    }
+
+    #[test]
+    fn a_folder_with_a_space_is_listed_from_inside_it() {
+        // issue 3243
+        assert_eq!(list_plan("/"), (None, "/*".to_string()));
+        assert_eq!(list_plan("/IMPRESSORAS"), (None, "/IMPRESSORAS/*".to_string()));
+        assert_eq!(list_plan("/_MODULOS/CAIXA TOTEM ANDROID"), (Some("/_MODULOS/CAIXA TOTEM ANDROID"), "*".to_string()));
     }
 
     #[test]

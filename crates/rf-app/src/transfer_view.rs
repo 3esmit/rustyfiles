@@ -65,12 +65,12 @@ pub(crate) fn surface(mode: TransferProgress, status_bar_on: bool, picker: bool)
     }
 }
 
-/// Whether a conflict question opens its dialog at once. With a strip or a card the question
-/// is on them, and the dialog (whose backdrop would cover them) opens only from "Seç…". With
-/// the Status Center only there is nothing else to ask on, and with no window at all the
-/// dialog's code answers for itself.
-pub(crate) fn question_in_dialog(mode: TransferProgress, any_window: bool) -> bool {
-    mode == TransferProgress::StatusCenter || !any_window
+/// Whether a conflict question opens its dialog at once. With a strip or a card in the
+/// window the work started from the question is on them. The dialog opens only from the
+/// choose button there. Work started on the desktop has no strip or card to ask on. The
+/// same holds for the Status Center setting and for work with no asking window at all.
+pub(crate) fn question_in_dialog(mode: TransferProgress, asking_window: bool) -> bool {
+    mode == TransferProgress::StatusCenter || !asking_window
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -352,16 +352,16 @@ fn failure_text(v: &OpView) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// What the strip would show now (the window shows its status bar for it even on Home).
-pub(crate) fn strip_due(ops: &Entity<Ops>, cx: &App) -> bool {
-    let views = ops.read(cx).views();
+pub(crate) fn strip_due(ops: &Entity<Ops>, window: AnyWindowHandle, cx: &App) -> bool {
+    let views = ops.read(cx).views_for(window, &crate::workspace::browser_windows(cx));
     let briefs: Vec<xfer::Brief> = views.iter().map(|v| v.brief).collect();
     xfer::strip_pick(&briefs) != Strip::Nothing
 }
 
 /// The strip for the newest running operation (or a question, or an unseen failure), `avail`
 /// pixels wide: the middle of the status bar.
-pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Option<AnyElement> {
-    let views = ops.read(cx).views();
+pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, window: AnyWindowHandle, cx: &App) -> Option<AnyElement> {
+    let views = ops.read(cx).views_for(window, &crate::workspace::browser_windows(cx));
     let briefs: Vec<xfer::Brief> = views.iter().map(|v| v.brief).collect();
     let (v, others) = match xfer::strip_pick(&briefs) {
         Strip::Nothing => return None,
@@ -376,7 +376,9 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
         let ops = ops.clone();
         move |_: &ClickEvent, window: &mut Window, cx: &mut App| open_center(&ops, window, cx)
     };
-    let main = || {
+    // (its tooltip names the Status Center it opens, except under a failure: there it is the whole reason, as the strip
+    // cuts it, and an SFTP cut's "Not copied" lists the items left on the server)
+    let main = |tip: String| {
         h_flex()
             .id("transfer-strip-main")
             .h_full()
@@ -388,7 +390,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
             .rounded(theme::RADIUS_SM)
             .cursor_pointer()
             .hover(|s| s.bg(p.hover))
-            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Durum Merkezi")).build(w, cx))
+            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
             .on_click(center.clone())
     };
     let words = |s: String, color: Hsla| div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(color).child(s);
@@ -402,7 +404,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
         return Some(
             frame
                 .child(
-                    main()
+                    main(failure_text(v))
                         .child(Icon::new(L::CircleAlert).size(px(14.)).text_color(p.danger))
                         .child(words(failure_text(v), p.text)),
                 )
@@ -426,7 +428,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
                 .border_color(p.accent.opacity(0.45))
                 .rounded(theme::RADIUS_SM)
                 .child(
-                    main()
+                    main(t!("Durum Merkezi").to_string())
                         .child(Icon::new(L::CircleAlert).size(px(14.)).text_color(p.accent))
                         .child(words(question_text(v), p.text)),
                 )
@@ -483,7 +485,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
     Some(
         frame
             .child(
-                main()
+                main(t!("Durum Merkezi").to_string())
                     .when(fit.text, |d| d.child(words(text, p.text)))
                     .child(bar(p, v.frac, accent, Some(96.)))
                     .child(div().w(px(36.)).flex_shrink_0().text_right().text_color(p.text).child(pct))
@@ -505,8 +507,8 @@ const CARD_W: f32 = 340.0;
 
 /// The cards at the bottom right corner of the content, `bottom` pixels above its lower edge
 /// (above the status bar). `None` when no card is due.
-pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, cx: &App) -> Option<AnyElement> {
-    let views = ops.read(cx).views();
+pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, window: AnyWindowHandle, cx: &App) -> Option<AnyElement> {
+    let views = ops.read(cx).views_for(window, &crate::workspace::browser_windows(cx));
     let stages: Vec<(u64, Stage)> = views.iter().map(|v| (v.id, v.stage)).collect();
     let stack = xfer::stack(&stages);
     if stack.shown.is_empty() {
@@ -612,7 +614,10 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
             let own = v.action.clone().map(|(label, run)| text_button(("card-act", id), p, label, false, move |_, cx| run(cx)));
             shell
                 .child(title(L::CircleCheck, green, v.title.clone()))
-                .child(div().text_xs().text_color(p.text_secondary).child(t!("Tamamlandı")))
+                .child(div().text_xs().text_color(p.text_secondary).child(match v.took_ms {
+                    Some(ms) => crate::status_center::completed_in(ms),
+                    None => t!("Tamamlandı").to_string(),
+                }))
                 .child(h_flex().gap_2().items_center().children(open).children(undo).children(own).child(div().flex_1()).child(dismiss))
         }
         Stage::Result(Outcome::Cancelled) => shell
@@ -723,9 +728,9 @@ mod tests {
     fn a_question_opens_its_dialog_at_once_only_where_nothing_else_can_ask_it() {
         use TransferProgress::{FloatingCard, StatusBar, StatusCenter};
         assert!(question_in_dialog(StatusCenter, true));
-        assert!(!question_in_dialog(StatusBar, true), "the strip asks; its dialog would cover it");
+        assert!(!question_in_dialog(StatusBar, true), "the strip asks in its own window");
         assert!(!question_in_dialog(FloatingCard, true));
-        // no window at all: the dialog's own code answers the copy
+        // no asking window: the dialog asks where the work started
         assert!(question_in_dialog(StatusBar, false));
         assert!(question_in_dialog(FloatingCard, false));
     }

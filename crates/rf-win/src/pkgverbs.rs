@@ -228,6 +228,13 @@ pub struct Shown {
     pub enabled: bool,
     /// The commands under it (a submenu).
     pub sub: Vec<Shown>,
+    /// The package family it came from (`Name_publisherid`), empty when unknown.
+    pub family: String,
+}
+
+/// Windows Terminal's packages (stable, Preview, Canary): their "Open in Terminal" is left out where inalterm is the terminal.
+pub fn is_windows_terminal_family(family: &str) -> bool {
+    family.to_ascii_lowercase().starts_with("microsoft.windowsterminal")
 }
 
 thread_local! {
@@ -262,7 +269,7 @@ fn take_string(p: windows::core::PWSTR) -> Option<String> {
     s.filter(|s| !s.is_empty())
 }
 
-fn load_indirect_string(spec: &str) -> Option<String> {
+pub(crate) fn load_indirect_string(spec: &str) -> Option<String> {
     use windows::Win32::UI::Shell::SHLoadIndirectString;
     let from = crate::wide::wide(spec);
     let mut buf = [0u16; 1024];
@@ -357,7 +364,8 @@ fn decode_raster(path: &Path, size: u32) -> Option<crate::thumbs::Bgra> {
 fn decode_svg(path: &Path, size: u32) -> Option<crate::thumbs::Bgra> {
     use resvg::{tiny_skia, usvg};
     let bytes = std::fs::read(path).ok()?;
-    let mut opt = usvg::Options::default();
+    // (a package's own file: its `<image href>` must not open other files)
+    let mut opt = crate::look::decode::svg_options();
     if bytes.windows(5).any(|w| w == b"<text") {
         static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
         opt.fontdb = FONTS
@@ -469,7 +477,8 @@ fn shown(
         }
     }
     keep.push(cmd.clone());
-    Some(Shown { id: keep.len() - 1, title, icon, enabled: state & ECS_DISABLED == 0, sub })
+    let family = family_and_version(package_full).map(|(f, _)| f).unwrap_or_default();
+    Some(Shown { id: keep.len() - 1, title, icon, enabled: state & ECS_DISABLED == 0, sub, family })
 }
 
 /// Windows Terminal's "Open in Terminal" (its release, Preview and Canary builds): the menu has its own, which opens the terminal
@@ -722,5 +731,13 @@ mod manual {
             println!("{what}: {line:?}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn windows_terminal_s_packages_are_known_by_family() {
+        assert!(super::is_windows_terminal_family("Microsoft.WindowsTerminal_8wekyb3d8bbwe"));
+        assert!(super::is_windows_terminal_family("Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe"));
+        assert!(!super::is_windows_terminal_family("Microsoft.WindowsNotepad_8wekyb3d8bbwe"));
+        assert!(!super::is_windows_terminal_family(""));
     }
 }

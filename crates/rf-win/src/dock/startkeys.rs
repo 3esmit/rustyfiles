@@ -38,28 +38,35 @@ pub fn field_at(in_row: bool) -> FieldAt {
 }
 
 /// The first tile of the last drawn row of the home page's content: what is nearest to a field below it. `None`: nothing to land on.
-fn nearest_to_a_field_below(page: usize, per_page: usize, pins: usize, recs: usize) -> Option<Spot> {
+fn nearest_to_a_field_below(cols: usize, page: usize, per_page: usize, pins: usize, recs: usize) -> Option<Spot> {
+    let cols = cols.max(1);
     if recs > 0 {
         return Some(Spot::Rec((recs - 1) / REC_COLS * REC_COLS));
     }
     if pins == 0 {
         return None;
     }
-    let per_page = per_page.max(COLS);
+    let per_page = per_page.max(cols);
     let range = startpage::page_range(page, per_page, pins);
-    (!range.is_empty()).then(|| Spot::Pin(range.start + (range.len() - 1) / COLS * COLS))
+    (!range.is_empty()).then(|| Spot::Pin(range.start + (range.len() - 1) / cols * cols))
 }
 
 /// The home page's cursor after an arrow or page key, for a field at `field`. The arguments are `startpage::step_home`'s. `None` is
 /// "the keyboard is in the field".
 pub fn home_step(field: FieldAt, cur: Option<Spot>, mv: Move, page: usize, per_page: usize, pins: usize, recs: usize) -> Option<Spot> {
-    let next = startpage::step_home(cur, mv, page, per_page, pins, recs);
+    home_step_in(COLS, field, cur, mv, page, per_page, pins, recs)
+}
+
+/// [`home_step`] in a grid `cols` tiles wide (the panel at another size than 100 %: `startpage::dims`).
+#[allow(clippy::too_many_arguments)]
+pub fn home_step_in(cols: usize, field: FieldAt, cur: Option<Spot>, mv: Move, page: usize, per_page: usize, pins: usize, recs: usize) -> Option<Spot> {
+    let next = startpage::step_home_in(cols, cur, mv, page, per_page, pins, recs);
     if field == FieldAt::Top {
         return next;
     }
     match (cur, mv) {
         // from the field, towards the content that lies above it
-        (None, Move::Up | Move::PageUp) => nearest_to_a_field_below(page, per_page, pins, recs),
+        (None, Move::Up | Move::PageUp) => nearest_to_a_field_below(cols, page, per_page, pins, recs),
         // down on the bottom row: nothing below it but the field
         (Some(c), Move::Down) if next == Some(c) => None,
         _ => next,
@@ -139,8 +146,8 @@ mod tests {
         assert_eq!(startpage::page_range(1, PER_PAGE, 30), 18..30);
         assert_eq!(home_step(FieldAt::Bottom, None, Move::Up, 1, PER_PAGE, 30, 0), Some(Spot::Pin(24)));
         // a short last page, and one with a partial last row (eight pins: the last row starts at 6)
-        assert_eq!(nearest_to_a_field_below(1, PER_PAGE, 20, 0), Some(Spot::Pin(18)));
-        assert_eq!(nearest_to_a_field_below(0, PER_PAGE, 8, 0), Some(Spot::Pin(6)));
+        assert_eq!(nearest_to_a_field_below(COLS, 1, PER_PAGE, 20, 0), Some(Spot::Pin(18)));
+        assert_eq!(nearest_to_a_field_below(COLS, 0, PER_PAGE, 8, 0), Some(Spot::Pin(6)));
         // nothing drawn: nowhere to land
         assert_eq!(home_step(FieldAt::Bottom, None, Move::Up, 0, PER_PAGE, 0, 0), None);
         // Left from the field is the text field's

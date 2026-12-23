@@ -5,10 +5,11 @@ import AppKit
 /// the Mac's own where it has one, the Windows app's otherwise (F2, Backspace in the list).
 @MainActor
 enum MainMenu {
-    /// `install`: also hand the Window and Help menus to AppKit (false: a copy to read).
+    /// `install`: also hand the Services and Window and Help menus to AppKit (false: a copy to read).
     static func make(install: Bool = true) -> NSMenu {
         let bar = NSMenu()
-        bar.addItem(submenu(appMenu()))
+        let services = NSMenu(title: String(localized: "Services"))
+        bar.addItem(submenu(appMenu(services: services)))
         bar.addItem(submenu(fileMenu()))
         bar.addItem(submenu(editMenu()))
         bar.addItem(submenu(viewMenu()))
@@ -18,6 +19,9 @@ enum MainMenu {
         let help = NSMenu(title: String(localized: "Help"))
         bar.addItem(submenu(help))
         if install {
+            // AppKit fills the Services menu only when the app hands it one. Without this
+            // the app menu and the right click menu show no Services or Quick Actions (issue 2472).
+            NSApp.servicesMenu = services
             NSApp.windowsMenu = window
             NSApp.helpMenu = help
         }
@@ -44,12 +48,14 @@ enum MainMenu {
 
     private typealias W = BrowserWindowController
 
-    private static func appMenu() -> NSMenu {
+    private static func appMenu(services: NSMenu) -> NSMenu {
         let m = NSMenu(title: "rustyfiles")
         m.addItem(item(String(localized: "About rustyfiles"), #selector(NSApplication.orderFrontStandardAboutPanel(_:))))
         m.addItem(item(String(localized: "Check for Updates…"), #selector(AppDelegate.checkForUpdates(_:))))
         m.addItem(.separator())
         m.addItem(item(String(localized: "Settings…"), #selector(W.openSettings(_:)), ","))
+        m.addItem(.separator())
+        m.addItem(submenu(services))
         m.addItem(.separator())
         m.addItem(item(String(localized: "Hide rustyfiles"), #selector(NSApplication.hide(_:)), "h"))
         m.addItem(item(String(localized: "Hide Others"), #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]))
@@ -70,6 +76,8 @@ enum MainMenu {
         m.addItem(item(String(localized: "Quick Look"), #selector(W.toggleQuickLook(_:)), "y"))
         m.addItem(.separator())
         m.addItem(item(String(localized: "Properties"), #selector(W.showProperties(_:)), "i"))
+        m.addItem(item(String(localized: "Make Alias"), #selector(W.makeAlias(_:)), "a", [.command, .control]))
+        m.addItem(item(String(localized: "Eject"), #selector(W.ejectCurrentVolume(_:)), "e"))
         m.addItem(.separator())
         m.addItem(item(String(localized: "Close Tab"), #selector(W.closeTab(_:)), "w"))
         m.addItem(item(String(localized: "Reopen Closed Tab"), #selector(W.reopenClosedTab(_:)), "t", [.command, .shift]))
@@ -85,6 +93,9 @@ enum MainMenu {
         m.addItem(item(String(localized: "Cut"), #selector(W.cut(_:)), "x"))
         m.addItem(item(String(localized: "Copy"), #selector(W.copy(_:) as (W) -> (Any?) -> Void), "c"))
         m.addItem(item(String(localized: "Paste"), #selector(W.paste(_:)), "v"))
+        let moveHere = item(String(localized: "Move Item Here"), #selector(W.moveItemsHere(_:)), "v", [.command, .option])
+        moveHere.isAlternate = true
+        m.addItem(moveHere)
         m.addItem(item(String(localized: "Select All"), #selector(NSResponder.selectAll(_:)), "a"))
         m.addItem(item(String(localized: "Duplicate"), #selector(W.duplicate(_:)), "d"))
         m.addItem(.separator())
@@ -146,6 +157,7 @@ enum MainMenu {
         m.addItem(item(String(localized: "Downloads"), #selector(W.goDownloads(_:)), "l", [.command, .option]))
         m.addItem(item(String(localized: "Applications"), #selector(W.goApplications(_:)), "a", [.command, .shift]))
         m.addItem(.separator())
+        m.addItem(item(String(localized: "Go to Folder…"), #selector(W.focusAddress(_:)), "g", [.command, .shift]))
         m.addItem(item(String(localized: "Recent Folders…"), #selector(W.showFolderHistory(_:)), "p"))
         m.addItem(item(String(localized: "Connect to Server…"), #selector(W.connectToServer(_:)), "k", [.command, .control]))
         m.addItem(item(String(localized: "Disk Usage"), #selector(W.showDiskUsage(_:)), "u", [.command, .option]))
@@ -156,6 +168,7 @@ enum MainMenu {
         let m = NSMenu(title: String(localized: "Window"))
         m.addItem(item(String(localized: "Minimize"), #selector(NSWindow.performMiniaturize(_:)), "m"))
         m.addItem(item(String(localized: "Zoom"), #selector(NSWindow.performZoom(_:))))
+        m.addItem(item(String(localized: "Merge All Windows"), #selector(AppDelegate.mergeAllBrowserWindows(_:))))
         m.addItem(.separator())
         m.addItem(item(String(localized: "Next Tab"), #selector(W.selectNextTab(_:)), "\t", .control))
         m.addItem(item(String(localized: "Previous Tab"), #selector(W.selectPreviousTab(_:)), "\t", [.control, .shift]))

@@ -1,7 +1,8 @@
 //! The GPUI view of the desktop: state, what arrives from the worker threads, and drawing. The mouse and keyboard are `input.rs`, the
 //! operations on files are `operations.rs`, the menus are `menus.rs`; all of them are `impl DesktopView`.
 //!
-//! COST. Nothing runs at rest: no timer, no per-frame work. The view repaints when something changed (a message from a worker, a
+//! COST. Nothing runs at rest: no timer, no per-frame work, unless the seasonal falling snow is on (`seasonal`): then one
+//! 33 ms timer asks for frames while the desktop is not covered by a full-screen program, and stops with the switch. The view repaints when something changed (a message from a worker, a
 //! mouse or key event, an icon that arrived). The wallpaper is one bitmap, made on a worker thread for the size it is shown at and
 //! uploaded once. Icons are asked of the shared `ImageCache` as they are drawn, which fetches them lazily and keeps them under its
 //! own budget, as the file list does. A label's line breaking is worked out once per (name, width, font size) and remembered.
@@ -49,7 +50,7 @@ pub(super) const STATUS_H: f32 = 26.0;
 pub(super) enum Msg {
     Loaded(Box<Loaded>),
     Changed(Vec<ItemChange>),
-    Wallpaper(Box<Wallpaper>),
+    Wallpaper { wp: Box<Wallpaper>, force: bool },
     VirtualNames(Vec<(VirtualKind, String)>),
 }
 
@@ -64,6 +65,83 @@ pub(super) struct Band {
     pub cur: (i32, i32),
     pub base: BTreeSet<ItemId>,
     pub additive: bool,
+}
+
+/// The rubber band after the button comes up: the rectangle it had, fading out instead of vanishing at once. The look follows
+/// KDE Plasma's desktop FolderView rubber band (behaviour only, no KDE code): Kirigami corner radius, the highlight colour as
+/// the border, that colour at 0.3 alpha as the fill, and an opacity fade over Kirigami's short duration with a cubic bezier
+/// of (0.4, 0, 1, 1), an ease-in that holds most of the band early and lets it go at the end.
+pub(super) struct BandFade {
+    pub rect: Rect,
+    pub started: Instant,
+}
+
+/// How long the released rubber band takes to fade (Kirigami's short duration).
+pub(super) const BAND_FADE_MS: f32 = 100.0;
+
+/// The corner radius of the rubber band (Kirigami's corner radius), never more than half the smaller side.
+fn band_radius(w: f32, h: f32) -> f32 {
+    4.0_f32.min(w / 2.0).min(h / 2.0).max(0.0)
+}
+
+/// How much of the rubber band is left `elapsed_ms` into its fade: 1 at the release, 0 at the end, along KDE's cubic bezier
+/// (0.4, 0, 1, 1). Pure.
+fn band_fade_left(elapsed_ms: f32) -> f32 {
+    let x = (elapsed_ms / BAND_FADE_MS).clamp(0.0, 1.0);
+    if x <= 0.0 {
+        return 1.0;
+    }
+    if x >= 1.0 {
+        return 0.0;
+    }
+    // invert the bezier's x(t) by bisection, then read y(t): the progress of the fade
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..24 {
+        let t = (lo + hi) / 2.0;
+        let bx = 1.2 * (1.0 - t).powi(2) * t + 3.0 * (1.0 - t) * t * t + t.powi(3);
+        if bx < x { lo = t } else { hi = t }
+    }
+    let t = (lo + hi) / 2.0;
+    let progress = 3.0 * (1.0 - t) * t * t + t.powi(3);
+    1.0 - progress
+}
+
+/// The box that shows where a dragged icon would land. It is ONE box that glides from cell to cell (the user, 2026-12-18: it was
+/// drawn anew in each cell, with an outline): where it started from, where it goes, and when it set off.
+pub(super) struct Landing {
+    from: (f32, f32),
+    to: (f32, f32),
+    started: Instant,
+}
+
+/// How long the landing box takes from one cell to the next.
+const LANDING_MS: f32 = 110.0;
+
+/// How far along a glide is after `elapsed_ms`: 0 at the start, 1 at the end, fast first and gentle at the end (ease-out cubic).
+fn landing_progress(elapsed_ms: f32, duration_ms: f32) -> f32 {
+    if duration_ms <= 0.0 {
+        return 1.0;
+    }
+    let t = (elapsed_ms / duration_ms).clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+impl Landing {
+    /// Where the box is now, and whether it is still on its way.
+    fn at(&self, now: Instant, duration_ms: f32) -> ((f32, f32), bool) {
+        let k = landing_progress(now.duration_since(self.started).as_secs_f32() * 1000.0, duration_ms);
+        // (a box that stands where it is wanted is not on its way: no frames are asked for it)
+        ((self.from.0 + (self.to.0 - self.from.0) * k, self.from.1 + (self.to.1 - self.from.1) * k), k < 1.0 && self.from != self.to)
+    }
+
+    /// The box is wanted at `to`: it sets off from where it is now. A box that is already going there keeps going.
+    fn head_for(&mut self, to: (f32, f32), now: Instant, duration_ms: f32) {
+        if self.to != to {
+            self.from = self.at(now, duration_ms).0;
+            self.to = to;
+            self.started = now;
+        }
+    }
 }
 
 /// Icons being dragged inside the window.
@@ -171,8 +249,18 @@ pub struct DesktopView {
     pub(super) sel: Selection,
     pub(super) typing: super::typeahead::TypeSelect,
     pub(super) press: Option<Press>,
+    /// Explorer's slow second click: a click on the name of the item that was already the only one selected renames it, once the
+    /// double-click time passes with no second click and no drag (`arm_slow_click`). The item and the serial of that click.
+    pub(super) slow_click: Option<(ItemId, u64)>,
+    pub(super) slow_serial: u64,
+    /// The press now being handled fell on an icon's name, not on its picture (set by the name's own handler, which runs first).
+    pub(super) label_hit: bool,
     pub(super) band: Option<Band>,
+    /// The released rubber band, fading out (`None` at rest: no timer, no frames asked for).
+    pub(super) band_fade: Option<BandFade>,
     pub(super) drag: Option<Drag>,
+    /// Where the dragged icon would land, as the one box that glides there (`None`: no such box now).
+    pub(super) landing: Option<Landing>,
     pub(super) ext_hover: Option<(i32, i32)>,
     pub(super) renaming: Option<Renaming>,
     /// A new folder / file (or a rename the shell menu asked for) whose rename box opens as soon as the model shows the item; given up
@@ -213,6 +301,11 @@ pub struct DesktopView {
     /// Whether a file operation was running at the last Status Center change (the bin's icon is read again when this turns off).
     pub(super) ops_busy: bool,
     save_task: Option<Task<()>>,
+    /// The falling snow's frame timer (`seasonal`), running only while its switch and the season hold.
+    snow_task: Option<Task<()>>,
+    /// Whether a full-screen program covered this monitor at the last look, and when that look was (the snow pauses).
+    snow_covered: bool,
+    snow_checked: Option<Instant>,
     pub(super) load_note: Option<String>,
     pub(super) tx: mpsc::UnboundedSender<Msg>,
 }
@@ -225,24 +318,21 @@ fn rgb_of(c: Rgb) -> Hsla {
     gpui_kit::rgb((u32::from(c.0) << 16) | (u32::from(c.1) << 8) | u32::from(c.2)).into()
 }
 
-/// The offsets (in units of one scaled pixel) and strengths of the dark copies under a label's text: see `label_line`. A soft
-/// shadow, not an outline: the weights fall off like a blur around a point one pixel below the text, so the dark is deepest right
-/// under the letters and gone three pixels out. (Eight strong copies one pixel away in every direction, tried first, read as a hard
-/// black stroke around every letter: the user's verdict was "çok kötü".)
-const LABEL_HALO: [(f32, f32, f32); 13] = [
-    (0.0, 1.0, 0.26),
-    (-1.0, 1.0, 0.17),
-    (1.0, 1.0, 0.17),
-    (0.0, 0.0, 0.17),
-    (0.0, 2.0, 0.17),
-    (-1.0, 0.0, 0.11),
-    (1.0, 0.0, 0.11),
-    (-1.0, 2.0, 0.11),
-    (1.0, 2.0, 0.11),
-    (-2.0, 1.0, 0.06),
-    (2.0, 1.0, 0.06),
-    (0.0, 3.0, 0.06),
-    (0.0, -1.0, 0.06),
+/// The offsets (in units of one scaled pixel) and strengths of the dark copies under a label's text: see `label_line`. Explorer's
+/// shadow is one copy shifted right and down with a blur pass — a soft blob hugging the glyphs on every side, deepest at the
+/// bottom right. GPUI has no blur, so the blob is nine unshifted-and-slightly-shifted copies at under a pixel: together they
+/// darken the glyph footprint (and a hair past its top and left edges), which a few sharp copies pushed a full pixel or two
+/// away cannot do — those left a pale top edge that melted into a light wallpaper and a displaced ghost at the bottom right.
+const LABEL_HALO: [(f32, f32, f32); 9] = [
+    (0.0, 0.0, 0.50),
+    (0.5, 0.5, 0.42),
+    (-0.5, 0.5, 0.22),
+    (0.5, -0.5, 0.16),
+    (-0.5, -0.5, 0.10),
+    (0.8, 0.8, 0.14),
+    (0.0, 0.8, 0.20),
+    (0.8, 0.0, 0.10),
+    (-0.8, 0.0, 0.06),
 ];
 
 fn white(a: f32) -> Hsla {
@@ -301,7 +391,7 @@ impl DesktopView {
             let infos = loaded.backend.infos.clone();
             let _ = worker_tx.unbounded_send(Msg::Loaded(Box::new(loaded)));
             let wp = source::read_wallpaper(&infos);
-            let _ = worker_tx.unbounded_send(Msg::Wallpaper(Box::new(wp)));
+            let _ = worker_tx.unbounded_send(Msg::Wallpaper { wp: Box::new(wp), force: false });
             // (also for a scratch folder: its system icons, when the user chose to show them, carry the shell's own names too)
             let names = rf_win::sta::call(Duration::from_secs(5), || {
                 VirtualKind::ALL.iter().filter_map(|k| rf_win::shellfolder::display_name(&k.parsing_name()).map(|n| (*k, n))).collect::<Vec<_>>()
@@ -358,8 +448,13 @@ impl DesktopView {
             sel: Selection::default(),
             typing: TypeSelect::default(),
             press: None,
+            slow_click: None,
+            slow_serial: 0,
+            label_hit: false,
             band: None,
+            band_fade: None,
             drag: None,
+            landing: None,
             ext_hover: None,
             renaming: None,
             want_rename: None,
@@ -385,9 +480,52 @@ impl DesktopView {
             ops_busy: false,
             ops_failure: 0,
             save_task: None,
+            snow_task: None,
+            snow_covered: false,
+            snow_checked: None,
             load_note: None,
             tx,
         }
+    }
+
+    /// The falling snow's timer, kept in line with its switch: started when the snow should fall, dropped when it should
+    /// not. The timer asks for a frame every 33 ms (about 30 a second, half the usual refresh: snow does not need more),
+    /// except while a full-screen program covers this monitor, looked at twice a second instead of every frame.
+    fn sync_snow(&mut self, cx: &mut Context<Self>) {
+        let want = crate::seasonal::desktop_snow_on(cx) && crate::settings::animations();
+        if !want {
+            self.snow_task = None;
+            return;
+        }
+        if self.snow_task.is_some() {
+            return;
+        }
+        self.snow_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(33)).await;
+                let more = this.update(cx, |v, cx| {
+                    if !crate::seasonal::desktop_snow_on(cx) || !crate::settings::animations() {
+                        v.snow_task = None;
+                        cx.notify();
+                        return false;
+                    }
+                    if v.cover.is_some() && v.snow_checked.is_none_or(|at| at.elapsed() >= Duration::from_millis(500)) {
+                        v.snow_checked = Some(Instant::now());
+                        v.snow_covered = v.backend.as_ref().and_then(|b| b.specs.get(b.canvas)).is_some_and(|spec| {
+                            let r = spec.rect;
+                            rf_win::dock::fullscreen::on_monitor(rf_win::dock::layout::Rect::new(r.left, r.top, r.right, r.bottom))
+                        });
+                    }
+                    if !v.snow_covered {
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Height of the strip under the canvas: the preview has one, the cover has none (it IS the desktop; a notice floats over it).
@@ -427,9 +565,10 @@ impl DesktopView {
         self.on_msg(Msg::Changed(changes), cx);
     }
 
-    /// The wallpaper setting changed (or was read for the first time).
-    pub fn wallpaper_changed(&mut self, wp: Wallpaper, cx: &mut Context<Self>) {
-        self.on_msg(Msg::Wallpaper(Box::new(wp)), cx);
+    /// The wallpaper setting changed (or was read for the first time). `rewritten` is true when a picture file was rewritten in place
+    /// at the same path (issue 4842).
+    pub fn wallpaper_changed(&mut self, wp: Wallpaper, rewritten: bool, cx: &mut Context<Self>) {
+        self.on_msg(Msg::Wallpaper { wp: Box::new(wp), force: rewritten }, cx);
     }
 
     /// The monitors changed (a resolution, a scale, a work area, a monitor added or removed): this view follows the monitor with the
@@ -515,10 +654,10 @@ impl DesktopView {
                 }
                 self.recompute(cx);
             }
-            Msg::Wallpaper(wp) => {
+            Msg::Wallpaper { wp, force } => {
                 let target = self.backend.as_ref().and_then(|b| b.infos.get(b.canvas).map(|m| (m.rect, m.device_key.clone(), b.canvas)));
                 let unchanged = self.wall_src.as_ref().zip(target).is_some_and(|(old, (rect, dev, canvas))| {
-                    wall::same_for_monitor(old, &wp, rect, &dev, canvas, self.cover.is_some())
+                    wall::keep_rendered(old, &wp, rect, &dev, canvas, self.cover.is_some(), force)
                 }) && (self.wall.is_some() || self.wall_asked.is_some());
                 self.wall_src = Some(*wp);
                 if !unchanged {
@@ -793,7 +932,8 @@ impl DesktopView {
                 v.wall_busy = false;
                 if v.wall_gen == gen_now && v.wall_asked == Some(want) {
                     if let Some(note) = &rendered.note {
-                        log::info!("desktop wallpaper: {note}");
+                        // (a warning: a reporter's log keeps warnings only, and this line is the whole answer to "my desktop is black")
+                        log::warn!("desktop wallpaper: {note}");
                     }
                     if let Some(image) = to_render_image(&rendered.bitmap)
                         && let Some(old) = v.wall.replace(WallImage { image, size: want })
@@ -859,10 +999,10 @@ impl DesktopView {
 
     // ---------- drawing ----------
 
-    /// One line of a label with the soft shadow that keeps it readable on any wallpaper: the text, and under it thirteen faint copies
-    /// of it in translucent black, spread like a blur (`LABEL_HALO`; GPUI has no text shadow of its own). Four copies below the text
-    /// alone were not enough: white names on a pale sky or on clouds could not be read. The desktop
-    /// is drawn again only when something changes, so the copies cost nothing at rest.
+    /// One line of a label with the soft shadow that keeps it readable on any wallpaper: the text, and under it a few faint copies
+    /// of it in translucent black at sub-pixel shifts (`LABEL_HALO`; GPUI has no text shadow of its own), stacking to a soft dark
+    /// blob under the glyphs, deepest to the bottom right like Explorer's blurred drop shadow. The desktop is drawn again only
+    /// when something changes, so the copies cost nothing at rest.
     fn label_line(text: &str, w: f32, h: f32, font: f32, shadow: bool, scale: f32) -> Div {
         let one = |text: String| div().w(px(w)).h(px(h)).flex().justify_center().whitespace_nowrap().text_size(px(font)).line_height(px(h)).child(text);
         let mut line = div().relative().w(px(w)).h(px(h));
@@ -875,7 +1015,7 @@ impl DesktopView {
         line.child(one(text.to_string()).absolute().left(px(0.)).top(px(0.)).text_color(white(label_shadow::TEXT_ALPHA)))
     }
 
-    fn icon_for(&mut self, it: &DesktopItem, frame: &Frame, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+    fn icon_for(&mut self, it: &DesktopItem, frame: &Frame, box_px: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let b = self.backend.clone()?;
         match it.origin {
             Origin::Virtual(k) => {
@@ -898,11 +1038,16 @@ impl DesktopView {
                 // an online-only file is shown by its icon, never read for a thumbnail (that would download it)
                 self.images.update(cx, |c, cx| {
                     if thumbs && !placeholder {
-                        c.thumbnail(&dir, &e, px, cx)
+                        // The picture is drawn one to one on the screen, so it is made the icon's own pixels here, not merely asked
+                        // for at the size the shell likes: a shortcut's icon (or a program's) can come back bigger than asked
+                        // (`SIIGBF_BIGGERSIZEOK`; the cache leaves it up to three times the ask), and drawn as it came it ran under
+                        // the label and out of the tile on a scaled display (the desktop's LibreWolf icon, 2026-12-13). The grid's
+                        // tiles ask this way (see `ImageCache::thumbnail_fit`).
+                        c.thumbnail_fit(&dir, &e, px, box_px, cx)
                     } else if crate::settings::icon_theme() == crate::settings::IconThemePref::Freedesktop {
                         c.icon_sized(&dir, &e, px, cx)
                     } else {
-                        c.icon(&dir, &e, cx)
+                        c.icon_sized(&dir, &e, crate::image_cache::ICON_PX, cx)
                     }
                 })
             }
@@ -944,7 +1089,7 @@ impl DesktopView {
         let (icon_x, icon_y) = tl.icon_at();
         let icon_l = self.map.len(tl.icon as f32);
 
-        let image = self.icon_for(it, frame, cx);
+        let image = self.icon_for(it, frame, (icon_l * window.scale_factor()).ceil().max(1.0) as u32, cx);
         let visual: AnyElement = match image {
             Some(im) => img(im).size(px(icon_l)).object_fit(ObjectFit::Contain).into_any_element(),
             None => {
@@ -966,11 +1111,21 @@ impl DesktopView {
                 .border_color(p.accent)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .child(crate::text_menu::input(inp).appearance(false).small().px_1().text_xs().text_center())
+                // left aligned like every other rename box: centred text left the input cursor and the selection
+                // standing away from the letters they belong to, most of all on a long name (issue 4660)
+                .child(crate::text_menu::input(inp).appearance(false).small().px_1().text_xs())
                 .into_any_element(),
             (None, Some(l)) => {
                 let lh = self.map.len(tl.line_h as f32);
-                let mut col = div().absolute().left(px(self.map.len(tl.text_pad as f32))).top(px(label_top)).w(px(text_w)).flex().flex_col();
+                let mut col = div()
+                    .absolute()
+                    .left(px(self.map.len(tl.text_pad as f32)))
+                    .top(px(label_top))
+                    .w(px(text_w))
+                    .flex()
+                    .flex_col()
+                    // (a press on the name, for the slow second click that renames: the tile's own handler runs after this one)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.label_hit = true));
                 col = col.child(Self::label_line(&l.first, text_w, lh, frame.font, frame.shadow, u));
                 if let Some(second) = &l.second {
                     col = col.child(Self::label_line(second, text_w, lh, frame.font, frame.shadow, u));
@@ -982,7 +1137,7 @@ impl DesktopView {
 
         // A shortcut looks like what it points at, so a copy of a file and a shortcut to it cannot be told apart: its picture gets
         // the small arrow badge Windows draws (our own drawing, over the icon's lower left corner).
-        let badge: Option<AnyElement> = (!it.is_virtual() && !it.is_dir && names::extension_never_shown(&it.name)).then(|| {
+        let badge: Option<AnyElement> = (!it.is_virtual() && !it.is_dir && names::extension_never_shown(&it.name) && !crate::settings::shortcut_arrows_hidden()).then(|| {
             let side = (icon_l * 0.34).max(10.0);
             div()
                 .absolute()
@@ -1148,6 +1303,12 @@ impl Render for DesktopView {
         crate::shell::timing::mark("desktop: first render");
         if !std::mem::replace(&mut self.focused_once, true) {
             window.focus(&self.focus, cx);
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.cancel_pointer(cx);
+                }
+            })
+            .detach();
         }
         // the item being renamed is gone (deleted, or renamed by another program): its box is not in the frame any more, so GPUI has
         // taken the keyboard away from it, and nothing would work until a click
@@ -1175,6 +1336,7 @@ impl Render for DesktopView {
             let settings = cx.global::<crate::settings::Settings>();
             (settings.show_extensions, settings.show_thumbnails, f32::from(settings.desktop_corner_radius))
         };
+        self.sync_snow(cx);
         let live_wallpaper = self.cover.is_some() && self.live_active;
         if live_wallpaper {
             self.drop_wallpaper(cx);
@@ -1198,12 +1360,18 @@ impl Render for DesktopView {
             Some(w) => img(w.image.clone()).absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).object_fit(ObjectFit::Fill).rounded(px(radius)).into_any_element(),
             None => div().absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).bg(rgb_of(bg)).rounded(px(radius)).into_any_element(),
         });
+        // the season's falling snow, over the wallpaper and under the icons; the time is the view's own clock, so the
+        // flakes are where they should be after a pause instead of jumping
+        let snow: Option<AnyElement> = (crate::seasonal::desktop_snow_on(cx) && crate::settings::animations())
+            .then(|| crate::seasonal::falling_snow(cx.global::<crate::settings::Settings>().snow(), self.boot.elapsed().as_secs_f32()));
         // (what shows behind a rounded corner: black, as a screen's own corner would be)
         let behind = (!live_wallpaper && radius > 0.0).then(|| div().absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).bg(gpui_kit::black()));
 
         let mut tiles: Vec<AnyElement> = Vec::new();
         let mut ghosts: Vec<AnyElement> = Vec::new();
         let mut outline: Option<AnyElement> = None;
+        // (the landing box's place for this frame: x, y, width, height in the window, and its colour)
+        let mut land_at: Option<(f32, f32, f32, f32, Hsla)> = None;
         let align = self.store.get().align_to_grid;
         if let Some(frame) = &frame {
             let dragging: BTreeSet<ItemId> = self.drag.as_ref().map(|d| d.ids.iter().cloned().collect()).unwrap_or_default();
@@ -1236,22 +1404,67 @@ impl Render for DesktopView {
                 let (cell_c, _, _) = g.snap(cell.left + delta.0, cell.top + delta.1, align).unwrap_or((Cell::new(0, 0), 0, 0));
                 let target = if align { g.cell_rect(cell_c) } else { Rect::from_size(cell.left + delta.0, cell.top + delta.1, g.metrics.pitch_x, g.metrics.pitch_y) };
                 let (x, y, w, h) = self.map.rect(target);
-                outline = Some(div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).rounded(px(6.)).border_1().border_color(Hsla { a: 0.8, ..frame.p.accent }).bg(Hsla { a: 0.10, ..frame.p.accent }).into_any_element());
+                land_at = Some((x, y, w, h, frame.p.accent));
             }
+        }
+        // Where the grabbed icon would land: a soft fill with no outline, and one box that glides from cell to cell instead of
+        // vanishing here and appearing there. With the icons off the grid it stays under the pointer (nothing to glide between), and
+        // with the app's animations off it steps.
+        match land_at {
+            Some((x, y, w, h, accent)) => {
+                let now = Instant::now();
+                let dur = if align && crate::settings::animations() { LANDING_MS } else { 0.0 };
+                let land = self.landing.get_or_insert(Landing { from: (x, y), to: (x, y), started: now });
+                land.head_for((x, y), now, dur);
+                let ((bx, by), moving) = land.at(now, dur);
+                if moving {
+                    window.request_animation_frame();
+                }
+                outline = Some(div().absolute().left(px(bx)).top(px(by)).w(px(w)).h(px(h)).rounded(px(6.)).bg(Hsla { a: 0.22, ..accent }).into_any_element());
+            }
+            None => self.landing = None,
         }
 
         self.refresh_hits();
         self.tell_window_where_the_icons_are();
 
-        // the rubber band
-        let band: Option<AnyElement> = self.band.as_ref().and_then(|b| {
-            let r = rect_of(b.start, b.cur);
-            if r.width() < 3 && r.height() < 3 {
-                return None;
-            }
-            let (x, y, w, h) = self.map.rect(r);
-            Some(div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).bg(Hsla { a: 0.22, ..p.accent }).border_1().border_color(p.selection_border).into_any_element())
-        });
+        // the rubber band, and its fade after the button comes up: rounded corners, the accent as border and at 0.3 as fill,
+        // as KDE Plasma's desktop selection rectangle is drawn; the fade asks for frames only while it lasts
+        let band: Option<AnyElement> = {
+            let live = self.band.as_ref().map(|b| (rect_of(b.start, b.cur), 1.0));
+            let fading = match (&self.band_fade, live.is_none()) {
+                (Some(f), true) => {
+                    let left = band_fade_left(f.started.elapsed().as_secs_f32() * 1000.0);
+                    if left > 0.0 {
+                        window.request_animation_frame();
+                        Some((f.rect, left))
+                    } else {
+                        self.band_fade = None;
+                        None
+                    }
+                }
+                _ => None,
+            };
+            live.or(fading).and_then(|(r, left)| {
+                if r.width() < 3 && r.height() < 3 {
+                    return None;
+                }
+                let (x, y, w, h) = self.map.rect(r);
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded(px(band_radius(w, h)))
+                        .bg(Hsla { a: 0.3 * left, ..p.accent })
+                        .border_1()
+                        .border_color(Hsla { a: 0.85 * left, ..p.accent })
+                        .into_any_element(),
+                )
+            })
+        };
 
         // window-level mouse listeners: a drag or a rubber band goes on while the pointer is outside the window (the window holds the
         // mouse from the press), which element listeners would not hear
@@ -1302,6 +1515,7 @@ impl Render for DesktopView {
             .child(events)
             .children(behind)
             .children(wallpaper)
+            .children(snow)
             .children(tiles)
             .children(outline)
             .children(ghosts)
@@ -1319,10 +1533,11 @@ impl Render for DesktopView {
             .text_color(p.text);
         let root = self.bind_actions(root, cx).child(area);
         let root = if self.cover.is_some() { root } else { root.child(self.status(&p, scaled)) };
-        // a dialog of ours that this window asked for (delete, open many, a rename's question or notice): the last child, over all.
-        // WHY IT IS HERE: `prompt::show` only stores the dialog; the window that asked has to draw it. The main window did, the
-        // desktop did not, so its dialogs took the keyboard and were never seen.
-        root.children(crate::prompt::current(window, cx))
+        // A dialog of ours that this window asked for stands last over all else. The prompt
+        // store and the conflict store only hold the dialog. The asking window has to draw
+        // it. The main window did and the desktop did not. Its dialogs took the keyboard
+        // and were never seen. A desktop move that met the same name waited the same way.
+        root.children(crate::prompt::current(window, cx)).children(crate::conflict_dialog::current(window, cx))
     }
 }
 
@@ -1330,5 +1545,53 @@ impl Drop for DesktopView {
     fn drop(&mut self) {
         // the last half second of arranging is not lost by closing the window
         self.save_now();
+    }
+}
+
+#[cfg(test)]
+mod landing_tests {
+    use super::{BAND_FADE_MS, Landing, band_fade_left, band_radius, landing_progress};
+    use std::time::{Duration, Instant};
+
+    /// The landing box glides: it starts where it was, is most of the way soon, and arrives; with no time to glide in it is there
+    /// at once.
+    #[test]
+    fn the_landing_box_glides_to_the_next_cell_and_turns_mid_way() {
+        assert_eq!(landing_progress(0.0, 110.0), 0.0);
+        assert_eq!(landing_progress(110.0, 110.0), 1.0);
+        assert_eq!(landing_progress(500.0, 110.0), 1.0);
+        assert!(landing_progress(55.0, 110.0) > 0.8, "fast first, gentle at the end");
+        assert_eq!(landing_progress(0.0, 0.0), 1.0, "animations off: it steps");
+        let t0 = Instant::now();
+        let mut b = Landing { from: (0.0, 0.0), to: (0.0, 0.0), started: t0 };
+        assert_eq!(b.at(t0, 110.0), ((0.0, 0.0), false));
+        // the next cell is asked for: it sets off from where it is
+        b.head_for((100.0, 0.0), t0, 110.0);
+        let (mid, moving) = b.at(t0 + Duration::from_millis(55), 110.0);
+        assert!(moving && mid.0 > 80.0 && mid.0 < 100.0, "{mid:?}");
+        // asked for the same cell again: it keeps going, it does not start over
+        b.head_for((100.0, 0.0), t0 + Duration::from_millis(55), 110.0);
+        assert_eq!(b.at(t0 + Duration::from_millis(110), 110.0), ((100.0, 0.0), false));
+        // turned mid way: from the place it had reached, not from a cell
+        let turn = t0 + Duration::from_millis(165);
+        b.head_for((100.0, 80.0), turn, 110.0);
+        b.head_for((0.0, 80.0), turn + Duration::from_millis(55), 110.0);
+        let ((x, y), _) = b.at(turn + Duration::from_millis(55), 110.0);
+        assert!(x == 100.0 && y > 60.0 && y < 80.0, "it turns from ({x}, {y})");
+    }
+
+    /// The released rubber band fades along KDE's bezier: whole at the release, gone at the end, most of it still there
+    /// at half time (the ease-in), and never back. Its corners round by 4 px, less on a thin band.
+    #[test]
+    fn the_released_rubber_band_fades_out_and_its_corners_round() {
+        assert_eq!(band_fade_left(0.0), 1.0);
+        assert_eq!(band_fade_left(BAND_FADE_MS), 0.0);
+        assert_eq!(band_fade_left(BAND_FADE_MS * 2.0), 0.0);
+        assert!(band_fade_left(BAND_FADE_MS / 2.0) > 0.5, "the ease-in holds it early");
+        let steps: Vec<f32> = (0..=10).map(|i| band_fade_left(BAND_FADE_MS * i as f32 / 10.0)).collect();
+        assert!(steps.windows(2).all(|w| w[0] >= w[1]), "never back: {steps:?}");
+        assert_eq!(band_radius(200.0, 100.0), 4.0);
+        assert_eq!(band_radius(200.0, 4.0), 2.0);
+        assert_eq!(band_radius(0.0, 100.0), 0.0);
     }
 }

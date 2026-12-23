@@ -32,6 +32,11 @@ fn offered(mut cmds: Vec<Cmd>, terminal: bool) -> Vec<Cmd> {
         let ours = [crate::i18n::t("Terminalde aç"), crate::i18n::t("Terminalde yönetici olarak aç")];
         cmds.retain(|c| !ours.contains(&c.label));
     }
+    // (Linux has no administrator terminal to open: see `ctx_menu::with_admin_terminal`)
+    if cfg!(target_os = "linux") {
+        let admin = crate::i18n::t("Terminalde yönetici olarak aç");
+        cmds.retain(|c| c.label != admin);
+    }
     cmds
 }
 
@@ -46,6 +51,9 @@ fn commands() -> Vec<Cmd> {
         cmd!("Sekmeyi çoğalt", "Ctrl+Shift+K", L::Copy, DuplicateTab),
         cmd!("Diğer sekmeleri kapat", "", L::X, CloseOtherTabs),
         cmd!("Tüm sekmeleri kapat", "", L::X, CloseAllTabs),
+        // (no key of their own: in the list so that Settings › Keyboard shortcuts can give them one, issue 3950)
+        cmd!("Sağdaki sekmeleri kapat", "", L::X, CloseTabsToRight),
+        cmd!("Soldaki sekmeleri kapat", "", L::X, CloseTabsToLeft),
         cmd!("Kapatılan sekmeyi yeniden aç", "Ctrl+Shift+T", L::RotateCcw, ReopenClosedTab),
         cmd!("Yeni klasör", "Ctrl+Shift+N", L::FolderPlus, NewFolder),
         cmd!("Yeni metin belgesi", "", L::FilePlus, NewTextFile),
@@ -77,9 +85,11 @@ fn commands() -> Vec<Cmd> {
         cmd!("Tam ekran", "F11", L::Maximize, ToggleFullscreen),
         cmd!("Her zaman üstte", "", L::Pin, ToggleAlwaysOnTop),
         cmd!("Kompakt görünüm", "", L::PictureInPicture2, ToggleCompactOverlay),
+        cmd!("Tek tıklama ile açmayı değiştir", "", L::MousePointer, ToggleSingleClick),
         cmd!("Klasör takma adına git", "@", L::AtSign, GoToFolderAlias),
         cmd!("Geçmiş klasörlerde ara", "Ctrl+P", L::Clock, SearchFolderHistory),
         cmd!("Sekmelerde ara", "Ctrl+Shift+A", L::PanelTop, SearchTabs),
+        cmd!("Quick jump", "Ctrl+G", L::FolderOpen, QuickJump),
         cmd!("Sağa döndür", "", L::RotateCwSquare, RotateRight),
         cmd!("Sola döndür", "", L::RotateCcwSquare, RotateLeft),
         cmd!("Simgeleri küçült", "Ctrl+-", L::ZoomOut, ZoomOut),
@@ -97,6 +107,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Panel değiştir", "F6", L::ArrowLeftRight, SwitchPane),
         cmd!("Panelleri karşılaştır", "Shift+F2", L::GitCompareArrows, ComparePanes),
         cmd!("Panellerin içeriklerini de karşılaştır", "", L::FileDiff, CompareContents),
+        cmd!("Alt klasörleri de karşılaştır aç/kapat", "", L::FolderTree, CompareSubfolders),
         cmd!("Farklı olanları seç", "", L::ListChecks, SelectCompareDifferences),
         cmd!("Bölmeyi yan yana böl", "", L::Columns2, SplitPaneSideBySide),
         cmd!("Bölmeyi üst üste böl", "", L::Rows2, SplitPaneStacked),
@@ -127,6 +138,8 @@ fn commands() -> Vec<Cmd> {
         cmd!("Diğer panele taşı", "Shift+F6", L::MoveRight, MoveToOtherPane),
         cmd!("Geri al", "Ctrl+Z", L::Undo2, Undo),
         cmd!("Yolu kopyala", "Ctrl+Shift+C", L::Link, CopyPath),
+        cmd!("Adı kopyala", "", L::ClipboardCopy, CopyName),
+        cmd!("Adı uzantısız kopyala", "", L::TextCursorInput, CopyNameWithoutExtension),
         cmd!("Birlikte aç…", "", L::AppWindow, OpenWith),
         cmd!("Özellikler", "Alt+Enter", L::Info, Properties),
         cmd!("Sağ tık menüsü", "Shift+F10", L::Menu, ShowContextMenu),
@@ -566,7 +579,8 @@ mod tests {
     #[test]
     fn the_terminal_commands_are_offered_only_where_a_terminal_can_start() {
         let all = commands().len();
-        assert_eq!(offered(commands(), true).len(), all);
+        // (on Linux the administrator one is never offered: there is no such terminal)
+        assert_eq!(offered(commands(), true).len(), all - usize::from(cfg!(target_os = "linux")));
         let without = offered(commands(), false);
         assert_eq!(without.len(), all - 2);
         for key in ["Terminalde aç", "Terminalde yönetici olarak aç"] {

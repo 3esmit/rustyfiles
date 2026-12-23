@@ -139,8 +139,8 @@ mod tests {
         // first: one source of order per pair, so the weights win here. The sign's own follow-up,
         // not something to mix in (it would let three names form a cycle).
         assert_eq!(cmp("：", "3"), Ordering::Greater);
-        // accented letters keep the weights' place as well: after z, not beside e
-        assert_eq!(cmp("é", "f"), Ordering::Greater);
+        // accented Latin letters are the weights' too: beside their letter (rf_core::sort::latin_base), é after e and before f
+        assert_eq!(cmp("é", "f"), Ordering::Less);
         assert_eq!(cmp("é", "e"), Ordering::Greater);
     }
 

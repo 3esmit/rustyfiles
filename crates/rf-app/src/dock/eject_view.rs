@@ -6,8 +6,8 @@
 //! off the UI thread) and kept in [`Removables`]; this view draws them and ejects one the way the file manager does
 //! (`rf_win::volume::eject`: the shell's own verb, on the shell thread).
 //!
-//! NOT COVERED YET: a USB hard disk reports itself as a fixed drive and the other hot-plug devices Windows' own list has are not
-//! drives at all; only what `rf_win::volume::removable_drives` gives is here.
+//! NOT COVERED YET: the other hot-plug devices Windows' own list has (a webcam, say) are not drives at all; only what
+//! `rf_win::volume::removable_drives` gives is here (an external hard disk or SSD is, since issue 2737).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -19,7 +19,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rf_win::dock::panel::{self as geo, CloseCause};
 
-use super::backdrop::IslandGlass;
 use super::panel_parts::Look;
 use crate::glass_watch::{self, PopupGlass};
 use crate::t;
@@ -89,7 +88,6 @@ pub fn row_title(letter: char, label: &str) -> String {
 }
 
 pub struct EjectView {
-    island: Rc<RefCell<IslandGlass>>,
     hwnd: isize,
     popup: Option<PopupGlass>,
     _watch: Option<Task<()>>,
@@ -102,7 +100,7 @@ pub struct EjectView {
 }
 
 impl EjectView {
-    pub fn new(island: Rc<RefCell<IslandGlass>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         if !cx.has_global::<Removables>() {
             cx.set_global(Removables::default());
         }
@@ -114,7 +112,6 @@ impl EjectView {
             }
         });
         EjectView {
-            island,
             hwnd: crate::look::window::hwnd_of(window),
             popup: None,
             _watch: None,
@@ -198,6 +195,7 @@ impl EjectView {
             r.busy = Some(letter);
             r.failed = None;
         });
+        let label = drives(cx).into_iter().find(|(l, _)| *l == letter).map(|(_, n)| n).unwrap_or_default();
         cx.spawn(async move |_, cx| {
             let done = cx
                 .background_executor()
@@ -225,6 +223,10 @@ impl EjectView {
                 // (a drive that is still there after a removal that "worked" is in use after all)
                 let still = now.iter().any(|(l, _)| *l == letter);
                 let left = now.len();
+                // HyperIsland says the drive may be pulled out now
+                if !failed && !still {
+                    super::hyperisland::sources::push(rf_win::dock::hyperisland::Activity::SafeToRemove { letter, label: label.clone() }, cx);
+                }
                 cx.update_global::<Removables, _>(|r, _| {
                     r.busy = None;
                     r.failed = (failed || still).then(|| (letter, Instant::now()));
@@ -249,7 +251,7 @@ impl Render for EjectView {
         if !self.shown {
             return div().size_full().into_any_element();
         }
-        let (pal, _) = super::host::frame_palette(&self.island, window);
+        let pal = super::panel::palette(cx);
         let look = Look::of(pal);
         let grown = super::grow_host::view_frame(super::panel::EJECT, cx);
         let fill = glass_watch::dock_panel_fill(look.dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));

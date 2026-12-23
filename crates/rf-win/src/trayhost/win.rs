@@ -37,14 +37,15 @@ use std::thread::JoinHandle;
 use crossbeam_channel::Receiver;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC};
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::DataExchange::{COPYDATASTRUCT, GlobalGetAtomNameW};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
+use windows::Win32::UI::Shell::SHFreeShared;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumPropsExW, EnumWindows, FindWindowExW, GWL_EXSTYLE,
     FindWindowW, GetClassNameW, GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_BROADCAST, HWND_MESSAGE, HWND_TOPMOST, ICONINFO, IsWindow, KillTimer,
-    LWA_ALPHA, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, RemovePropW, SMTO_ABORTIFHUNG, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, RemovePropW, SMTO_ABORTIFHUNG, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendNotifyMessageW, SetLayeredWindowAttributes, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TranslateMessage, UnregisterClassW, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_QUERYENDSESSION, WM_SETTINGCHANGE,
     WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -55,13 +56,13 @@ use windows::core::{BOOL, PCWSTR, PWSTR, w};
 use super::core::{Core, CoreConfig};
 use super::host::TrayHostConfig;
 use super::handshake::Handshake;
-use super::lifecycle::{Lifecycle, TICK_MS, props_to_remove, should_mirror_prop};
+use super::lifecycle::{EXPLORER_WAIT_MAX_POLLS, ExplorerWait, Lifecycle, TICK_MS, props_to_remove, should_mirror_prop, should_wait_for_explorer, wait_for_explorer};
 use super::model::IconBitmap;
 use super::pixels;
 use super::relay::{MsgSender, RelayCore, TrayFinder};
 use super::shared::{Shared, bump};
 use super::traits::{Broadcast, IconPixels, OwnerSend, Raw, SystemClock, TrayWindow};
-use crate::tray_wire::forward::{Method, Outcome, SelfIdentity, WindowInfo, method_for};
+use crate::tray_wire::forward::{Method, Outcome, SelfIdentity, WM_TRAY_LOAD_IN_PROC, WindowInfo, method_for, shared_atom_owner_pid};
 use crate::tray_wire::TRAY_CLASS;
 
 /// How long a message passed on may wait for Explorer. The same 4 s as shell32's own wait for the taskbar: a shorter limit would fail
@@ -147,6 +148,22 @@ impl MsgSender for Win32Sender {
                 Outcome::Delivered(result as isize)
             } else if IsWindow(Some(h)).as_bool() {
                 Outcome::TimedOut
+            } else {
+                Outcome::TargetGone
+            }
+        }
+    }
+
+    fn send_without_waiting(&self, target: isize, raw: Raw) -> Outcome {
+        let h = hwnd_of(target);
+        unsafe {
+            if !IsWindow(Some(h)).as_bool() {
+                return Outcome::TargetGone;
+            }
+            // A time limit of 0: the message is queued with its data copied and nothing is waited for; no answer is read.
+            let _ = SendMessageTimeoutW(h, raw.msg, WPARAM(raw.wparam), LPARAM(raw.lparam), SMTO_ABORTIFHUNG, 0, None);
+            if IsWindow(Some(h)).as_bool() {
+                Outcome::Posted
             } else {
                 Outcome::TargetGone
             }
@@ -412,6 +429,12 @@ impl Win32Window {
     pub fn destroy_window(&mut self) {
         unsafe {
             if let Some(h) = self.hwnd.take() {
+                // Drain any queued `SHEnableServiceObject` (`WM_USER + 238`) messages before `DestroyWindow` discards them,
+                // so their `SHAllocShared` global atoms and section handles do not leak past process exit.
+                let mut qmsg = MSG::default();
+                while PeekMessageW(&mut qmsg, Some(h), WM_TRAY_LOAD_IN_PROC, WM_TRAY_LOAD_IN_PROC, PM_REMOVE).as_bool() {
+                    reclaim_own_shared_handle(qmsg.lParam.0);
+                }
                 // (a property set on a window is removed before the window goes, or its name's atom stays behind)
                 for name in self.props.drain(..) {
                     let _ = RemovePropW(h, PCWSTR(name.as_ptr()));
@@ -496,7 +519,38 @@ impl TrayWindow for Win32Window {
     }
 
     fn mirror(&mut self, explorer_tray: Option<isize>) {
-        let (Some(me), Some(t)) = (self.hwnd, explorer_tray) else { return };
+        let Some(me) = self.hwnd else { return };
+        let Some(t) = explorer_tray else {
+            // No Explorer (rustyfiles as the Windows shell): there is no taskbar to copy the facts from, and the one programs need
+            // most was never set at all: `TaskbandHWND`, the window their taskbar calls go to. So no badge ever reached the dock
+            // in shell mode (reported on the rustyfiles Discord for Discord and Teams; measured on Windows 11 26300 as the shell
+            // with the setting on: our `Shell_TrayWnd` had no such property). Our own taskband window is named while the dock
+            // wants the badges, and nothing is named otherwise, as before.
+            EXPLORER_BAND.with(|e| e.set(0));
+            // Our window stands where the Dock's reserved band is, hidden: a program that reads the taskbar's place from the window
+            // (`GetWindowRect` of `Shell_TrayWnd`) finds the band, as the answers to `SHAppBarMessage` give it (issue 4468). Called
+            // again when the work area changes (WM_SETTINGCHANGE), so it follows the Dock.
+            if let Some((_, r)) = super::appbar_server::AppBarServer::band(&Win32AppBar) {
+                unsafe {
+                    let _ = SetWindowPos(me, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOZORDER);
+                }
+            }
+            let mut name = TASKBAND_W.to_vec();
+            name.push(0);
+            let value = crate::dock::badges::taskband(crate::dock::badges::enabled(), self.band.map_or(0, |b| b.0 as isize), 0);
+            unsafe {
+                let now = GetPropW(me, PCWSTR(name.as_ptr())).0 as isize;
+                if value == 0 {
+                    if now != 0 {
+                        let _ = RemovePropW(me, PCWSTR(name.as_ptr()));
+                        self.props.retain(|p| *p != name);
+                    }
+                } else if now != value && SetPropW(me, PCWSTR(name.as_ptr()), Some(HANDLE(value as *mut c_void))).is_ok() && !self.props.contains(&name) {
+                    self.props.push(name);
+                }
+            }
+            return;
+        };
         let ex = hwnd_of(t);
         unsafe {
             let mut r = RECT::default();
@@ -686,12 +740,44 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 note_local(msg);
                 unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
             }
-            m => match core_rc() {
-                Some(core) => LRESULT(core.on_other(Raw { msg, wparam: wp.0, lparam: lp.0 }, m)),
-                None => LRESULT(0),
-            },
+            m => {
+                let ans = match core_rc() {
+                    Some(core) => core.on_other(Raw { msg, wparam: wp.0, lparam: lp.0 }, m),
+                    None => 0,
+                };
+                if msg == WM_TRAY_LOAD_IN_PROC {
+                    reclaim_own_shared_handle(lp.0);
+                }
+                LRESULT(ans)
+            }
         },
     }
+}
+
+/// Frees an `SHAllocShared` cross-process handle carried by `WM_TRAY_LOAD_IN_PROC` (`WM_USER + 238`) if it still belongs to our
+/// process after handling/relay. `shell32!SHEnableServiceObject` allocates a 20-byte `{ CLSID, flags }` block in the `Shell_TrayWnd`
+/// owner's process via `SHAllocShared` (creating a `MARC` global atom + duplicated section handle) and posts it to `Shell_TrayWnd`,
+/// transferring ownership to the receiver. When Explorer's `Shell_TrayWnd` is absent (shell mode), hung, or fails to open our
+/// process, Explorer never frees that handle, leaking the section handle and permanently exhausting the 16,384-slot Windows Global
+/// Atom Table. Checking the `MARC` magic and our own PID guarantees we never touch unrelated atoms or handles Explorer already freed.
+fn reclaim_own_shared_handle(lparam: isize) -> bool {
+    let raw = lparam as usize;
+    if !(0xC000..=0xFFFF).contains(&raw) {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    let len = unsafe { GlobalGetAtomNameW(raw as u16, &mut buf) } as usize;
+    if len == 0 || len >= buf.len() {
+        return false;
+    }
+    let Ok(name) = String::from_utf16(&buf[..len]) else {
+        return false;
+    };
+    let own_pid = std::process::id();
+    if shared_atom_owner_pid(&name) != Some(own_pid) {
+        return false;
+    }
+    unsafe { SHFreeShared(HANDLE(raw as *mut c_void), own_pid).is_ok() }
 }
 
 /// Destroys our window through the lifecycle's window object, so that the object forgets the handle (see `destroy_window`). Falls
@@ -822,12 +908,49 @@ fn host_thread(cfg: &TrayHostConfig, shared: Arc<Shared>, hs: &Handshake, ready:
         answer_first_add_as_explorer: std::env::var("RUSTYFILES_TRAY_ANSWER_AS_EXPLORER").is_ok_and(|v| v.trim() == "1"),
     };
     let core = Rc::new(Core::new(shared, core_cfg, Box::new(relay), Box::new(Win32Pixels), Arc::new(Win32Owners), Box::new(SystemClock)));
+    core.set_appbar_server(Box::new(Win32AppBar));
     // the procedure needs the core and the lifecycle BEFORE the window exists (messages arrive during creation)
     CORE.with(|c| *c.borrow_mut() = Some(core.clone()));
     let mut life = Lifecycle::new(Win32Window::new(cfg.visible), Win32Broadcast { taskbar_created: tc }, cfg.broadcast_on_start);
-    let explorer = core.explorer_tray();
+    let shell_mode = std::env::var_os(crate::shellhost::ready::VAR).is_some();
+    let mut explorer = if shell_mode { core.explorer_tray() } else { ready_explorer_tray(&core) };
+    let mut ready_sent = false;
+    if should_wait_for_explorer(shell_mode, explorer) {
+        // Release the UI thread right away (`win::spawn` waits up to 5 s on `ready`) and wait off-thread until Explorer creates
+        // its taskbar at sign-in so we do not create a competing `Shell_TrayWnd` ahead of Explorer (issue 4145).
+        let _ = ready.send(Ok(()));
+        ready_sent = true;
+        log::info!("tray host: waiting for Explorer's tray window before creating ours");
+        match wait_for_explorer(
+            EXPLORER_WAIT_MAX_POLLS,
+            || ready_explorer_tray(&core),
+            || core.shared.beat(),
+            || hs.wait_gave_up(std::time::Duration::from_millis(u64::from(TICK_MS))),
+        ) {
+            ExplorerWait::Found(h) => {
+                explorer = Some(h);
+            }
+            ExplorerWait::Cancelled => {
+                CORE.with(|c| *c.borrow_mut() = None);
+                log::info!("tray host: stopped while waiting for Explorer's tray window");
+                return;
+            }
+            ExplorerWait::TimedOut => {
+                explorer = core.explorer_tray();
+                log::warn!("tray host: Explorer's tray window did not appear in time; starting without it");
+            }
+        }
+    }
+    if hs.gave_up() {
+        CORE.with(|c| *c.borrow_mut() = None);
+        return;
+    }
     if let Err(e) = life.start(explorer) {
-        let _ = ready.send(Err(e));
+        if !ready_sent {
+            let _ = ready.send(Err(e));
+        } else {
+            log::warn!("tray host: could not start after waiting for Explorer: {e}");
+        }
         CORE.with(|c| *c.borrow_mut() = None);
         return;
     }
@@ -847,7 +970,9 @@ fn host_thread(cfg: &TrayHostConfig, shared: Arc<Shared>, hs: &Handshake, ready:
         // (the starter gave up while the window was being made: it is closed by our own message loop, which ends and unwinds as usual)
         request_close(me);
     }
-    let _ = ready.send(Ok(()));
+    if !ready_sent {
+        let _ = ready.send(Ok(()));
+    }
 
     unsafe {
         let mut msg = MSG::default();
@@ -866,6 +991,16 @@ fn host_thread(cfg: &TrayHostConfig, shared: Arc<Shared>, hs: &Handshake, ready:
     });
     CORE.with(|c| *c.borrow_mut() = None);
     log::info!("tray host: window destroyed, programs asked to add their icons again");
+}
+
+/// Explorer's `Shell_TrayWnd` once Explorer has finished setting its `TaskbandHWND` property on it (issue 4145), so we do not step
+/// in front of a half-initialised taskbar during sign-in.
+fn ready_explorer_tray(core: &Core) -> Option<isize> {
+    let hwnd = core.explorer_tray()?;
+    let mut prop = TASKBAND_W.to_vec();
+    prop.push(0);
+    let has_taskband = unsafe { !GetPropW(hwnd_of(hwnd), PCWSTR(prop.as_ptr())).0.is_null() };
+    has_taskband.then_some(hwnd)
 }
 
 #[cfg(test)]
@@ -978,5 +1113,58 @@ mod gdi_tests {
     fn a_null_or_bad_handle_gives_nothing() {
         assert!(Win32Pixels.read(0).is_none());
         assert!(Win32Pixels.read(0x1234_5678).is_none());
+    }
+
+    #[test]
+    fn reclaim_own_shared_handle_ignores_non_atoms_and_unrelated_atoms() {
+        use windows::Win32::System::DataExchange::{GlobalAddAtomW, GlobalDeleteAtom};
+        assert!(!reclaim_own_shared_handle(0));
+        assert!(!reclaim_own_shared_handle(0x1234));
+        assert!(!reclaim_own_shared_handle(-1));
+        let atom = unsafe { GlobalAddAtomW(w!("rustyfiles_test_non_marc_atom")) };
+        assert!(atom >= 0xC000);
+        assert!(!reclaim_own_shared_handle(atom as isize), "unrelated global atoms must never be freed");
+        let mut buf = [0u16; 64];
+        let len = unsafe { GlobalGetAtomNameW(atom, &mut buf) } as usize;
+        assert_eq!(String::from_utf16_lossy(&buf[..len]), "rustyfiles_test_non_marc_atom");
+        unsafe {
+            GlobalDeleteAtom(atom);
+        }
+    }
+}
+
+/// The window code's half of `appbar_server` (issue 4468): the primary monitor's band, and the write into a request's shared block.
+struct Win32AppBar;
+
+impl super::appbar_server::AppBarServer for Win32AppBar {
+    fn band(&self) -> Option<(u32, crate::tray_wire::Rect)> {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: a monitor handle Windows just gave, and an info block of the size it says.
+        unsafe {
+            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            if !GetMonitorInfoW(mon, &mut info).as_bool() {
+                return None;
+            }
+        }
+        let r = |r: RECT| crate::tray_wire::Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+        super::appbar_server::band_of(r(info.rcMonitor), r(info.rcWork))
+    }
+
+    fn write(&self, req: &crate::tray_wire::appbar::AppBarRequest, edge: u32, rect: crate::tray_wire::Rect) -> bool {
+        use windows::Win32::UI::Shell::{SHLockShared, SHUnlockShared};
+        // SAFETY: the handle and the process id come with the request; `SHLockShared` checks them and gives null for a bad pair. The
+        // block is at least the `APPBARDATA` shell32 allocated for the answer, and is released before this returns.
+        unsafe {
+            let p = SHLockShared(HANDLE(req.shared_memory as isize as *mut c_void), req.source_pid);
+            if p.is_null() {
+                return false;
+            }
+            let abd = std::slice::from_raw_parts_mut(p as *mut u8, crate::tray_wire::appbar::ABD_LEN);
+            let written = crate::tray_wire::appbar::write_reply(abd, edge, rect);
+            let _ = SHUnlockShared(p);
+            written
+        }
     }
 }

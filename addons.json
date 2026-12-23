@@ -5,6 +5,7 @@
       "name": "HyperDownload",
       "version": "0.2.1",
       "license": "MIT",
+      "by": "rustyfiles",
       "source": "https://github.com/gelenmedya/hyperdownload",
       "files": {
         "x64": {
@@ -32,26 +33,192 @@
         "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.1/hyperdownload-0.2.1-extension.zip",
         "sha256": "596732d4aee175ddafb7b14421a74686f8e9f7d2b04a4cb6bfebd6679304f187",
         "size": 24124
-      }
+      },
+      "icon": "https://raw.githubusercontent.com/gelenmedya/hyperdownload/main/assets/hyperdownload-256.png"
     },
     {
       "id": "hypertask",
       "name": "HyperTask",
-      "version": "0.1.1",
+      "version": "0.3.0",
       "license": "MIT",
+      "by": "rustyfiles",
       "source": "https://github.com/gelenmedya/hypertask",
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/hypertask/releases/download/v0.1.1/hypertask-0.1.1-x64.zip",
-          "sha256": "e2600b2eac069cf6b9a8d8c0c38fe22d69e86e58eb02ad4c684713d6d67ee985",
-          "size": 10075436
+          "url": "https://github.com/gelenmedya/hypertask/releases/download/v0.3.0/hypertask-0.3.0-x64.zip",
+          "sha256": "190418fbc4d6ac6d4bd418b87cf335697d1065abcaa6664b05046e606e03c321",
+          "size": 14276621
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/hypertask/releases/download/v0.1.1/hypertask-0.1.1-arm64.zip",
-          "sha256": "19236d1294f2045077b30b5839e2f13548919372007656b122ef6294900fc19b",
-          "size": 9564539
+          "url": "https://github.com/gelenmedya/hypertask/releases/download/v0.3.0/hypertask-0.3.0-arm64.zip",
+          "sha256": "cd79106bcbdd9282978d555a3dd1aa9108d2c6abb5d2c2c060ab55d5c933969e",
+          "size": 13490761
         }
-      }
+      },
+      "icon": "https://raw.githubusercontent.com/gelenmedya/hypertask/main/assets/hypertask-256.png"
+    },
+    {
+      "id": "hypersnip",
+      "name": "hypersnip",
+      "version": "0.2.0",
+      "license": "MIT",
+      "by": "rustyfiles",
+      "experimental": true,
+      "source": "https://github.com/gelenmedya/hypersnip",
+      "files": {
+        "x64": {
+          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.0/hypersnip-0.2.0-x64.zip",
+          "sha256": "35664e0aeb1aa0f7561a25b2a27742b523a5d4a1e3bc9a14166f51b5b7a67054",
+          "size": 13231406
+        },
+        "arm64": {
+          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.0/hypersnip-0.2.0-arm64.zip",
+          "sha256": "7e06a0e6081bedf5a6d1c96a03ada0c19bfc94914205c4f3e6c3c96f93113e71",
+          "size": 12533041
+        }
+      },
+      "icon": "https://raw.githubusercontent.com/gelenmedya/hypersnip/main/assets/hypersnip-256.png",
+      "summary": "Screen snips you can mark up before you copy them: arrows, shapes, text, numbers, blur and pixelate, spotlight, crop; short GIFs",
+      "description": "A region, the window under the pointer or the whole screen, over every monitor. Before it is copied or saved, the snip stays editable: arrows, lines, rectangles, ellipses, text, pencil, marker, numbered markers, censoring (pixelate, blur or solid), spotlight, crop and a colour picker, with undo. The picture is drawn at the screen's real pixels and saved as PNG, JPEG or WebP. The toolbar's GIF button records the chosen region as a short GIF (3 to 30 seconds), saved and copied as a file. It grows from rustyfiles' built-in snip; pinning, history and text recognition come next.",
+      "usage": "Its settings (the Settings button, or Open in older rustyfiles versions) hold: where snips are saved, the format, a snip after a few seconds, a hotkey of its own, a switch that copies an area as soon as it is drawn, and what follows a snip: its notice, a Windows notification (a click on it opens the snip again) or nothing. After choosing an area, pick a tool on the bar beside it, then Copy or Save."
+    },
+    {
+      "id": "inalterm",
+      "name": "inalterm",
+      "version": "0.1.9",
+      "license": "MIT",
+      "by": "rustyfiles",
+      "source": "https://github.com/gelenmedya/inalterm",
+      "experimental": true,
+      "files": {
+        "x64": {
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.1.9/inalterm-0.1.9-x64.zip",
+          "sha256": "a3321670c1324a85ef021adb01941852b54cdb62d5305d98ff636eaf1a0f08bf",
+          "size": 17182971
+        },
+        "arm64": {
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.1.9/inalterm-0.1.9-arm64.zip",
+          "sha256": "bf47fb234207d346632985381e52004d77c3e1e80e9a98987594d2b77814e84d",
+          "size": 16312542
+        }
+      },
+      "icon": "https://raw.githubusercontent.com/gelenmedya/inalterm/main/crates/inalterm/assets/icon.svg"
+    },
+    {
+      "id": "battray",
+      "name": "BatTray",
+      "version": "2.7.0",
+      "license": "MIT",
+      "by": "community",
+      "author": "MertBak",
+      "source": "https://github.com/MertBak/battray",
+      "files": {
+        "x64": {
+          "url": "https://github.com/MertBak/battray/releases/download/v2.7.0/battray-2.7.0-x64.zip",
+          "sha256": "68d1ebc3c39fab90d7622543e6b3f897bd6172b7a044c3227df2f2a54ea96a9b",
+          "size": 364366
+        }
+      },
+      "icon": "https://raw.githubusercontent.com/MertBak/battray/v2.7.0/docs/icon.png"
+    },
+    {
+      "id": "rustyeq",
+      "name": "rustyeq",
+      "version": "0.4.2",
+      "license": "MIT",
+      "by": "rustyfiles",
+      "experimental": true,
+      "source": "https://github.com/gelenmedya/rustyeq",
+      "files": {
+        "x64": {
+          "url": "https://github.com/gelenmedya/rustyeq/releases/download/v0.4.2/rustyeq-0.4.2-x64.zip",
+          "sha256": "0e3415d3bd34f51633a11fbdd421eb31253b0353ce84bce62f2e30f3fc0ecdde",
+          "size": 9815556
+        },
+        "arm64": {
+          "url": "https://github.com/gelenmedya/rustyeq/releases/download/v0.4.2/rustyeq-0.4.2-arm64.zip",
+          "sha256": "93ee2a6de7e254b070c7d408e67a336bd6eae726f964410ff54a41c89cb7420b",
+          "size": 9259886
+        }
+      },
+      "icon": "https://raw.githubusercontent.com/gelenmedya/rustyeq/v0.4.2/crates/eq-app/assets/rustyeq.ico",
+      "summary": "A tone control for all of Windows: bass, treble, width and a parametric curve, with its own audio engine",
+      "description": "Bass, treble, stereo width and as many bands on a fully parametric curve as you like, for everything Windows plays. Its own audio engine, written from scratch in Rust, runs inside Windows' audio path, so it adds no latency, and a change of tone crossfades without a click. Corrections for about 6,000 headphones (AutoEq) and 1,100 loudspeakers (spinorama.org) by name, by-ear tests for speakers and rooms, undo, and an MCP server for AI assistants. Works with Equalizer APO too, if you use it.",
+      "usage": "Open it with the Open button, then press \"Install rustyeq's engine\": Windows asks for administrator rights, and its sound stops for a moment while the audio service restarts. The engine menu (the dot in rustyeq's header) installs it on other outputs or removes it. The store updates this copy."
+    },
+    {
+      "id": "rustyisland",
+      "name": "rustyisland",
+      "version": "0.7.2",
+      "license": "MIT",
+      "by": "community",
+      "author": "CHEYCKIT",
+      "experimental": true,
+      "source": "https://github.com/CHEYCKIT/rustyisland",
+      "icon": "https://raw.githubusercontent.com/CHEYCKIT/rustyisland/main/assets/rustyisland.svg",
+      "files": {
+        "x64": {
+          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v0.7.2/rustyisland-0.7.2-x64.zip",
+          "sha256": "aa308616dabb0766a04247b9af50286fcd1b17345a2276b02bbe93f58d58bc1c",
+          "size": 6927526
+        }
+      },
+      "summary": "A notch at the top of the screen: Windows notifications, music controls and a clipboard history",
+      "description": "A notch or pill at the top edge of the screen that opens when you hover it. Windows toasts appear in it, what is playing shows with play/pause, previous, next and a progress bar, and the clipboard history lives there with pins (click an entry to copy it again). It hides while a program is full screen, and optionally while a window is maximized. The clipboard history stays in memory unless you turn on keeping it, and copies that password managers mark as sensitive are never recorded. Nothing leaves the PC.",
+      "usage": "Install it, then Open it. Hover the top edge of the screen. To avoid seeing each notification twice, turn off Windows' own banners: Settings > System > Notifications. Windows asks once to let it read notifications. Settings are in %APPDATA%\\rustyisland\\settings.toml."
+    },
+    {
+      "id": "rfquickshare",
+      "name": "Quick Share",
+      "version": "0.5.0",
+      "license": "GPL-3.0-only",
+      "by": "community",
+      "author": "ilryz",
+      "experimental": true,
+      "source": "https://github.com/ilryz/rfquickshare",
+      "files": {
+        "x64": {
+          "url": "https://github.com/ilryz/rfquickshare/releases/download/v0.5.0/rfquickshare-0.5.0-x64-ci.zip",
+          "sha256": "a214f03770f6872503616c4e9f9134fee74f9726d1e0454d9db31d85598dec1b",
+          "size": 10310736
+        }
+      },
+      "summary": "Share files, folders and clipboard text with nearby Android devices on Windows 11 x64.",
+      "description": "Quick Share uses Bluetooth and mDNS to find nearby devices. Searching or receiving opens a TCP listening port, so Windows Firewall may ask you to allow access. For faster transfers, Quick Share may turn on Windows Mobile Hotspot or join your phone's Wi-Fi network. Folders become ZIP files. Receive for ten minutes or until you switch it off. Approve each incoming transfer. This experimental client is based on rquickshare. Tested locally on Windows 11 x64. Physical Android compatibility is unverified. Both programs are unsigned.",
+      "usage": "Open the panel and drop files or folders onto it, then select a nearby device. To receive, check the destination and duration in settings, switch on receiving and compare codes. Close the panel to keep receiving in the background. Stop receiving and finish transfers before updating.",
+      "icon": "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/icon.svg",
+      "screenshots": [
+        "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/panel.png",
+        "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/light.png",
+        "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/options.png",
+        "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/send.png"
+      ]
+    },
+    {
+      "id": "notchi",
+      "name": "Notchi",
+      "version": "0.2.0",
+      "license": "MIT",
+      "by": "community",
+      "author": "NiAlCa",
+      "source": "https://github.com/NiAlCa/notchi",
+      "files": {
+        "x64": {
+          "url": "https://github.com/NiAlCa/notchi/releases/download/v0.2.0/notchi-0.2.0-x64.zip",
+          "sha256": "904871797ab684ac9434ea643482beb13f555e69b8d692602d720330be5e6f9d",
+          "size": 1031100
+        },
+        "arm64": {
+          "url": "https://github.com/NiAlCa/notchi/releases/download/v0.2.0/notchi-0.2.0-arm64.zip",
+          "sha256": "228ffef40b85a4443f160898d1b6ce96c2d2fc12d1a6de84374c953436f1cbc2",
+          "size": 968111
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://github.com/NiAlCa/notchi/releases/download/v0.2.0/notchi-256.png",
+      "summary": "A living notch at the top of the screen: music and video with lyrics, clipboard history, Pomodoro, to-dos, a shelf for files and system HUDs",
+      "description": "A notch at the top edge of the screen that opens when you hover it. Music shows the cover, controls, volume and synced lyrics, looked up on LRCLIB only when you open them. A video, also one in the browser, shows its thumbnail, 10 seconds back and forward and a button that brings its window to the front. The clipboard history keeps the text you copy, with pins; copies that password managers mark as private are never recorded, and it stays in memory unless you choose to keep it. There is a Pomodoro timer, a water reminder, to-dos with a month planner, a shelf where you drop files to carry them, the battery of your wireless devices, and HUDs for volume, brightness, Caps Lock and keyboard language. It hides while a program is full screen. Frost and Liquid glass styles, or one that follows rustyfiles' own backdrop and accent. It draws nothing while nothing moves: 0 % CPU at rest. Nothing else leaves the PC. In English and Spanish, with the language and light or dark look of rustyfiles (or of Windows); both can be changed in its Settings.",
+      "usage": "Install it, then Open it. The first time it asks, on the notch, whether to start with Windows; nothing is set until you answer. Hover the top edge of the screen; the wheel or the dots change pages. Open again (or run notchi.exe --settings) for Settings; notchi.exe --quit closes it. Pressing Open after an update replaces the running version. It never updates itself: rustyfiles does. Settings and data are in %APPDATA%\\Notchi."
     }
   ]
 }

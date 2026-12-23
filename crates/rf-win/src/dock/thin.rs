@@ -21,7 +21,7 @@
 
 use super::hover::Slot;
 use super::magnify::Frame;
-use super::layout::{ICON_REST, MARGIN_BOTTOM, MIDDLE_HEIGHT, MIDDLE_RESERVE, Rect, SIDE_HEIGHT, px};
+use super::layout::{ICON_REST, MIDDLE_HEIGHT, MIDDLE_RESERVE, Rect, SIDE_HEIGHT, margin_bottom, px};
 
 /// The thin dock's glass height: the side islands', so the three stand on one line and are one height.
 pub const THIN_HEIGHT: f32 = SIDE_HEIGHT;
@@ -32,7 +32,7 @@ pub const THIN_HEIGHT: f32 = SIDE_HEIGHT;
 pub const THIN_ICON: f32 = 26.0;
 /// What the application desktop toolbar reserves while the dock is thin: the thin glass and the margin above and below it, as the full
 /// band is the full glass and its margins (`layout::RESERVED_HEIGHT`).
-pub const THIN_RESERVED_HEIGHT: f32 = THIN_HEIGHT + 2.0 * MARGIN_BOTTOM;
+pub fn thin_reserved_height() -> f32 { THIN_HEIGHT + 2.0 * margin_bottom() }
 /// How far above the THIN glass the pointer still counts as near, dock units: the full glass (24 units higher) and the room above
 /// it that grown icons reach into (`layout::HEADROOM`). It must hold everything the island's own pointer region can hold, or the
 /// island's mouse events ("on the dock: near") and the look at the cursor ("outside the zone: away") would contradict each other
@@ -63,7 +63,7 @@ pub const DOCK_ABOVE: i32 = 2;
 /// hidden taskbar knows the work areas it set itself (`rf_shellguard::tbwork::plan_edge_held`), so it needs no band that is cut
 /// deeper than the strip to recognise its own.
 pub fn reserved_thickness(unit: f32, thin: bool) -> i32 {
-    if thin { px(THIN_RESERVED_HEIGHT, unit) } else { super::layout::reserved_thickness(unit) }
+    if thin { px(thin_reserved_height(), unit) } else { super::layout::reserved_thickness(unit) }
 }
 
 // ---------------------------------------------------------------- the numbers between thin and full
@@ -256,9 +256,14 @@ impl Intent {
 pub struct Inputs {
     /// The setting "Pencere büyütüldüğünde dock'u incelt".
     pub enabled: bool,
+    /// Keep a maximised window's dock thin even when the pointer is over it.
+    pub keep_thin_on_hover: bool,
     /// A window the user can see stands on the band on the dock's monitor: a maximised one, or one docked to the band's edge under
     /// the dock ([`counts_as_maximized`]).
     pub maximized: bool,
+    /// A window the user can see is MAXIMISED on the dock's monitor (a window only docked to the band does not count): what the
+    /// backdrop's "hide when maximized" switch follows, so a snapped window does not hide the bar.
+    pub zoomed: bool,
     /// The pointer is in the [`Zone`] (or on the dock itself), or a mouse button is held near it.
     pub near: bool,
     /// A panel, a menu or a hover preview of the dock is open, or a press is on the dock.
@@ -302,8 +307,9 @@ impl Follower {
             return Verdict { thin: false, wake_at: None };
         }
         let seen = *self.seen_since.get_or_insert(now);
-        // near or something open: grown, and the wait starts again from the moment both are over
-        if i.near || i.open {
+        // near or something open: grown, and the wait starts again from the moment both are over. A user can keep the dock thin under
+        // the pointer while still using its own icon magnification.
+        if (i.near && !i.keep_thin_on_hover) || i.open {
             self.thin = false;
             self.away_since = None;
             return Verdict { thin: false, wake_at: None };
@@ -431,6 +437,7 @@ impl Model {
     /// whether `near` or `open` changed, which asks for a [`Model::look`].
     pub fn observe(&mut self, inside: Option<bool>, button: bool, open: bool) -> bool {
         let near = match inside {
+            _ if self.inputs.keep_thin_on_hover => false,
             _ if !self.inputs.maximized => false,
             // (a press that began on the dock and slipped out of the zone: still near)
             Some(inside) => inside || (button && self.inputs.near),
@@ -447,6 +454,10 @@ impl Model {
     /// `slack`: the zone's. Returns whether `near` or `open` changed, and whether a pointer is being waited on (the caller looks
     /// again soon then: a pointer that has stopped sends no more events).
     pub fn observe_pointer(&mut self, now: u64, at: Option<(i32, i32)>, inside: Option<bool>, button: bool, open: bool, slack: i32) -> (bool, bool) {
+        if self.inputs.keep_thin_on_hover {
+            self.intent.outside();
+            return (self.observe(Some(false), button, open), false);
+        }
         let mut waiting = false;
         let inside = match (inside, at) {
             (Some(true), Some((x, y))) if self.inputs.maximized && !self.inputs.near => {
@@ -496,13 +507,15 @@ pub struct WinFacts {
     pub shell: bool,
     /// On the monitor the dock is on.
     pub on_dock_monitor: bool,
+    /// Layered and click-through, or drawn fully transparent: an overlay, nothing the user sees (`zoomwatch::see_through`).
+    pub see_through: bool,
 }
 
 /// Whether this window is a window the user can see that stands on the band on the dock's monitor, maximised or docked to the edge
 /// under the dock: the windows a taskbar button belongs to, by the same style rules as the task list (`tasklist::style_is_task`),
-/// visible, not minimised, not cloaked, not ours, not the shell's.
+/// visible, not minimised, not cloaked, not see-through, not ours, not the shell's.
 pub fn counts_as_maximized(f: &WinFacts) -> bool {
-    (f.zoomed || f.docked) && f.visible && !f.minimized && !f.cloaked && !f.own && !f.shell && f.on_dock_monitor && crate::tasklist::style_is_task(f.has_owner, f.ex_style)
+    (f.zoomed || f.docked) && f.visible && !f.minimized && !f.cloaked && !f.see_through && !f.own && !f.shell && f.on_dock_monitor && crate::tasklist::style_is_task(f.has_owner, f.ex_style)
 }
 
 /// Whether a window that is not maximised is DOCKED TO THE BAND'S EDGE UNDER THE DOCK: its rectangle ends at the work area's bottom
@@ -532,7 +545,7 @@ mod tests {
     use super::super::layout::{self, Widths};
 
     fn on(maximized: bool, near: bool, open: bool) -> Inputs {
-        Inputs { enabled: true, maximized, near, open }
+        Inputs { enabled: true, maximized, near, open, ..Inputs::default() }
     }
 
     const W: Widths = Widths { left: 330.0, middle: 600.0, right: 280.0 };
@@ -543,8 +556,8 @@ mod tests {
     fn without_the_setting_or_a_maximised_window_the_dock_is_the_dock_of_today() {
         let mut f = Follower::new();
         for (now, i) in [
-            (0, Inputs { enabled: false, maximized: true, near: false, open: false }),
-            (10_000, Inputs { enabled: false, maximized: true, near: false, open: false }),
+            (0, Inputs { enabled: false, maximized: true, near: false, open: false, ..Inputs::default() }),
+            (10_000, Inputs { enabled: false, maximized: true, near: false, open: false, ..Inputs::default() }),
             (20_000, on(false, false, false)),
             (30_000, on(false, true, true)),
         ] {
@@ -690,7 +703,7 @@ mod tests {
             if let Some(next) = story.iter().find(|s| s.at == now) {
                 fact = next;
             }
-            m.inputs = Inputs { enabled: true, maximized: fact.maximized, near: fact.near, open: fact.open };
+            m.inputs = Inputs { enabled: true, maximized: fact.maximized, near: fact.near, open: fact.open, ..Inputs::default() };
             let l = m.look(now);
             if l.band.changed {
                 band_changes.push((now, l.band.thin));
@@ -718,7 +731,7 @@ mod tests {
     fn the_band_is_the_thin_one_while_the_setting_is_on_whatever_the_windows_do() {
         let mut m = Model::new();
         // setting off: the full band, a maximised window or not
-        m.inputs = Inputs { enabled: false, maximized: true, near: false, open: false };
+        m.inputs = Inputs { enabled: false, maximized: true, near: false, open: false, ..Inputs::default() };
         assert_eq!(m.look(0).band, Band { thin: false, changed: false });
         // switched on with no window at all: the thin band at once (it is in force before a window is ever maximised)
         m.inputs = on(false, false, false);
@@ -787,7 +800,7 @@ mod tests {
             let gain = (full - thin) as f32;
             assert!((gain - 24.0 * unit).abs() <= 1.0, "unit {unit}: {gain}");
             // the thin band is the thin glass and the margin above and below it, as the full band is the full glass and its margins
-            assert_eq!(thin, px(THIN_HEIGHT + 2.0 * MARGIN_BOTTOM, unit));
+            assert_eq!(thin, px(THIN_HEIGHT + 2.0 * margin_bottom(), unit));
         }
     }
 
@@ -1117,6 +1130,8 @@ mod tests {
             WinFacts { visible: false, ..win() },
             WinFacts { minimized: true, ..win() },
             WinFacts { cloaked: true, ..win() },
+            // an overlay spread over the screen (a tester's dock stayed thin over an empty desktop, 1.3.3-beta.1)
+            WinFacts { see_through: true, ..win() },
             WinFacts { on_dock_monitor: false, ..win() },
             WinFacts { own: true, ..win() },
             WinFacts { shell: true, ..win() },

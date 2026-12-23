@@ -4,6 +4,7 @@
 //! `rpc.json`, and speaks aria2's JSON-RPC to it on 127.0.0.1. A download is a card of the Status Center, like a copy: its bytes, its
 //! speed, pause and cancel.
 
+use crate::settings::SettingsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -84,6 +85,7 @@ pub fn register_host_with(settings: &crate::settings::Settings) {
     if std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap_or_default()).is_err() || test_copy {
         return;
     }
+    #[cfg(windows)]
     for key in HOST_KEYS {
         if let Ok(k) = windows_registry::CURRENT_USER.create(format!("{key}\\{HOST_NAME}")) {
             let _ = k.set_string("", manifest_path.to_string_lossy().as_ref());
@@ -133,6 +135,7 @@ pub fn unregister_host() {
             }
         }
     }
+    #[cfg(windows)]
     for key in HOST_KEYS {
         // (opened for writing: `open` alone gives a read-only key, and removing under it failed quietly)
         if let Ok(k) = windows_registry::CURRENT_USER.options().read().write().open(key) {
@@ -179,6 +182,7 @@ fn in_folder(path: &Path, folder: Option<&str>) -> bool {
 }
 
 /// A program's path from Windows' "App Paths" (the user's entry first, then the machine's), when the file is there.
+#[cfg(windows)]
 fn app_path(exe: &str) -> Option<PathBuf> {
     let key = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
     [windows_registry::CURRENT_USER, windows_registry::LOCAL_MACHINE]
@@ -186,6 +190,11 @@ fn app_path(exe: &str) -> Option<PathBuf> {
         .find_map(|root| root.open(&key).ok()?.get_string("").ok())
         .map(|p| PathBuf::from(p.trim().trim_matches('"')))
         .filter(|p| p.is_file())
+}
+
+#[cfg(not(windows))]
+fn app_path(_exe: &str) -> Option<PathBuf> {
+    None
 }
 
 /// Shows a download HyperDownload already has (handed over by the browser) as a card, into the Downloads folder.
@@ -803,7 +812,7 @@ mod e2e {
         // the add-on, installed as the Add-ons page does it
         use sha2::Digest;
         let sha: String = sha2::Sha256::digest(std::fs::read(&zip).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
-        let mut info = crate::addons::AddonInfo { id: ID.into(), name: "HyperDownload".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default() };
+        let mut info = crate::addons::AddonInfo { id: ID.into(), name: "HyperDownload".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, screenshots: Vec::new(), uninstall: None };
         info.files.insert(crate::addons::arch().into(), crate::addons::FileRef { url: zip.display().to_string(), sha256: sha, size: 0 });
         crate::addons::install(&info, &|_, _| {}, &|| false).unwrap();
         // a server: 3 MB with ranges

@@ -15,6 +15,8 @@ pub fn app_name() -> String {
         _ => APP.to_string(),
     }
 }
+/// `--parent <pid>`: the rustyfiles process that started DirectLook.
+pub const PARENT_ARG: &str = "--parent";
 const PREFIX: &str = "\u{1}dl:";
 const TO_APP_PREFIX: &str = "\u{1}directlook:";
 /// Between the two paths of [`Msg::Compare`].
@@ -39,9 +41,17 @@ pub enum Msg {
     Wake,
     /// The icon in the notification area is to be looked at again (rustyfiles' own came or went; see `app::sync_tray`).
     TrayAgain,
+    /// The rustyfiles that started DirectLook has ended (see `app::watch_parent`).
+    ParentGone,
 }
 
 impl Msg {
+    /// Messages that may open or raise a preview window in the DirectLook process and need Windows
+    /// foreground permission when "Focus the window when it opens" is on (issue 4445).
+    pub fn grants_foreground(&self) -> bool {
+        matches!(self, Msg::Show(..) | Msg::Toggle(..) | Msg::Compare(..))
+    }
+
     pub fn encode(&self) -> String {
         let opts = |o: &ShowOpts| [(o.topmost, "top"), (o.pin, "pin")].iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect::<Vec<_>>().join(",");
         match self {
@@ -55,6 +65,7 @@ impl Msg {
             Msg::Quit => format!("{PREFIX}quit"),
             Msg::Wake => String::new(),
             Msg::TrayAgain => format!("{PREFIX}tray"),
+            Msg::ParentGone => format!("{PREFIX}parent-gone"),
         }
     }
 
@@ -87,6 +98,7 @@ impl Msg {
             "reload" => Msg::Reload,
             "quit" => Msg::Quit,
             "tray" => Msg::TrayAgain,
+            "parent-gone" => Msg::ParentGone,
             _ => return None,
         })
     }
@@ -124,16 +136,34 @@ impl ToApp {
     }
 }
 
-/// directlook.exe: bu programın yanında.
+/// The program DirectLook runs in: rustyfiles itself, with `--directlook` first (`app::DISPATCH_ARG`). Started directly, not through
+/// rf-launcher's directlook.exe stub, so a preview waits for no extra process. (On Linux the program is plain "rustyfiles", issue 2.)
 pub fn exe() -> Option<PathBuf> {
     let me = std::env::current_exe().ok()?;
-    let p = me.with_file_name("directlook.exe");
-    p.exists().then_some(p)
+    let p = me.with_file_name(format!("rustyfiles{}", std::env::consts::EXE_SUFFIX));
+    Some(if p.exists() { p } else { me })
+}
+
+/// What the "Start with Windows" entry of DirectLook starts: rf-launcher's directlook.exe stub next to the program when it is
+/// there (Task Manager's startup list then says "DirectLook", not a second "rustyfiles", and older entries already point at it),
+/// else the program itself with `--directlook` (Linux, a build without the stub).
+pub fn start_with_windows_command() -> Option<(PathBuf, Vec<&'static str>)> {
+    let me = std::env::current_exe().ok()?;
+    let stub = me.with_file_name(format!("directlook{}", std::env::consts::EXE_SUFFIX));
+    if cfg!(windows) && stub.exists() {
+        return Some((stub, vec!["--background"]));
+    }
+    Some((exe()?, vec![super::app::DISPATCH_ARG, "--background"]))
 }
 
 /// İletiyi DirectLook'a gönderir; çalışmıyorsa (ve `start` ise) onu bu iletiyle başlatır.
 /// Hiç beklemez: arka planda yapılır.
 pub fn send(msg: Msg, start: bool) {
+    if msg.grants_foreground() {
+        // Grant foreground permission synchronously while rustyfiles still holds the foreground
+        // lock so DirectLook can activate its window after a previous auto-close (issue 4445).
+        rf_win::look::win::allow_any_foreground();
+    }
     std::thread::spawn(move || {
         let text = msg.encode();
         if rf_win::single_instance::send_to(&app_name(), &text) {
@@ -143,15 +173,18 @@ pub fn send(msg: Msg, start: bool) {
             return;
         }
         let Some(exe) = exe() else {
-            log::warn!("directlook.exe bulunamadı");
+            log::warn!("DirectLook: the program could not be found");
             return;
         };
         let mut cmd = std::process::Command::new(exe);
+        cmd.arg(super::app::DISPATCH_ARG);
         if text.is_empty() {
             cmd.arg("--background");
         } else {
             cmd.args(["--msg", &text]);
         }
+        // (DirectLook leaves with this process when nothing else needs it, a crash included: see `app::watch_parent`)
+        cmd.args([PARENT_ARG, &std::process::id().to_string()]);
         if let Err(e) = cmd.spawn() {
             log::warn!("directlook başlatılamadı: {e}");
         }
@@ -178,6 +211,7 @@ mod tests {
             Msg::Quit,
             Msg::Wake,
             Msg::TrayAgain,
+            Msg::ParentGone,
         ] {
             assert_eq!(Msg::decode(&m.encode()), Some(m.clone()), "{m:?}");
         }
@@ -193,5 +227,16 @@ mod tests {
             assert_eq!(ToApp::decode(&m.encode()), Some(m));
         }
         assert_eq!(ToApp::decode(r"C:\Windows"), None);
+    }
+
+    #[test]
+    fn only_open_messages_grant_foreground() {
+        let p = PathBuf::from(r"C:\a.jpg");
+        assert!(Msg::Show(p.clone(), ShowOpts::default()).grants_foreground());
+        assert!(Msg::Toggle(p.clone()).grants_foreground());
+        assert!(Msg::Compare(p.clone(), p.clone()).grants_foreground());
+        for m in [Msg::Follow(p), Msg::Close, Msg::Reload, Msg::Quit, Msg::Wake, Msg::TrayAgain, Msg::ParentGone] {
+            assert!(!m.grants_foreground(), "{m:?} must not grant foreground");
+        }
     }
 }

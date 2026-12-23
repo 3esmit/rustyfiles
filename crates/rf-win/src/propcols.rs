@@ -309,6 +309,91 @@ pub fn precheck(attributes: u32) -> Result<(), ReadFail> {
     }
 }
 
+/// The one property a folder can answer from its own `desktop.ini` (issue 2038).
+pub const COMMENT: &str = "System.Comment";
+
+/// The target of a link: a shortcut answers it from the property system and an NTFS symbolic
+/// link or junction from its reparse point (issue 4784).
+pub const LINK_TARGET: &str = "System.Link.TargetParsingPath";
+
+/// The text of a `desktop.ini`. Windows writes UTF 16 with a mark or the ANSI code page of the
+/// machine. A Chinese note in GBK must not turn into replacement marks (issue 2038).
+fn ini_text(bytes: &[u8], acp: u32) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    let label = match acp {
+        932 => "shift_jis".to_string(),
+        936 => "gbk".to_string(),
+        949 => "euc-kr".to_string(),
+        950 => "big5".to_string(),
+        65001 => "utf-8".to_string(),
+        _ => format!("windows-{acp}"),
+    };
+    match encoding_rs::Encoding::for_label(label.as_bytes()) {
+        Some(enc) => enc.decode(bytes).0.into_owned(),
+        None => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// The cells of a folder. Only the Comment column from the folder note and the Link target
+/// column of a symbolic link or junction have a value.
+/// Explorer only honours `desktop.ini` in a folder marked read only or system so only those are read.
+fn folder_cells(path: &Path, attributes: u32, names: &[Arc<str>], target: Option<&Path>) -> Vec<PropCell> {
+    let note = if attributes & (attrs::READONLY | attrs::SYSTEM) != 0 {
+        std::fs::read(path.join("desktop.ini")).ok().and_then(|bytes| {
+            let acp = unsafe { windows::Win32::Globalization::GetACP() };
+            rf_core::wintags::folder_note(&ini_text(&bytes, acp))
+        })
+    } else {
+        None
+    };
+    names
+        .iter()
+        .map(|n| {
+            if &**n == COMMENT {
+                match &note {
+                    Some(text) => PropCell::new(text, PropValue::text(text)),
+                    None => PropCell::empty(),
+                }
+            } else if &**n == LINK_TARGET {
+                match target {
+                    Some(t) => {
+                        let text = t.to_string_lossy();
+                        PropCell::new(&text, PropValue::text(&text))
+                    }
+                    None => PropCell::empty(),
+                }
+            } else {
+                PropCell::empty()
+            }
+        })
+        .collect()
+}
+
+/// The cells with the Link target cell filled from the reparse point: the property system
+/// answers that column for a shortcut but not for an NTFS symbolic link or junction (issue 4784).
+fn with_link_target(mut cells: Vec<PropCell>, names: &[Arc<str>], target: Option<&Path>) -> Vec<PropCell> {
+    if let Some(target) = target {
+        let text = target.to_string_lossy();
+        for (n, cell) in names.iter().zip(&mut cells) {
+            if &**n == LINK_TARGET {
+                *cell = PropCell::new(&text, PropValue::text(&text));
+            }
+        }
+    }
+    cells
+}
+
 /// Runs `f` on the shell thread. The two limits are kept apart: `queue_wait` is how long the job may
 /// wait for its turn (the thread may be busy with a context menu, an icon or another file's handler),
 /// `run_limit` how long it may take once it has started. `rf_win::sta::call` has one limit for both,
@@ -341,13 +426,40 @@ impl PropSource for SystemSource {
         // The caller only reads plain local folders: network shares are left out by the view, because
         // this call has no time limit of its own.)
         match std::fs::symlink_metadata(path) {
-            Ok(md) => precheck(md.file_attributes())?,
-            Err(_) => return Err(ReadFail::Unavailable),
-        }
-        let (p, n, keys, flags) = (path.to_path_buf(), names.to_vec(), self.keys.clone(), self.flags);
-        match call_timed(QUEUE_WAIT, self.limit, move || read_on_sta(&p, &n, &keys, flags)) {
-            Some(r) => r,
-            None => Err(ReadFail::Timeout),
+            Ok(md) => {
+                let attributes = md.file_attributes();
+                if is_online_only(attributes) {
+                    return Err(ReadFail::OnlineOnly);
+                }
+                // the stored target of an NTFS link, read without following it: a broken link
+                // still answers, and a shortcut is not a reparse point so it is left to the
+                // property system (issue 4784). The ".." of a relative target are worked out by name
+                // alone, without asking the disk, so the column shows and sorts by the path it means
+                let target = if attributes & attrs::REPARSE_POINT != 0 && names.iter().any(|n| &**n == LINK_TARGET) {
+                    crate::listing::link_target(path).map(|t| std::path::absolute(&t).unwrap_or(t))
+                } else {
+                    None
+                };
+                if attributes & attrs::DIRECTORY != 0 {
+                    // a folder answers only the Comment column from its note (issue 2038) and a
+                    // folder link the Link target column (issue 4784)
+                    if target.is_some() || names.iter().any(|n| &**n == COMMENT) {
+                        return Ok(folder_cells(path, attributes, names, target.as_deref()));
+                    }
+                    return Err(ReadFail::Unavailable);
+                }
+                let (p, n, keys, flags) = (path.to_path_buf(), names.to_vec(), self.keys.clone(), self.flags);
+                return match call_timed(QUEUE_WAIT, self.limit, move || read_on_sta(&p, &n, &keys, flags)) {
+                    Some(Ok(cells)) => Ok(with_link_target(cells, names, target.as_deref())),
+                    // a broken link's store may not open at all: its stored target is still a value
+                    Some(Err(_)) if target.is_some() => {
+                        Ok(with_link_target(vec![PropCell::empty(); names.len()], names, target.as_deref()))
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Err(ReadFail::Timeout),
+                };
+            }
+            Err(_) => Err(ReadFail::Unavailable),
         }
     }
 }
@@ -656,6 +768,19 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_note_reads_in_utf16_and_in_the_ansi_code_page() {
+        let text = "[.ShellClassInfo]\r\nInfoTip=\u{6e38}\u{620f}\u{5e93}\r\n";
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend(text.encode_utf16().flat_map(|u| u.to_le_bytes()));
+        assert_eq!(rf_core::wintags::folder_note(&ini_text(&utf16, 936)).as_deref(), Some("\u{6e38}\u{620f}\u{5e93}"));
+        // the same note as GBK bytes from a Chinese Windows machine (issue 2038)
+        let mut gbk = b"[.ShellClassInfo]\r\nInfoTip=".to_vec();
+        gbk.extend_from_slice(&[0xD3, 0xCE, 0xCF, 0xB7, 0xBF, 0xE2]);
+        gbk.extend_from_slice(b"\r\n");
+        assert_eq!(rf_core::wintags::folder_note(&ini_text(&gbk, 936)).as_deref(), Some("\u{6e38}\u{620f}\u{5e93}"));
+    }
+
+    #[test]
     fn work_in_front_of_a_job_on_the_shell_thread_is_not_charged_to_it() {
         // the shell thread is busy for 300 ms with something else (a menu, an icon)
         crate::sta::run(|_| std::thread::sleep(Duration::from_millis(300)));
@@ -794,6 +919,74 @@ mod tests {
         assert!(cells[3].value.is_empty(), "an unknown name is an empty cell, not an error");
         assert_eq!(folder, Err(ReadFail::Unavailable));
         assert_eq!(missing, Err(ReadFail::Unavailable));
+    }
+
+
+    #[test]
+    fn a_link_target_fills_only_its_own_cell() {
+        let wanted = names(&[LINK_TARGET, "System.Size"]);
+        let cells = with_link_target(vec![PropCell::empty(), cell("x")], &wanted, Some(Path::new(r"C:\real")));
+        assert_eq!(&*cells[0].text, r"C:\real");
+        assert_eq!(cells[0].value, PropValue::text(r"C:\real"));
+        assert_eq!(&*cells[1].text, "x", "the other cells keep the value the store gave");
+        let cells = with_link_target(vec![cell("shortcut target"), cell("x")], &wanted, None);
+        assert_eq!(&*cells[0].text, "shortcut target", "no reparse target leaves the store value alone");
+    }
+
+    /// The Link target column of a junction reads its stored target and keeps answering once
+    /// the target folder is gone (issue 4784). A junction needs no rights to make.
+    #[test]
+    fn the_system_source_reads_the_target_of_a_junction() {
+        let dir = std::env::temp_dir().join(format!("rf-link-target-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(dir.join("joined"))
+            .arg(dir.join("real"))
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !made {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("mklink /J did not run here: skipped");
+            return;
+        }
+        let src = SystemSource::new(Duration::from_secs(20));
+        let wanted = names(&[LINK_TARGET, "System.Size"]);
+        let cells = src.read(&dir.join("joined"), &wanted).expect("the junction answers");
+        let plain = src.read(&dir.join("real"), &names(&[LINK_TARGET]));
+        std::fs::remove_dir_all(dir.join("real")).unwrap();
+        let broken = src.read(&dir.join("joined"), &wanted).expect("a broken junction still answers");
+        let _ = std::fs::remove_dir(dir.join("joined"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let want = dir.join("real").to_string_lossy().to_lowercase();
+        for cells in [&cells, &broken] {
+            assert_eq!(cells[0].text.trim_end_matches('\\').to_lowercase(), want, "the stored target is shown");
+            assert!(cells[1].value.is_empty(), "a folder link has no size value");
+        }
+        assert_eq!(plain, Err(ReadFail::Unavailable), "a plain folder still has no link target");
+    }
+
+    /// A relative target that goes up is shown as the path it means, as Windows shows it, with no ".." left in it: the column sorts
+    /// by this text (issue 4784). A symbolic link needs developer mode or administrator rights to make.
+    #[test]
+    fn a_relative_link_target_is_shown_without_dots() {
+        let dir = std::env::temp_dir().join(format!("rf-link-dots-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("links")).unwrap();
+        let (folder, file) = (dir.join("links").join("folder"), dir.join("links").join("file.txt"));
+        // (neither target is there: the text comes from the link alone)
+        let made = std::os::windows::fs::symlink_dir(r"..\real", &folder).is_ok() && std::os::windows::fs::symlink_file(r"..\real.txt", &file).is_ok();
+        let src = SystemSource::new(Duration::from_secs(20));
+        let read = made.then(|| [&folder, &file].map(|link| src.read(link, &names(&[LINK_TARGET]))));
+        let _ = std::fs::remove_dir(&folder);
+        let _ = std::fs::remove_dir_all(&dir);
+        let Some([folder, file]) = read else {
+            eprintln!("symbolic links cannot be made here: skipped");
+            return;
+        };
+        assert_eq!(&*folder.expect("the folder link answers")[0].text, dir.join("real").to_string_lossy());
+        assert_eq!(&*file.expect("the file link answers")[0].text, dir.join("real.txt").to_string_lossy());
     }
 
     #[test]

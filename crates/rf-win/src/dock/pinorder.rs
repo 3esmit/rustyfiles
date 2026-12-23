@@ -90,7 +90,7 @@ mod tests {
     }
 
     fn file(names: &[&str]) -> PinFile {
-        PinFile { version: 1, seeded: true, pins: names.iter().map(|n| pin_from_app(&app(n, true)).unwrap()).collect() }
+        PinFile { version: 1, seeded: true, pins: names.iter().map(|n| pin_from_app(&app(n, true)).unwrap()).collect(), left: Vec::new() }
     }
 
     fn names(f: &PinFile) -> Vec<String> {
@@ -204,7 +204,7 @@ mod tests {
             a
         };
         let (p, q) = (mk("Chrome Work", "--profile=w"), mk("Chrome Home", "--profile=h"));
-        let mut f = PinFile { version: 1, seeded: true, pins: vec![pin_from_app(&p).unwrap(), pin_from_app(&q).unwrap(), pin_from_app(&app("Notes", true)).unwrap()] };
+        let mut f = PinFile { version: 1, seeded: true, pins: vec![pin_from_app(&p).unwrap(), pin_from_app(&q).unwrap(), pin_from_app(&app("Notes", true)).unwrap()], left: Vec::new() };
         assert!(reorder(&mut f, &[1, 0, 2]));
         assert_eq!(names(&f), ["Chrome Home", "Chrome Work", "Notes"]);
         assert!(reorder(&mut f, &[2, 0, 1]));

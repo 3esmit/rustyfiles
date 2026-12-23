@@ -524,11 +524,19 @@ impl Store {
         }
     }
 
-    /// A new icon size: every stored cell is mapped to the cell that holds its centre at the new size, so icons stay about where they
-    /// are on the screen. Two that land in one cell are told apart by `resolve` (the later one is shown elsewhere).
+    /// A new icon size. With "align to grid" on, every icon keeps its cell, as on Explorer's desktop: icons that stood side by side
+    /// still do, with no gaps after a smaller size and no two in one cell after a larger one, and going back to the old size puts
+    /// everything back (a cell the larger grid no longer has is shown elsewhere by `resolve` for as long, its place kept). With it
+    /// off, where an icon stands on the screen is what the user chose: every stored cell is mapped to the cell that holds its
+    /// centre at the new size, and two that land in one cell are told apart by `resolve` (the later one is shown elsewhere).
     pub fn set_icon_size(&mut self, size: IconSize) {
         let old = self.icon_size_step();
         if old == size && self.icon_size == size.px() {
+            return;
+        }
+        if self.align_to_grid {
+            self.icon_size = size.px();
+            self.mark();
             return;
         }
         let spacing = self.spacing;
@@ -1160,8 +1168,41 @@ mod tests {
     }
 
     #[test]
-    fn the_icon_size_remaps_cells_to_where_their_centres_are() {
+    fn the_icon_size_keeps_the_cells_of_icons_aligned_to_the_grid() {
+        // (a Windows 10 desktop, 2026-12-18: after a smaller size the icons stood apart, and after a larger size and back they were
+        // not where they had been; Explorer keeps them in their cells)
         let mut s = Store::default();
+        assert!(s.align_to_grid);
+        let m = [mon("A", 1920, 1080, 100, true, 0)];
+        let mut l = MonitorLayout::default();
+        for (i, name) in ["u:a", "u:b", "u:c"].into_iter().enumerate() {
+            l.items.insert(name.into(), Slot { col: i as u32, row: 0, dx: 0, dy: 0, at: i as u64 + 1 });
+        }
+        // the bottom row of the medium grid: a larger grid has no such row
+        l.items.insert("u:low".into(), Slot { col: 0, row: 13, dx: 0, dy: 0, at: 9 });
+        s.layouts.entry("A".into()).or_default().insert("1920x1080@100".into(), l);
+        let all = ids(&["a", "b", "c", "low"]);
+        let before = s.resolve(&m, &all, 0);
+        assert_eq!(cell(&before, "low"), (0, 0, 13));
+
+        s.set_icon_size(IconSize::Small);
+        let r = s.resolve(&m, &all, 0);
+        assert_eq!([cell(&r, "a"), cell(&r, "b"), cell(&r, "c")], [(0, 0, 0), (0, 1, 0), (0, 2, 0)], "side by side, no gaps");
+
+        s.set_icon_size(IconSize::Large);
+        let r = s.resolve(&m, &all, 0);
+        assert_eq!([cell(&r, "a"), cell(&r, "b"), cell(&r, "c")], [(0, 0, 0), (0, 1, 0), (0, 2, 0)], "no two in one cell");
+        assert_ne!(cell(&r, "low"), (0, 0, 13), "the larger grid has no row 13: shown elsewhere meanwhile");
+
+        s.set_icon_size(IconSize::Medium);
+        let r = s.resolve(&m, &all, 0);
+        assert_eq!(r.placed, before.placed, "back at the old size everything is where it was");
+    }
+
+    #[test]
+    fn the_icon_size_remaps_cells_to_where_their_centres_are() {
+        // (icons placed freely: where they stand on the screen is kept)
+        let mut s = Store { align_to_grid: false, ..Store::default() };
         let m = [mon("A", 1920, 1080, 100, true, 0)];
         let mut l = MonitorLayout::default();
         l.items.insert("u:p".into(), Slot { col: 0, row: 0, dx: 0, dy: 0, at: 1 });

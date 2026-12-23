@@ -106,33 +106,26 @@ pub fn clear() {
     }
 }
 
-/// The largest part of the icon's side a badge may cover. On the taskbar a 16 px badge sits on a 24 px button icon (two thirds);
-/// a little more is allowed here so that a 16 px badge is drawn twice its size on a 44 px icon, the dock's at 100 %.
-pub const MAX_SHARE: f32 = 0.75;
+/// The part of the icon's side a badge covers, at the icon's size of the moment: it grows and shrinks with the icon under the pointer.
+/// A program sends a small picture (Chrome's profile picture and a chat's count are 16 px), so the larger it is drawn the softer it
+/// gets: drawn on three quarters of the icon, twice its pixels, a user found it blurred; half the icon is what macOS gives a badge.
+pub const SHARE: f32 = 0.5;
 
-/// The part of the icon's side a badge is reduced to when its picture is larger than [`MAX_SHARE`] allows even at its own size.
-pub const REDUCED_SHARE: f32 = 2.0 / 3.0;
+/// The most a badge's picture is enlarged by before it is drawn (`enlarged`): four times a 16 px badge covers the largest icon the
+/// pointer grows (about 100 device px at 150 %), so the drawing only ever makes a picture smaller, by less than half.
+pub const MAX_FACTOR: u32 = 4;
 
-/// The most a badge's pixels are repeated by. Twice reads well (a 16 px count on the 44 px icon); three and four times, on an icon
-/// grown under the pointer, the digits turned into blocks that could not be read (seen on the user's screen), so a grown icon keeps
-/// the badge at twice its pixels.
-pub const MAX_FACTOR: u32 = 2;
-
-/// How a badge whose picture is `src` px is drawn on an icon `icon_px` device px wide: `(factor, side)`. A program sends a small
-/// picture (16 px at 100 %, the taskbar's size), and a picture stretched by a part of a pixel is blurred all over by the sampling,
-/// the digits most of all; so its pixels are repeated a whole number of times, as many as fit into [`MAX_SHARE`] of the icon, and the
-/// badge is drawn at exactly that many device px: sharp at any dock size. `factor` 0: the picture is larger than the room at its own
-/// size and is reduced to `side` px (only a large badge on a small icon). `available` is the largest factor a picture was made for.
+/// How a badge whose picture is `src` px is drawn on an icon `icon_px` device px wide: `(factor, side)`. `side` is [`SHARE`] of the
+/// icon, a smooth function of its size: a badge chosen in whole steps of its pixels stood still while the icon grew and then jumped.
+/// `factor` is the smallest of the enlarged pictures (`enlarged(p, factor)`, as many as `available`) that is at least `side`: the
+/// drawing reduces it a little, which stays sharp, where stretching the picture itself would blur it.
 pub fn drawn(src: u32, icon_px: f32, available: u32) -> (u32, f32) {
     if src == 0 || !icon_px.is_finite() || icon_px <= 0.0 {
         return (1, src as f32);
     }
-    let fits = (icon_px * MAX_SHARE / src as f32).floor() as u32;
-    if fits == 0 {
-        return (0, (icon_px * REDUCED_SHARE).round().max(1.0));
-    }
-    let k = fits.min(available.max(1));
-    (k, (k * src) as f32)
+    let side = (icon_px * SHARE).max(1.0);
+    let k = ((side / src as f32).ceil() as u32).clamp(1, available.max(1));
+    (k, side)
 }
 
 /// The picture with every pixel repeated `k` times across and down (no new colours: the edges stay as sharp as the original's).
@@ -145,6 +138,37 @@ pub fn repeated(p: &IconBitmap, k: u32) -> Option<IconBitmap> {
         for x in 0..w {
             let o = row + ((x / k) * 4) as usize;
             out.extend_from_slice(p.bgra.get(o..o + 4)?);
+        }
+    }
+    IconBitmap::new(w, h, out)
+}
+
+/// The picture `k` times larger, drawn smoothly (Catmull-Rom), for a badge shown on an icon that has grown. Repeating pixels (`repeated`)
+/// keeps a 16 px badge crisp only at its own size: twice or more, the digits were blocks, which a user called pixelated when the
+/// pointer grew the icon (issue 3051). The colours are weighed with their alpha (premultiplied) so that a soft edge does not get a dark
+/// or light rim, and the result is straight again. `None` when that would be larger than a kept picture may be.
+pub fn enlarged(p: &IconBitmap, k: u32) -> Option<IconBitmap> {
+    if k <= 1 {
+        return repeated(p, 1);
+    }
+    let (w, h) = (p.width.checked_mul(k)?, p.height.checked_mul(k)?);
+    let mut pre = p.bgra.clone();
+    for px in pre.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        for c in &mut px[..3] {
+            *c = ((*c as u32 * a + 127) / 255) as u8;
+        }
+    }
+    let src = image::RgbaImage::from_raw(p.width, p.height, pre)?;
+    let mut out = image::imageops::resize(&src, w, h, image::imageops::FilterType::CatmullRom).into_raw();
+    for px in out.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[..3].fill(0);
+        } else {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
         }
     }
     IconBitmap::new(w, h, out)
@@ -176,6 +200,9 @@ mod tests {
         assert_eq!(taskband(true, 7, 9), 7);
         assert_eq!(taskband(false, 7, 9), 9, "off: Explorer's, as before");
         assert_eq!(taskband(true, 0, 9), 9, "no window of ours: Explorer's");
+        // no Explorer (rustyfiles as the Windows shell): our own window while the badges are wanted, none otherwise
+        assert_eq!(taskband(true, 7, 0), 7);
+        assert_eq!(taskband(false, 7, 0), 0);
     }
 
     #[test]
@@ -192,29 +219,55 @@ mod tests {
     }
 
     #[test]
-    fn a_badge_is_drawn_at_a_whole_multiple_of_its_pixels() {
-        // a 16 px badge: once on the small dock's 37 px icon, twice on 44 px (100 %), more on a grown icon
-        assert_eq!(drawn(16, 37.0, 4), (1, 16.0));
-        assert_eq!(drawn(16, 44.0, 4), (2, 32.0));
-        assert_eq!(drawn(16, 53.0, 4), (2, 32.0));
-        assert_eq!(drawn(16, 88.0, 4), (4, 64.0));
-        // never more than a picture was made for
-        assert_eq!(drawn(16, 200.0, 4), (4, 64.0));
-        assert_eq!(drawn(16, 88.0, 2), (2, 32.0));
-        // at 200 % a program sends 32 px: once on the 88 px icon
-        assert_eq!(drawn(32, 88.0, 2), (2, 64.0));
-        assert_eq!(drawn(32, 60.0, 2), (1, 32.0));
-        for icon in [37.0f32, 44.0, 61.6, 88.0, 123.0] {
+    fn a_badge_follows_the_icons_size_and_picks_the_picture_just_above_it() {
+        // a 16 px badge on the 44 px icon (100 %): 22 px, from the picture made twice as large
+        assert_eq!(drawn(16, 44.0, 4), (2, 22.0));
+        // as the icon grows, the badge grows with it, without steps
+        let mut last = 0.0;
+        for icon in [44.0f32, 45.0, 50.0, 60.0, 68.2] {
             let (k, side) = drawn(16, icon, 4);
-            assert!(k >= 1 && side == (16 * k) as f32 && side <= icon * MAX_SHARE + 0.001, "{icon}: {k} {side}");
+            assert!(side > last && (side - icon * SHARE).abs() < 0.001, "{icon}: {side}");
+            assert!((k * 16) as f32 >= side && ((k - 1) * 16) as f32 <= side, "{icon}: the picture just above it, {k}");
+            last = side;
         }
+        // at 150 % a grown icon is about 100 device px: the four-times picture
+        assert_eq!(drawn(16, 102.0, 4).0, 4);
+        // never more than a picture was made for: that one is stretched
+        assert_eq!(drawn(16, 200.0, 4), (4, 100.0));
+        // a large picture on a small icon: its own size, reduced
+        assert_eq!(drawn(32, 37.0, 4), (1, 18.5));
     }
 
     #[test]
-    fn a_badge_larger_than_the_room_is_reduced() {
-        assert_eq!(drawn(32, 37.0, 1), (0, 25.0), "two thirds of the icon");
-        assert_eq!(drawn(16, 0.0, 4), (1, 16.0), "no icon size: as it is");
+    fn a_badge_with_no_size_to_go_by_is_drawn_as_it_is() {
+        assert_eq!(drawn(16, 0.0, 4), (1, 16.0));
+        assert_eq!(drawn(16, f32::NAN, 4), (1, 16.0));
         assert_eq!(drawn(0, 44.0, 4), (1, 0.0));
+    }
+
+    #[test]
+    fn an_enlarged_badge_is_smooth_not_blocks_and_keeps_its_colour_and_see_through_corners() {
+        // a red disc's edge: opaque red on the left, nothing on the right
+        let (red, none) = ([0u8, 0, 255, 255], [0u8, 0, 0, 0]);
+        let p = IconBitmap::new(4, 1, [red, red, none, none].concat()).unwrap();
+        let e = enlarged(&p, 2).unwrap();
+        assert_eq!((e.width, e.height), (8, 2));
+        let px = |x: usize| e.bgra[x * 4..x * 4 + 4].to_vec();
+        assert_eq!(px(0), red.to_vec(), "deep inside: as it was");
+        assert_eq!(px(7)[3], 0, "far outside: still see-through");
+        // across the edge the alpha goes down by steps smaller than the whole drop, where repeating pixels dropped it at once
+        let alphas: Vec<u8> = (0..8).map(|x| px(x)[3]).collect();
+        assert!(alphas.windows(2).all(|w| w[0] >= w[1]), "{alphas:?}");
+        assert!(alphas.iter().any(|a| *a > 0 && *a < 255), "{alphas:?}");
+        // where it is partly see-through it is still red, not darkened by the nothing next to it
+        for x in 0..8 {
+            if px(x)[3] > 40 {
+                assert!(px(x)[2] > 200 && px(x)[0] < 40, "x {x}: {:?}", px(x));
+            }
+        }
+        assert_eq!(enlarged(&p, 1).unwrap().bgra, p.bgra, "once: the same picture");
+        let big = IconBitmap::new(16, 16, vec![0; 16 * 16 * 4]).unwrap();
+        assert!(enlarged(&big, 5).is_none(), "80 px is beyond what is kept");
     }
 
     #[test]

@@ -125,6 +125,10 @@ fn title_case(s: &str) -> String {
 
 fn format_date(ms: i64) -> String {
     use chrono::{DateTime, Local};
+    // 0 is an unknown time (a creation time the system does not give), not 1 January 1970
+    if ms == 0 {
+        return String::new();
+    }
     DateTime::from_timestamp_millis(ms)
         .map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string())
         .unwrap_or_default()
@@ -180,9 +184,12 @@ fn expand_pattern(pattern: &str, n: i64, stem: &str, ext: &str, dates: &Dates) -
     })
 }
 
-const RESERVED: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
-    "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+// CONIN$/CONOUT$ and COM/LPT with a superscript ¹, ² or ³ are device names too, as archive
+// extraction already treats them in rf-archive's windows_safe().
+const RESERVED: [&str; 30] = [
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹",
+    "LPT²", "LPT³",
 ];
 
 /// Validates a single file name against Windows rules.
@@ -518,6 +525,8 @@ mod tests {
         let day = 1_700_000_000_000; // 2023-11-14/15 depending on the zone
         assert!(fill_tokens("{date}", 1, day, 0).starts_with("2023-11-1"));
         assert_eq!(fill_tokens("{today}", 1, 0, 0), chrono::Local::now().format("%Y-%m-%d").to_string());
+        // 0 is an unknown time, not 1 January 1970
+        assert_eq!(fill_tokens("{created}_{date}_{n}", 1, 0, 0), "__1");
     }
 
     fn items(n: &[&str]) -> Vec<RenameItem> {
@@ -561,6 +570,9 @@ mod tests {
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         assert!(r[0].starts_with("2020-09-1"), "{r:?}");
         assert!(r[0].contains(&format!("_{today}")), "{r:?}");
+        // an unknown creation time leaves the token empty, not 1970-01-01
+        let it = vec![RenameItem::new("a.txt", false, 1_700_000_000_000)];
+        assert_eq!(ok(compute(&it, &pat("{created}{name}", 1, 1))), ["a.txt"]);
     }
 
     #[test]
@@ -623,6 +635,18 @@ mod tests {
         let mut s = pat("keep", 1, 1);
         s.existing = vec!["KEEP".into()];
         assert_eq!(compute(&items(&["a"]), &s)[0], Err(RenameError::Exists));
+    }
+
+    /// CONIN$/CONOUT$ and COM/LPT with a superscript ¹, ² or ³ are reserved device names too,
+    /// the way archive extraction already treats them; near names stay allowed.
+    #[test]
+    fn reserved_device_names_beyond_the_usual_list_are_refused() {
+        for name in ["CONIN$", "conout$.txt", "COM¹", "lpt².log", "COM³.txt", "LPT¹"] {
+            assert_eq!(validate(name), Err(RenameError::Reserved), "{name}");
+        }
+        for name in ["COM10", "CONSOLE", "COM¹0"] {
+            assert_eq!(validate(name), Ok(()), "{name}");
+        }
     }
 
     /// Windows limits a name to 255 UTF-16 units, not 255 characters: 128 emoji are 256 units and

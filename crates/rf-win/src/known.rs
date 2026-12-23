@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
@@ -85,8 +85,81 @@ pub fn known_folders() -> Vec<(KnownFolder, PathBuf)> {
         .collect()
 }
 
+/// Every known folder a tile or a sidebar row can stand for: the user folders, and the ones Explorer lists beside them in a
+/// profile. Their property sheet has a Location tab that moves the folder (Windows keeps that tab on the folder's own item).
+fn all_known_ids() -> Vec<GUID> {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_CameraRoll, FOLDERID_Contacts, FOLDERID_Favorites, FOLDERID_Links, FOLDERID_Objects3D, FOLDERID_PublicDocuments,
+        FOLDERID_SavedGames, FOLDERID_SavedPictures, FOLDERID_Screenshots, FOLDERID_SavedSearches,
+    };
+    vec![
+        // (not the Desktop: its item is the desktop itself, whose Properties are Windows' personalisation; the folder on the disk is
+        // opened by its path, which has the Location tab too)
+        FOLDERID_Downloads, FOLDERID_Documents, FOLDERID_Pictures, FOLDERID_Music, FOLDERID_Videos, FOLDERID_Profile,
+        FOLDERID_Links, FOLDERID_Contacts, FOLDERID_Favorites, FOLDERID_SavedGames, FOLDERID_SavedSearches, FOLDERID_Objects3D,
+        FOLDERID_CameraRoll, FOLDERID_Screenshots, FOLDERID_SavedPictures, FOLDERID_PublicDocuments,
+    ]
+}
+
+fn kf_path(id: &GUID) -> Option<PathBuf> {
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.map(PathBuf::from).filter(|p| !p.as_os_str().is_empty())
+    }
+}
+
+/// Windows' Screenshots folder (where its own snips go), as the user has it: moved or not, made yet or not (`KF_FLAG_DONT_VERIFY`: the
+/// path of a folder Windows has not made yet, which the snip's save makes). `None` when Windows names none.
+pub fn screenshots_folder() -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_Screenshots, KF_FLAG_DONT_VERIFY};
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Screenshots, KF_FLAG_DONT_VERIFY, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.map(PathBuf::from).filter(|p| !p.as_os_str().is_empty())
+    }
+}
+
+/// Whether two paths name the same folder: the case and a closing backslash do not count. Pure.
+pub fn same_folder(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let (a, b) = (norm(a), norm(b));
+    // (a drive's root keeps its backslash in the shell's answer, `B:\`, and loses it here: `b:` on both sides)
+    !a.is_empty() && a == b
+}
+
+/// The first of `known` (an id with where the shell has it now) that `path` is. Pure: the shell's answers are given.
+pub fn pick_known<T: Copy>(path: &Path, known: &[(T, PathBuf)]) -> Option<T> {
+    known.iter().find(|(_, p)| same_folder(path, p)).map(|(id, _)| *id)
+}
+
+/// The known folder `path` is, if any (`C:\Users\me\Music`, or wherever the user moved it: a drive's root too).
+pub fn known_folder_id_for(path: &Path) -> Option<GUID> {
+    let known: Vec<(GUID, PathBuf)> = all_known_ids().into_iter().filter_map(|id| kf_path(&id).map(|p| (id, p))).collect();
+    pick_known(path, &known)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_path_is_matched_to_its_known_folder() {
+        use std::path::{Path, PathBuf};
+        let known = vec![(1, PathBuf::from(r"C:\Users\me\Music")), (2, PathBuf::from(r"B:\")), (3, PathBuf::from(r"K:\Графика"))];
+        assert_eq!(super::pick_known(Path::new(r"c:\users\ME\music\"), &known), Some(1));
+        assert_eq!(super::pick_known(Path::new("B:"), &known), Some(2));
+        assert_eq!(super::pick_known(Path::new(r"B:\"), &known), Some(2));
+        assert_eq!(super::pick_known(Path::new(r"K:\графика"), &known), Some(3));
+        assert_eq!(super::pick_known(Path::new(r"C:\Users\me\Music\Albums"), &known), None);
+        assert_eq!(super::pick_known(Path::new(""), &known), None);
+    }
+
+    #[test]
+    fn the_shell_has_a_path_for_the_user_folders() {
+        assert!(super::known_folder_id_for(&super::KnownFolder::Music.path().unwrap()).is_some());
+    }
+
     #[test]
     fn resolves_desktop() {
         let p = super::KnownFolder::Desktop.path().unwrap();
