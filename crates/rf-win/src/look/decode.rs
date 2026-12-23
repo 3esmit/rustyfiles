@@ -472,6 +472,15 @@ pub fn decode_raw_preview(path: &Path, max_side: u32) -> Option<Decoded> {
     for (_, offset, len) in candidates {
         let mut bytes = vec![0; len as usize];
         if read_at(&mut file, u64::from(offset), &mut bytes).is_ok() {
+            if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
+                && let Some(rgba) = crate::embedded_thumb::dng_jpeg(&bytes)
+            {
+                let orientation = raw_orientation.unwrap_or(1);
+                let image = orient(DynamicImage::ImageRgba8(rgba), orientation);
+                let (width, height) = (image.width(), image.height());
+                let frame = to_bgra(shrink_raw_preview(image.into_rgba8(), max_side));
+                return Some(Decoded { source: DecodedSource::EmbeddedJpeg, frames: vec![(frame, 0)], orientation, exif: Vec::new(), width, height });
+            }
             if let Ok(mut decoded) = with_image_crate_oriented(&bytes, max_side, raw_orientation.unwrap_or(1), shrink_raw_preview) {
                 decoded.source = DecodedSource::EmbeddedJpeg;
                 return Some(decoded);
