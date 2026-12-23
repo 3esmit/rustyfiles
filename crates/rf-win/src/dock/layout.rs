@@ -271,6 +271,37 @@ pub fn islands_on_edge(work: Rect, scale: f32, widths: Widths, side_height: f32,
     }
 }
 
+/// A box `[x, y, w, h]` of an island drawn as on the bottom edge (y grows towards the dock's edge), in the island's window of
+/// `size` as it stands on `edge`. Any one unit for both.
+pub fn view_box([x, y, w, h]: [f32; 4], size: (f32, f32), edge: DockEdge) -> [f32; 4] {
+    match edge {
+        DockEdge::Bottom => [x, y, w, h],
+        DockEdge::Top => [x, size.1 - y - h, w, h],
+        DockEdge::Right => [y, x, h, w],
+        DockEdge::Left => [size.0 - y - h, x, h, w],
+    }
+}
+
+/// The way back for a point of the window: where it is in the island drawn as on the bottom edge ([`view_box`]).
+pub fn view_point((x, y): (f32, f32), size: (f32, f32), edge: DockEdge) -> (f32, f32) {
+    match edge {
+        DockEdge::Bottom => (x, y),
+        DockEdge::Top => (x, size.1 - y),
+        DockEdge::Right => (y, x),
+        DockEdge::Left => (y, size.0 - x),
+    }
+}
+
+/// A window's margins `[left, top, right, bottom]` as those of the island drawn as on the bottom edge ([`view_box`]).
+pub fn view_margins([left, top, right, bottom]: [f32; 4], edge: DockEdge) -> [f32; 4] {
+    match edge {
+        DockEdge::Bottom => [left, top, right, bottom],
+        DockEdge::Top => [left, bottom, right, top],
+        DockEdge::Right => [top, left, bottom, right],
+        DockEdge::Left => [top, right, bottom, left],
+    }
+}
+
 /// Place the three islands along an edge with an independent dock unit `side_scale` for the side islands.
 /// On a vertical edge (`Left` or `Right`) with `side_tall`, side islands keep their own scaled column width (`px(MIDDLE_HEIGHT, side_scale)`) so
 /// vertical content like the clock never gets squeezed into a narrow `SIDE_HEIGHT` column when `side_scale > scale`.
@@ -552,6 +583,26 @@ mod tests {
         let reserve = Rect::new(0, 0, 1920, 80);
         let usable = Rect::new(0, 80, 1920, 1080);
         assert_eq!(placement_area_on_edge(usable, Some(reserve), work, DockEdge::Top), work);
+    }
+
+    #[test]
+    fn an_islands_drawing_keeps_its_foot_at_the_docks_edge() {
+        // a window 200 x 100 along and across the edge, with margins 10 and 20 along, 30 inward and 4 at the edge
+        let logical = [10.0, 30.0, 20.0, 4.0];
+        for (edge, size, margins) in [
+            (DockEdge::Bottom, (200.0, 100.0), [10.0, 30.0, 20.0, 4.0]),
+            (DockEdge::Top, (200.0, 100.0), [10.0, 4.0, 20.0, 30.0]),
+            (DockEdge::Right, (100.0, 200.0), [30.0, 10.0, 4.0, 20.0]),
+            (DockEdge::Left, (100.0, 200.0), [4.0, 10.0, 30.0, 20.0]),
+        ] {
+            assert_eq!(view_margins(margins, edge), logical, "{edge:?}");
+            // the glass inside those margins is the window less its own margins on every edge
+            let glass = view_box([10.0, 30.0, 170.0, 66.0], size, edge);
+            assert_eq!(glass, [margins[0], margins[1], size.0 - margins[0] - margins[2], size.1 - margins[1] - margins[3]], "{edge:?}");
+            // and a click on a box finds it again: its middle maps back to the logical middle
+            let icon = view_box([40.0, 50.0, 44.0, 32.0], size, edge);
+            assert_eq!(view_point((icon[0] + icon[2] / 2.0, icon[1] + icon[3] / 2.0), size, edge), (62.0, 66.0), "{edge:?}");
+        }
     }
 
     #[test]
