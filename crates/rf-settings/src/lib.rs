@@ -2034,6 +2034,9 @@ pub struct Settings {
     pub dock_bar_app_theme: bool,
     /// Place the dock on the bottom or right edge.
     pub dock_position: DockPosition,
+    /// Show the dock only on one monitor: its device name (`\\.\DISPLAY4`) or short name (`DISPLAY4`). Empty keeps the existing
+    /// behavior (the primary monitor, or every monitor with `dock_all_monitors`). Takes effect when the Dock starts again.
+    pub dock_monitor: String,
     /// The city the dock's weather is for. Empty: no weather and no network request.
     pub dock_weather_city: String,
     /// The dock's weather is for the PC's approximate position from Windows' location service (off by default). The order: the position
@@ -2774,6 +2777,7 @@ impl Default for Settings {
             dock_backdrop_hide_maximized: false,
             dock_bar_app_theme: false,
             dock_position: DockPosition::Bottom,
+            dock_monitor: String::new(),
             dock_weather_city: String::new(),
             dock_weather_location: false,
             dock_own_start: true,
