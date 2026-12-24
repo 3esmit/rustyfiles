@@ -224,6 +224,7 @@ mod tests {
             .iter()
             .map(|i| match i {
                 DockItem::App(a) => a.name.clone(),
+                DockItem::Start => "Start".into(),
                 DockItem::Separator => "|".into(),
                 DockItem::Place(_) => "place".into(),
             })

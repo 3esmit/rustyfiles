@@ -155,6 +155,7 @@ impl DockApp {
 /// An item of the middle island, left to right.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DockItem {
+    Start,
     App(DockApp),
     /// The thin line between the apps and the places.
     Separator,
@@ -538,7 +539,7 @@ pub fn shape(items: Vec<DockItem>, hidden_places: HiddenPlaces, ignored: &str, d
         .filter(|i| match i {
             DockItem::Place(p) => !hidden_places.hides(*p),
             DockItem::App(a) => !is_ignored(a),
-            DockItem::Separator => true,
+            DockItem::Start | DockItem::Separator => true,
         })
         .collect();
     if !out.iter().any(|i| matches!(i, DockItem::Place(_))) {
@@ -618,6 +619,7 @@ mod shape_tests {
             .iter()
             .map(|i| match i {
                 DockItem::App(a) => a.name.clone(),
+                DockItem::Start => "Start".into(),
                 DockItem::Separator => "|".into(),
                 DockItem::Place(p) => format!("{p:?}"),
             })

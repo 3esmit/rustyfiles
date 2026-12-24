@@ -118,6 +118,8 @@ pub enum Row {
     Labels,
     /// How much the icons grow under the pointer: the one chosen is ticked.
     Magnify(DockMagnify),
+    IntegratedStart,
+    StartSeparator,
     DockSettings,
     /// rustyfiles ends: the main app, the dock, DirectLook (issue 410). Only while Explorer runs: without it the dock is the taskbar.
     Quit,
@@ -463,6 +465,12 @@ fn open_now(req: MenuRequest, cx: &mut App) {
         p.serial
     };
     let mut items = items(req.spot, req.kind == host::Kind::Right, req.mon.is_home(), &req.offered, req.tray);
+    if req.spot == Spot::Glass && req.kind == host::Kind::Middle {
+        items.push(Item::Row(Row::IntegratedStart));
+        if cx.global::<crate::settings::Settings>().integrated_start().is_some() {
+            items.push(Item::Row(Row::StartSeparator));
+        }
+    }
     if req.spot == Spot::Glass && rf_win::engine_guard::shell_present() {
         items.push(Item::Row(Row::Quit));
     }
@@ -701,6 +709,8 @@ impl MenuView {
             Row::LockIcons => crate::settings::update(cx, |st| st.dock_lock_icons = !st.dock_lock_icons),
             Row::Labels => crate::settings::update(cx, |st| st.dock_labels = !st.dock_labels),
             Row::Magnify(m) => crate::settings::update(cx, move |st| st.dock_magnify = m),
+            Row::IntegratedStart => crate::settings::update(cx, |st| st.dock_integrated_start = !st.dock_integrated_start),
+            Row::StartSeparator => crate::settings::update(cx, |st| st.dock_start_separator = !st.dock_start_separator),
             Row::DockSettings => {
                 rf_win::look::win::allow_any_foreground();
                 super::actions::run_rustyfiles(vec!["--settings=dock".to_string()]);
@@ -773,6 +783,9 @@ impl MenuView {
         let s = cx.global::<crate::settings::Settings>();
         if super::control::MenuSettings::of(s) != before {
             super::control::tell_main_app(s);
+            if matches!(row, Row::IntegratedStart | Row::StartSeparator) {
+                cx.defer(host::apply_start_layout);
+            }
         }
         self.closing = true;
         cx.defer(|cx| close(CloseCause::Chosen, cx));
@@ -834,6 +847,8 @@ fn ticked(row: Row, cx: &App) -> Option<bool> {
         Row::TrayAllIcons => Some(st.is_some_and(|s| s.dock_tray_all_icons)),
         Row::AutoHide => Some(st.is_some_and(|s| s.dock_autohide)),
         Row::LockIcons => Some(st.is_some_and(|s| s.dock_lock_icons)),
+        Row::IntegratedStart => Some(st.is_some_and(|s| s.dock_integrated_start)),
+        Row::StartSeparator => Some(st.is_some_and(|s| s.dock_start_separator)),
         Row::Labels => Some(st.is_some_and(|s| s.dock_labels)),
         Row::Magnify(m) => Some(st.is_some_and(|s| s.dock_magnify == m)),
         _ => None,
@@ -857,6 +872,8 @@ fn label(row: Row) -> (Option<L>, String, Option<&'static str>) {
         Row::Magnify(DockMagnify::Highlight) => (None, t!("Highlight").to_string(), None),
         Row::Magnify(DockMagnify::Subtle) => (None, t!("Hafif").to_string(), None),
         Row::Magnify(DockMagnify::Full) => (None, t!("Tam").to_string(), None),
+        Row::IntegratedStart => (Some(L::PanelLeft), t!("Başlat düğmesini uygulamalara ekle").to_string(), None),
+        Row::StartSeparator => (Some(L::PanelLeft), t!("Başlat ayırıcısı").to_string(), None),
         Row::DockSettings => (Some(L::Settings), t!("Dock ayarları").to_string(), None),
         Row::Page(Page::Language) => (Some(L::Languages), t!("Dil ve klavye ayarları").to_string(), None),
         Row::Page(Page::Network) => (Some(L::Network), t!("Ağ ve İnternet ayarları").to_string(), None),

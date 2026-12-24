@@ -197,7 +197,8 @@ pub fn open(mon: MonId, glass: Rc<RefCell<IslandGlass>>, cx: &mut App) {
 
 fn basis_of(mon: MonId, cx: &App) -> Option<Basis> {
     let (scale, work) = host::monitor_work(cx)?;
-    let glass = host::visible_glass_rect_on(mon, Kind::Left, cx)?;
+    let joined = cx.global::<crate::settings::Settings>().integrated_start().is_some();
+    let glass = host::visible_glass_rect_on(mon, if joined { Kind::Middle } else { Kind::Left }, cx)?;
     Some(Basis { scale, work, glass, edge: host::dock_edge(cx) })
 }
 

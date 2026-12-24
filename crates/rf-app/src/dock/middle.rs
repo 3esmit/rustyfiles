@@ -1,4 +1,4 @@
-﻿//! The middle island, the dock itself: the apps pinned to the Windows taskbar in the taskbar's order, then the other running apps,
+//! The middle island, the dock itself: the apps pinned to the Windows taskbar in the taskbar's order, then the other running apps,
 //! a thin separator, the Recycle Bin and the Downloads folder. Icons are 44 px at rest. With the pointer over the dock they grow like
 //! the Mac's dock (`rf_win::dock::magnify`): by a smooth bell of the distance from the pointer to each icon's rest centre, up to 1.55
 //! times for the one under it (a setting: off / subtle 1.25 / full 1.55), standing on one baseline so they grow UP, over the glass's top
@@ -96,6 +96,11 @@ const PRESS_DIM: f32 = 0.78;
 const VOL_HUD_FOR: Duration = Duration::from_millis(1300);
 /// A wheel event that comes in pixels (a touchpad): this many are a line.
 const WHEEL_PX_PER_LINE: f32 = 16.0;
+
+// Scale the visible four squares, excluding the animation padding.
+fn integrated_logo_scale(icon_width: f32) -> f32 {
+    icon_width * 0.85 / super::start_button::LOGO_SIDE
+}
 
 /// A sound level shown on an app's icon: the app, its level after the wheel (`None`: it has no sound to turn), and which showing it is.
 #[derive(Clone, Debug, PartialEq)]
@@ -502,6 +507,13 @@ impl MiddleIsland {
         }
         left.extend(split_idle_pins(&mut items, self.mon.is_home(), pins_left, pins_main_only));
         self.set_left_pins(left, cx);
+        let settings = cx.global::<Settings>();
+        if let Some(separator) = settings.integrated_start()
+            && (self.mon.is_home() || !settings.dock_start_main_only)
+        {
+            if separator && !items.is_empty() { items.insert(0, DockItem::Separator); }
+            items.insert(0, DockItem::Start);
+        }
         let wanting = wanting_attention(&items);
         let attention_changed = wanting != self.wanting;
         if attention_changed {
@@ -954,6 +966,11 @@ impl MiddleIsland {
         rf_win::shellhost::shellhook::set_min_targets(self.mon.0, targets);
     }
 
+    pub(super) fn start_box(&self) -> Option<[f32; 4]> {
+        if !matches!(self.items.first(), Some(DockItem::Start)) { return None; }
+        self.last_icons.first().filter(|b| b.ix == 0).map(|b| b.icon)
+    }
+
     /// The centre of item `ix`, device px in screen coordinates: the rest glass's left edge plus the anchor layout's distance from it.
     /// That layout is the rest one, except while a compact thin dock stays thin under the pointer, when it is the compact row the
     /// icon is drawn in (see `anchor_span`).
@@ -1065,6 +1082,10 @@ impl MiddleIsland {
     fn right_click(&mut self, ix: usize, cx: &mut Context<Self>) {
         // (the right button that put an icon back is not a request for its menu; the row's handler, which comes next, uses the flag up)
         if self.right.icon_up() || self.drag.is_some() {
+            return;
+        }
+        if matches!(self.items.get(ix), Some(DockItem::Start)) {
+            super::sys_menu::open(self.mon, self.glass.clone(), cx);
             return;
         }
         if !cx.global::<Settings>().dock_app_menu {
@@ -1265,6 +1286,7 @@ impl MiddleIsland {
         hover_preview::clicked(cx);
         match self.items.get(ix).cloned() {
             Some(DockItem::App(app)) => self.click_app(ix, app, cx),
+            Some(DockItem::Start) => super::left::press_start(self.mon, cx),
             Some(DockItem::Place(p)) => super::actions::open_place(p),
             _ => {}
         }
@@ -1544,7 +1566,7 @@ fn item_icons(item: &DockItem) -> Option<Vec<IconSource>> {
     match item {
         DockItem::App(a) => Some(a.icon_chain()),
         DockItem::Place(p) => Some(vec![p.icon_source()]),
-        DockItem::Separator => None,
+        DockItem::Start | DockItem::Separator => None,
     }
 }
 
@@ -1591,6 +1613,7 @@ fn item_name(item: &DockItem) -> String {
         DockItem::Place(Place::RecycleBin) => t!("Geri dönüşüm kutusu").to_string(),
         DockItem::Place(Place::Downloads) => t!("İndirilenler").to_string(),
         DockItem::Place(Place::TaskManager) => t!("Görev Yöneticisi").to_string(),
+        DockItem::Start => t!("Başlat").to_string(),
         DockItem::Separator => String::new(),
     }
 }
@@ -1810,7 +1833,7 @@ impl Render for MiddleIsland {
                 }
             };
             let mut draw = Draw { x, w, held, dx: 0.0, grow: 0.0, up: 0.0, opacity: 1.0, mark: None, failed: false };
-            if matches!(item, DockItem::App(_) | DockItem::Place(_)) {
+            if !matches!(item, DockItem::Separator) {
                 // How the picture is drawn away from its place for a moment: the press (a little smaller and dimmer while the button is
                 // down), the answer to a click (a bounce up, a pulse, a dip, a shake: `feedback.rs`) and being in the hand (a little bigger).
                 // The cell and the running mark do not move: only the picture, which at rest is drawn exactly as it always was.
@@ -2039,7 +2062,11 @@ impl Render for MiddleIsland {
                             d.child(div().absolute().bottom(u(2.0)).left(u(left)).w(u(dw)).h(u(dh)).rounded_full().bg(color))
                         })
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, ev: &MouseDownEvent, _, cx| me.item_pressed(ix, ev.position, cx)))
-                        .on_click(cx.listener(move |me, _, _, cx| me.click(ix, cx)))
+                        .on_click(cx.listener(move |me, ev, _, cx| {
+                            if !matches!(me.items.get(ix), Some(DockItem::Start)) || super::left::is_left_click(ev) {
+                                me.click(ix, cx);
+                            }
+                        }))
                         .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill))
                         .on_drag_move::<ExternalPaths>(cx.listener(move |me, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
                             me.drag_over_icon(ix, ev.bounds.contains(&ev.event.position), cx)
@@ -2056,7 +2083,7 @@ impl Render for MiddleIsland {
                         .on_scroll(cx.listener(move |me, ev: &ScrollEvent, _, cx| me.item_scrolled(ix, ev, cx)))
                         .into_any_element()
                 }
-                DockItem::App(_) | DockItem::Place(_) => {
+                DockItem::Start | DockItem::App(_) | DockItem::Place(_) => {
                     // The picture kept at the size nearest above the one this icon is drawn at in this frame (device px: its width in
                     // dock units times the unit), so it is reduced by a quarter at most - and not at all at rest and at the peak.
                     let drawn_px = w * scale;
@@ -2064,6 +2091,12 @@ impl Render for MiddleIsland {
                     // (the icon's own shadow layer, under it: only on the dock's own sets, and only while the glass is light)
                     let under = shadow_o.zip(self.icon_srcs.get(ix).and_then(|k| k.as_ref())).and_then(|(o, (key, _))| Some((self.levels.get(key)?.shadow(drawn_px)?, o)));
                     let picture: AnyElement = match shown {
+                        _ if matches!(item, DockItem::Start) => {
+                            let frames = super::start_button::StartButton::new().frames(0);
+                            div().size_full().flex().items_center().justify_center()
+                                .child(super::start_button::logo(frames, integrated_logo_scale(w * k), window.scale_factor(), pal.mix, crate::seasonal::on_dock(cx)))
+                                .into_any_element()
+                        }
                         Some(img) => match under {
                             Some((s, o)) => div().relative().size_full().child(super::icon_shadow::layer(s, o)).child(gpui_kit::img(img).size_full()).into_any_element(),
                             None => gpui_kit::img(img).size_full().into_any_element(),
@@ -2220,7 +2253,11 @@ impl Render for MiddleIsland {
                             }).rounded_full().bg(color))
                         })
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, ev: &MouseDownEvent, _, cx| me.item_pressed(ix, ev.position, cx)))
-                        .on_click(cx.listener(move |me, _, _, cx| me.click(ix, cx)))
+                        .on_click(cx.listener(move |me, ev, _, cx| {
+                            if !matches!(me.items.get(ix), Some(DockItem::Start)) || super::left::is_left_click(ev) {
+                                me.click(ix, cx);
+                            }
+                        }))
                         // files dragged from anywhere and let go on an app: the app opens them (issue 41); the icon takes the dock's
                         // quiet highlight while they are over it
                         .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill))
@@ -2458,6 +2495,35 @@ mod tests {
     use super::split_idle_pins;
     use super::split_own_left;
     use super::take_idle_pins;
+
+    #[test]
+    fn integrated_logo_follows_icon_size() {
+        for width in [35.2_f32, 44., 60., 72.] {
+            for dpi in [1.0, 1.25, 1.5, 2.0] {
+                let g = super::super::start_button::logo_geometry(super::integrated_logo_scale(width), dpi);
+                let drawn = (2 * g.square + g.gap) as f32;
+                assert!((drawn - 0.85 * width * dpi).abs() <= 1.51);
+            }
+        }
+    }
+
+    #[test]
+    fn integrated_start_preserves_other_left_controls() {
+        use crate::settings::{DockPosition, Settings, DockSearch};
+        let mut s = Settings { dock_search: DockSearch::Hidden, ..Default::default() };
+        assert_eq!(s.integrated_start(), None);
+        s.dock_integrated_start = true;
+        assert_eq!(s.integrated_start(), Some(true));
+        s.dock_start_separator = false;
+        assert_eq!(s.integrated_start(), Some(false));
+        for position in [DockPosition::Left, DockPosition::Right, DockPosition::Top] {
+            s.dock_position = position;
+            assert_eq!(s.integrated_start(), Some(false), "every edge supports it: {position:?}");
+        }
+        s.dock_position = DockPosition::Bottom;
+        s.dock_search = DockSearch::Field;
+        assert_eq!(s.integrated_start(), None);
+    }
 
     #[test]
     fn the_highlight_plate_stays_on_the_glass() {

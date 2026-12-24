@@ -911,7 +911,12 @@ fn watch_once(serial: u64, cx: &mut App) -> bool {
     let rect = grow_host::visible_rect(cx).unwrap_or(rect);
     // (and the island stays above it: the panel's window covers the island's row, and a panel that was activated again is on top)
     grow_host::keep_island_above(cx);
-    let keep = host::visible_glass_rect(kind, cx).unwrap_or_default();
+    // Pressing Start to close the panel must not close on press and reopen on release.
+    let keep = if kind == Kind::Left && cx.global::<crate::settings::Settings>().integrated_start().is_some() {
+        host::integrated_start_rect(cx)
+    } else {
+        host::visible_glass_rect(kind, cx)
+    }.unwrap_or_default();
     let fg = rf_win::dock::foreground_root();
     let front = fg == hwnd;
     let down = geo::any_button_down();

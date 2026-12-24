@@ -173,6 +173,7 @@ pub struct Keys {
     pub apps_left: bool,
     /// The bottom dock's left island right before the apps, and the space between them (issue 971): the islands are laid out again.
     pub left_centre: Option<u8>,
+    pub integrated_start: Option<bool>,
     /// The previews and the menu of the middle island's icons: read from the file when they are asked for.
     pub hover_previews: bool,
     /// HyperIsland: the running dock starts or stops it when it reads the file.
@@ -269,7 +270,8 @@ impl Keys {
             text_color: s.dock_text_color.clone(),
             pins_left: s.dock_pins_left,
             apps_left: s.dock_apps_left,
-            left_centre: s.dock_left_centre.then_some(s.dock_left_centre_space),
+            integrated_start: s.integrated_start(),
+            left_centre: (s.dock_left_centre && s.integrated_start().is_none()).then_some(s.dock_left_centre_space),
             hover_previews: s.dock_hover_previews,
             hyperisland: s.dock_hyperisland,
             app_menu: s.dock_app_menu,
@@ -520,6 +522,8 @@ pub const MENU_SETTINGS_PREFIX: &str = "\u{1}dock-menu-settings:";
 /// no read of the file on its interface thread.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MenuSettings {
+    #[serde(default)]
+    start_layout: Option<(bool, bool)>,
     status_hidden: Vec<String>,
     show_desktop: bool,
     tray_compact: bool,
@@ -537,6 +541,7 @@ pub struct MenuSettings {
 impl MenuSettings {
     pub fn of(s: &Settings) -> Self {
         Self {
+            start_layout: Some((s.dock_integrated_start, s.dock_start_separator)),
             status_hidden: s.dock_status_hidden.clone(),
             show_desktop: s.dock_show_desktop,
             tray_compact: s.dock_tray_compact,
@@ -553,6 +558,10 @@ impl MenuSettings {
     }
 
     pub fn apply(self, s: &mut Settings) {
+        if let Some((integrated, separator)) = self.start_layout {
+            s.dock_integrated_start = integrated;
+            s.dock_start_separator = separator;
+        }
         s.dock_status_hidden = self.status_hidden;
         s.dock_show_desktop = self.show_desktop;
         s.dock_tray_compact = self.tray_compact;
@@ -619,6 +628,8 @@ mod tests {
         let mut dock = Settings::default();
         dock.dock_magnify = crate::settings::DockMagnify::Full;
         dock.dock_autohide = !dock.dock_autohide;
+        dock.dock_integrated_start = true;
+        dock.dock_start_separator = false;
         dock.dock_labels = !dock.dock_labels;
         dock.dock_status_hidden = vec!["network".to_string()];
         let msg = MenuSettings::of(&dock).encode();
@@ -670,7 +681,7 @@ mod tests {
     }
 
     fn keys(reserve: bool, city: &str) -> Keys {
-        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, volume_mixer: false, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, tray_compact: false, tray_two_rows: false, tray_all_icons: false, show_desktop: false, clock_seconds: false, battery_level: false, labels: false, pins_left: false, apps_left: false, left_centre: None, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, gap_menu: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, app_theme: None, start_recommended: true, power_skip_confirmation: false, start_app_overview: false, start_grow: true, start_size: 100, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new(), false, false), shell: [false; 6], corner_radius: 24, edge_gap: 4, preview_size: 100, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false), icon_shadow: false, keep_thin_on_hover: false, middle_low: false, window_title_size: crate::settings::DOCK_WINDOW_TITLE_SIZE, clock_hide_date: false, text_color: String::new(), pins_main_only: false }
+        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, volume_mixer: false, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, tray_compact: false, tray_two_rows: false, tray_all_icons: false, show_desktop: false, clock_seconds: false, battery_level: false, labels: false, pins_left: false, apps_left: false, left_centre: None, integrated_start: None, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, gap_menu: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, app_theme: None, start_recommended: true, power_skip_confirmation: false, start_app_overview: false, start_grow: true, start_size: 100, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new(), false, false), shell: [false; 6], corner_radius: 24, edge_gap: 4, preview_size: 100, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false), icon_shadow: false, keep_thin_on_hover: false, middle_low: false, window_title_size: crate::settings::DOCK_WINDOW_TITLE_SIZE, clock_hide_date: false, text_color: String::new(), pins_main_only: false }
     }
 
     #[test]

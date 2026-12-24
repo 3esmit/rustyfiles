@@ -74,11 +74,13 @@ fn counts(kinds: &[Kind]) -> (usize, usize, usize) {
 
 /// The slots (first, last, both included) the item `ix` may be carried to; `None` for an item that cannot be picked up.
 pub fn range(kinds: &[Kind], ix: usize) -> Option<(usize, usize)> {
-    let (np, gap, nr) = counts(kinds);
+    let offset = kinds.iter().take_while(|k| **k == Kind::Fixed).count();
+    let (np, gap, nr) = counts(&kinds[offset..]);
+    let np = np + offset;
     let first = np + gap;
     match kinds.get(ix)? {
-        Kind::Pinned if ix < np => Some((0, np - 1)),
-        Kind::Running { can_pin } if ix >= first && ix < first + nr => Some((if *can_pin { 0 } else { first }, first + nr - 1)),
+        Kind::Pinned if ix < np => Some((offset, np - 1)),
+        Kind::Running { can_pin } if ix >= first && ix < first + nr => Some((if *can_pin { offset } else { first }, first + nr - 1)),
         _ => None,
     }
 }
@@ -123,10 +125,12 @@ pub fn drop_result(kinds: &[Kind], from: usize, to: usize, outside: bool) -> Lan
     if to < lo || to > hi {
         return Landing::Nothing;
     }
-    let (np, gap, _) = counts(kinds);
+    let offset = kinds.iter().take_while(|k| **k == Kind::Fixed).count();
+    let (np, gap, _) = counts(&kinds[offset..]);
+    let np = np + offset;
     match kinds[from] {
-        Kind::Pinned => Landing::MovePinned { from, to },
-        Kind::Running { .. } if to < np => Landing::Pin { from, at: to },
+        Kind::Pinned => Landing::MovePinned { from: from - offset, to: to - offset },
+        Kind::Running { .. } if to < np => Landing::Pin { from, at: to - offset },
         // (dropped on the divider's own slot: it stays a running app, the first of them)
         Kind::Running { .. } => Landing::MoveRunning { from, to: to.max(np + gap) },
         Kind::Fixed => Landing::Nothing,
@@ -165,7 +169,8 @@ fn in_pin_list(landing: Landing, items: &[DockItem], pins: &[PinnedApp]) -> Land
 /// [`pin_places`]) or the remembered order of the running apps (`seen`, the group keys). `items` are the island's items as they were
 /// drawn. False when nothing could be changed (a drop of nothing, an app that cannot be pinned): the model is then as it was.
 pub fn apply_landing(landing: Landing, items: &[DockItem], pins: &mut Vec<PinnedApp>, seen: &mut Vec<String>) -> bool {
-    let pinned = items.iter().take_while(|i| matches!(i, DockItem::App(a) if a.pinned)).count();
+    let pinned = items.iter().take_while(|i| matches!(i, DockItem::Start | DockItem::Separator)).count();
+    let pinned = pinned + items[pinned..].iter().take_while(|i| matches!(i, DockItem::App(a) if a.pinned)).count();
     // (the divider between the pinned and the running apps is a slot too: the running ones are counted after it)
     let first_running = pinned + usize::from(pinned > 0 && matches!(items.get(pinned), Some(DockItem::Separator)));
     match in_pin_list(landing, items, pins) {
@@ -472,6 +477,19 @@ impl Drag {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn start_is_fixed_and_not_part_of_the_pin_list() {
+        use super::{Kind::*, Landing, range, drop_result};
+        for n in 1..=2 {
+            let mut k = vec![Fixed; n];
+            k.extend([Pinned, Pinned, Running { can_pin: true }]);
+            assert_eq!(range(&k, 0), None);
+            assert_eq!(range(&k, n), Some((n, n+1)));
+            assert_eq!(drop_result(&k,n+1,n,false), Landing::MovePinned { from: 1, to: 0 });
+            assert_eq!(drop_result(&k,n+2,n,false), Landing::Pin { from: n+2, at: 0 });
+        }
+    }
+
     use super::*;
 
     /// Two pinned apps, two running ones, the separator and two places: `P P R R | B D`.
