@@ -150,7 +150,7 @@ pub struct Prefs {
 /// Settings > Dock > "One bar follows the app's theme", which only counts in the One bar style (`dock_backdrop_always` with a
 /// backdrop chosen, as `thin.rs` reads it).
 pub fn follows_app_theme(s: &Settings) -> bool {
-    s.dock_bar_app_theme && s.dock_backdrop_always && s.dock_maximized_backdrop.is_on()
+    s.dock_bar_app_theme && !s.dock_unified && s.dock_backdrop_always && s.dock_maximized_backdrop.is_on()
 }
 
 impl Prefs {
@@ -160,8 +160,8 @@ impl Prefs {
         rf_win::dock::preview::set_magnify_peak(s.dock_hover().strength().peak());
         Prefs {
             reserve: s.dock_reserve,
-            maximized_backdrop: s.dock_maximized_backdrop,
-            backdrop_always: s.dock_backdrop_always,
+            maximized_backdrop: if s.dock_unified { crate::settings::DockMaximizedBackdrop::Off } else { s.dock_maximized_backdrop },
+            backdrop_always: s.dock_backdrop_always && !s.dock_unified,
             hide_maximized: s.dock_backdrop_hide_maximized,
             position: s.dock_position.edge(),
             city: s.dock_weather_city.trim().to_string(),
@@ -174,8 +174,9 @@ impl Prefs {
             apps_left: s.dock_apps_left,
             left_centre: s.dock_left_centre.then_some(s.dock_left_centre_space),
             unified: s.dock_unified,
-            // The full-edge One bar style keeps its existing layout (issue 1939).
-            merge_left: s.dock_merge_left && !s.dock_backdrop_always,
+            // One island merges Start/search into the main island automatically so icons share magnification;
+            // Always one bar keeps its existing layout (issue 1939).
+            merge_left: (s.dock_merge_left || s.dock_unified) && !(s.dock_backdrop_always && !s.dock_unified),
             side_tall: s.dock_side_tall,
             side_same: s.dock_side_same,
             side_size: s.dock_side_size,
@@ -403,6 +404,12 @@ struct Dock {
     slide_each: Vec<(isize, f32)>,
     /// Auto-hide: since when the pointer has been at the screen's edge without leaving it (`Settings::dock_reveal_delay`).
     edge_since: Option<Instant>,
+    /// Live screen-space glass rect reported by `MiddleIsland` (used by One island to track thin/compact/hover frames).
+    live_middle_glass: Option<Rect>,
+    /// Live `(dx, dy)` pixel shift applied to `RightIsland` in One island compact mini mode so the whole pill stays centred.
+    right_shift: (i32, i32),
+    /// Current `(dx, dy)` pixel offset while an autohide slide is active (used by HyperGlass One island backdrop).
+    slide_offset: (i32, i32),
 }
 
 impl Dock {
@@ -561,11 +568,11 @@ fn geo_for(mon: &MonitorInfo, area: Rect, widths: Widths, size: f32, side_size: 
     let scale = mon.scale();
     let unit = rf_win::dock::size::unit(scale, size);
     let side_unit = rf_win::dock::size::unit(scale, side_size);
-    let side_tall = side_tall || edge == DockEdge::Right;
+    let side_tall = side_tall || unified || edge == DockEdge::Right;
     let islands = if merged { layout::two_islands_on_edge(area, unit, side_unit, widths, side_tall, edge, apps_left) }
         else { layout::islands_sized_on_edge(area, unit, side_unit, widths, side_tall, edge, apps_left, left_centre.map(f32::from)) };
-    // "Tek ada": the three islands of one Dock stand against each other, with nothing between them
-    let islands = if unified { layout::joined(islands, edge) } else { islands };
+    // "Tek ada": join the islands edge-to-edge and centre the combined pill along the screen edge
+    let islands = if unified { layout::joined_centred(islands, area, unit, edge) } else { islands };
     Geo {
         scale,
         unit,
@@ -587,6 +594,9 @@ fn fitted_factor(size: super::size_pref::DockSizePref, mon: &MonitorInfo, edge: 
 /// The size factor the left and right islands are drawn at on this monitor: `dock_side_size` (or `dock_size` when `dock_side_same`
 /// is on), cut to what the screen's width can hold so the two side islands never overlap on a narrow display.
 fn fitted_side_factor(prefs: &Prefs, mon: &MonitorInfo) -> f32 {
+    if prefs.unified {
+        return fitted_factor(prefs.size, mon, prefs.position);
+    }
     let permille = super::size_pref::side_permille(prefs.side_same, prefs.side_size, prefs.size);
     size_live::factor(size_live::fit_to_width(permille, layout::edge_axes(mon.work, prefs.position).width() as f32 / mon.scale()))
 }
@@ -634,9 +644,26 @@ pub fn visible_glass_rect(kind: Kind, cx: &App) -> Option<Rect> {
 }
 
 /// [`visible_glass_rect`] for the dock on this monitor.
+fn shift_rect(r: Rect, d: (i32, i32)) -> Rect {
+    Rect::new(r.left + d.0, r.top + d.1, r.right + d.0, r.bottom + d.1)
+}
+
+/// True when One island is active in solid/plain mode (painted natively by GPUI with square touching inner seam).
+pub fn unified_solid(cx: &App) -> bool {
+    cx.try_global::<Host>().is_some_and(|h| h.prefs.unified && (h.prefs.effective_plain() || !crate::settings::glass_available()))
+}
+
 pub fn visible_glass_rect_on(mon: MonId, kind: Kind, cx: &App) -> Option<Rect> {
-    let g = cx.try_global::<Host>()?.dock(mon)?.geo?;
-    (kind != Kind::Left || !g.merged).then(|| g.glass(kind))
+    let d = cx.try_global::<Host>()?.dock(mon)?;
+    let g = d.geo?;
+    (kind != Kind::Left || !g.merged).then(|| {
+        let r = g.glass(kind);
+        if kind == Kind::Right && d.right_shift != (0, 0) {
+            shift_rect(r, d.right_shift)
+        } else {
+            r
+        }
+    })
 }
 
 /// The middle glass a pop-up of this monitor's dock is placed from: [`visible_glass_rect_on`], as low as it is drawn while the dock
@@ -860,7 +887,7 @@ pub fn size_on(mon: MonId, cx: &App) -> f32 {
 /// independent side-island scale fitted to this monitor's width.
 pub fn side_size_on(mon: MonId, cx: &App) -> f32 {
     let Some(h) = cx.try_global::<Host>() else { return size_on(mon, cx) };
-    if h.prefs.side_same {
+    if h.prefs.side_same || h.prefs.unified {
         return size_on(mon, cx);
     }
     h.dock(mon)
@@ -1045,7 +1072,23 @@ fn rest_parts(pl: &Placement, unit: f32) -> Vec<hit::Part> {
 
 /// [`rest_parts`] for a side island whose glass is lowered by `drop` device px.
 fn side_parts(pl: &Placement, unit: f32, drop: i32, edge: DockEdge) -> Vec<hit::Part> {
-    hit::parts(lowered_on_edge(pl.glass_in_window(), drop, edge), layout::px(radius(), unit) as f32, &[], pl.window.width(), pl.window.height())
+    side_parts_for(pl, unit, drop, edge, false)
+}
+
+fn side_parts_for(pl: &Placement, unit: f32, drop: i32, edge: DockEdge, square_leading: bool) -> Vec<hit::Part> {
+    let g = lowered_on_edge(pl.glass_in_window(), drop, edge);
+    let r = layout::px(radius(), unit) as f32;
+    let extra: Vec<[f32; 4]> = if square_leading {
+        let strip = if edge == DockEdge::Right {
+            [g[0], g[1], g[2], r.min(g[3] * 0.5)]
+        } else {
+            [g[0], g[1], r.min(g[2] * 0.5), g[3]]
+        };
+        vec![strip]
+    } else {
+        Vec::new()
+    };
+    hit::parts(g, r, &extra, pl.window.width(), pl.window.height())
 }
 
 /// A glass rectangle (x, y, w, h) with its top `drop` px lower and its bottom where it was.
@@ -1088,11 +1131,11 @@ pub fn side_drop_for(tall: bool, full_px: i32, unit: f32, side_unit: f32, sq: &S
 /// get their glass, the part of their window that takes the pointer and their view's box for it. Nothing is done when the height is the
 /// one they have. Like the middle island's frame, the region and the glass go in one task from the message loop, the region first.
 pub fn set_side_squeeze(mon: MonId, sq: &Squeeze, cx: &mut App) {
+    let square_right = unified_solid(cx);
     let Some(host) = host_mut(cx) else { return };
     let edge = host.prefs.position;
-    // (a vertical dock's side islands are columns as wide as the middle island at rest and keep that width while the dock is thin:
-    // the date needs it, see `size_pref::band_thickness_for`)
-    let tall = host.prefs.side_tall && edge != DockEdge::Right;
+    let unified = host.prefs.unified;
+    let tall = unified || (host.prefs.side_tall && edge != DockEdge::Right);
     let Some(dock) = host.dock_mut(mon) else { return };
     let Some(geo) = dock.geo else { return };
     let drop = side_drop_for(tall, layout::edge_axes(geo.glass(Kind::Right), edge).height(), geo.unit, geo.side_unit, sq);
@@ -1106,7 +1149,7 @@ pub fn set_side_squeeze(mon: MonId, sq: &Squeeze, cx: &mut App) {
         .filter(|p| p.kind != Kind::Middle)
         .map(|p| {
             let pl = geo.placement(p.kind);
-            (p.hwnd, p.glass.clone(), lowered_on_edge(pl.glass_in_window(), drop, edge), side_parts(&pl, geo.side_unit, drop, edge))
+            (p.hwnd, p.glass.clone(), lowered_on_edge(pl.glass_in_window(), drop, edge), side_parts_for(&pl, geo.side_unit, drop, edge, square_right && p.kind == Kind::Right))
         })
         .collect();
     let (left, right) = (dock.left.clone(), dock.right.clone());
@@ -1130,6 +1173,9 @@ pub fn set_side_squeeze(mon: MonId, sq: &Squeeze, cx: &mut App) {
     super::gaps::refresh(cx);
     // (and an open panel stands on its glass: it follows the top edge)
     super::panel::side_glass_moved(mon, cx);
+    if cx.try_global::<Host>().is_some_and(|h| h.prefs.unified && !h.prefs.effective_plain()) {
+        cx.defer(super::band_backdrop::refresh);
+    }
 }
 
 /// Places the windows of every dock by the current work area, scale and widths. The rectangles are worked out now, the windows are moved
@@ -1140,11 +1186,12 @@ pub fn set_side_squeeze(mon: MonId, sq: &Squeeze, cx: &mut App) {
 pub fn request_layout(cx: &mut App) {
     // (how thin each dock is right now: a tall side island's glass is placed for it, see `side_drop`)
     let squeezes: Vec<(MonId, Squeeze)> = cx.try_global::<Host>().map(|h| h.docks.iter().map(|d| (d.id, super::thin::squeeze(d.id, cx))).collect()).unwrap_or_default();
+    let square_right = unified_solid(cx);
     let Some(host) = host_mut(cx) else { return };
     let edge = host.prefs.position;
-    // (a vertical dock's side columns are not lowered: see `set_side_squeeze`)
-    let tall = host.prefs.side_tall && edge != DockEdge::Right;
-    let mut jobs: Vec<Job> = Vec::new();
+    let unified = host.prefs.unified;
+    let tall = unified || (host.prefs.side_tall && edge != DockEdge::Right);
+    let mut jobs: Vec<(Job, bool)> = Vec::new();
     for (id, sq) in squeezes {
         // (what the dock holds depends on the room it has, and the layout on what it holds: the content first)
         let content = host.dock(id).map(|d| host.content_of(d));
@@ -1157,20 +1204,31 @@ pub fn request_layout(cx: &mut App) {
             dock.geo = Some(geo);
             let drop = side_drop_for(tall, layout::edge_axes(geo.glass(Kind::Right), edge).height(), geo.unit, geo.side_unit, &sq);
             dock.side_drop = drop;
+            if !unified || sq.is_full() {
+                dock.right_shift = (0, 0);
+            }
+            let rshift = dock.right_shift;
+            let place = !dock.sliding;
             for p in &dock.placed {
                 let pl = geo.placement(p.kind);
                 let own = p.kind != Kind::Middle;
                 if own {
                     p.glass.borrow_mut().set_shape(lowered_on_edge(pl.glass_in_window(), drop, edge));
                 }
-                jobs.push(Job { hwnd: p.hwnd, window: pl.window, parts: own.then(|| side_parts(&pl, geo.side_unit, drop, edge)) });
+                let win = if p.kind == Kind::Right && rshift != (0, 0) { shift_rect(pl.window, rshift) } else { pl.window };
+                jobs.push((Job { hwnd: p.hwnd, window: win, parts: own.then(|| side_parts_for(&pl, geo.side_unit, drop, edge, square_right && p.kind == Kind::Right)) }, place));
             }
             dock.region = None;
+            if place {
+                dock.live_middle_glass = None;
+            }
         }
     }
     on_message_loop(cx, move || {
-        for j in jobs {
-            island::place(j.hwnd, j.window);
+        for (j, place) in jobs {
+            if place {
+                island::place(j.hwnd, j.window);
+            }
             if let Some(parts) = &j.parts {
                 hit::set_region(j.hwnd, parts);
             }
@@ -1201,21 +1259,71 @@ pub fn set_middle_frame(mon: MonId, glass: &Rc<RefCell<IslandGlass>>, shape: [f3
     if hwnd == 0 {
         return;
     }
-    let Some(dock) = host_mut(cx).and_then(|h| h.dock_mut(mon)) else { return };
-    let region_moved = region_differs(dock.region.as_deref(), &parts);
-    if !region_moved && !shape_moved {
+    let (region_moved, pill_moved, move_right) = {
+        let Some(host) = host_mut(cx) else { return };
+        let unified = host.prefs.unified;
+        let use_glass_pill = unified && !host.prefs.effective_plain() && crate::settings::glass_available();
+        let edge = host.prefs.position;
+        let Some(dock) = host.dock_mut(mon) else { return };
+        let live = dock.geo.map(|g| {
+            let w = g.placement(Kind::Middle).window;
+            Rect::new(
+                w.left + shape[0].round() as i32,
+                w.top + shape[1].round() as i32,
+                w.left + (shape[0] + shape[2]).round() as i32,
+                w.top + (shape[1] + shape[3]).round() as i32,
+            )
+        });
+        let mut move_right: Option<(isize, Rect)> = None;
+        if unified {
+            if let (Some(g), Some(live_r)) = (dock.geo, live) {
+                let rest_m = layout::edge_axes(g.glass(Kind::Middle), edge);
+                let live_m = layout::edge_axes(live_r, edge);
+                let delta = live_m.right - rest_m.right;
+                let next_shift = if edge == DockEdge::Right { (0, delta) } else { (delta, 0) };
+                if next_shift != dock.right_shift {
+                    dock.right_shift = next_shift;
+                    if !dock.sliding && !dock.tucked && !dock.fullscreen {
+                        if let Some(rp) = dock.placed_of(Kind::Right) {
+                            move_right = Some((rp.hwnd, shift_rect(g.placement(Kind::Right).window, next_shift)));
+                        }
+                    }
+                }
+            }
+        } else if dock.right_shift != (0, 0) {
+            dock.right_shift = (0, 0);
+            if !dock.sliding && !dock.tucked && !dock.fullscreen {
+                if let (Some(g), Some(rp)) = (dock.geo, dock.placed_of(Kind::Right)) {
+                    move_right = Some((rp.hwnd, g.placement(Kind::Right).window));
+                }
+            }
+        }
+        let pill_moved = use_glass_pill && live.is_some() && (dock.live_middle_glass != live || move_right.is_some());
+        if live.is_some() {
+            dock.live_middle_glass = live;
+        }
+        let region_moved = region_differs(dock.region.as_deref(), &parts);
+        if region_moved {
+            dock.region = Some(parts.clone());
+        }
+        (region_moved, pill_moved, move_right)
+    };
+    if !region_moved && !shape_moved && !pill_moved && move_right.is_none() {
         return;
-    }
-    if region_moved {
-        dock.region = Some(parts.clone());
     }
     let glass = glass.clone();
     on_message_loop(cx, move || {
+        if let Some((rhwnd, rwin)) = move_right {
+            island::place(rhwnd, rwin);
+        }
         if region_moved {
             hit::set_region(hwnd, &parts);
         }
         glass.borrow_mut().set_shape(shape);
     });
+    if pill_moved {
+        cx.defer(super::band_backdrop::refresh);
+    }
 }
 
 /// Whether the region the window was last given (`None`: none, or forgotten because the window was placed again) is not the one these
@@ -1294,10 +1402,13 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
 pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonInput>> {
     let host = cx.try_global::<Host>()?;
     let plain = host.prefs.effective_plain();
-    // "Tek ada" (issues 1864, 3385): the three islands drawn as one Dock. It is a look of its own, so it stands whatever the one
-    // bar's fields say, and it does not need the band reserved: the pill is only as big as the islands.
-    let unified = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_unified);
+    // "Tek ada" (issues 1864, 3385): in solid mode GPUI paints the seamless unified pill directly on Middle+Right;
+    // in HyperGlass mode `band_backdrop` supplies the continuous refracting glass pill behind them.
+    let unified = host.prefs.unified;
     let style = if unified {
+        if plain || !crate::settings::glass_available() {
+            return None;
+        }
         rf_win::dock::band_backdrop::Style::MergeBar
     } else {
         match host.prefs.maximized_backdrop {
@@ -1339,8 +1450,8 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
             // (the switch hides the bar for a MAXIMISED window, not for one merely snapped to the band)
             let stands = if hide_maximized { super::thin::is_zoomed_on(d.id, cx) } else { maximized };
             let wanted = if unified {
-                // one Dock is a look at rest too: it stands while the dock is up and hides with it (full screen, auto hide)
-                rf_win::dock::band_backdrop::wanted_unified(d.fullscreen, d.tucked)
+                // one Dock is a look at rest too: it stands while the dock is up (and while sliding out) and hides with it
+                rf_win::dock::band_backdrop::wanted_unified(d.fullscreen, d.tucked && !d.sliding)
             } else {
                 rf_win::dock::band_backdrop::wanted(host.prefs.reserve, d.fullscreen, d.tucked, stands, always, hide_maximized)
             };
@@ -1350,7 +1461,7 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
             };
             let left_glass = d.placed_of(Kind::Left).and_then(|_| rest_side(Kind::Left));
             let sq = super::thin::squeeze(d.id, cx);
-            let middle_glass = d.geo.map(|g| {
+            let rest_middle = d.geo.map(|g| {
                 let raw = layout::edge_axes(g.glass(Kind::Middle), edge);
                 let cur_h = if sq.is_full() {
                     raw.height()
@@ -1360,11 +1471,13 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
                 let drop = (raw.height() - cur_h).max(0);
                 layout::edge_axes(lowered_rect(raw, drop), edge)
             });
-            let right_glass = rest_side(Kind::Right);
-            // the one Dock's glass: the bounding rectangle of the three islands as they are drawn now (a taller side island,
-            // a centred left one and a thin middle all follow without a rule of their own)
+            let middle_glass = if unified { d.live_middle_glass.or(rest_middle) } else { rest_middle };
+            let right_glass = rest_side(Kind::Right).map(|r| if unified && d.right_shift != (0, 0) { shift_rect(r, d.right_shift) } else { r });
+            // the one Dock's glass: the bounding rectangle of the islands as they are drawn now
             let pill = if unified {
-                rf_win::dock::band_backdrop::union_rects(&[left_glass, middle_glass, right_glass].into_iter().flatten().collect::<Vec<_>>())
+                rf_win::dock::band_backdrop::union_rects(&[left_glass, middle_glass, right_glass].into_iter().flatten().collect::<Vec<_>>()).map(|r| {
+                    if d.sliding && d.slide_offset != (0, 0) { shift_rect(r, d.slide_offset) } else { r }
+                })
             } else {
                 None
             };
@@ -1920,6 +2033,9 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
         slide_each: Vec::new(),
         inside_at: None,
         edge_since: None,
+        live_middle_glass: None,
+        right_shift: (0, 0),
+        slide_offset: (0, 0),
         region: None,
         side_drop: 0,
         told_bands: Vec::new(),
@@ -2241,7 +2357,14 @@ const INSTANT_FLUSH: Duration = Duration::from_micros(500);
 /// Each island window of `dock` with the rectangle it stands at when it is up (device px, from the last layout).
 fn island_windows(dock: &Dock) -> Vec<(isize, Rect)> {
     let Some(geo) = dock.geo else { return Vec::new() };
-    dock.placed.iter().map(|p| (p.hwnd, geo.placement(p.kind).window)).collect()
+    dock.placed
+        .iter()
+        .map(|p| {
+            let r = geo.placement(p.kind).window;
+            let r = if p.kind == Kind::Right && dock.right_shift != (0, 0) { shift_rect(r, dock.right_shift) } else { r };
+            (p.hwnd, r)
+        })
+        .collect()
 }
 
 /// How far a slide has moved the islands at `p` (0 up, 1 away), device px: at 1 all of them are past the screen's edge. Along y for
@@ -2309,6 +2432,7 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
     let active = cx.try_global::<Host>().map(|h| h.active_dock().id);
     let Some(host) = host_mut(cx) else { return };
     let edge = host.prefs.position;
+    let unified = host.prefs.unified;
     let screen = host.dock(mon).map(|d| host.area_of(d).map_or(d.monitor.rect, |(m, _)| m.rect));
     let wins = host.dock(mon).map(island_windows).unwrap_or_default();
     // Past this monitor's edge may be another monitor's screen: there the islands would stand on the neighbour for the
@@ -2327,11 +2451,13 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
         .iter()
         .map(|(h, _)| (*h, if dock.sliding { dock.slide_each.iter().find(|(w, _)| w == h).map_or(start, |(_, p)| *p) } else { start }))
         .collect();
-    let delays: Vec<(isize, f32)> = dock.placed.iter().map(|p| (p.hwnd, slide_delay(down, p.kind))).collect();
+    let delays: Vec<(isize, f32)> = dock.placed.iter().map(|p| (p.hwnd, if unified { 0.0 } else { slide_delay(down, p.kind) })).collect();
     let began = Instant::now();
     dock.slide_gen = dock.slide_gen.wrapping_add(1);
     dock.sliding = true;
     let this_slide = dock.slide_gen;
+    let init_p = from.first().map_or(start, |(_, p)| *p);
+    dock.slide_offset = if unified { slide_offset(edge, screen, &wins, init_p) } else { (0, 0) };
     if !down {
         // (up: the windows wait past the edge, or where the slide down left them, and are shown there, then come in)
         let at: Vec<(isize, Rect)> = wins
@@ -2382,13 +2508,16 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
             }
             let t = began.elapsed().as_secs_f32();
             let going = cx.update(|cx| {
-                let Some(dock) = host_mut(cx).and_then(|h| h.dock_mut(mon)) else { return false };
+                let Some(host) = host_mut(cx) else { return false };
+                let unified_now = host.prefs.unified;
+                let use_glass_pill = unified_now && !host.prefs.effective_plain() && crate::settings::glass_available();
+                let Some(dock) = host.dock_mut(mon) else { return false };
                 if dock.slide_gen != this_slide {
                     return false;
                 }
                 // (the places are read again each frame: a new layout during the slide is followed)
                 let wins = island_windows(dock);
-                let done = t >= (if down { HIDE_FOR } else { SHOW_FOR }) + STAGGER;
+                let done = t >= (if down { HIDE_FOR } else { SHOW_FOR }) + if unified_now { 0.0 } else { STAGGER };
                 if done {
                     dock.sliding = false;
                 }
@@ -2408,6 +2537,21 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
                         (*h, *r, Rect::new(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy))
                     })
                     .collect();
+                let pill_pos = if use_glass_pill && !done {
+                    let p = each.first().map_or(0.0, |(_, p)| *p);
+                    let (dx, dy) = slide_offset(edge, screen, &wins, p);
+                    dock.slide_offset = (dx, dy);
+                    let right_g = dock.geo.map(|g| {
+                        let r = layout::edge_axes(lowered_rect(layout::edge_axes(g.glass(Kind::Right), edge), dock.side_drop), edge);
+                        if dock.right_shift != (0, 0) { shift_rect(r, dock.right_shift) } else { r }
+                    });
+                    let mid_g = dock.live_middle_glass.or_else(|| dock.geo.map(|g| g.glass(Kind::Middle)));
+                    rf_win::dock::band_backdrop::union_rects(&[mid_g, right_g].into_iter().flatten().collect::<Vec<_>>())
+                        .map(|r| (r.left + dx, r.top + dy))
+                } else {
+                    dock.slide_offset = (0, 0);
+                    None
+                };
                 dock.slide_each = each;
                 on_message_loop(cx, move || {
                     for (h, r, moved) in to {
@@ -2419,10 +2563,16 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
                             island::place(h, moved);
                         }
                     }
+                    if let Some((px, py)) = pill_pos {
+                        rf_win::dock::band_backdrop::move_monitor_pos(mon.0, px, py);
+                    }
                 });
                 if done {
                     super::corners::refresh(cx);
                     super::gaps::refresh(cx);
+                    if use_glass_pill {
+                        super::band_backdrop::refresh(cx);
+                    }
                 }
                 !done
             });
@@ -2588,6 +2738,7 @@ fn set_plain(cx: &mut App, on: bool) {
         }
         let _ = cx.update(|cx| {
             crate::shell::cover::refresh_dock_windows(cx);
+            super::band_backdrop::refresh(cx);
             if !on {
                 wake_glass_poll(cx);
             }
@@ -2900,6 +3051,10 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     }
     if ch.opaque {
         apply_opaque(cx);
+        super::band_backdrop::on_settings(cx);
+        if cx.try_global::<Host>().is_some_and(|h| h.prefs.unified) {
+            request_layout(cx);
+        }
     }
     if ch.magnify {
         // The middle and left islands draw the new strength at once. Without this the last magnified frame stays on show while the
@@ -2966,6 +3121,9 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         // the three islands are drawn as one Dock or back: the side islands stand in other places (a panel above one would be
         // left behind, as on every layout change)
         super::panel::close(rf_win::dock::panel::CloseCause::LayoutChanged, cx);
+        for right in right_islands(cx) {
+            right.update(cx, |_, cx| cx.notify());
+        }
         request_layout(cx);
     }
     if ch.status {
@@ -3244,6 +3402,9 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         slide_each: Vec::new(),
         inside_at: None,
         edge_since: None,
+        live_middle_glass: None,
+        right_shift: (0, 0),
+        slide_offset: (0, 0),
         region: None,
         side_drop: 0,
         told_bands: Vec::new(),

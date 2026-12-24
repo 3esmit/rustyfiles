@@ -299,6 +299,33 @@ pub fn joined(islands: Islands, edge: DockEdge) -> Islands {
     }
 }
 
+/// Like [`joined`], then centres the combined `[left, middle, right]` pill along `area` (clamped inside the outer margins).
+pub fn joined_centred(islands: Islands, area: Rect, scale: f32, edge: DockEdge) -> Islands {
+    let j = joined(islands, edge);
+    let a = edge_axes(area, edge);
+    let l = edge_axes(j.left, edge);
+    let m = edge_axes(j.middle, edge);
+    let r = edge_axes(j.right, edge);
+    let total = l.width() + m.width() + r.width();
+    let side = px(MARGIN_SIDE, scale);
+    let min_x = a.left + side;
+    let max_x = (a.right - side - total).max(min_x);
+    let start = (a.left + (a.width() - total) / 2).clamp(min_x, max_x);
+    let dx = start - (m.left - l.width());
+    let shift = |rect: Rect| {
+        if rect.width() == 0 && rect.height() == 0 {
+            rect
+        } else {
+            Rect { left: rect.left + dx, right: rect.right + dx, ..rect }
+        }
+    };
+    Islands {
+        left: edge_axes(shift(l), edge),
+        middle: edge_axes(shift(m), edge),
+        right: edge_axes(shift(r), edge),
+    }
+}
+
 /// An island's window and the glass inside it, device px, screen coordinates. The window is bigger than the glass: the margin holds the
 /// shadow and, for the middle island, what grows out of the glass and the room for it to widen. The margin is transparent and lets
 /// the pointer through (see `hit`).

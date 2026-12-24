@@ -478,6 +478,26 @@ pub fn render_solid_pixels(width: usize, height: usize, edge: DockEdge, dark: bo
     render_solid_pixels_themed(width, height, edge, dark, None)
 }
 
+/// Moves an existing backdrop window to `(left, top)` preserving its exact size (used during autohide slides).
+pub fn move_monitor_pos(mon: u32, left: i32, top: i32) {
+    let hwnd = {
+        let mut wins = list();
+        let Some(w) = wins.iter_mut().find(|w| w.mon == mon) else { return };
+        let rw = w.spec.rect.width();
+        let rh = w.spec.rect.height();
+        let next = Rect::from_xywh(left, top, rw, rh);
+        if w.spec.rect == next {
+            return;
+        }
+        w.spec.rect = next;
+        w.hwnd
+    };
+    let h = hwnd_of(hwnd);
+    unsafe {
+        let _ = SetWindowPos(h, None, left, top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
 pub fn render_solid_pixels_themed(width: usize, height: usize, edge: DockEdge, dark: bool, solid_theme: Option<(u32, u32)>) -> Vec<u32> {
     if width == 0 || height == 0 {
         return Vec::new();

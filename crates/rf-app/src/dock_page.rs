@@ -77,6 +77,8 @@ pub(crate) enum Needs {
     AutoHide,
     /// The dock runs with HyperIsland on: the settings of what HyperIsland shows.
     HyperIsland,
+    /// The dock runs in separate-islands layout (not One island or Always one bar).
+    SeparateIslands,
 }
 
 impl Needs {
@@ -87,6 +89,7 @@ impl Needs {
             Needs::DockOn => s.dock_enabled,
             Needs::AutoHide => s.dock_enabled && s.dock_autohide,
             Needs::HyperIsland => s.dock_enabled && s.dock_hyperisland,
+            Needs::SeparateIslands => s.dock_enabled && !s.dock_unified && !s.dock_backdrop_always,
         }
     }
 
@@ -97,6 +100,7 @@ impl Needs {
             Needs::DockOn => t!("Dock kapalı: bu ayar yalnızca Dock çalışırken işe yarar. Açmak için sayfanın başındaki Dock anahtarını kullanın."),
             Needs::AutoHide => t!("Otomatik gizleme kapalı: bu ayar yalnızca \"Dock'u otomatik gizle\" açıkken işe yarar."),
             Needs::HyperIsland => t!("HyperIsland kapalı: bu ayar yalnızca HyperIsland açıkken işe yarar."),
+            Needs::SeparateIslands => t!("Bu ayar yalnızca ayrı adalar düzeninde geçerlidir; Tek ada veya Her zaman tek çubuk seçiliyken kullanılamaz."),
         }
     }
 }
@@ -310,7 +314,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             "dock-merge-left",
             "dock_merge_left",
             General,
-            dock,
+            Needs::SeparateIslands,
             L::Layers,
             t!("Sol adayı orta adayla birleştir"),
             Some(t!("Başlat, arama ve diğer sol ada öğelerini uygulamaların önüne taşır. Sağ ada ayrı kalır. Başlat menüsü bu görünümde adadan büyümeden açılır. Tek çubuk tarzında etkisi yoktur.")),
@@ -1427,10 +1431,10 @@ fn style_of(s: &Settings) -> u8 {
 }
 
 fn set_style(s: &mut Settings, v: u8) {
-    // The unified Dock is a look of its own: it writes its field and leaves the one bar's fields alone, so another style chosen
-    // after it is exactly the look that was there before (nothing is turned on or off behind the user's back).
     s.dock_unified = v == 3;
     if v == 3 {
+        s.set_dock_backdrop_always(false);
+        s.dock_maximized_backdrop = DockMaximizedBackdrop::Off;
         return;
     }
     match v {
@@ -1899,7 +1903,7 @@ mod tests {
                 assert!(e.needs.met(&off), "the switch that starts the dock must work while the dock is off");
                 assert_eq!(e.state(&off), RowState::Live);
             } else {
-                assert!(matches!(e.needs, Needs::DockOn | Needs::AutoHide | Needs::HyperIsland), "{}", e.field);
+                assert!(matches!(e.needs, Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::SeparateIslands), "{}", e.field);
                 assert!(!e.needs.met(&off), "{} must not be usable while the dock is off", e.field);
                 assert!(e.needs.met(&on));
                 assert!(!e.needs.reason().is_empty());
@@ -1967,7 +1971,7 @@ mod tests {
             let changed: Vec<&String> = all.into_iter().filter(|k| before.get(*k) != after.get(*k)).collect();
             // (the Dock's style is made of two fields, see `style_of`: its control may write either)
             if e.field == "dock_backdrop_always" {
-                let its_own = ["dock_backdrop_always", "dock_maximized_backdrop", "dock_reserve", "dock_autohide"];
+                let its_own = ["dock_backdrop_always", "dock_maximized_backdrop", "dock_unified", "dock_reserve", "dock_autohide"];
                 assert!(!changed.is_empty() && changed.iter().all(|k| its_own.contains(&k.as_str())), "the style changed {changed:?}");
                 continue;
             }
@@ -2081,15 +2085,14 @@ mod tests {
             assert_eq!(get(&s), 1);
             set(&mut s, 1);
             assert_eq!((s.dock_backdrop_always, s.dock_maximized_backdrop), (false, crate::settings::DockMaximizedBackdrop::Solid));
-            // the unified Dock is a look of its own: it writes its own field and leaves the one bar's settings as they were (issue 1864)
+            // the unified Dock behaves like separate islands (clears One bar fields instead of inheriting them)
             s.dock_backdrop_always = true;
             s.dock_maximized_backdrop = crate::settings::DockMaximizedBackdrop::Solid;
             set(&mut s, 3);
             assert_eq!(get(&s), 3);
             assert!(s.dock_unified);
-            assert!(s.dock_backdrop_always);
-            assert_eq!(s.dock_maximized_backdrop, crate::settings::DockMaximizedBackdrop::Solid);
-            // and choosing the one bar again gives back exactly that look, nothing turned off behind the user's back
+            assert!(!s.dock_backdrop_always);
+            assert_eq!(s.dock_maximized_backdrop, crate::settings::DockMaximizedBackdrop::Off);
             set(&mut s, 2);
             assert_eq!(get(&s), 2);
             assert!(!s.dock_unified);

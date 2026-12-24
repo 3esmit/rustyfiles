@@ -311,7 +311,10 @@ pub(super) fn start(cx: &mut App) {
 pub(super) fn on_settings(cx: &mut App) {
     let want_on = cx
         .try_global::<crate::settings::Settings>()
-        .is_some_and(|s| s.dock_maximized_backdrop.is_on() || s.dock_unified);
+        .is_some_and(|s| {
+            (!s.dock_unified && s.dock_maximized_backdrop.is_on())
+                || (s.dock_unified && !s.dock_opaque && !s.dock_performance && crate::settings::glass_available())
+        });
     match lifecycle_action(want_on, cx.has_global::<BackdropHost>()) {
         LifecycleAction::Start => start_running(cx),
         LifecycleAction::Refresh => {
@@ -322,7 +325,7 @@ pub(super) fn on_settings(cx: &mut App) {
         }
         LifecycleAction::Stop => {
             let animate_out = crate::settings::animations()
-                && cx.try_global::<BackdropHost>().is_some_and(|h| h.mons.iter().any(MonAnim::is_active));
+                && cx.try_global::<BackdropHost>().is_some_and(|h| h.mons.iter().any(|m| m.is_active() && !m.last.unified));
             if animate_out {
                 if let Some(h) = me(cx) {
                     h.stopping = true;
@@ -422,6 +425,23 @@ pub(super) fn refresh(cx: &mut App) {
                         }
                     };
 
+                    if inp.unified {
+                        if inp.fullscreen || !inp.wanted {
+                            hide_immediately(entry, inp);
+                            continue;
+                        }
+                        entry.style = inp.style;
+                        entry.pending_style = None;
+                        entry.progress = 1.0;
+                        entry.from = 1.0;
+                        entry.target = 1.0;
+                        entry.dur_ms = 0;
+                        entry.arming_since = None;
+                        entry.disarming = None;
+                        entry.fullscreen_hidden = false;
+                        entry.last = inp;
+                        continue;
+                    }
                     if inp.fullscreen || inp.tucked {
                         hide_immediately(entry, inp);
                         continue;
@@ -524,21 +544,31 @@ pub(super) fn refresh(cx: &mut App) {
                     let shape = to_local_shape(bar_ltrb, win_rect);
                     let active_wipe = m.arming_since.is_none() && m.disarming.is_none() && m.progress > 0.001;
 
-                    let (pl, pm, pr) = pill_wipe_effects(
-                        active_wipe,
-                        bar_ltrb,
-                        inp.radius_px,
-                        inp.left_glass.zip(inp.left_win),
-                        inp.middle_win,
-                        inp.right_glass.zip(inp.right_win),
-                        inp.edge,
-                    );
-                    if inp.use_glass {
-                        l_fx = pl;
-                        m_fx = pm;
-                        r_fx = pr;
+                    if inp.unified {
+                        if inp.use_glass {
+                            l_fx.clip_rect = inp.left_win.map(|_| [0.0; 4]);
+                            m_fx.clip_rect = inp.middle_win.map(|_| [0.0; 4]);
+                            r_fx.clip_rect = inp.right_win.map(|_| [0.0; 4]);
+                        } else {
+                            handover = (true, true, true);
+                        }
                     } else {
-                        handover = (pl.clip_rect == Some([0.0; 4]), pm.clip_rect == Some([0.0; 4]), pr.clip_rect == Some([0.0; 4]));
+                        let (pl, pm, pr) = pill_wipe_effects(
+                            active_wipe,
+                            bar_ltrb,
+                            inp.radius_px,
+                            inp.left_glass.zip(inp.left_win),
+                            inp.middle_win,
+                            inp.right_glass.zip(inp.right_win),
+                            inp.edge,
+                        );
+                        if inp.use_glass {
+                            l_fx = pl;
+                            m_fx = pm;
+                            r_fx = pr;
+                        } else {
+                            handover = (pl.clip_rect == Some([0.0; 4]), pm.clip_rect == Some([0.0; 4]), pr.clip_rect == Some([0.0; 4]));
+                        }
                     }
 
                     specs.push(Spec {

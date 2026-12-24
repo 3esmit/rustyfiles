@@ -97,8 +97,32 @@ pub(super) fn left_trailing_pad(merged: bool) -> f32 {
     if merged { 0.0 } else { SIDE_PAD }
 }
 
+/// Size, leading padding, and gap for Start / Search icon when merged into the app island (matching app icons).
+pub const MERGED_ICON: f32 = ICON_REST;
+pub const MERGED_PAD: f32 = rf_win::dock::layout::DOCK_PADDING;
+pub const MERGED_GAP: f32 = rf_win::dock::layout::ICON_GAP;
+
 /// The leading row's length in dock units, both at startup and after its content changes (issue 1939).
 pub(super) fn left_length(home: bool, search: rf_win::dock::monitors::Search, vertical: bool, merged: bool, temp: Option<&str>, condition: Option<&str>) -> f32 {
+    if merged {
+        let shown = shown_search(search);
+        let show_logo = vertical || home || secondary_logo(shown);
+        let button = vertical || shown == Some(rf_win::dock::monitors::Search::Button);
+        let logo_part = if show_logo { MERGED_ICON } else { 0.0 };
+        let search_part = match shown {
+            Some(_) if button => (if show_logo { MERGED_GAP } else { 0.0 }) + MERGED_ICON,
+            Some(_) => (if show_logo { MERGED_GAP } else { 0.0 }) + SEARCH_W,
+            None => 0.0,
+        };
+        let weather_part = if vertical {
+            if temp.is_some() { WEATHER_GAP + 36.0 } else { 0.0 }
+        } else if home {
+            temp.map_or(0.0, |t| WEATHER_GAP + weather_width_lines(t, condition))
+        } else {
+            0.0
+        };
+        return MERGED_PAD + logo_part + search_part + weather_part;
+    }
     let full = if vertical {
         2.0 * SIDE_PAD + LOGO
             + if shown_search(search).is_some() { LOGO_GAP + SEARCH_BUTTON } else { 0.0 }
@@ -745,12 +769,11 @@ mod tests {
     fn shared_start_and_apps_have_only_the_app_inset_between_them_on_both_edges() {
         use rf_win::dock::{layout::DOCK_PADDING, monitors::Search};
         let first_app = rest_layout(&[Slot::Icon], middle_width_at_rest(1, 0))[0].0;
-        for (vertical, search_width) in [(false, SEARCH_W), (true, SEARCH_BUTTON)] {
-            let search_end = SIDE_PAD + LOGO + LOGO_GAP + search_width;
+        for (vertical, search_width) in [(false, SEARCH_W), (true, MERGED_ICON)] {
+            let search_end = MERGED_PAD + MERGED_ICON + MERGED_GAP + search_width;
             let shared = left_length(true, Search::Field, vertical, true, None, None);
             assert_eq!(shared, search_end, "no space reserved beyond the rendered controls");
             assert_eq!(shared + first_app - search_end, DOCK_PADDING);
-            assert_eq!(left_length(true, Search::Field, vertical, false, None, None), shared + SIDE_PAD);
         }
     }
 

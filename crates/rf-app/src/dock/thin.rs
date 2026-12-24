@@ -85,7 +85,7 @@ pub fn window_titles() -> bool {
 
 /// What `TITLES` is for these settings: the switch, the One bar style, a dock at the bottom.
 pub fn titles_wanted(s: &Settings) -> bool {
-    s.dock_window_titles && s.dock_backdrop_always && s.dock_maximized_backdrop.is_on() && s.dock_position == crate::settings::DockPosition::Bottom
+    s.dock_window_titles && !s.dock_unified && s.dock_backdrop_always && s.dock_maximized_backdrop.is_on() && s.dock_position == crate::settings::DockPosition::Bottom
 }
 
 /// Called with the settings before the islands lay themselves out (the dock's start and each reading of the file).
@@ -277,14 +277,9 @@ pub fn set_entry_width(mon: MonId, width_px: Option<f32>, cx: &mut App) {
     }
     let Some(full) = host::visible_glass_rect_on(mon, Kind::Middle, cx) else { return };
     let full = rf_win::dock::layout::edge_axes(full, host::dock_edge(cx));
-    let merged = host::leading_is_merged(mon, cx);
     let width = width_px.map_or(full.width(), |width| width.round() as i32);
     if let Some(zone) = me(cx).and_then(|h| h.mon_mut(mon)).and_then(|m| m.zone.as_mut()) {
         zone.set_entry_width(full, width);
-        if merged {
-            zone.enter.left = full.left;
-            zone.enter.right = full.left + width.clamp(0, full.width().max(0));
-        }
     }
 }
 
@@ -376,8 +371,8 @@ pub fn on_settings(cx: &mut App) {
         (
             s.dock_thin_when_maximized || titles_wanted(s) || s.dock_middle_low,
             (s.dock_thin_when_maximized && s.dock_keep_thin_on_hover) || s.dock_middle_low,
-            s.dock_maximized_backdrop.needs_maximized_watch(s.dock_backdrop_always, s.dock_backdrop_hide_maximized),
-            ((s.dock_backdrop_always || s.dock_backdrop_hide_maximized) && s.dock_maximized_backdrop.is_on()) || s.dock_middle_low,
+            !s.dock_unified && s.dock_maximized_backdrop.needs_maximized_watch(s.dock_backdrop_always, s.dock_backdrop_hide_maximized),
+            (!s.dock_unified && (s.dock_backdrop_always || s.dock_backdrop_hide_maximized) && s.dock_maximized_backdrop.is_on()) || s.dock_middle_low,
         )
     });
     let want_watch = want_thin || want_backdrop;
