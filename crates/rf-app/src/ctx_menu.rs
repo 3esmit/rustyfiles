@@ -75,6 +75,31 @@ fn bridge_file(items: &[PathBuf], single_dir: bool, in_archive: bool) -> Option<
     (!single_dir && !in_archive && file.is_absolute() && !rf_win::ftp::is_remote(file)).then_some(file)
 }
 
+// A search can have a root and a library a save folder. Neither is the folder on screen.
+// Use cached drive information and names only, even for a possible split archive.
+#[cfg(windows)]
+fn bridge_folder(location: &Location, local: impl FnOnce(char) -> bool) -> Option<&PathBuf> {
+    use std::path::{Component, Prefix};
+    let Location::Path(dir) = location else { return None };
+    let Some(Component::Prefix(prefix)) = dir.components().next() else { return None };
+    let Prefix::Disk(letter) = prefix.kind() else { return None };
+    (dir.is_absolute() && local(letter as char) && !dir.ancestors().any(crate::archive_view::may_be_archive_name)).then_some(dir)
+}
+
+#[cfg(windows)]
+fn bridge_row(me: &Me, exe: &'static PathBuf, path: PathBuf) -> Item {
+    Item::action(t!("Adobe Bridge'de aç"), icon(L::Images), act(me, move |_, _, cx| {
+        let path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { std::process::Command::new(exe).arg(path).spawn() }).await;
+            if let Err(e) = result {
+                let _ = this.update(cx, |v, cx| v.show_error(format!("Adobe Bridge: {e}"), cx));
+            }
+        })
+        .detach();
+    }))
+}
+
 /// A menu action that runs on the folder view.
 fn act(me: &Me, f: impl Fn(&mut FolderView, &mut Window, &mut Context<FolderView>) + 'static) -> impl Fn(&mut Window, &mut App) + 'static {
     let me = me.clone();
@@ -630,17 +655,7 @@ impl FolderView {
         if let Some(exe) = BRIDGE.get()
             && let Some(file) = bridge_file(items, single_dir, in_archive)
         {
-            let file = file.clone();
-            v.push(Item::action(t!("Adobe Bridge'de aç"), icon(L::Images), act(me, move |_, _, cx| {
-                let file = file.clone();
-                cx.spawn(async move |this, cx| {
-                    let result = cx.background_spawn(async move { std::process::Command::new(exe).arg(file).spawn() }).await;
-                    if let Err(e) = result {
-                        let _ = this.update(cx, |v, cx| v.show_error(format!("Adobe Bridge: {e}"), cx));
-                    }
-                })
-                .detach();
-            })));
+            v.push(bridge_row(me, exe, file.clone()));
         }
         if explorer_theme && (crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste()) {
             v.push(
@@ -1103,6 +1118,12 @@ impl FolderView {
                 let folder = dir.to_path_buf();
                 v.push(Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), move |_, cx| crate::ops::copy_folder_name(&folder, cx)));
             }
+        }
+        #[cfg(windows)]
+        if let Some(exe) = BRIDGE.get()
+            && let Some(folder) = bridge_folder(self.location(), |letter| self.has_local_drive(letter, cx))
+        {
+            v.push(bridge_row(me, exe, folder.clone()));
         }
         if mp.disk_usage && !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_win::ftp::is_remote(dir) {
             let d = dir.to_path_buf();
@@ -2724,8 +2745,22 @@ fn tidy_separators(items: Vec<Item>) -> Vec<Item> {
 
 #[cfg(all(test, windows))]
 mod bridge_tests {
-    use super::bridge_file;
+    use super::{Location, bridge_file, bridge_folder};
     use std::path::PathBuf;
+
+    #[test]
+    fn bridge_background_only_offers_the_current_local_folder() {
+        let local = |letter: char| letter == 'D';
+        let folder = PathBuf::from(r"D:\照片 2026");
+        assert_eq!(bridge_folder(&Location::Path(folder.clone()), local), Some(&folder));
+        assert!(bridge_folder(&Location::Search { root: folder.clone(), query: "jpg".into() }, local).is_none());
+        assert!(bridge_folder(&Location::Library { file: folder, name: "Photos".into() }, local).is_none());
+        assert!(bridge_folder(&Location::Home, local).is_none());
+        for path in [r"D:relative", r"Z:\mapped", r"\\host\share", "ftp://host/a", "sftp://host/b",
+            r"D:\photos.ZIP", r"D:\photos.7z\inside", r"D:\photos.001\inside"] {
+            assert!(bridge_folder(&Location::Path(path.into()), local).is_none(), "{path}");
+        }
+    }
 
     #[test]
     fn bridge_only_takes_one_file_on_disk() {
