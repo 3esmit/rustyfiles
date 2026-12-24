@@ -2034,6 +2034,9 @@ pub struct Settings {
     pub dock_maximized_backdrop: DockMaximizedBackdrop,
     /// Keep the chosen backdrop bar active even without a maximised window (still hidden in full screen and while tucked; issue 984).
     pub dock_backdrop_always: bool,
+    /// The three islands are drawn as one Dock: one continuous glass pill behind them while each island keeps its own settings,
+    /// contents and behaviour (Settings › Dock › Dock style, "Tek ada"; issues 1864, 3385).
+    pub dock_unified: bool,
     /// Over the desktop only the islands show (translucent); while a window is maximised the full-width bar is there and the islands
     /// turn opaque (the taskbar behaviour of TranslucentTB's dynamic modes, on the dock's band).
     pub dock_backdrop_hide_maximized: bool,
@@ -2805,6 +2808,7 @@ impl Default for Settings {
             dock_reserve: true,
             dock_maximized_backdrop: DockMaximizedBackdrop::Off,
             dock_backdrop_always: false,
+            dock_unified: false,
             dock_backdrop_hide_maximized: false,
             dock_bar_app_theme: false,
             dock_position: DockPosition::Bottom,
