@@ -529,7 +529,7 @@ impl Host {
 /// the islands stand inside it (issue 2191).
 fn secondary_area(monitor: MonitorInfo, edge: DockEdge, told: &[i32]) -> (MonitorInfo, Rect) {
     let area = monitors::placement_area(layout::edge_axes(monitor.rect, edge), layout::edge_axes(monitor.work, edge), told);
-    (monitor, layout::edge_axes(area, edge))
+    (monitor, layout::edge_axes_back(area, edge))
 }
 
 /// The layout for a monitor, the area the islands are placed in, the islands' widths (dock units) and the dock's size factors. Every
@@ -3437,6 +3437,20 @@ mod tests {
         // the dock at the right edge: the band is put back on that axis
         let right = monitor(Rect::new(1920, 0, 3840, 1080), Rect::new(1920, 0, 3792, 1080));
         assert_eq!(super::secondary_area(right, DockEdge::Right, &[48]).1, right.rect);
+        // the dock at the left edge of a rotated (portrait) second monitor left of the primary: the band is put back on that axis, and
+        // the area comes back in screen coordinates - converting back with edge_axes instead of edge_axes_back mirrored it to
+        // (0, -1920, 1080, 0), off every monitor, so the secondary dock was invisible there
+        let rotated = monitor(Rect::new(-1080, 0, 0, 1920), Rect::new(-1012, 0, 0, 1920));
+        assert_eq!(super::secondary_area(rotated, DockEdge::Left, &[68]).1, rotated.rect);
+        // the left edge with a taskbar strip as well as the band: nothing is put back, the work area as it is
+        let left_both = monitor(Rect::new(1920, 0, 3840, 1080), Rect::new(2048, 0, 3840, 1080));
+        assert_eq!(super::secondary_area(left_both, DockEdge::Left, &[80]).1, left_both.work);
+        // the dock at the top edge: the band is put back on that axis
+        let top = monitor(Rect::new(1920, 0, 3840, 1080), Rect::new(1920, 68, 3840, 1080));
+        assert_eq!(super::secondary_area(top, DockEdge::Top, &[68]).1, top.rect);
+        // the top edge with a taskbar strip as well as the band: nothing is put back, the work area as it is
+        let top_both = monitor(Rect::new(1920, 0, 3840, 1080), Rect::new(1920, 128, 3840, 1080));
+        assert_eq!(super::secondary_area(top_both, DockEdge::Top, &[80]).1, top_both.work);
     }
 
     #[test]
