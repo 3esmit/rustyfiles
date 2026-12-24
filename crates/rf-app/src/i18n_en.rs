@@ -1812,6 +1812,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Sekme menüsünden açılan oturum, yeni pencere yerine bu penceredeki sekmelerin yerini alır (kapanan sekmeler Ctrl+Shift+T ile geri gelir).", "A session opened from the tab menu replaces this window's tabs instead of opening a new window (the closed tabs come back with Ctrl+Shift+T)."),
     ("Kapalıyken HyperSearch bir şey yazılana kadar boş açılır", "When off, HyperSearch stays empty until something is typed"),
     ("Çubuk görünümü", "Bar look"),
+    ("Tam ekran uygulamaların üzerinde aç", "Open over full-screen apps"),
+    ("Açıkken HyperSearch, tam ekran video oynatıcılar veya tarayıcılar üzerindeyken de açılır", "When on, HyperSearch also opens over full-screen video players and browsers"),
     ("Çubuğun yeri", "Bar position"),
     ("Çubuğu simgesinden sürükleyin; simgeye çift tıklamak onu kendi yerine döndürür", "Drag the bar by its icon; a double click on the icon puts it back in its own place"),
     ("HyperSearch, ekranın üst kısmında açılan, yuvarlak köşeli dar bir çubuk olur", "HyperSearch becomes a narrow bar with round corners that opens in the upper part of the screen"),
