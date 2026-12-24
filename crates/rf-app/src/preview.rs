@@ -287,7 +287,7 @@ fn hold_between_same_kind(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathB
     match (shown, next) {
         (Some((old, a)), Some((new, b))) => {
             let kind = icons::category(a);
-            kind == icons::category(b) && (kind != Category::Image || (old == new && a.size == b.size && a.modified_ms == b.modified_ms))
+            kind == icons::category(b) && (kind != Category::Image || (old == new && a.size == b.size && a.modified_ms == b.modified_ms && a.created_ms == b.created_ms))
         }
         _ => false,
     }
@@ -303,7 +303,7 @@ fn hold_generation(dir: &Path, e: &Entry) -> u32 {
 enum TargetDecision {
     /// Nothing changed in a way the pane shows: keep the stored entry and its picture.
     Same,
-    /// The same path, size and time, but the entry's name or localized label changed (a rename's
+    /// The same path, size and timestamps, but the entry's name or localized label changed (a rename's
     /// listing just landed, issue 3526): keep the picture and text open and refresh the stored
     /// entry only, so the name line follows. A reload here would flash the pane for no reason.
     Renamed,
@@ -314,7 +314,8 @@ enum TargetDecision {
 /// Whether the pane keeps, refreshes or reloads for `next` beside the entry it already shows.
 fn target_decision(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathBuf, Entry)>) -> TargetDecision {
     match (shown, next) {
-        (Some((a, ea)), Some((b, eb))) if a == b && ea.modified_ms == eb.modified_ms && ea.size == eb.size => {
+        (Some((a, ea)), Some((b, eb))) if a == b && ea.modified_ms == eb.modified_ms && ea.size == eb.size
+            && (ea.created_ms == eb.created_ms || icons::category(eb) != Category::Image) => {
             if ea.shown() == eb.shown() { TargetDecision::Same } else { TargetDecision::Renamed }
         }
         (None, None) => TargetDecision::Same,
@@ -2195,6 +2196,11 @@ mod tests {
         let changed = |size, time| Some((PathBuf::from("one.jpg"), Entry::new("one.jpg", EntryKind::File, size, time, 0, 0)));
         assert!(!super::hold_between_same_kind(&photo, &changed(65, 0)));
         assert!(!super::hold_between_same_kind(&photo, &changed(64, 1)));
+        // Re-exporting can preserve the size and modification time (#4192).
+        let mut replaced = photo.clone();
+        replaced.as_mut().unwrap().1.created_ms = 1;
+        assert!(!super::hold_between_same_kind(&photo, &replaced));
+        assert_eq!(super::target_decision(&photo, &replaced), super::TargetDecision::New);
         let dir = PathBuf::from("preview-hold-refresh");
         let generation = |item: &Option<(PathBuf, Entry)>| super::hold_generation(&dir, &item.as_ref().unwrap().1);
         let before = generation(&photo);
