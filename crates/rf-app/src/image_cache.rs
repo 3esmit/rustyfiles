@@ -135,6 +135,13 @@ fn forget_pending(thumb_use: &mut HashMap<u64, (u64, usize)>, thumb_cost: &mut u
 /// layout. The Grid's smallest tiles are 64 px and the Cards' 96 px.
 const FOLDER_PREVIEW_MIN: u32 = ICON_PX;
 
+pub(crate) fn picture_generation(dir: &Path, name: &str) -> u32 {
+    #[cfg(windows)]
+    { rf_win::thumbs::picture_generation(dir, name) }
+    #[cfg(not(windows))]
+    { let _ = name; rf_win::thumbs::refresh_generation(dir) }
+}
+
 /// The key of a file's picture. The preview pane's picture (made by the pool's urgent lane) has a key space of its own:
 /// were it the list's key, a tile the list had already queued at the same size would answer the pane's request
 /// "pending" and the pane would wait behind the list again (no size is shared today; this keeps it so).
@@ -143,7 +150,7 @@ const FOLDER_PREVIEW_MIN: u32 = ICON_PX;
 fn file_picture_key(pane: bool, dir: &Path, name: &str, timestamps: &impl Hash, file_size: u64, size: impl Hash) -> u64 {
     // (a program's or a shortcut's picture is asked for again after F5, as its row icon is)
     let generation = if rf_win::thumbs::has_own_picture(name) { FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
-    let dir_gen = rf_win::thumbs::refresh_generation(dir);
+    let dir_gen = picture_generation(dir, name);
     key_of(&[&(if pane { "pane" } else { "thumb" }), &dir, &name, timestamps, &file_size, &size, &generation, &dir_gen])
 }
 

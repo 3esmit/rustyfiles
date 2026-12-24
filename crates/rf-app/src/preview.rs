@@ -295,7 +295,7 @@ fn hold_between_same_kind(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathB
 
 /// F5 also invalidates a held photo when an editor preserved its size and timestamp (#4192).
 fn hold_generation(dir: &Path, e: &Entry) -> u32 {
-    if icons::category(e) == Category::Image { rf_win::thumbs::refresh_generation(dir) } else { 0 }
+    if icons::category(e) == Category::Image { crate::image_cache::picture_generation(dir, &e.name) } else { 0 }
 }
 
 /// What [`Preview::set_target`] does with the item the workspace now points at.
