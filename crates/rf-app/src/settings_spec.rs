@@ -360,6 +360,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("seasonal_snow_size", Some(AppearanceDecorations), Child),
     p("seasonal_snow_speed", Some(AppearanceDecorations), Child),
     p("seasonal_snow_sway", Some(AppearanceDecorations), Child),
+    p("seasonal_snow_smooth", Some(AppearanceDecorations), Child),
     // 1.3 dock/dock
     p("dock_enabled", Some(Dock), Hero),
     p("dock_size", Some(Dock), Top),

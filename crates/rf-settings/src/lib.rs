@@ -1773,6 +1773,9 @@ pub struct Settings {
     pub seasonal_snow_speed: u16,
     /// How far flakes sway sideways, percent of the shipped snow (0 to 200, 100 by default; 0 falls straight).
     pub seasonal_snow_sway: u16,
+    /// The falling snow is drawn at the screen's own refresh rate instead of about 30 times a second (issue 5099). Off by default:
+    /// it moves behind everything else, and more frames cost more power.
+    pub seasonal_snow_smooth: bool,
     /// No longer read: the first day of the season whose Windows notification was sent ("2026-12-10"). Kept so that files that carry it
     /// load as they are.
     pub seasonal_notice: String,
@@ -2886,6 +2889,7 @@ impl Default for Settings {
             seasonal_snow_size: SnowConfig::default().size,
             seasonal_snow_speed: SnowConfig::default().speed,
             seasonal_snow_sway: SnowConfig::default().sway,
+            seasonal_snow_smooth: false,
             seasonal_notice: String::new(),
             seasonal_strip_seen: String::new(),
             seasonal_reset_done: false,
