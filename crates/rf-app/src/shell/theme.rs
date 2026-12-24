@@ -1,7 +1,7 @@
 //! A theme chosen while rustyfiles is the Windows shell gets its wallpaper (issue 905). Windows' theme engine writes `CurrentTheme`
-//! and then asks Explorer for the picture; with no Explorer the picture never changed. Here `CurrentTheme` is watched (one registry
-//! notification, no polling) and the theme's wallpaper is put on the desktop with `rf_win::desktop::themewall`. Its `[Slideshow]`
-//! list is rotated by a worker when Explorer is absent (issue 5384).
+//! and then asks Explorer for the picture; with no Explorer the picture never changed. Here `CurrentTheme` and
+//! `Explorer\Wallpapers\BackgroundType` are watched (registry notifications, no polling) and the theme's wallpaper is put on the
+//! desktop with `rf_win::desktop::themewall`. Its `[Slideshow]` list is rotated only while Windows reports slideshow mode (issue 5427).
 //!
 //! Only in a host the guard started as the shell, and only while no Explorer owns the shell window (Explorer does it itself then).
 
@@ -15,6 +15,7 @@ use rf_win::desktop::themewall::{self, ThemeSlideshow};
 use rf_win::shellhost::ShellMode;
 
 const THEMES: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes";
+const WALLPAPERS: &str = rf_core::desktop::wallpaper::KEY_WALLPAPERS;
 
 static WATCH: Mutex<Option<RegWatch>> = Mutex::new(None);
 
@@ -31,18 +32,19 @@ pub fn watch() {
     let (tx, rx) = crossbeam_channel::unbounded();
     let changed_tx = tx.clone();
     let w = watch_keys_with(
-        &[THEMES],
+        &[THEMES, WALLPAPERS],
         false,
-        Arc::new(move |_| {
+        Arc::new(move |key| {
             let now = themewall::current_theme();
-            {
+            let changed = key == THEMES;
+            if changed {
                 let mut seen = last.lock().unwrap_or_else(|e| e.into_inner());
                 if *seen == now {
                     return;
                 }
                 seen.clone_from(&now);
             }
-            if let Err(e) = changed_tx.send((now, true)) {
+            if let Err(e) = changed_tx.send((now, changed)) {
                 log::warn!("shell: theme wallpaper update was not queued: {e}");
             }
         }),
@@ -67,6 +69,11 @@ fn follow_theme(rx: Receiver<(Option<PathBuf>, bool)>) {
             Ok((theme, changed)) => active = theme.and_then(|theme| configure_theme(theme, changed)),
             Err(RecvTimeoutError::Timeout) => {
                 let Some(slideshow) = active.as_mut() else { continue };
+                if !themewall::windows_slideshow_active() {
+                    log::info!("shell: theme slideshow stopped because Windows is no longer using a slideshow background");
+                    active = None;
+                    continue;
+                }
                 match themewall::slideshow(&slideshow.theme) {
                     Ok(Some(latest)) => slideshow.slideshow = latest,
                     Ok(None) => {
@@ -98,6 +105,10 @@ fn configure_theme(theme: PathBuf, changed: bool) -> Option<ActiveSlideshow> {
     }
     match themewall::slideshow(&theme) {
         Ok(Some(slideshow)) => {
+            if !themewall::windows_slideshow_active() {
+                log::info!("shell: theme slideshow was not started because Windows is not using a slideshow background");
+                return None;
+            }
             let current = themewall::current_wallpaper();
             if !current.as_deref().is_some_and(|p| {
                 slideshow.pictures.iter().any(|candidate| candidate.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy()))
@@ -129,6 +140,9 @@ fn configure_theme(theme: PathBuf, changed: bool) -> Option<ActiveSlideshow> {
 }
 
 fn advance(theme: &std::path::Path, slideshow: &ThemeSlideshow) -> Result<(), String> {
+    if !themewall::windows_slideshow_active() {
+        return Err("Windows is no longer using a slideshow background".into());
+    }
     let Some(picture) = themewall::next_picture(slideshow, themewall::current_wallpaper().as_deref(), random_seed()) else {
         return Err("the theme slideshow has no pictures".into());
     };
@@ -144,6 +158,10 @@ fn random_seed() -> u64 {
 pub fn advance_slideshow() -> anyhow::Result<bool> {
     if super::live::current() != Some(ShellMode::Shell) {
         return Ok(false);
+    }
+    if !themewall::windows_slideshow_active() {
+        // WHY (PR #5427): do not let the caller fall through to Explorer's slideshow service after Windows switches to a picture.
+        return Ok(true);
     }
     let Some(theme) = themewall::current_theme() else { return Ok(false) };
     let Some(slideshow) = themewall::slideshow(&theme).map_err(|e| anyhow::anyhow!("{e}"))? else { return Ok(false) };

@@ -220,6 +220,19 @@ pub fn current_wallpaper() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Whether Windows currently says its desktop background is a slideshow (issue 5427).
+pub fn windows_slideshow_active() -> bool {
+    let background_type = windows_registry::CURRENT_USER
+        .open(rf_core::desktop::wallpaper::KEY_WALLPAPERS)
+        .ok()
+        .and_then(|key| key.get_u32("BackgroundType").ok());
+    background_type_is_slideshow(background_type)
+}
+
+fn background_type_is_slideshow(background_type: Option<u32>) -> bool {
+    background_type == Some(2)
+}
+
 /// Applies the theme's layout and one of its slideshow pictures (issue 5384).
 pub fn apply_slideshow_picture(theme: &Path, picture: &Path) -> Result<PathBuf, String> {
     let bytes = std::fs::read(theme).map_err(|e| format!("the theme could not be read: {e}"))?;
@@ -248,6 +261,15 @@ mod tests {
     use super::*;
 
     const DARK: &str = "; Copyright\r\n[Theme]\r\nDisplayName=@x\r\n[Control Panel\\Desktop]\r\nWallpaper=%SystemRoot%\\web\\wallpaper\\Windows\\img19.jpg\r\nTileWallpaper=0\r\nWallpaperStyle=10\r\n[VisualStyles]\r\nWallpaper=not this one\r\n";
+
+    #[test]
+    fn only_the_windows_slideshow_background_type_enables_rotation() {
+        assert!(!background_type_is_slideshow(None));
+        assert!(!background_type_is_slideshow(Some(0)));
+        assert!(!background_type_is_slideshow(Some(1)));
+        assert!(background_type_is_slideshow(Some(2)));
+        assert!(!background_type_is_slideshow(Some(3)));
+    }
 
     #[test]
     fn the_desktop_section_gives_the_picture_and_its_style() {
