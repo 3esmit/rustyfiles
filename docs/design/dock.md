@@ -34,6 +34,14 @@ the same press and release once; one opened by a press on the logo does not play
 state changes at once. The states are a pure function of the events and the time (`StartButton`, tested); a frame is asked for only while something
 moves, so the button at rest costs nothing.
 
+**The network's speed** (setting "Ağ hızını göster" / Show the network speed, `dock_network_speed`, off by default; `net_speed.rs`,
+`rf_win::sysstatus::netspeed`). The network button gets the download and upload speed in two lines beside its symbol. Windows has no
+event for it, so the adapters' counters (`GetIfTable2`) are read once a second on a background thread, and not at all while the setting
+is off, the dock is away (auto-hide, a full-screen program) or the button is hidden. Only the network cards in the PC are counted: a
+VPN's traffic goes through one of them too. The button is as wide as the widest speed, so the island stands still while the numbers
+change, and it is the plain symbol while there is no speed to show. On a dock at the screen's side the speed is in the tooltip only,
+which names the connection and its state with the setting off too.
+
 ## Magnification (the middle island)
 
 Like the Mac's dock. Icons rest at 44 px. With the pointer over the island every icon grows by a smooth bell of the horizontal
