@@ -3766,6 +3766,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Projeyi kaldır", "Remove project"),
     ("Yeni proje", "New project"),
     ("Projeler", "Projects"),
+    ("3B modeller", "3D models"),
     ("Yeni sekme  (Ctrl+T) · sağ tık: tüm sekmeler", "New tab  (Ctrl+T) · right-click: all tabs"),
     // Disk usage's Duplicates tab (issue 1378)
     ("Kullanım", "Usage"),
