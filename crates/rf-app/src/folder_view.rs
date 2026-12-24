@@ -1303,7 +1303,9 @@ fn patch_entries(old: &[Entry], found: Vec<(String, Option<Entry>)>, old_ranks: 
             None => gone.contains(folded(&e.name, &mut buf)),
         };
         if is_gone {
-            if !e.is_dir() && matches!(&*e.ext, "jpg" | "jpeg" | "jfif" | "tif" | "tiff") {
+            if !e.is_dir() && !e.is_cloud_placeholder() && !e.link && !e.is_symlink()
+                && matches!(&*e.ext, "jpg" | "jpeg" | "jfif" | "tif" | "tiff")
+            {
                 pictures.insert(&e.name, (e.size, e.modified_ms, e.created_ms));
             }
             if let Some(r) = old_ranks {
@@ -1321,10 +1323,17 @@ fn patch_entries(old: &[Entry], found: Vec<(String, Option<Entry>)>, old_ranks: 
             fresh.push(e);
         }
     }
-    let overwritten = fresh[kept..].iter().filter(|e| {
-        !e.is_dir() && !e.is_cloud_placeholder() && !e.link && !e.is_symlink()
-            && pictures.get(&e.name) == Some(&(e.size, e.modified_ms, e.created_ms))
-    }).map(|e| e.name.clone()).collect();
+    // An editor can remove the original and move its temporary file into place in a
+    // later notification (#4192). Retire the old key while we still know the name.
+    // No image is requested for a deletion. Changed timestamps already give a new key.
+    for e in &fresh[kept..] {
+        if let Some(old) = pictures.get(&e.name)
+            && (*old != (e.size, e.modified_ms, e.created_ms) || e.is_dir() || e.is_cloud_placeholder() || e.link || e.is_symlink())
+        {
+            pictures.remove(&e.name);
+        }
+    }
+    let overwritten = pictures.into_keys().cloned().collect();
     EntryPatch { fresh, remap, kept, gone_ranks, overwritten }
 }
 
@@ -16531,7 +16540,7 @@ mod view_cost_tests {
     }
 
     #[test]
-    fn only_an_overwritten_export_needs_a_new_picture_key() {
+    fn a_replaced_or_removed_export_retires_its_picture_key() {
         let old = [file("a.JPG"), file("a.NEF"), file("b.tif"), file("gone.jpeg")];
         let mut changed = file("b.tif");
         changed.modified_ms += 1;
@@ -16542,8 +16551,11 @@ mod view_cost_tests {
             ("new.jpg".into(), Some(file("new.jpg"))),
         ];
         let patch = super::patch_entries(&old, found, None);
-        assert_eq!(patch.overwritten.len(), 1);
-        assert_eq!(&*patch.overwritten[0], "a.JPG");
+        assert_eq!(patch.overwritten.len(), 2);
+        assert!(patch.overwritten.iter().any(|n| &**n == "a.JPG"));
+        assert!(patch.overwritten.iter().any(|n| &**n == "gone.jpeg"));
+        let next = super::patch_entries(&patch.fresh, vec![("gone.jpeg".into(), Some(file("gone.jpeg")))], None);
+        assert!(next.overwritten.is_empty());
         for name in ["a.xmp", "a.acr"] {
             let patch = super::patch_entries(&old, vec![(name.into(), Some(file(name)))], None);
             assert!(patch.overwritten.is_empty());
