@@ -3195,6 +3195,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Windows Güvenliği", "Windows Security"),
     ("Ses", "Sound"),
     ("Yukarı taşı", "Move up"),
+    ("Sol adayı orta adayla birleştir", "Merge the left island into the middle island"),
+    ("Başlat, arama ve diğer sol ada öğelerini uygulamaların önüne taşır. Sağ ada ayrı kalır. Başlat menüsü bu görünümde adadan büyümeden açılır. Tek çubuk tarzında etkisi yoktur.", "Put Start, search and the other left island items before the apps. The right island stays separate. Start opens without growing out of the island in this layout. This has no effect in the One bar style."),
     ("Yan adalar Dock kadar yüksek olsun", "Side islands as tall as the Dock"),
     ("Orta ada yan adalar kadar alçak olsun", "Middle island as low as the side islands"),
     ("Orta ada her zaman sol ve sağ ada kadar alçak çizilir ve fare üzerine gelince büyümez; Dock'un ayırdığı yer de incelir. Simge büyütme ayarı etkilenmez.", "The middle island is always drawn as low as the left and right islands and does not grow when the pointer comes over it; the room the Dock keeps gets thinner too. The icon magnification setting is not affected."),

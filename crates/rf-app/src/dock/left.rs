@@ -56,6 +56,8 @@ pub struct LeftIsland {
     carry_watch: Option<gpui::Task<()>>,
     /// The release that ended a carry is not a click on the launcher it began on.
     swallow_click: bool,
+    /// Shared-window row dimensions, in logical px. The middle island is the only owner of its glass and hit region.
+    shared_room: (f32, f32),
 }
 
 /// A pressed launcher. `moving`: the pointer has left the place of the press, so it is a drag and no longer a click.
@@ -135,6 +137,7 @@ impl LeftIsland {
             carry: None,
             carry_watch: None,
             swallow_click: false,
+            shared_room: (0.0, 0.0),
         };
         me.sync_hover_grow(cx);
         me.set_weather_source(city, location, cx);
@@ -143,6 +146,15 @@ impl LeftIsland {
 
     pub fn width(&self) -> f32 {
         island_width(self.base_width(), self.pins_n)
+    }
+
+    pub(super) fn rehost(&mut self, glass: Rc<RefCell<IslandGlass>>, cx: &mut Context<Self>) {
+        self.glass = glass;
+        cx.notify();
+    }
+
+    pub(super) fn set_shared_room(&mut self, length: f32, height: f32) {
+        self.shared_room = (length, height);
     }
 
     /// How many launchers stand at the island's right end (the pinned apps that are not running, with `dock_pins_left`).
@@ -332,15 +344,16 @@ impl LeftIsland {
 
     /// Opens the dock's glass context menu anchored at the current cursor X position.
     fn open_glass_menu(&self, cx: &mut App) {
-        let Some((x, _)) = rf_win::dock::panel::cursor() else { return };
+        let Some((x, y)) = rf_win::dock::panel::cursor() else { return };
+        let merged = super::host::leading_is_merged(self.mon, cx);
         super::island_menu::open(
             super::island_menu::MenuRequest {
-                kind: Kind::Left,
+                kind: if merged { Kind::Middle } else { Kind::Left },
                 spot: super::island_menu::Spot::Glass,
                 mon: self.mon,
                 offered: Vec::new(),
                 tray: false,
-                anchor_x: x as f32,
+                anchor_x: if merged && super::host::vertical(cx) { y as f32 } else { x as f32 },
                 glass: self.glass.clone(),
                 ime: None,
             },
@@ -411,11 +424,8 @@ impl LeftIsland {
     }
 
     fn wanted_length(&self, cx: &App) -> f32 {
-        if !super::host::vertical(cx) { return self.width(); }
-        let search = plan::shown_search(self.search).is_some();
-        2.0 * plan::SIDE_PAD + plan::LOGO
-            + if search { plan::LOGO_GAP + plan::SEARCH_BUTTON } else { 0.0 }
-            + if self.weather.is_some() { plan::WEATHER_GAP + 36.0 } else { 0.0 }
+        let temp = self.weather.map(|o| o.text());
+        plan::left_length(self.mon.is_home(), self.search, super::host::vertical(cx), super::host::leading_is_merged(self.mon, cx), temp.as_deref(), self.condition_text())
             + pins_extra(self.pins_n)
     }
 
@@ -638,7 +648,8 @@ impl Render for LeftIsland {
         }
         // a layout that changed the display's room (a monitor, a size) may take the condition line away or give it back: the width is
         // reported again from a task, never from inside this render
-        if self.sync_room(cx) | self.sync_content(cx) || (self.wanted_length(cx) - self.reported).abs() > 0.5 {
+        if self.sync_room(cx) | self.sync_content(cx)
+            || super::host::left_width_on(self.mon, cx).and_then(|w| width_to_report(w, self.wanted_length(cx))).is_some() {
             cx.spawn(async move |this, cx| {
                 let _ = this.update(cx, |me, cx| me.report_width(cx));
             })
@@ -657,7 +668,16 @@ impl Render for LeftIsland {
             window.request_animation_frame();
         }
         // every length below is a dock unit (the default size's logical px) times the side islands' size factor
-        let k = super::host::side_size_on(self.mon, cx);
+        let merged = super::host::leading_is_merged(self.mon, cx);
+        let k = if merged {
+            let (length, height) = self.shared_room;
+            super::host::size_on(self.mon, cx)
+                .min(length / self.wanted_length(cx).max(1.0))
+                .min(height / rf_win::dock::layout::SIDE_HEIGHT)
+                .max(0.01)
+        } else {
+            super::host::side_size_on(self.mon, cx)
+        };
         let me = cx.entity();
         let mon = self.mon;
         let logo_glass = self.glass.clone();
@@ -896,25 +916,30 @@ impl Render for LeftIsland {
                 row
             });
 
+        // The shared row is only content. The middle window paints the one glass and handles gestures on its empty parts.
         // the New Year's snow on the island's glass (seasonal.rs; the box is exactly the glass), none while the merged bar has it
-        let snow = (grown.is_none() && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx))
+        let snow = (!merged && grown.is_none() && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx))
             .then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
-        // where an icon in the hand can go (`drop_hint.rs`: nothing at rest). The box is exactly the glass.
-        let hint = super::drop_hint::overlay(super::drop_hint::left(cx), pal, None, px(rf_win::dock::layout::radius() * k), true);
-        super::host::island_box(pal, fallback, k)
-            .children(snow)
+        // where an icon in the hand can go (`drop_hint.rs`: nothing at rest). The box is exactly the glass; the shared row has no
+        // glass of its own (the middle island's does, and its hint is the middle island's).
+        let hint = if merged { None } else { super::drop_hint::overlay(super::drop_hint::left(cx), pal, None, px(rf_win::dock::layout::radius() * k), true) };
+        (if merged { div().size_full().overflow_hidden() } else { super::host::island_box(pal, fallback, k).children(snow) })
             .children(hint)
             // a right click on the glass between and around the controls (or Shift+Right-click anywhere on the island): dock menu
             // (the controls are told from the glass by their boxes, `empty.rs::left_controls`, which mirror the row below: padding,
             // logo, gap, field; change one, change both)
-            .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.right_click(ev.position, ev.modifiers.shift, cx)))
-            // a double click on the same glass shows the desktop (again: brings the windows back), as the island's menu says
-            .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.left_down(ev.position, ev.click_count, cx)))
-            // A shortcut, a program or a folder dropped anywhere on the island becomes one of its own launchers (from a file list,
-            // the desktop, or the Start panel, whose classic apps are dragged as their shortcut files). The island lights up under it.
-            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill).rounded(px(rf_win::dock::layout::radius() * k)))
-            .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| super::own_pins::pin_left_paths(paths.paths().to_vec(), cx)))
-            .child(h_flex().size_full().when(!vertical, |d| d.px(px(plan::SIDE_PAD * k))).when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k))).items_center().when(show_logo, |d| d.child(logo)).children(search).children(weather).children(launchers))
+            .when(!merged, |d| d
+                .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.right_click(ev.position, ev.modifiers.shift, cx)))
+                // a double click on the same glass shows the desktop (again: brings the windows back), as the island's menu says
+                .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.left_down(ev.position, ev.click_count, cx)))
+                // A shortcut, a program or a folder dropped anywhere on the island becomes one of its own launchers (from a file list,
+                // the desktop, or the Start panel, whose classic apps are dragged as their shortcut files). The island lights up under it.
+                .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill).rounded(px(rf_win::dock::layout::radius() * k)))
+                .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| super::own_pins::pin_left_paths(paths.paths().to_vec(), cx))))
+            .child(h_flex().size_full()
+                .when(!vertical, |d| d.pl(px(plan::SIDE_PAD * k)).pr(px(plan::left_trailing_pad(merged) * k)))
+                .when(vertical, |d| d.flex_col().pt(px(plan::SIDE_PAD * k)).pb(px(plan::left_trailing_pad(merged) * k)))
+                .items_center().when(show_logo, |d| d.child(logo)).children(search).children(weather).children(launchers))
     }
 }
 
