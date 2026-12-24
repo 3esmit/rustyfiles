@@ -156,8 +156,31 @@ fn copy_shell_selection(paths: &[PathBuf]) -> anyhow::Result<()> {
         }
         OleSetClipboard(&data)?;
     }
-    SHELL_COPY.with(|copy| copy.replace(Some(data)));
+    // Render the selection while the clipboard STA is still pumping messages. The exit
+    // path can retry if another app has temporarily opened the clipboard.
+    let pending = !flush_shell_copy(&data);
+    SHELL_COPY.with(|copy| copy.replace(pending.then_some(data)));
     Ok(())
+}
+
+fn flush_shell_copy(data: &IDataObject) -> bool {
+    use windows::Win32::Foundation::{CLIPBRD_E_CANT_OPEN, S_OK};
+    // The windows crate converts S_FALSE into Ok(()); only S_OK means it is ours.
+    windows::core::link!("ole32.dll" "system" fn OleIsCurrentClipboard(data: *mut std::ffi::c_void) -> HRESULT);
+    for _ in 0..10 {
+        // SAFETY: The object is still alive on the STA that published it.
+        if unsafe { OleIsCurrentClipboard(data.as_raw()) } != S_OK {
+            return false;
+        }
+        match unsafe { OleFlushClipboard() } {
+            Ok(()) => return true,
+            Err(error) if error.code() == CLIPBRD_E_CANT_OPEN => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Keep the native file selection pasteable after the source process exits (PR #5239).
@@ -165,13 +188,7 @@ pub fn flush_on_exit() {
     let (done, wait) = std::sync::mpsc::channel();
     crate::sta::run_clipboard_if_started(move |_| {
         if let Some(data) = SHELL_COPY.with(|copy| copy.take()) {
-            // The windows crate converts S_FALSE into Ok(()); here only S_OK means it is ours.
-            windows::core::link!("ole32.dll" "system" fn OleIsCurrentClipboard(data: *mut std::ffi::c_void) -> HRESULT);
-            unsafe {
-                if OleIsCurrentClipboard(data.as_raw()) == HRESULT(0) {
-                    let _ = OleFlushClipboard();
-                }
-            }
+            flush_shell_copy(&data);
         }
         let _ = done.send(());
     });
