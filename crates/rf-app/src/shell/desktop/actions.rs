@@ -320,6 +320,13 @@ impl DesktopView {
         }
     }
 
+    /// "Open in terminal as administrator" on the desktop's empty space.
+    pub(super) fn open_terminal_admin_here(&mut self) {
+        if let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) {
+            crate::ctx_menu::open_terminal_admin(dir);
+        }
+    }
+
     /// A page of Windows' Settings app (`ms-settings:...`).
     /// "Next desktop background" (issue 206): the slideshow's next picture. The new picture reaches the desktop the way any change of
     /// the wallpaper does.
