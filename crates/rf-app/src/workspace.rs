@@ -3311,6 +3311,7 @@ impl Workspace {
                 // Key-up may be delivered to a different application after switching away.
                 this.parent_backspace.reset();
                 end_tab_walk(&mut this.tab_uses());
+                crate::sound_tiles::stop(cx);
             }
             // (a drag picture left on the screen after a drag goes when rustyfiles comes to the front: issue 80)
             if window.is_window_active() {
@@ -5184,6 +5185,8 @@ impl Workspace {
     /// Boşluk: DirectLook'a (ayrı süreç) aç/kapat iletisi. DirectLook kapalıyken bir şey yapmaz.
     fn toggle_quick_look(&mut self, cx: &mut Context<Self>) {
         use std::sync::atomic::Ordering;
+        // (the preview plays the sound itself)
+        crate::sound_tiles::stop(cx);
         #[cfg(windows)]
         if self.active_tab().read(cx).cloud_file().is_some() {
             return self.request_cloud_preview(cloud_preview::Action::Space, cx);

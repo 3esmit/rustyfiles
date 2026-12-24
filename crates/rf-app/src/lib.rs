@@ -112,6 +112,9 @@ pub mod look;
 mod image_cache;
 mod flip_tiles;
 mod projects;
+mod sound_helper;
+mod sound_tiles;
+mod sound_waves;
 #[cfg(windows)]
 pub mod video_thumb;
 #[cfg(windows)]
@@ -1439,6 +1442,10 @@ pub fn main() {
     // settings, no logging; it talks on stdin and stdout and ends with them
     if video_thumb_helper::is_arg(std::env::args().nth(1).as_deref()) {
         std::process::exit(video_thumb_helper::run());
+    }
+    // `--sound-helper`: the process that reads and plays the sounds of the grid's tiles, nothing else (see sound_helper)
+    if sound_helper::is_arg(std::env::args().nth(1).as_deref()) {
+        std::process::exit(sound_helper::run());
     }
     // `--audio-helper <file> ...`: one audio file converted in a process of its own, nothing else (see convert_audio)
     if convert_audio::is_arg(std::env::args().nth(1).as_deref()) {

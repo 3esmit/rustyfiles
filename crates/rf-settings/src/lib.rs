@@ -1739,6 +1739,10 @@ pub struct Settings {
     pub thumb_sharp_pixels: bool,
     /// In the grid, sliding the pointer over a video's tile goes through its pictures. Off by default.
     pub tile_flip: bool,
+    /// A sound file's tile in the grid shows its waveform instead of its cover or its type's icon. Off by default.
+    pub sound_waves: bool,
+    /// With `sound_waves`: the sound plays while the pointer rests on its tile. Off by default.
+    pub sound_hover_play: bool,
     pub backdrop: BackdropPref,
     /// "ClearType text" with the Solid material: its windows are opaque, and so are solid menus' windows, so that GPUI draws their
     /// text with ClearType (it does only in an opaque window). Off: Mica under the palette's opaque colour, as Solid always had.
@@ -2972,6 +2976,8 @@ impl Default for Settings {
             thumb_app_badge: false,
             thumb_sharp_pixels: false,
             tile_flip: false,
+            sound_waves: false,
+            sound_hover_play: false,
             props_size: None,
             app_icon: None,
             backdrop: BackdropPref::Mica,

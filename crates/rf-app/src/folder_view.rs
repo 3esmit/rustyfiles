@@ -7461,9 +7461,14 @@ impl FolderView {
         };
         // the pixels the picture's box has on this screen: a picture that comes bigger is made to fit them (issue 253)
         let box_px = (f32::from(visual_px) * window.scale_factor()).ceil() as u32;
+        // Settings › "Sound waveforms": a sound's waveform in place of its cover; its type's icon while that is read
+        let sound = (thumbs_on && style != GridStyle::List && cx.global::<crate::settings::Settings>().sound_waves && crate::sound_tiles::is_sound(e))
+            .then(|| self.path_of(ei))
+            .flatten()
+            .filter(|path| !rf_win::ftp::is_remote(path) && !crate::archive_view::is_browsable_path(path));
         let thumb = parent.and_then(|d| {
             self.images.update(cx, |c, cx| {
-                if thumbs_on {
+                if thumbs_on && sound.is_none() {
                     c.thumbnail_fit(d, e, thumb_px, box_px, cx)
                 } else {
                     // (the tile's own size: the 32 px list icon stretched over a tile was blurred, issue 253)
@@ -7522,6 +7527,11 @@ impl FolderView {
                 let side = visual_px * icon::TILE_FALLBACK;
                 (icons::loading_icon(side, p.dark, (!placeholder).then_some(cat)), side, (visual_px, visual_px))
             }
+        };
+        let wave = sound.and_then(|path| crate::sound_tiles::tile(path, e, visual_px, &p, cx.entity_id(), cx));
+        let (visual, drawn_px, pic) = match wave {
+            Some(wave) => (wave, visual_px, (visual_px, visual_px)),
+            None => (visual, drawn_px, pic),
         };
         let visual = faded(visual, dim, drawn_px);
         // a video's thumbnail looked like a picture's: a small play mark in its corner (issue 452)
@@ -8057,6 +8067,8 @@ impl FolderView {
         cx.stop_propagation();
         crate::hover_tip::press(cx);
         crate::flip_tiles::stop(cx);
+        // (a press may be the start of a drag, or open the file in its own player)
+        crate::sound_tiles::stop(cx);
         // (a press on an item of a window that is not in front leaves it there until the press is not a drag: issue 169)
         rf_win::press_activate::press_on_item();
         // before anything changes: was this the only selected item, in a focused, active list?
@@ -8390,6 +8402,7 @@ impl FolderView {
     /// in, and "select on hover" hears only the tile's own coming and going.
     fn cell_hover(&mut self, vi: usize, on: bool, sliced: bool, hover_select: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.flip_hover(vi, on, window, cx);
+        self.sound_hover(vi, on, window, cx);
         if !sliced {
             self.item_hover(vi, on, window, cx);
             if hover_select {
@@ -8433,6 +8446,24 @@ impl FolderView {
             crate::flip_tiles::leave(&path, cx);
         } else if window.is_window_active() && self.renaming.is_none() {
             crate::flip_tiles::enter(path, f32::from(window.mouse_position().x), cx.entity_id(), cx);
+        }
+    }
+
+    /// Settings › "Sound waveforms", with playing: the sound under the pointer (`sound_tiles`).
+    fn sound_hover(&self, vi: usize, on: bool, window: &Window, cx: &mut Context<Self>) {
+        let s = cx.global::<crate::settings::Settings>();
+        if !s.sound_waves || !s.sound_hover_play || self.grid_style == GridStyle::List {
+            return;
+        }
+        let Some(&ei) = self.visible.get(vi) else { return };
+        if !crate::sound_tiles::is_sound(&self.entries[ei as usize]) {
+            return;
+        }
+        let Some(path) = self.path_of(ei) else { return };
+        if !on {
+            crate::sound_tiles::leave(&path, cx);
+        } else if window.is_window_active() && self.renaming.is_none() && !QUICK_LOOK_OPEN.load(Ordering::Relaxed) {
+            crate::sound_tiles::enter(path, cx.entity_id(), cx);
         }
     }
 
@@ -10185,6 +10216,7 @@ impl FolderView {
         if e.is_dir() {
             return false;
         }
+        crate::sound_tiles::stop(cx);
         crate::workspace::show_in_quick_look(path, e.size);
         cx.notify();
         true
@@ -10379,6 +10411,8 @@ impl FolderView {
     }
 
     pub fn open_selected(&mut self, cx: &mut Context<Self>) {
+        // (Enter: the file may be the one that plays under the pointer)
+        crate::sound_tiles::stop(cx);
         // Home's recent item, from rustyfiles' menu on it
         if let Some(path) = self.home_target() {
             if path.is_dir() {
@@ -12213,6 +12247,7 @@ impl FolderView {
                     // (the tiles move under a still pointer: the hovered tile is found again by the next move, `grid_hover`)
                     .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| {
                         crate::flip_tiles::stop(cx);
+                        crate::sound_tiles::stop(cx);
                         if this.grid_hover.take().is_some() {
                             cx.notify();
                         }

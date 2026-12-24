@@ -6267,6 +6267,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     };
     let (list_thumbs, badge, badge_corner, app_badge) = (s.list_thumbnails, s.video_badge, s.video_badge_corner, s.thumb_app_badge);
     let sharp_pixels = s.thumb_sharp_pixels;
+    let (waves, hover_play) = (s.sound_waves, s.sound_hover_play);
     let (placeholder, preview_placeholder) = (s.windows_placeholder_icons, s.windows_preview_icons);
     #[cfg(windows)]
     let hide_folders = s.hide_folder_thumbnails;
@@ -6326,6 +6327,22 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     t!("Çok küçük resimlerin pikselleri keskin"),
                     Some(t!("Kenarı en çok 128 piksel olan resimler (piksel sanatı, oyun dokuları) kutucuklarında bulanıklaşmadan büyütülür")),
                     switch("thumb-sharp-pixels", &pp, sharp_pixels, move |_, cx| settings::update(cx, |s| s.thumb_sharp_pixels = !sharp_pixels)),
+                )),
+                Kid::of(sub(
+                    &pp,
+                    t!("Seslerin dalga biçimi"),
+                    Some(t!("Izgarada, ses dosyalarının kutucuğunda. Çalma açıkken dalga biçimi boyunca ilerleyerek seste ileri geri gidebilirsiniz.")),
+                    // (two switches as one choice, as the videos' play mark above)
+                    dropdown(
+                        "sound-waves",
+                        &pp,
+                        if !waves { 0u8 } else if hover_play { 2 } else { 1 },
+                        vec![(0u8, t!("Yok").to_string()), (1, t!("Göster").to_string()), (2, t!("Göster ve işaretçi üzerindeyken çal").to_string())],
+                        |s, v| {
+                            s.sound_waves = v != 0;
+                            s.sound_hover_play = v == 2;
+                        },
+                    ),
                 )),
                 Kid::free(sub(
                     &pp,
