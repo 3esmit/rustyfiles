@@ -549,6 +549,13 @@ pub mod apps {
 }
 
 
+/// The emoji panel asks which emojis Windows' emoji font draws; Linux has no such check yet, so every emoji is kept.
+pub mod emoji {
+    pub fn mapped(_characters: impl Iterator<Item = char>) -> Option<std::collections::HashSet<char>> {
+        None
+    }
+}
+
 pub mod clipboard {
     use std::path::PathBuf;
     use crate::fileops::Transfer;
@@ -4688,6 +4695,21 @@ pub mod recycle {
         empty_in(trash().as_ref())
     }
 
+    /// Empties the trash and says what was left, as the Windows side does (issue 5160's checked emptying): the count before and
+    /// after comes from the same listing the Recycle Bin view shows.
+    pub fn empty_verified(_confirm: bool) -> rf_core::recycle_bin::EmptyReport {
+        struct LinuxTrash;
+        impl rf_core::recycle_bin::EmptyBackend for LinuxTrash {
+            fn count(&self) -> anyhow::Result<u64> {
+                Ok(info_in(trash().as_ref())?.0)
+            }
+            fn empty(&self) -> anyhow::Result<()> {
+                empty_in(trash().as_ref())
+            }
+        }
+        rf_core::recycle_bin::empty_through(&LinuxTrash)
+    }
+
     fn info_in(trash: Option<&Trash>) -> anyhow::Result<(u64, u64)> {
         let items = list_in(trash)?;
         Ok((items.len() as u64, items.iter().map(|i| i.size).sum()))
@@ -5191,6 +5213,8 @@ pub mod shell {
 
     pub fn ensure_com() {}
     pub fn mark_ui_thread() {}
+    pub fn own_foreground_window() -> isize { 0 }
+    pub fn set_open_owner(_hwnd: isize) {}
     pub fn suppress_critical_error_dialogs() {}
     pub fn notify_updated(_dir: &Path) {}
     pub fn note_recent(_path: &Path) {}
@@ -5570,8 +5594,47 @@ pub mod thumbs {
     pub fn has_provider(ext: &str) -> bool { crate::thumbnails::has_provider(ext) }
     pub fn stand_in(_is_dir: bool, _ext: &str) -> PathBuf { PathBuf::new() }
     pub fn keep_gdiplus_alive() {}
-    // (Windows keeps a program's old icon after it is replaced; nothing of the kind is kept here)
-    pub fn refresh_pictures_of(_dir: &Path) {}
+    static REFRESHED: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, u32>>> = std::sync::Mutex::new(None);
+    static REFRESH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    thread_local! {
+        static REFRESH_GEN_CACHE: std::cell::RefCell<(u64, PathBuf, u32)> = const { std::cell::RefCell::new((0, PathBuf::new(), 0)) };
+    }
+
+    /// F5 in `dir`: bumps the per-folder refresh generation so cached thumbnails and previews reload from disk (issue #4192).
+    pub fn refresh_pictures_of(dir: &Path) {
+        let mut map = REFRESHED.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get_or_insert_with(std::collections::HashMap::new).entry(dir.to_path_buf()).or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+        REFRESH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Manual-refresh (F5) generation for `dir` (`0` until [`refresh_pictures_of`] is called on `dir`).
+    pub fn refresh_generation(dir: &Path) -> u32 {
+        let epoch = REFRESH_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if epoch == 0 {
+            return 0;
+        }
+        if let Ok(Some(cached)) = REFRESH_GEN_CACHE.try_with(|cell| {
+            let c = cell.borrow();
+            (c.0 == epoch && c.1.as_path() == dir).then_some(c.2)
+        }) {
+            return cached;
+        }
+        let (generation, snap_epoch) = {
+            let map = REFRESHED.lock().unwrap_or_else(|e| e.into_inner());
+            let snap = REFRESH_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+            let generation = map.as_ref().and_then(|m| m.get(dir).copied()).unwrap_or(0);
+            (generation, snap)
+        };
+        let _ = REFRESH_GEN_CACHE.try_with(|cell| {
+            let mut c = cell.borrow_mut();
+            c.0 = snap_epoch;
+            c.1.clear();
+            c.1.push(dir);
+            c.2 = generation;
+        });
+        generation
+    }
     pub fn has_own_picture(_name: &str) -> bool { false }
     pub fn folder_has_own_icon(_attrs: u32) -> bool { false }
     pub fn has_unique_icon(_ext: &str) -> bool { false }

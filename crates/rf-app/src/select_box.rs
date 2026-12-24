@@ -639,7 +639,7 @@ impl Render for SelectView {
             if self.glide.running(now, animate) {
                 window.request_animation_frame();
             }
-            list = list.child(liquid::highlight_capsule(y, &m, p.dark));
+            list = list.child(liquid::highlight_capsule(y, &m, p.dark, None));
         }
         for (pos, &ix) in self.shown.iter().enumerate() {
             let c = &self.choices[ix];
