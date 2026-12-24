@@ -38,6 +38,18 @@ enum SelfTest {
               "a sidebar drop can move a section to either end or leave it in place")
 
         do {
+            let fakeLib = root.appendingPathComponent("Library")
+            let cloud = fakeLib.appendingPathComponent("CloudStorage")
+            try fm.createDirectory(at: cloud.appendingPathComponent("GoogleDrive-work"), withIntermediateDirectories: true)
+            try Data().write(to: cloud.appendingPathComponent("stray-deck.pptx"))
+            let places = SidebarView.cloudPlaces(in: fakeLib)
+            check(places.count == 1 && places[0].title == "Google Drive",
+                  "cloudPlaces lists only folders in CloudStorage and skips stray files")
+        } catch {
+            check(false, "cloudPlaces fixture failed: \(error)")
+        }
+
+        do {
             let folder = try Folder.open(path: a.path, column: .name, ascending: true, foldersFirst: true, showHidden: false)
             let tab = BrowserTab(url: a)
             tab.folder = folder
@@ -62,6 +74,24 @@ enum SelfTest {
                   "the loading state clears the held rows")
         } catch {
             check(false, "directory loading regression fixture opens: \(error)")
+        }
+
+        do {
+            let gestureList = FileListController()
+            var tabs: [URL] = []
+            gestureList.onOpenInNewTab = { tabs.append($0) }
+            let listing = try Folder.open(path: a.path, column: .name, ascending: true, foldersFirst: true, showHidden: false)
+            gestureList.show(listing, at: a, selecting: [])
+            let folderRow = listing.rowOf(name: "folder").map(Int.init) ?? -1
+            let fileRow = listing.rowOf(name: "big.bin").map(Int.init) ?? -1
+            check(gestureList.middleClicked(row: folderRow) && tabs.first?.path == a.appendingPathComponent("folder").path,
+                  "Ctrl+double-click takes the middle-click path: a folder opens in a new tab (issue 3256)")
+            check(!gestureList.middleClicked(row: fileRow) && tabs.count == 1,
+                  "Ctrl+double-click on a file opens no tab (issue 3256)")
+            check(!gestureList.middleClicked(row: -1) && tabs.count == 1,
+                  "Ctrl+double-click on empty space opens no tab (issue 3256)")
+        } catch {
+            check(false, "the Ctrl+double-click gesture fixture opens: \(error)")
         }
 
         let permissionList = FileListController()
@@ -98,6 +128,45 @@ enum SelfTest {
         tileItem.tile.hovered = true
         tileItem.prepareForReuse()
         check(!tileItem.tile.hovered && tileItem.tile.hoverPoint == nil, "a reused grid tile forgets the old item's hover")
+
+        // Folder previews in Tiles (issue 3249): the collage the tile gate asks for, and the
+        // signals the gate itself reads (a package, a custom icon) where they live.
+        do {
+            func pngData(_ color: NSColor) -> Data {
+                let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 32, bitsPerSample: 8, samplesPerPixel: 4,
+                                           hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                color.setFill()
+                NSRect(x: 0, y: 0, width: 32, height: 32).fill()
+                NSGraphicsContext.restoreGraphicsState()
+                return rep.representation(using: .png, properties: [:])!
+            }
+            let pics = root.appendingPathComponent("folder-preview")
+            try? fm.createDirectory(at: pics, withIntermediateDirectories: true)
+            try? pngData(.blue).write(to: pics.appendingPathComponent("a.png"))
+            try? pngData(.red).write(to: pics.appendingPathComponent("b.png"))
+            try? "text".write(to: pics.appendingPathComponent("c.txt"), atomically: true, encoding: .utf8)
+            let preview = ThumbnailCache.folderCollage(pics.path, side: 96, scale: 2)
+            check(preview != nil && preview!.width == 192 && preview!.height == 192,
+                  "a folder with pictures gets a preview collage (issue 3249)")
+            let empty = root.appendingPathComponent("folder-preview-empty")
+            try? fm.createDirectory(at: empty, withIntermediateDirectories: true)
+            check(ThumbnailCache.folderCollage(empty.path, side: 96, scale: 2) == nil,
+                  "an empty folder gets no preview and keeps the folder icon (issue 3249)")
+            let plain = root.appendingPathComponent("folder-preview-plain")
+            try? fm.createDirectory(at: plain, withIntermediateDirectories: true)
+            try? "text".write(to: plain.appendingPathComponent("only.txt"), atomically: true, encoding: .utf8)
+            check(ThumbnailCache.folderCollage(plain.path, side: 96, scale: 2) == nil,
+                  "a folder with no picturable children gets no preview (issue 3249)")
+            check(ItemDisplay.isPackageDirectory(named: "Demo.app", extraExtensions: [])
+                    && !ItemDisplay.isPackageDirectory(named: "Demo", extraExtensions: []),
+                  "a package is detected as one, so its tile keeps the package icon (issue 3249)")
+            let icon = NSImage(size: NSSize(width: 32, height: 32), flipped: false) { r in NSColor.systemPink.setFill(); r.fill(); return true }
+            let set = NSWorkspace.shared.setIcon(icon, forFile: pics.path, options: [])
+            check(set && ItemDisplay.hasOwnIcon(pics.path),
+                  "a folder with an icon of its own is detected, so its tile keeps that icon (issue 3249)")
+        }
 
         var crc = CRC32()
         crc.update(Data("123456789".utf8))
@@ -400,7 +469,7 @@ enum SelfTest {
                             ArchiveDrag.current = nil
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 check(fm.fileExists(atPath: d.appendingPathComponent("inner/note.txt").path), "a folder dragged out of an archive arrives whole")
-                                unreadable(root) { links(root) { inside(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { finish(root) } } } } } } } } } } }
+                                unreadable(root) { links(root) { inside(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { finish(root) } } } } } } } } } } } } } } }
                             }
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -879,10 +948,39 @@ enum SelfTest {
         check(HyperSearchMatch.merge([], with: (0..<200).map { home + "/report \($0).txt" }, words: ["report"], home: home) { _ in false }.count == HyperSearchMatch.kept,
               "HyperSearch keeps the best results only")
 
+        // apps (discussion 3314: "plus apps")
+        let apps = root.appendingPathComponent("apps").path
+        for folder in ["Zen.app", "Utilities/Term.app", "Big.app/Contents/Helper.app", ".hidden/Old.app", "Chrome Apps.localized/Docs.app"] {
+            try? FileManager.default.createDirectory(atPath: apps + "/" + folder, withIntermediateDirectories: true)
+        }
+        FileManager.default.createFile(atPath: apps + "/notes.txt", contents: Data("1".utf8))
+        check(Set(HyperSearchApps.scan([apps]).keys) == [apps + "/Zen.app", apps + "/Utilities/Term.app", apps + "/Big.app", apps + "/Chrome Apps.localized/Docs.app"],
+              "HyperSearch lists the apps in the app folders and the folders inside them, not inside an app or a hidden folder")
+        let installed = HyperSearchApps.all(home: NSHomeDirectory())
+        check(installed["/System/Applications/Calculator.app"] != nil && installed["/System/Library/CoreServices/Finder.app"] != nil
+                && !installed.keys.contains { $0.hasPrefix("/System/Library/CoreServices/Finder.app/") || $0.contains("/Library/Application Support/") },
+              "HyperSearch knows this Mac's apps and Finder, and not the helpers inside apps")
+        let mixed = HyperSearchMatch.merge(
+            [], with: [home + "/notes.txt", home + "/Downloads"], apps: ["/System/Applications/Notes.app", "/Applications/Shadow Do.app"],
+            words: ["no"], home: home, appName: { $0.hasSuffix("Notes.app") ? "Bilješke" : (($0 as NSString).lastPathComponent as NSString).deletingPathExtension }) { $0.hasSuffix(".app") }
+        check(mixed.map(\.path) == ["/System/Applications/Notes.app", home + "/notes.txt"] && mixed.first?.name == "Bilješke" && mixed.first?.isApp == true,
+              "HyperSearch lists an app before a file that has the words as well, under the name macOS shows")
+        check(HyperSearchMatch.merge([], with: [home + "/Documents"], apps: ["/Applications/Shadowdo.app"], words: ["do"], home: home) { $0.hasSuffix(".app") }
+                .map(\.path) == [home + "/Documents", "/Applications/Shadowdo.app"],
+              "a name that starts with the words comes before an app that only has them inside a word")
+        check(HyperSearchMatch.merge([], with: [home + "/settings.gradle.kts", home + "/settings"], apps: ["/System/Applications/System Settings.app"],
+                                     words: ["settings"], home: home) { $0.hasSuffix(".app") }.first?.path == "/System/Applications/System Settings.app",
+              "an app with a word of its name starting with the typed word comes before the files")
+
         let dir = root.appendingPathComponent("hyper")
         let folder = dir.appendingPathComponent("Found Folder"), file = dir.appendingPathComponent("found.txt")
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: file.path, contents: Data("1".utf8))
+        let tool = dir.appendingPathComponent("Tool.app")
+        try? FileManager.default.createDirectory(at: tool, withIntermediateDirectories: true)
+        let toolRow = HyperSearchRow(tool.path, name: "Tool")
+        check(toolRow?.isFolder == false && toolRow?.name == "Tool" && HyperSearchRow(file.path)?.name == "found.txt",
+              "an app in HyperSearch is started, not opened as a folder, and shows the name macOS shows")
         func waitUntil(_ ready: @escaping () -> Bool, then next: @escaping (Bool) -> Void) {
             let deadline = Date().addingTimeInterval(5)
             func poll() {
@@ -900,6 +998,24 @@ enum SelfTest {
         let open = HyperSearch.isOpen
         HyperSearch.demoKey(#selector(NSResponder.cancelOperation(_:)))
         check(open && !HyperSearch.isOpen, "Esc closes HyperSearch")
+
+        // the bar look: it opens into the whole card, without a jump at the end of the motion
+        let last = HyperSearchBar.opening(HyperSearchBar.openTime - 1, 500)
+        check(last.map { abs($0.w - HyperSearchBar.width) < 1 && abs($0.h - 500) < 1 && abs($0.dy) < 1 && $0.content == 1 } == true
+                && HyperSearchBar.opening(HyperSearchBar.openTime, 500) == nil, "HyperSearch's bar opens into its whole card")
+        let screen = NSRect(x: 100, y: 0, width: 1920, height: 1000)
+        let own = HyperSearchBar.place(screen, moved: .zero)
+        let far = HyperSearchBar.place(screen, moved: CGSize(width: 9000, height: 9000))
+        check(own == NSPoint(x: 1060, y: 720) && far.x + HyperSearchBar.width / 2 == 2004 && far.y == HyperSearchBar.gap + HyperSearchBar.leastHeight,
+              "HyperSearch's bar opens in the upper middle, and a moved one stays on the screen")
+        let look = AppSettings.hyperSearchBar
+        AppSettings.hyperSearchBar = true
+        HyperSearch.show()
+        HyperSearch.demoRows([folder, file])
+        let barOpen = HyperSearch.isOpen
+        HyperSearch.demoKey(#selector(NSResponder.cancelOperation(_:)))
+        AppSettings.hyperSearchBar = look
+        check(barOpen && !HyperSearch.isOpen, "Esc closes HyperSearch in the bar look")
 
         // Return on the first row, the folder
         HyperSearch.show()
@@ -919,4 +1035,305 @@ enum SelfTest {
             }
         }
     }
+
+    /// 23. the Columns view: the open folder's rows are laid out as the side columns' rows are
+    private static func columnsRows(_ root: URL, then done: @escaping () -> Void) {
+        let fm = FileManager.default
+        let base = root.appendingPathComponent("columns-rows"), dir = base.appendingPathComponent("open")
+        for d in ["a-folder", "b.app"] { try? fm.createDirectory(at: dir.appendingPathComponent(d), withIntermediateDirectories: true) }
+        fm.createFile(atPath: dir.appendingPathComponent("c.txt").path, contents: Data())
+        let d = UserDefaults.standard, keys = ["viewMode", "syncLayout", "adaptiveLayout", "columnViewStartAtFolder", "groupBy"]
+        let was = keys.map { d.object(forKey: $0) }
+        // (rows grouped by date would each carry a header above the first one)
+        AppSettings.groupBy = .none
+        AppSettings.columnViewStartAtFolder = false
+        AppSettings.syncLayout = true
+        AppSettings.adaptiveLayout = false
+        let wc = AppDelegate.shared.openWindow(at: dir)
+        wc.window?.setContentSize(NSSize(width: 1700, height: 700))
+        let list = wc.list
+        list.setViewMode(.columns)
+        /// the row views of the list, in order
+        @MainActor func rows() -> [FileRowView] {
+            wc.window?.contentView?.layoutSubtreeIfNeeded()
+            return (0..<list.table.numberOfRows).compactMap { list.table.rowView(atRow: $0, makeIfNecessary: true) as? FileRowView }
+        }
+        @MainActor func name(_ row: Int) -> NameCellView? { list.table.view(atColumn: 0, row: row, makeIfNecessary: true) as? NameCellView }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            MainActor.assumeIsolated {
+                let shown = rows()
+                if let side = list.millerLeft.last(where: { $0.dir != nil }), let sideRows = side.documentView, shown.count == 3 {
+                    let box = shown[0].convert(shown[0].box, to: nil)
+                    let mark = sideRows.convert(NSRect(x: 4, y: 4, width: sideRows.bounds.width - 9, height: ColumnMetrics.rowH), to: nil)
+                    check(shown.allSatisfy { $0.frame.height == ColumnMetrics.rowH }, "Columns: the open folder's rows are as high as the side columns' (got \(shown.map(\.frame.height)))")
+                    check(box.minY == mark.minY && box.height == mark.height, "Columns: they start on the same line (got \(box.minY) and \(mark.minY))")
+                    check(box.width == mark.width && box.minX - list.table.convert(NSPoint.zero, to: nil).x == 4, "Columns: the selection is as wide as in the side columns (got \(box.width) and \(mark.width))")
+                    check(shown.map(\.chevron) == [true, false, false], "Columns: an arrow for the folder, none for the package or the file")
+                    name(0)?.layoutSubtreeIfNeeded(); name(2)?.layoutSubtreeIfNeeded()
+                    check(name(0)?.textField?.frame.maxX == 250 - 5 - 24 + 2 && name(2)?.textField?.frame.maxX == 250 - 5 - 8 + 2, "Columns: names are cut where the side columns cut them")
+                } else {
+                    check(false, "Columns: the open folder lists three rows beside its parent")
+                }
+                /// the height of the first name's field, laid out
+                @MainActor func fieldHeight() -> CGFloat {
+                    name(0)?.layoutSubtreeIfNeeded()
+                    return name(0)?.textField?.frame.height ?? 0
+                }
+                let label = fieldHeight()
+                list.table.selectRowIndexes([0], byExtendingSelection: false)
+                list.beginRename()
+                let editing = fieldHeight()
+                check(name(0)?.textField?.isEditable == true && editing >= 20 && editing <= ColumnMetrics.rowH, "Columns: the rename field is high enough for the name (got \(editing))")
+                if let field = name(0)?.textField, let editor = field.currentEditor() as? NSTextView {
+                    _ = list.control(field, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
+                }
+                check(name(0)?.textField?.isEditable == false && fieldHeight() == label, "Columns: the field is a label of its old height after a cancelled rename")
+                /// the selection after a right click at `x` of the first row, with the last row selected
+                @MainActor func rightClicked(_ x: CGFloat) -> IndexSet {
+                    list.table.selectRowIndexes([2], byExtendingSelection: false)
+                    let spot = NSPoint(x: x, y: list.table.rect(ofRow: 0).midY)
+                    if let e = NSEvent.mouseEvent(with: .rightMouseDown, location: list.table.convert(spot, to: nil), modifierFlags: [], timestamp: 0,
+                                                  windowNumber: wc.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
+                        _ = list.table.menu(for: e)
+                    }
+                    return list.table.selectedRowIndexes
+                }
+                check(rightClicked(250 - 5 - 14) == [0], "Columns: a right click on a folder's arrow is a click on the folder")
+                check(rightClicked(180).isEmpty, "Columns: a right click well past the name still opens the folder's own menu")
+                list.setViewMode(.details)
+                let plain = rows()
+                check(plain.count == 3 && plain.allSatisfy { !$0.inColumn && !$0.chevron && $0.frame.height == Metrics.rowHeight && $0.box.minX == 6 }
+                    && name(0)?.lead == ListGeometry.lead + 8 && name(0)?.trailPad == 8 && name(0)?.textHeight == nil, "Details after Columns: rows as before")
+                for (key, value) in zip(keys, was) { if let value { d.set(value, forKey: key) } else { d.removeObject(forKey: key) } }
+                wc.close()
+                done()
+            }
+        }
+    }
+
+    /// 23. the file list's scroll bars: they stay overlay when macOS switches to the legacy
+    /// style, show only when there is something to scroll, and follow Show scroll bars.
+    private static func scrollBars(_ root: URL, then done: @escaping () -> Void) {
+        let fm = FileManager.default
+        let base = root.appendingPathComponent("scroll-bars"), short = base.appendingPathComponent("short"), long = base.appendingPathComponent("long")
+        for d in [short, long] { try? fm.createDirectory(at: d, withIntermediateDirectories: true) }
+        fm.createFile(atPath: short.appendingPathComponent("only.txt").path, contents: Data())
+        for i in 0..<300 { fm.createFile(atPath: long.appendingPathComponent("\(i).txt").path, contents: Data()) }
+        let d = UserDefaults.standard, keys = ["viewMode", "syncLayout", "adaptiveLayout", "columnViewStartAtFolder", "showScrollBars"]
+        let was = keys.map { d.object(forKey: $0) }
+        AppSettings.columnViewStartAtFolder = false
+        AppSettings.syncLayout = true
+        AppSettings.adaptiveLayout = false
+        AppSettings.showScrollBars = true
+        let wc = AppDelegate.shared.openWindow(at: short)
+        wc.window?.setContentSize(NSSize(width: 1700, height: 700))
+        let list = wc.list
+        /// after the listing and the layout have settled
+        func later(_ next: @escaping @MainActor () -> Void) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { MainActor.assumeIsolated {
+                wc.window?.contentView?.layoutSubtreeIfNeeded()
+                next()
+            } }
+        }
+        /// what macOS does to every scroll view when a mouse is attached
+        @MainActor func switchToLegacy(_ s: NSScrollView) {
+            s.scrollerStyle = .legacy
+            s.tile()
+            s.layoutSubtreeIfNeeded()
+        }
+        @MainActor func barShown(_ s: NSScrollView) -> Bool { s.hasVerticalScroller && s.verticalScroller?.isHidden == false }
+        @MainActor func checkBars(_ what: String, _ s: NSScrollView?, shown: Bool) {
+            guard let s else { return check(false, "scroll bars: \(what) has a scroll view") }
+            switchToLegacy(s)
+            check(s.scrollerStyle == .overlay && s.contentSize.width == s.frame.width,
+                  "scroll bars: \(what) stays overlay and keeps its width after macOS switches to legacy (got style \(s.scrollerStyle.rawValue), \(s.contentSize.width) of \(s.frame.width))")
+            check(barShown(s) == shown, "scroll bars: \(what) \(shown ? "has a bar" : "has no bar")")
+        }
+        list.setViewMode(.details)
+        later {
+            checkBars("a short folder in Details", list.table.enclosingScrollView, shown: false)
+            list.setViewMode(.tiles)
+            later {
+                checkBars("a short folder in Tiles", list.tiles.enclosingScrollView, shown: false)
+                list.setViewMode(.columns)
+                later {
+                    checkBars("a short folder in Columns", list.table.enclosingScrollView, shown: false)
+                    checkBars("a side column", list.millerLeft.last(where: { $0.dir != nil }), shown: false)
+                    wc.navigate(to: long)
+                    later {
+                        checkBars("a long folder in Columns", list.table.enclosingScrollView, shown: true)
+                        list.setViewMode(.tiles)
+                        later {
+                            checkBars("a long folder in Tiles", list.tiles.enclosingScrollView, shown: true)
+                            AppSettings.showScrollBars = false
+                            later {
+                                checkBars("Tiles with Show scroll bars off", list.tiles.enclosingScrollView, shown: false)
+                                list.setViewMode(.details)
+                                later {
+                                    checkBars("Details with Show scroll bars off", list.table.enclosingScrollView, shown: false)
+                                    AppSettings.showScrollBars = true
+                                    later {
+                                        checkBars("Details with Show scroll bars on again", list.table.enclosingScrollView, shown: true)
+                                        for (key, value) in zip(keys, was) { if let value { d.set(value, forKey: key) } else { d.removeObject(forKey: key) } }
+                                        wc.close()
+                                        done()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 23. a drag let go on a folder's icon goes into the folder, as one let go on its name does
+    /// (issue 3800): the picture's view took the drag itself, so nothing happened.
+    private static func dropOnPicture(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("drop-icon")
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dir.appendingPathComponent("folder"), withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("a.txt"), moved = dir.appendingPathComponent("folder/a.txt")
+        let grouped = withoutGroups()
+        for mode in [ViewMode.details, .tiles, .cards, .list] {
+            for part in ["icon", "name"] {
+                try? fm.removeItem(at: moved)
+                fm.createFile(atPath: file.path, contents: Data("1".utf8))
+                let (list, window) = dropList(dir, mode)
+                var view: NSView?, label: NSView?
+                if mode == .details {
+                    let cell = list.table.view(atColumn: 0, row: 0, makeIfNecessary: true) as? NSTableCellView
+                    (view, label) = (cell?.imageView, cell?.textField)
+                } else if let item = list.tiles.item(at: IndexPath(item: 0, section: 0)) as? TileItem {
+                    (view, label) = (item.tile.picture, item.tile.label)
+                }
+                let on = part == "icon" ? view : label
+                if let on { drop(file, at: on.convert(NSPoint(x: on.bounds.midX, y: on.bounds.midY), to: nil), in: list, window) }
+                pump(until: { fm.fileExists(atPath: moved.path) })
+                check(fm.fileExists(atPath: moved.path) && !fm.fileExists(atPath: file.path),
+                      "a file dropped on a folder's \(part) in \(mode) moves into it (issue 3800)")
+                window.orderOut(nil)
+            }
+        }
+        grouped()
+        done()
+    }
+
+    /// 24. a file brought from elsewhere and let go between two tiles raised an exception (issue 3800):
+    /// AppKit asks for a view to mark the gap with, and was given a group's header.
+    private static func dropInGap(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("drop-gap"), outside = root.appendingPathComponent("drop-gap-from")
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dir.appendingPathComponent("folder"), withIntermediateDirectories: true)
+        try? fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        fm.createFile(atPath: dir.appendingPathComponent("b.txt").path, contents: Data("1".utf8))
+        let file = outside.appendingPathComponent("a.txt"), arrived = dir.appendingPathComponent("a.txt")
+        let grouped = withoutGroups()
+        for mode in [ViewMode.tiles, .cards, .list] {
+            try? fm.removeItem(at: arrived)
+            fm.createFile(atPath: file.path, contents: Data("1".utf8))
+            let (list, window) = dropList(dir, mode)
+            var between = false
+            if let first = list.tiles.layoutAttributesForItem(at: IndexPath(item: 0, section: 0))?.frame,
+               let next = list.tiles.layoutAttributesForItem(at: IndexPath(item: 1, section: 0))?.frame {
+                // the next tile is beside the first one, or under it where the view runs in one column
+                let gap = next.minY == first.minY ? NSPoint(x: (first.maxX + next.minX) / 2, y: first.midY)
+                    : NSPoint(x: first.midX, y: (first.maxY + next.minY) / 2)
+                between = list.tiles.indexPathForItem(at: gap) == nil
+                drop(file, at: list.tiles.convert(gap, to: nil), in: list, window)
+                pump(until: { fm.fileExists(atPath: arrived.path) })
+            }
+            check(between && fm.fileExists(atPath: arrived.path) && !fm.fileExists(atPath: dir.appendingPathComponent("folder/a.txt").path),
+                  "a file dropped between two tiles in \(mode) arrives in the open folder (issue 3800)")
+            window.orderOut(nil)
+        }
+        grouped()
+        done()
+    }
+
+    /// A list of its own in a window kept off the screen, so no drag test takes the focus.
+    /// Turns grouping off for a test (grouped by date, the folder and the file can land in groups of their own, and
+    /// the first row carries a header) and gives back what puts the setting back.
+    private static func withoutGroups() -> () -> Void {
+        let d = UserDefaults.standard, was = d.object(forKey: "groupBy")
+        AppSettings.groupBy = .none
+        return { if let was { d.set(was, forKey: "groupBy") } else { d.removeObject(forKey: "groupBy") } }
+    }
+
+    private static func dropList(_ dir: URL, _ mode: ViewMode) -> (FileListController, NSWindow) {
+        let list = FileListController()
+        let window = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: 900, height: 600), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = list.card
+        window.orderBack(nil)
+        // with one layout everywhere the view picked becomes the default: put the setting back after
+        let d = UserDefaults.standard, was = d.object(forKey: "viewMode")
+        if let folder = try? Folder.open(path: dir.path, column: .name, ascending: true, foldersFirst: true, showHidden: false) {
+            list.show(folder, at: dir, selecting: [])
+        }
+        list.setViewMode(mode, byHand: false)
+        if let was { d.set(was, forKey: "viewMode") } else { d.removeObject(forKey: "viewMode") }
+        list.card.layoutSubtreeIfNeeded()
+        list.tiles.layoutSubtreeIfNeeded()
+        pump(until: { false }, seconds: 0.15)
+        return (list, window)
+    }
+
+    /// Drags `file` to `point` and lets go, handed over as AppKit does it: to the
+    /// frontmost view under the point that is registered for what the drag carries.
+    private static func drop(_ file: URL, at point: NSPoint, in list: FileListController, _ window: NSWindow) {
+        func target(_ view: NSView, _ pb: NSPasteboard) -> NSView? {
+            guard !view.isHidden, view.bounds.contains(view.convert(point, from: nil)) else { return nil }
+            for sub in view.subviews.reversed() { if let found = target(sub, pb) { return found } }
+            return pb.availableType(from: view.registeredDraggedTypes) != nil ? view : nil
+        }
+        // a file of the open folder is dragged from the list itself, any other from another program
+        let own = file.deletingLastPathComponent().lastPathComponent == list.url?.lastPathComponent
+        let drag = TestDrag(window: window, at: point, from: own ? (list.viewMode == .details ? list.table : list.tiles) : nil)
+        drag.draggingPasteboard.clearContents()
+        drag.draggingPasteboard.writeObjects([file as NSURL])
+        defer { drag.draggingPasteboard.releaseGlobally() }
+        guard let view = target(list.card, drag.draggingPasteboard) else { return }
+        var operation = view.draggingEntered(drag)
+        if view.responds(to: #selector(NSView.draggingUpdated(_:))) { operation = view.draggingUpdated(drag) }
+        if operation == [] {
+            if view.responds(to: #selector(NSView.draggingExited(_:))) { view.draggingExited(drag) }
+        } else if view.prepareForDragOperation(drag), view.performDragOperation(drag) {
+            view.concludeDragOperation(drag)
+        }
+        if view.responds(to: #selector(NSView.draggingEnded(_:))) { view.draggingEnded(drag) }
+    }
+
+    private static func pump(until ready: () -> Bool, seconds: TimeInterval = 4) {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !ready() && Date() < deadline { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05)) }
+    }
+}
+
+/// A drag made up for the tests: no mouse is moved.
+private final class TestDrag: NSObject, NSDraggingInfo {
+    let draggingDestinationWindow: NSWindow?
+    let draggingLocation: NSPoint
+    let draggingSource: Any?
+    let draggingPasteboard = NSPasteboard.withUniqueName()
+    let draggingSequenceNumber = Int.random(in: 1...1_000_000)
+    var draggingSourceOperationMask: NSDragOperation { [.copy, .move] }
+    var draggedImageLocation: NSPoint { draggingLocation }
+    var draggedImage: NSImage? { nil }
+    var draggingFormation: NSDraggingFormation = .default
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 1
+    var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+    /// NSTableView keeps its answer on the drag it is given.
+    @objc var _lastDragDestinationOperation: UInt = 0
+
+    init(window: NSWindow, at point: NSPoint, from source: Any?) {
+        draggingDestinationWindow = window
+        draggingLocation = point
+        draggingSource = source
+    }
+
+    func slideDraggedImage(to screenPoint: NSPoint) {}
+    func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions = [], for view: NSView?, classes: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [:], using block: @escaping (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+    func resetSpringLoading() {}
 }

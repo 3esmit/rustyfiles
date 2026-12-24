@@ -14,8 +14,9 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_PARENT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetDesktopWindow, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumWindows, GA_PARENT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetDesktopWindow, GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_ALPHA, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -88,11 +89,35 @@ impl Task {
 
 /// The style rules alone (testable without windows): owner, extended style.
 pub fn style_is_task(has_owner: bool, ex_style: u32) -> bool {
-    let app = ex_style & WS_EX_APPWINDOW.0 != 0;
-    if app {
+    let tool = ex_style & WS_EX_TOOLWINDOW.0 != 0;
+    let no_activate = ex_style & WS_EX_NOACTIVATE.0 != 0;
+    // A toast banner carries both of these. It is an overlay that never takes focus, so it
+    // gets no button even when it also carries WS_EX_APPWINDOW (issue 5025).
+    if tool && no_activate {
+        return false;
+    }
+    if ex_style & WS_EX_APPWINDOW.0 != 0 {
         return true;
     }
-    !has_owner && ex_style & WS_EX_TOOLWINDOW.0 == 0 && ex_style & WS_EX_NOACTIVATE.0 == 0
+    !has_owner && !tool && !no_activate
+}
+
+/// True when a layered window is held at alpha zero so nothing of it can be seen. The Explorer catcher veils a caught window this
+/// way while it reads it (issue 4982: the veiled window flashed an Explorer icon in the Dock for about 0.7 s). The Dock listing runs
+/// in its own process so it cannot ask the catcher which windows it holds. It reads the window itself instead. A window nobody can
+/// see gets no Dock button. Once it is given back at full alpha it is a task again.
+pub fn see_through(ex_style: u32, alpha_flags: u32, alpha: u8) -> bool {
+    ex_style & WS_EX_LAYERED.0 != 0 && alpha_flags & LWA_ALPHA.0 != 0 && alpha == 0
+}
+
+/// Whether this window stands fully see through right now (see [`see_through`]).
+fn fully_see_through(h: HWND, ex_style: u32) -> bool {
+    if ex_style & WS_EX_LAYERED.0 == 0 {
+        return false;
+    }
+    let mut alpha: u8 = 255;
+    let mut flags = LWA_ALPHA;
+    unsafe { GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags)) }.is_ok() && see_through(ex_style, flags.0, alpha)
 }
 
 /// An untitled window of no size is a helper, not a button (Explorer skips them too). A MINIMIZED one is not: a window without a
@@ -105,7 +130,7 @@ pub fn is_helper(title: &str, width: i32, height: i32, minimized: bool, seen_rea
     !minimized && (crate::switcher::rules::is_speck(width, height) && !seen_real || title.is_empty() && (width <= 0 || height <= 0))
 }
 
-fn cloaked(h: HWND) -> bool {
+pub(crate) fn cloaked(h: HWND) -> bool {
     let mut v: u32 = 0;
     unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4) }.is_ok() && v != 0
 }
@@ -187,7 +212,7 @@ fn task_of(h: HWND) -> Option<Task> {
         }
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
         let has_owner = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
-        if !style_is_task(has_owner, ex) || cloaked(h) {
+        if !style_is_task(has_owner, ex) || cloaked(h) || fully_see_through(h, ex) {
             return None;
         }
         let mut r = RECT::default();
@@ -214,25 +239,8 @@ fn task_of(h: HWND) -> Option<Task> {
 pub fn processes_with_task_windows(exe: &std::path::Path) -> Vec<u32> {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
         let out = unsafe { &mut *(l.0 as *mut Vec<u32>) };
-        unsafe {
-            if !IsWindowVisible(h).as_bool() {
-                return BOOL(1);
-            }
-            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-            let has_owner = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
-            if !style_is_task(has_owner, ex) || cloaked(h) {
-                return BOOL(1);
-            }
-            let mut r = RECT::default();
-            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut r);
-            if !IsIconic(h).as_bool() && (r.right - r.left <= 0 || r.bottom - r.top <= 0) {
-                return BOOL(1);
-            }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(h, Some(&mut pid));
-            if pid != 0 && !out.contains(&pid) {
-                out.push(pid);
-            }
+        if let Some(pid) = task_window_pid(h) && !out.contains(&pid) {
+            out.push(pid);
         }
         BOOL(1)
     }
@@ -242,6 +250,46 @@ pub fn processes_with_task_windows(exe: &std::path::Path) -> Vec<u32> {
     }
     let want = exe.to_string_lossy().to_lowercase();
     pids.into_iter().filter(|&pid| exe_of(pid).is_some_and(|e| e.to_string_lossy().to_lowercase() == want)).collect()
+}
+
+fn task_window_pid(h: HWND) -> Option<u32> {
+    unsafe {
+        if !IsWindowVisible(h).as_bool() {
+            return None;
+        }
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        let has_owner = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+        if !style_is_task(has_owner, ex) || cloaked(h) || fully_see_through(h, ex) {
+            return None;
+        }
+        let mut r = RECT::default();
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut r);
+        if !IsIconic(h).as_bool() && (r.right - r.left <= 0 || r.bottom - r.top <= 0) {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        (pid != 0).then_some(pid)
+    }
+}
+
+/// The first task window of the given executable in Z order. Like `processes_with_task_windows`, this does not message other windows.
+pub(crate) fn window_for_program(exe: &std::path::Path) -> Option<isize> {
+    struct Search {
+        want: String,
+        found: Option<isize>,
+    }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(l.0 as *mut Search) };
+        if task_window_pid(h).and_then(exe_of).is_some_and(|e| e.to_string_lossy().to_lowercase() == search.want) {
+            search.found = Some(h.0 as isize);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = Search { want: exe.to_string_lossy().to_lowercase(), found: None };
+    unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut Search as isize)); }
+    search.found
 }
 
 /// The current task windows, in Z order (the active one first).
@@ -444,6 +492,7 @@ mod tests {
         assert!(style_is_task(true, app), "APPWINDOW forces a button, even owned");
         assert!(style_is_task(false, tool | app), "APPWINDOW wins over TOOLWINDOW");
         assert!(!style_is_task(false, WS_EX_NOACTIVATE.0));
+        assert!(!style_is_task(false, tool | WS_EX_NOACTIVATE.0 | app), "a toast banner gets no button");
     }
 
     #[test]
@@ -505,11 +554,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let listed = tasks().iter().any(|t| t.hwnd == h.0 as isize && t.title == "rf tasklist test");
+        let exe = exe_of(std::process::id()).expect("test process path");
+        let found = window_for_program(&exe).is_some_and(|hwnd| task_window_pid(HWND(hwnd as *mut _)) == Some(std::process::id()));
+        let wrong_path = exe.with_file_name("rf-other-program.exe");
+        let wrong_found = window_for_program(&wrong_path);
         unsafe {
             let _ = DestroyWindow(h);
         }
         let latency = latency.expect("the new window was reported");
         assert!(listed, "and it is a task");
+        assert!(found, "the launch activation lookup finds a task window of this executable");
+        assert_eq!(wrong_found, None, "the lookup does not select a different executable");
         assert!(latency < Duration::from_millis(500), "reported after {latency:?}");
         eprintln!("new window reported after {latency:?}");
     }
@@ -562,13 +617,25 @@ mod tests {
 
 #[cfg(test)]
 mod helper_tests {
-    use super::is_helper;
+    use super::{is_helper, see_through};
 
     #[test]
     fn a_minimized_untitled_window_stays_a_task() {
         assert!(is_helper("", 0, 0, false, false), "an untitled window of no size: a helper");
         assert!(!is_helper("", 0, 0, true, false), "the same window minimized (an untitled game that lost focus): a task");
         assert!(!is_helper("", 800, 600, false, false) && !is_helper("Notes", 0, 0, false, false));
+    }
+
+    #[test]
+    fn a_fully_see_through_window_is_no_task() {
+        // issue 4982: the Explorer catcher holds a caught window at alpha zero while it reads it
+        let layered = super::WS_EX_LAYERED.0;
+        let alpha_flag = super::LWA_ALPHA.0;
+        assert!(see_through(layered, alpha_flag, 0), "held at alpha zero: nothing of it can be seen");
+        assert!(!see_through(layered, alpha_flag, 255), "given back at full alpha: a task again");
+        assert!(!see_through(layered, alpha_flag, 1), "nearly clear is still shown");
+        assert!(!see_through(0, alpha_flag, 0), "not layered: the alpha is not held this way");
+        assert!(!see_through(layered, 0, 0), "no alpha flag: the alpha value means nothing");
     }
 
     #[test]

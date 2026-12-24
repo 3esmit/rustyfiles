@@ -171,6 +171,22 @@ fn relative(kind: Relative, n: i64, en: bool) -> String {
     template.replace("{n}", &n.to_string())
 }
 
+/// A relative time in the UI language's words, for a place that counts the time itself (the Start panel's recent documents): the
+/// same text as the file list's, "5 min ago", "vor 5 Min.", "منذ 5 دقائق", so the number and "ago" stand where the language puts them.
+pub fn ago(kind: Relative, n: i64) -> String {
+    relative(kind, n, ENGLISH.load(Ordering::Relaxed))
+}
+
+/// The decimal mark sizes are written with in the interface language, for other numbers that should match them ("4,2 sn" beside
+/// "34,5 MB"): the language's own mark when it has one, a point in English, a comma otherwise (Turkish).
+pub fn decimal_mark() -> char {
+    match UNITS.read().ok().and_then(|g| g.as_ref().map(|u| u.mark)) {
+        Some(m) => m,
+        None if ENGLISH.load(Ordering::Relaxed) => '.',
+        None => ',',
+    }
+}
+
 /// "0 bayt", "512 bayt", "1,2 KB", "34,5 MB", "1,02 GB" (Turkish decimal comma).
 pub fn size(bytes: u64) -> String {
     let decimal = DECIMAL.load(Ordering::Relaxed);

@@ -16,8 +16,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use futures::channel::oneshot;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use gpui::*;
 use rf_core::Location;
 use rf_core::desktop::items::{ItemId, Origin};
 use rf_core::desktop::store::{SortName, SortPref};
@@ -778,7 +778,7 @@ impl DesktopView {
         std::thread::spawn(move || {
             b.items.rescan();
             b.items.refresh_virtuals();
-            let _ = tx.unbounded_send(Msg::Wallpaper(Box::new(source::read_wallpaper(&b.infos))));
+            let _ = tx.unbounded_send(Msg::Wallpaper { wp: Box::new(source::read_wallpaper(&b.infos)), force: true });
             let _ = tx.unbounded_send(Msg::Changed(Vec::new()));
         });
         cx.notify();
