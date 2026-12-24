@@ -9,10 +9,10 @@ use windows::Win32::System::DataExchange::{
     OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL};
-use windows::Win32::System::Ole::{CF_HDROP, OleSetClipboard, ReleaseStgMedium};
+use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL};
+use windows::Win32::System::Ole::{CF_HDROP, OleFlushClipboard, OleSetClipboard, ReleaseStgMedium};
 use windows::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
-use windows::core::w;
+use windows::core::{HRESULT, Interface, w};
 
 use crate::fileops::Transfer;
 use crate::wide::wide;
@@ -20,6 +20,10 @@ use crate::wide::wide;
 const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
 const DROPEFFECT_LINK: u32 = 4;
+
+thread_local! {
+    static SHELL_COPY: std::cell::RefCell<Option<IDataObject>> = const { std::cell::RefCell::new(None) };
+}
 
 pub(crate) struct Guard;
 impl Drop for Guard {
@@ -72,7 +76,7 @@ pub fn sequence() -> u32 {
 pub fn set_files(owner: HWND, paths: &[PathBuf], kind: Transfer) -> anyhow::Result<()> {
     // CorelDRAW can paste the whole selection from the shell data object. FileNameW only names
     // one item, so retain the raw file list as a fallback if the shell can't publish the selection.
-    if kind == Transfer::Copy && paths.len() > 1 && copy_shell_selection(paths).is_ok() {
+    if kind == Transfer::Copy && paths.len() > 1 && crate::sta::is_clipboard_owner(owner) && copy_shell_selection(paths).is_ok() {
         return Ok(());
     }
     let header = DROPFILES {
@@ -152,7 +156,27 @@ fn copy_shell_selection(paths: &[PathBuf]) -> anyhow::Result<()> {
         }
         OleSetClipboard(&data)?;
     }
+    SHELL_COPY.with(|copy| copy.replace(Some(data)));
     Ok(())
+}
+
+/// Keep the native file selection pasteable after the source process exits (PR #5239).
+pub fn flush_on_exit() {
+    let (done, wait) = std::sync::mpsc::channel();
+    crate::sta::run_clipboard_if_started(move |_| {
+        if let Some(data) = SHELL_COPY.with(|copy| copy.take()) {
+            // The windows crate converts S_FALSE into Ok(()); here only S_OK means it is ours.
+            windows::core::link!("ole32.dll" "system" fn OleIsCurrentClipboard(data: *mut std::ffi::c_void) -> HRESULT);
+            unsafe {
+                if OleIsCurrentClipboard(data.as_raw()) == HRESULT(0) {
+                    let _ = OleFlushClipboard();
+                }
+            }
+        }
+        let _ = done.send(());
+    });
+    // A stalled shell handler must not keep the process alive indefinitely.
+    let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
 }
 
 /// The "Shell IDList Array" (CIDA) of `paths`: the folder they share as an absolute item id list, then each item's own id.
