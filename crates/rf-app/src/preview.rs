@@ -93,7 +93,7 @@ pub struct Preview {
     /// The file whose playback was last stopped part way, where (seconds) and its length: Play on it goes on from there (`left_at`).
     resume: Option<(PathBuf, f64, f64)>,
     /// Briefly keep a poster while the next video loads, but never show another photo under the new name.
-    last_thumb: Option<std::sync::Arc<RenderImage>>,
+    last_thumb: Option<(std::sync::Arc<RenderImage>, u32)>,
     /// An item inside an archive and its extracted copy (thumbnails come from the copy).
     archive_copy: Option<(PathBuf, PathBuf)>,
     _archive_task: Option<Task<()>>,
@@ -287,10 +287,15 @@ fn hold_between_same_kind(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathB
     match (shown, next) {
         (Some((old, a)), Some((new, b))) => {
             let kind = icons::category(a);
-            kind == icons::category(b) && (kind != Category::Image || old == new)
+            kind == icons::category(b) && (kind != Category::Image || (old == new && a.size == b.size && a.modified_ms == b.modified_ms))
         }
         _ => false,
     }
+}
+
+/// F5 also invalidates a held photo when an editor preserved its size and timestamp (#4192).
+fn hold_generation(dir: &Path, e: &Entry) -> u32 {
+    if icons::category(e) == Category::Image { rf_win::thumbs::refresh_generation(dir) } else { 0 }
 }
 
 /// What [`Preview::set_target`] does with the item the workspace now points at.
@@ -394,10 +399,13 @@ impl Preview {
         match thumb {
             Some(im) => {
                 self.trace.shown();
-                self.last_thumb = Some(im.clone());
+                self.last_thumb = Some((im.clone(), hold_generation(dir, e)));
                 Some(im)
             }
-            None if wants && self.changed_at.elapsed() < HOLD => self.last_thumb.clone(),
+            None if wants && self.changed_at.elapsed() < HOLD => {
+                let (picture, generation) = self.last_thumb.as_ref()?;
+                (*generation == hold_generation(dir, e)).then(|| picture.clone())
+            }
             None => None,
         }
     }
@@ -2184,6 +2192,15 @@ mod tests {
         assert!(!super::hold_between_same_kind(&photo, &file("two.jpg")));
         assert!(!super::hold_between_same_kind(&photo, &file("other/one.jpg")));
         assert!(super::hold_between_same_kind(&photo, &photo));
+        let changed = |size, time| Some((PathBuf::from("one.jpg"), Entry::new("one.jpg", EntryKind::File, size, time, 0, 0)));
+        assert!(!super::hold_between_same_kind(&photo, &changed(65, 0)));
+        assert!(!super::hold_between_same_kind(&photo, &changed(64, 1)));
+        let dir = PathBuf::from("preview-hold-refresh");
+        let generation = |item: &Option<(PathBuf, Entry)>| super::hold_generation(&dir, &item.as_ref().unwrap().1);
+        let before = generation(&photo);
+        rf_win::thumbs::refresh_pictures_of(&dir);
+        assert_ne!(before, generation(&photo));
+        assert_eq!(generation(&video), 0);
         assert!(super::hold_between_same_kind(&video, &file("other.mkv")));
     }
 
