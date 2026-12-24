@@ -1957,6 +1957,40 @@ pub fn main() {
             let _ = launch_tx.unbounded_send((m, ack));
         });
     }
+    #[cfg(target_os = "linux")]
+    if (!multi || std::env::var_os("RUSTYFILES_DBUS_FILEMANAGER1").is_some())
+        && !elevated_one_shot
+        && !dock
+        && !bar_preview
+        && !quick_search
+        && !snip_only
+        && pick.is_none()
+    {
+        // Answer browsers' "Show in folder" calls on the session bus when rustyfiles is the default file manager (#5412).
+        let tx = ipc_tx.clone();
+        rf_win::filemanager1::start(move |req| match req {
+            rf_win::filemanager1::Request::ShowItems(paths) => {
+                for p in paths {
+                    let _ = tx.unbounded_send(format!("{}{}", workspace::SELECT_PREFIX, p.display()));
+                }
+            }
+            rf_win::filemanager1::Request::ShowFolders(paths) => {
+                for p in paths {
+                    let _ = tx.unbounded_send(p.to_string_lossy().into_owned());
+                }
+            }
+            rf_win::filemanager1::Request::ShowItemProperties(paths) => {
+                let joined: String = paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\0");
+                if !joined.is_empty() {
+                    let _ = tx.unbounded_send(format!("{}{joined}", workspace::PROPERTIES_PREFIX));
+                }
+            }
+        });
+    }
 
     // a drag of files that live inside the source (a mail's attachment, a browser's image) is dropped as files (see rf_win::vfiles)
     gpui_platform_windows::dnd_hint::set_virtual_reader(rf_win::vfiles::drag_paths);
