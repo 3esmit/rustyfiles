@@ -6157,6 +6157,13 @@ fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         },
         cx,
     ));
+    v.push(card(
+        p,
+        L::Columns3,
+        t!("Boş kalan genişliği Ad sütunu alsın"),
+        Some(t!("Diğer sütunlar sağ kenarda durur; pencere genişleyince adlara daha çok yer kalır, daralınca önce Ad sütunu daralır.")),
+        sw("name-fills", p, s.name_column_fills, |s, v| s.name_column_fills = v),
+    ));
     v
 }
 

@@ -364,7 +364,7 @@ impl FolderView {
                                     }
                                     // as the other columns: from the first drag the Name column keeps its width (see `render_header`)
                                     let name = this.name_now(cx).round();
-                                    if this.name_fixed(cx).is_none() {
+                                    if this.name_fixed(cx).is_none() && !cx.global::<crate::settings::Settings>().name_column_fills {
                                         this.name_live = Some(name);
                                     }
                                     this.drag_room = (name, this.spare_width(cx));
@@ -408,7 +408,10 @@ impl FolderView {
                     return;
                 }
                 // (the drag stays: the button may still be held after a pause, issue 5994)
-                if let Some(n) = v.name_live.take() {
+                if cx.global::<crate::settings::Settings>().name_column_fills {
+                    // (the Name column takes the spare room again once the button is up)
+                    v.schedule_col_save(cx);
+                } else if let Some(n) = v.name_live.take() {
                     v.update_cols(cx, |c| c.name_width = n.round().clamp(120., 4000.) as u16);
                 }
                 if let Some(widths) = v.props.live.take() {
