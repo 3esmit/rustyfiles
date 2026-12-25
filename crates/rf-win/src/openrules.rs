@@ -272,7 +272,7 @@ mod tests {
     }
 
     fn rule(exts: &[&str], programs: &[&str], double_click: bool) -> OpenRule {
-        OpenRule { exts: exts.iter().map(|s| s.to_string()).collect(), programs: programs.iter().map(|s| s.to_string()).collect(), double_click }
+        OpenRule { exts: exts.iter().map(|s| s.to_string()).collect(), programs: programs.iter().map(|s| s.to_string()).collect(), double_click, ..Default::default() }
     }
 
     #[test]
