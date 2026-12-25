@@ -146,6 +146,11 @@ fn parse_progress(line: &str) -> Option<f64> {
     (us >= 0).then_some(us as f64 / 1e6)
 }
 
+/// Whether the line ends one of ffmpeg's blocks of `-progress` lines (`progress=continue`, or `progress=end` at the very end).
+fn is_block_end(line: &str) -> bool {
+    line.starts_with("progress=")
+}
+
 /// How long the video is, by `ffprobe`; `None` when it cannot tell.
 fn duration_of(source: &Path) -> Option<f64> {
     let out = Command::new("ffprobe")
@@ -206,13 +211,19 @@ fn run_once(job: &VideoJob, duration: Option<f64>, rep: &mut dyn Reporter) -> Re
         text
     });
     let mut stopped = false;
+    // How far the work is, as far as ffmpeg has said (never back). ffmpeg ends a block of lines with `progress=continue` about twice
+    // a second for as long as it works, also when it has no time to tell yet (a GIF's palette is made from the whole video before
+    // the first picture comes out) or the video has no length. Each block is passed on as a sign of life: the file manager ends a
+    // helper that says nothing for a few minutes, and a long conversion must not be taken for a hung one.
+    let mut done = 0.0f64;
     for line in BufReader::new(stdout).lines() {
         let Ok(line) = line else { break };
         if let (Some(secs), Some(total)) = (parse_progress(&line), duration) {
-            if !rep.progress((secs / total).clamp(0.0, 1.0)) {
-                stopped = true;
-                break;
-            }
+            done = done.max((secs / total).clamp(0.0, 1.0));
+        }
+        if is_block_end(&line) && !rep.progress(done) {
+            stopped = true;
+            break;
         }
     }
     if stopped {
@@ -298,6 +309,8 @@ mod tests {
         assert_eq!(parse_progress("out_time_us=-9223372036854775807"), None);
         assert_eq!(parse_progress("out_time=00:00:01.500000"), None);
         assert_eq!(parse_progress("progress=end"), None);
+        assert!(is_block_end("progress=continue") && is_block_end("progress=end"));
+        assert!(!is_block_end("out_time_us=1") && !is_block_end("frame=3"));
     }
 
     // ---- with the real ffmpeg (skipped on a PC that has none) ----
@@ -429,6 +442,23 @@ mod tests {
         let (r, jpg, _) = convert(&s.0, &src, VideoTarget::FrameJpeg, VideoOptions { at_secs: 5.0, ..VideoOptions::default() });
         r.unwrap();
         assert_eq!(probe(&jpg, "stream=codec_name,width,height"), "mjpeg 320 240");
+    }
+
+    /// A video whose length is not known still tells that it lives, and a GIF (whose palette needs the whole video first) too.
+    #[test]
+    fn the_work_tells_that_it_lives_also_when_it_cannot_tell_how_far_it_is() {
+        if !tools() {
+            return;
+        }
+        let s = Scratch::new("alive");
+        let src = sample(&s.0);
+        let dest = rf_convert::video::reserve_new(&s.0, "alive.gif").unwrap();
+        let job = VideoJob { source: src, dest, target: VideoTarget::Gif, options: VideoOptions::default() };
+        let mut watch = Watch { seen: Vec::new(), stop_at: None };
+        // (the length is said to be unknown)
+        run_once(&job, None, &mut watch).unwrap();
+        assert!(watch.seen.len() >= 2, "a sign of life besides the end: {:?}", watch.seen);
+        assert!(watch.seen.windows(2).all(|w| w[0] <= w[1]));
     }
 
     #[test]

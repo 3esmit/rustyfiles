@@ -517,9 +517,12 @@ pub mod convert_video_helper {
         first == Some(ARG)
     }
 
-    /// Writes the protocol's lines. Progress is told when its thousandth changes, not for every frame.
+    /// Writes the protocol's lines. Progress is told when its thousandth changes, and at least every two seconds while the work goes
+    /// on: the file manager ends a helper that says nothing for a few minutes (`SILENCE` in `convert_video.rs`), and a long GIF or a
+    /// video of no known length can stay at the same thousandth for that long.
     struct Lines {
         last: i32,
+        said: std::time::Instant,
     }
 
     impl Lines {
@@ -533,8 +536,9 @@ pub mod convert_video_helper {
     impl rf_win::convert_video::Reporter for Lines {
         fn progress(&mut self, done: f64) -> bool {
             let permille = (done * 1000.0) as i32;
-            if permille != self.last {
+            if permille != self.last || self.said.elapsed() >= std::time::Duration::from_secs(2) {
                 self.last = permille;
+                self.said = std::time::Instant::now();
                 // (no one to hear it: stop the work)
                 return self.say(&format!("P {permille}"));
             }
@@ -559,7 +563,7 @@ pub mod convert_video_helper {
 
     /// Runs the helper on the arguments after its flag; the exit code of the process.
     pub fn run(args: &[String]) -> i32 {
-        let mut lines = Lines { last: -1 };
+        let mut lines = Lines { last: -1, said: std::time::Instant::now() };
         let Some(job) = VideoJob::from_args(args).filter(allowed) else {
             lines.say("E the converter was not asked for a video it takes");
             return 2;
