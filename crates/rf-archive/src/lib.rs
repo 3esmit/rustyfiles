@@ -44,14 +44,13 @@
 //!   leaves no drive prefix (`C:`) or alternate data stream (`file:stream`) to be written.
 //! * **Existing files are never overwritten** unless [`Options::taken`] says so: a colliding file is auto-renamed to
 //!   `name (2).ext`, `name (3).ext`, ... Directories merge into existing directories.
-//! * Off Windows, symbolic links of zip / 7z / tar are made after all files, and only when they stay inside the destination (see
-//!   `links`). Other links, and every link on Windows, are skipped (counted in [`ExtractStats::skipped`]).
+//! * Off Windows, symbolic links of zip / 7z / tar and of a rar up to version 4 are made after all files, and only when they stay inside
+//!   the destination (see `links`). Other links, and every link on Windows, are skipped (counted in [`ExtractStats::skipped`]).
 //! * File times are restored from the entry time. Directory times are not. The created time
 //!   takes the entry time too since a plain archive entry carries no true created time and
 //!   Windows would otherwise stamp the extraction moment.
-//! * Off Windows, the Unix permissions of zip / 7z / tar are restored too, within the umask and without the set-uid, set-gid and
-//!   sticky bits; a folder that was there keeps its own. Those of a rar are not set: rarchive does not say which system made it, so a
-//!   Unix mode can't be told from Windows attributes.
+//! * Off Windows, the Unix permissions of zip / 7z / tar / rar are restored too, within the umask and without the set-uid, set-gid and
+//!   sticky bits; a folder that was there keeps its own.
 //! * On the Mac, everything written gets the download mark of the archive, when it has one (see `quarantine`).
 
 mod names;
@@ -1607,7 +1606,7 @@ fn extract_zip(
         if a.needs_password() {
             a.verify_password().map_err(own::map_err)?;
         }
-        return own::extract(a, dest, &Only::new(opts), progress, cancelled);
+        return own::extract(a, false, dest, &Only::new(opts), progress, cancelled);
     }
     let mut za = zip::ZipArchive::new(BufReader::new(open_source(archive)?)).context(crate::tr::tr("Zip dosyası okunamadı"))?;
     let names = names::Names::of_zip(&mut za);
@@ -1714,7 +1713,7 @@ fn extract_7z(
         if a.needs_password() {
             a.verify_password().map_err(own::map_err)?;
         }
-        return own::extract(a, dest, &Only::new(opts), progress, cancelled);
+        return own::extract(a, false, dest, &Only::new(opts), progress, cancelled);
     }
     let ar = open_7z_archive(archive, opts)?;
     let encrypted = sz_is_encrypted(&ar);
