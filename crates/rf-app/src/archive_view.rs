@@ -1150,41 +1150,82 @@ mod tests {
         }
     }
 
-    /// (issue 5201) A Chinese zip on a PC of another region: listed, extracted and edited under its real names.
-    #[test]
-    fn a_chinese_zip_shows_its_names_in_any_region() {
+    /// A zip whose names are these bytes, without the UTF-8 flag; a name that ends in a slash is a folder.
+    fn coded_zip(names: &[&[u8]]) -> Vec<u8> {
         use std::io::Write as _;
-        crate::i18n::set(crate::i18n::Lang::En);
-        let dir = std::env::temp_dir().join(format!("rf-gbk-zip-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let zip = dir.join("old.zip");
-        // the names are written as letters of the same length, then changed to GBK in the file: 迁移/, 迁移/会议记录.txt, 照片.txt
-        let gbk: [(&str, &[u8]); 3] = [
-            ("aaaa/", b"\xC7\xA8\xD2\xC6/"),
-            ("aaaa/bbbbbbbb.txt", b"\xC7\xA8\xD2\xC6/\xBB\xE1\xD2\xE9\xBC\xC7\xC2\xBC.txt"),
-            ("cccc.txt", b"\xD5\xD5\xC6\xAC.txt"),
-        ];
+        // the names are written as letters of the same length, then changed in the file
+        let letters: Vec<String> = names
+            .iter()
+            .zip('a'..)
+            .map(|(n, c)| if n.ends_with(b"/") { format!("{}/", c.to_string().repeat(n.len() - 1)) } else { c.to_string().repeat(n.len()) })
+            .collect();
         let mut w = rf_archive::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        w.add_directory(gbk[0].0, rf_archive::SimpleFileOptions::default()).unwrap();
-        for (name, _) in &gbk[1..] {
-            w.start_file(*name, rf_archive::SimpleFileOptions::default()).unwrap();
-            w.write_all(b"1").unwrap();
+        for name in &letters {
+            if name.ends_with('/') {
+                w.add_directory(name.as_str(), rf_archive::SimpleFileOptions::default()).unwrap();
+            } else {
+                w.start_file(name.as_str(), rf_archive::SimpleFileOptions::default()).unwrap();
+                w.write_all(b"1").unwrap();
+            }
         }
         let mut bytes = w.finish().unwrap().into_inner();
-        for (from, to) in gbk.iter().rev() {
+        for (from, to) in letters.iter().zip(names) {
             for at in 0..bytes.len() - from.len() {
                 if bytes[at..].starts_with(from.as_bytes()) {
                     bytes[at..at + to.len()].copy_from_slice(to);
                 }
             }
         }
-        std::fs::write(&zip, bytes).unwrap();
-        let listed = || {
-            let mut v: Vec<String> = rf_archive::list(&zip).unwrap().into_iter().map(|e| e.path.trim_end_matches('/').to_string()).collect();
-            v.sort();
-            v
-        };
-        assert_eq!(listed(), ["照片.txt", "迁移", "迁移/会议记录.txt"]);
+        bytes
+    }
+
+    /// The archive's paths, sorted, folders without their slash.
+    fn listed(zip: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = rf_archive::list(zip).unwrap().into_iter().map(|e| e.path.trim_end_matches('/').to_string()).collect();
+        v.sort();
+        v
+    }
+
+    /// (PR 5974) 表, ソ, 功 and 許 have a backslash as their second byte, which the reader takes for a folder's slash.
+    #[test]
+    fn a_letter_with_a_backslash_in_it_is_no_folder() {
+        crate::i18n::set(crate::i18n::Lang::En);
+        let dir = std::env::temp_dir().join(format!("rf-backslash-zip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("old.zip");
+        // Shift-JIS: 表/, 表/ソース一覧.txt, 予定表.txt; Big5: 功課/, 功課/許可說明.txt, 成功.txt
+        let japanese: [&[u8]; 3] = [b"\x95\x5C/", b"\x95\x5C/\x83\x5C\x81\x5B\x83\x58\x88\xEA\x97\x97.txt", b"\x97\x5C\x92\xE8\x95\x5C.txt"];
+        let chinese: [&[u8]; 3] = [b"\xA5\x5C\xBD\xD2/", b"\xA5\x5C\xBD\xD2/\xB3\x5C\xA5\x69\xBB\xA1\xA9\xFA.txt", b"\xA6\xA8\xA5\x5C.txt"];
+        for (names, folder, inside, beside) in
+            [(japanese, "表", "ソース一覧.txt", "予定表.txt"), (chinese, "功課", "許可說明.txt", "成功.txt")]
+        {
+            std::fs::write(&zip, coded_zip(&names)).unwrap();
+            let mut want = vec![folder.to_string(), format!("{folder}/{inside}"), beside.to_string()];
+            want.sort();
+            assert_eq!(listed(&zip), want);
+
+            let out = dir.join(folder);
+            rf_archive::extract(&zip, &out, &mut |_| {}, &|| false).unwrap();
+            assert!(out.join(folder).join(inside).is_file() && out.join(beside).is_file());
+
+            rf_archive::delete(&zip, &[beside.to_string()], &Default::default(), &mut |_| {}, &|| false).unwrap();
+            want.retain(|n| n != beside);
+            assert_eq!(listed(&zip), want);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (issue 5201) A Chinese zip on a PC of another region: listed, extracted and edited under its real names.
+    #[test]
+    fn a_chinese_zip_shows_its_names_in_any_region() {
+        crate::i18n::set(crate::i18n::Lang::En);
+        let dir = std::env::temp_dir().join(format!("rf-gbk-zip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("old.zip");
+        // GBK: 迁移/, 迁移/会议记录.txt, 照片.txt
+        let gbk: [&[u8]; 3] = [b"\xC7\xA8\xD2\xC6/", b"\xC7\xA8\xD2\xC6/\xBB\xE1\xD2\xE9\xBC\xC7\xC2\xBC.txt", b"\xD5\xD5\xC6\xAC.txt"];
+        std::fs::write(&zip, coded_zip(&gbk)).unwrap();
+        assert_eq!(listed(&zip), ["照片.txt", "迁移", "迁移/会议记录.txt"]);
 
         let out = dir.join("out");
         rf_archive::extract(&zip, &out, &mut |_| {}, &|| false).unwrap();
@@ -1192,7 +1233,7 @@ mod tests {
 
         // one short name is left, too little to guess from: the edit has stored it as it was read
         rf_archive::delete(&zip, &["迁移".to_string()], &Default::default(), &mut |_| {}, &|| false).unwrap();
-        assert_eq!(listed(), ["照片.txt"]);
+        assert_eq!(listed(&zip), ["照片.txt"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
