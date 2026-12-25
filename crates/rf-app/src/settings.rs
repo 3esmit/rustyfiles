@@ -46,10 +46,6 @@ impl SettingsExt for Settings {
         crate::background::sync_tray(self.run_in_background, self.hide_tray_icon);
         crate::background::sync_explorer_catch(self.catch_explorer_windows);
         crate::cursor_blur::sync(self);
-        // (the file the dialog DLL reads is written at the start too: the built-ins live in rustyfiles, not in the DLL, so a fresh install keeps its defaults before any switch is changed: issue 3325)
-        if !crate::background::DOCK_PROCESS.load(Ordering::Relaxed) {
-            crate::picker::mirror_windows_apps(self.dialog_windows_apps.clone(), self.dialog_windows_off.clone());
-        }
         crate::themes::set(&self.theme_folder);
         rf_win::thumb_disk::configure(
             local_data_dir().map(|d| d.join("thumbcache")),
@@ -346,7 +342,6 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let directlook_reload = window_changed
         || s.run_in_background != old.run_in_background
         || s.hide_tray_icon != old.hide_tray_icon;
-    // the dialog DLL reads its per-app list from a file of its own (issue 371)
     // the dialog DLL reads its per-app list from a file of its own (issue 371; the built-in switch-offs of issue 3325 ride along)
     if s.dialog_windows_apps != old.dialog_windows_apps || s.dialog_windows_off != old.dialog_windows_off {
         crate::picker::mirror_windows_apps(s.dialog_windows_apps.clone(), s.dialog_windows_off.clone());

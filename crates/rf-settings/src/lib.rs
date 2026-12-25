@@ -1538,8 +1538,7 @@ pub struct Settings {
     pub dialog_windows_apps: Vec<String>,
     /// Built-in programs turned off again (lower-case names, issue 3325): the ones in
     /// `rf_dialog::proto::BUILT_IN_WINDOWS_APPS` that keep Windows' dialog by default, but that this user asked to get the rustyfiles
-    /// picker back anyway. Empty by default, so every built-in starts on Windows' dialog; what the DLL reads is the built-ins
-    /// minus this list (`picker::effective_windows_apps`).
+    /// picker back anyway. Empty by default, so every built-in starts on Windows' dialog (`picker::windows_app_lines`).
     pub dialog_windows_off: Vec<String>,
 
     /// Last window placement: [x, y, width, height, maximized (0/1)].

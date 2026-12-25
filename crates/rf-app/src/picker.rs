@@ -159,31 +159,19 @@ pub(crate) fn folder_choice(takes: bool, sel: &[(PathBuf, bool)], typed: &str, d
     }
 }
 
-/// The programs whose Open / Save windows stay Windows' own, as the file the dialog DLL reads must hold them (issue 371, and
-/// the built-in switch-offs of issue 3325): every built-in that is not switched off, plus the user's own list. In the factory's
-/// spelling for the built-ins ("firefox.exe" as written beside the reports), the user's names as they were given. A switch-off
-/// wins over a user entry for the same program: adding Firefox by hand while it is switched off must not undo the switch.
-/// Pure.
-pub(crate) fn effective_windows_apps(apps: &[String], off: &[String]) -> Vec<String> {
+/// The lines of the file the dialog DLL reads (issue 371): the user's own programs, and "!name" for a built-in one that was switched
+/// off (issue 3325). A switch-off wins over an own entry for the same program. The built-ins themselves stay in the DLL: a program that
+/// cannot work with our window is safe before rustyfiles has written anything. Pure.
+pub(crate) fn windows_app_lines(apps: &[String], off: &[String]) -> Vec<String> {
     let is_off = |a: &str| off.iter().any(|o| o.eq_ignore_ascii_case(a));
-    let mut out: Vec<String> = rustyfiles_dialog::proto::BUILT_IN_WINDOWS_APPS
-        .iter()
-        .filter(|b| !is_off(b))
-        .map(|b| b.to_string())
-        .collect();
-    for a in apps {
-        if !is_off(a) && !out.iter().any(|o| o.eq_ignore_ascii_case(a)) {
-            out.push(a.clone());
-        }
-    }
-    out
+    apps.iter().filter(|a| !is_off(a)).cloned().chain(off.iter().map(|o| format!("!{o}"))).collect()
 }
 
-/// Writes the effective list to the file the dialog DLL reads (issue 371). Off the interface's thread.
+/// Writes [`windows_app_lines`] to the file the dialog DLL reads (issue 371). Off the interface's thread.
 pub(crate) fn mirror_windows_apps(apps: Vec<String>, off: Vec<String>) {
     std::thread::spawn(move || {
         let Some(path) = rustyfiles_dialog::proto::windows_apps_path() else { return };
-        let apps = effective_windows_apps(&apps, &off);
+        let apps = windows_app_lines(&apps, &off);
         if apps.is_empty() && !path.exists() {
             return;
         }
@@ -203,6 +191,8 @@ fn use_windows_dialog(ws: &mut Workspace, window: &mut Window, cx: &mut Context<
     let key = app_key(&s.req);
     if !key.is_empty() {
         crate::settings::update(cx, move |st| {
+            // (a built-in program that was switched off goes back to Windows' dialog, issue 3325)
+            st.dialog_windows_off.retain(|o| !o.eq_ignore_ascii_case(&key));
             if !st.dialog_windows_apps.contains(&key) {
                 st.dialog_windows_apps.push(key);
                 st.dialog_windows_apps.sort();
@@ -442,25 +432,22 @@ mod pasted_text_tests {
 
 #[cfg(test)]
 mod size_tests {
-        /// Issue 3325: the effective list is the built-ins that were not switched off, plus the user's own, once each.
+    /// Issue 3325: what is written, read back as the DLL reads it.
     #[test]
-    fn the_effective_windows_apps_drop_the_switched_off_built_ins() {
-        let built: Vec<String> = rustyfiles_dialog::proto::BUILT_IN_WINDOWS_APPS.iter().map(|a| a.to_string()).collect();
-        // nothing off, nothing added: the built-ins, in the factory's spelling
-        assert_eq!(super::effective_windows_apps(&[], &[]), built);
-        // firefox switched off: gone, the rest stay
-        let off = super::effective_windows_apps(&[], &["firefox.exe".to_string()]);
-        assert!(!off.iter().any(|a| a.eq_ignore_ascii_case("firefox.exe")), "firefox must be off");
-        assert!(off.iter().any(|a| a.eq_ignore_ascii_case("dia.exe")), "the others stay");
-        // any case switches off, and a user entry already built in is not listed twice
-        let off = super::effective_windows_apps(&["FIREFOX.EXE".to_string(), "myapp.exe".to_string()], &["FireFox.exe".to_string()]);
-        assert_eq!(off.iter().filter(|a| a.eq_ignore_ascii_case("firefox.exe")).count(), 0);
-        assert!(off.iter().any(|a| a == "myapp.exe"));
-        let both = super::effective_windows_apps(&["dia.exe".to_string()], &[]);
-        assert_eq!(both.iter().filter(|a| a.eq_ignore_ascii_case("dia.exe")).count(), 1);
+    fn a_built_in_program_can_be_switched_off_and_an_own_one_added() {
+        use rustyfiles_dialog::proto::{keeps_windows_dialog, windows_apps_text};
+        let file = |apps: &[&str], off: &[&str]| {
+            let own = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+            windows_apps_text(&super::windows_app_lines(&own(apps), &own(off)))
+        };
+        assert!(keeps_windows_dialog(&file(&[], &[]), "firefox.exe"));
+        let off = file(&["myapp.exe"], &["firefox.exe"]);
+        assert!(!keeps_windows_dialog(&off, "Firefox.exe") && keeps_windows_dialog(&off, "dia.exe") && keeps_windows_dialog(&off, "MyApp.exe"));
+        // added by hand while it is switched off: the switch wins
+        assert!(!keeps_windows_dialog(&file(&["FIREFOX.EXE"], &["firefox.exe"]), "firefox.exe"));
     }
 
-#[test]
+    #[test]
     fn only_a_dialogs_pipe_is_opened() {
         assert!(super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick-1234-0-0123456789abcdef0123456789abcdef"));
         assert!(!super::is_pick_pipe(r"\\host\share\x"));
