@@ -230,6 +230,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A downloaded app keeps its execute permission, so it has to keep the mark of the download too: Gatekeeper checks only what has it.
+    #[test]
+    fn an_app_out_of_a_downloaded_zip_is_marked_like_the_zip() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("rf-mac-zip-marked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let run = |tool: &str, args: &[&str]| {
+            let o = std::process::Command::new(tool).args(args).current_dir(&d).output().unwrap();
+            (o.status.success(), String::from_utf8(o.stdout).unwrap().trim_end().to_string())
+        };
+        std::fs::create_dir_all(d.join("Some.app/Contents/MacOS")).unwrap();
+        std::fs::copy("/usr/bin/true", d.join("Some.app/Contents/MacOS/Some")).unwrap();
+        assert!(run("/usr/bin/zip", &["-qry", "dl.zip", "Some.app"]).0);
+        let mark = "0081;00000000;Safari;";
+        assert!(run("/usr/bin/xattr", &["-w", "com.apple.quarantine", mark, "dl.zip"]).0);
+        let a = Archive::open(d.join("dl.zip").display().to_string(), None).unwrap();
+        let app = || vec!["Some.app".to_string()];
+        for (to, r) in [
+            ("all", a.extract_all(d.join("all").display().to_string())),
+            ("selected", a.extract(app(), d.join("selected").display().to_string())),
+            ("preview", a.extract_for_preview(app(), d.join("preview").display().to_string())),
+        ] {
+            assert_eq!(r.unwrap(), 1, "{to}");
+            for part in ["Some.app", "Some.app/Contents", "Some.app/Contents/MacOS", "Some.app/Contents/MacOS/Some"] {
+                let at = format!("{to}/{part}");
+                assert_eq!(run("/usr/bin/xattr", &["-p", "com.apple.quarantine", &at]).1, mark, "{at}");
+            }
+            let mode = std::fs::metadata(d.join(to).join("Some.app/Contents/MacOS/Some")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o100, 0o100, "{to}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn a_selection_that_writes_nothing_is_an_error() {
         let d = std::env::temp_dir().join(format!("rf-mac-zip-nothing-{}", std::process::id()));

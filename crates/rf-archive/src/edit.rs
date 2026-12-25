@@ -470,6 +470,8 @@ fn rewrite(
             Ok(Info { removed: 0, mapped: 0, archive_bytes: fs::metadata(archive).map(|m| m.len()).unwrap_or(0) })
         }
         Ok(n) => {
+            // (a changed download is still one: what is extracted from it is marked by it)
+            super::quarantine::path(&super::quarantine::of(archive), &part);
             if let Err(e) = fs::rename(&part, archive) {
                 let _ = fs::remove_file(&part);
                 return Err(anyhow::Error::new(e).context(crate::tr::tr("Arşiv güncellenemedi: {path}").replace("{path}", &archive.display().to_string())));

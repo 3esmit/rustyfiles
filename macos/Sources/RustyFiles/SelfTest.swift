@@ -666,6 +666,7 @@ enum SelfTest {
     /// APFS image, so its move removes the source, and a copy of it back passes Check copies.
     private static func links(_ root: URL, then done: @escaping () -> Void) {
         let fm = FileManager.default
+        archiveLinks(root)
         let src = root.appendingPathComponent("links")
         try? fm.createDirectory(at: src, withIntermediateDirectories: true)
         fm.createFile(atPath: src.appendingPathComponent("f.txt").path, contents: Data("f".utf8))
@@ -696,6 +697,35 @@ enum SelfTest {
                 done()
             }
         }
+    }
+
+    /// 13b. links and permissions out of an archive: one link leads to a file beside it, one out of the folder.
+    private static func archiveLinks(_ root: URL) {
+        let fm = FileManager.default
+        let src = root.appendingPathComponent("packed"), zip = root.appendingPathComponent("packed.zip"), out = root.appendingPathComponent("unpacked")
+        try? fm.createDirectory(at: src, withIntermediateDirectories: true)
+        fm.createFile(atPath: src.appendingPathComponent("run.sh").path, contents: Data("ok".utf8), attributes: [.posixPermissions: 0o755])
+        try? fm.createSymbolicLink(atPath: src.appendingPathComponent("in").path, withDestinationPath: "run.sh")
+        try? fm.createSymbolicLink(atPath: src.appendingPathComponent("out").path, withDestinationPath: "/etc/hosts")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        p.arguments = ["-qry", zip.path, "packed"]
+        p.currentDirectoryURL = root
+        try? p.run()
+        p.waitUntilExit()
+        _ = try? Archive.open(path: zip.path, password: nil).extractAll(dest: out.path)
+        let made = out.appendingPathComponent("packed")
+        func leads(_ name: String) -> String? { try? fm.destinationOfSymbolicLink(atPath: made.appendingPathComponent(name).path) }
+        check(leads("in") == "run.sh" && leads("out") == nil, "a link in an archive is made, one that leads outside is left out")
+        check(fm.isExecutableFile(atPath: made.appendingPathComponent("run.sh").path), "a script out of an archive can still be run")
+        // a downloaded archive, and a drag of one file out of it
+        let mark = "0081;00000000;Safari;", dragged = root.appendingPathComponent("dragged.sh")
+        setxattr(zip.path, "com.apple.quarantine", mark, mark.utf8.count, 0, 0)
+        guard let arc = try? Archive.open(path: zip.path, password: nil) else { return check(false, "a downloaded archive opens") }
+        let promise = ArchiveDrag.provider(arc, inner: "packed/run.sh", isDir: false)
+        ArchivePromises.shared.filePromiseProvider(promise, writePromiseTo: dragged) { _ in }
+        check(fm.isExecutableFile(atPath: dragged.path) && getxattr(dragged.path, "com.apple.quarantine", nil, 0, 0, 0) == mark.utf8.count,
+              "a script dragged out of a downloaded archive is marked as a download too")
     }
 
     /// 14. a folder can't be put inside itself by another spelling of the way in (issue 759):

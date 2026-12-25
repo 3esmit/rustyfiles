@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 
-use super::{Cancelled, ExtractStats, PasswordError, Progress, names, parwrite, sanitize, timeconv};
+use super::{Cancelled, ExtractStats, PasswordError, Progress, links, names, parwrite, quarantine, sanitize, timeconv};
 
 /// rarchive's password answers as [`PasswordError`]; anything else as a message for the user.
 pub(crate) fn map_err(e: rarchive::Error) -> anyhow::Error {
@@ -89,6 +89,9 @@ struct Shared<'a> {
     /// in there. See [`Shared::hold`].
     reporting: AtomicU64,
     born: std::time::Instant,
+    links: Mutex<links::Links>,
+    /// The folders of the archive that were not in `dest` before: only these get their permissions.
+    new_dirs: std::collections::HashSet<PathBuf>,
 }
 
 /// A progress callback that has not come back for this long is holding the work: the card was paused (issue 5267).
@@ -121,11 +124,14 @@ struct DiskSink<'a> {
     /// Solid archives: small members are collected in `small` and written by the pool.
     pool: Option<&'a parwrite::ParWriter>,
     small: Option<SmallFile>,
+    /// A link being read: its path and what it points to.
+    link: Option<(PathBuf, Vec<u8>)>,
 }
 
 struct SmallFile {
     wanted: PathBuf,
     mtime: Option<std::time::SystemTime>,
+    mode: Option<u32>,
     data: Vec<u8>,
 }
 
@@ -135,6 +141,7 @@ struct OpenFile {
     /// The file it takes the place of once it is whole (`crate::Taken::Replace`).
     over: Option<PathBuf>,
     mtime: Option<std::time::SystemTime>,
+    mode: Option<u32>,
     written: u64,
 }
 
@@ -227,9 +234,14 @@ impl rarchive::Sink for DiskSink<'_> {
             return Ok(false);
         }
         if e.is_link {
+            if links::is_link(e.attributes) && links::can_make(e.size) {
+                self.link = Some((rel, Vec::new()));
+                return Ok(true);
+            }
             self.sh.stats.lock().unwrap().skipped += 1;
             return Ok(false);
         }
+        let mode = links::mode_of(e.attributes);
         let at = {
             let mut relinked = self.sh.relinked.lock().unwrap_or_else(|p| p.into_inner());
             match crate::unlinked(self.sh.dest, &rel, e.is_dir, &mut relinked) {
@@ -242,19 +254,22 @@ impl rarchive::Sink for DiskSink<'_> {
         };
         let (wanted, over) = self.sh.only.settle(&rel, self.sh.dest.join(&at));
         if e.is_dir {
-            std::fs::create_dir_all(&wanted)
+            quarantine::create_dir_all(&self.sh.mark, &wanted)
                 .map_err(|x| self.fail(anyhow::Error::new(x).context(crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &wanted.display().to_string()))))?;
+            if self.sh.new_dirs.contains(&rel) && let Ok(made) = File::open(&wanted) {
+                links::set_mode(&made, mode);
+            }
             self.sh.stats.lock().unwrap().dirs += 1;
             return Ok(false);
         }
         // the pool only makes new files: one that takes another's place is written below
         if self.pool.is_some() && !over && e.size <= parwrite::SMALL {
             *self.sh.current.lock().unwrap() = name;
-            self.small = Some(SmallFile { wanted, mtime: mtime(e), data: Vec::with_capacity(e.size as usize) });
+            self.small = Some(SmallFile { wanted, mtime: mtime(e), mode, data: Vec::with_capacity(e.size as usize) });
             return Ok(true);
         }
         if let Some(parent) = wanted.parent() {
-            std::fs::create_dir_all(parent)
+            quarantine::create_dir_all(&self.sh.mark, parent)
                 .map_err(|x| self.fail(anyhow::Error::new(x).context(crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &parent.display().to_string()))))?;
         }
         // Never overwrite: pick a free name; create_new closes the race window (other
@@ -272,18 +287,21 @@ impl rarchive::Sink for DiskSink<'_> {
                 }
             }
         };
+        let mode = quarantine::file(&self.sh.mark, &file, mode);
         if target != wanted && !over {
             self.sh.stats.lock().unwrap().renamed += 1;
         }
         *self.sh.current.lock().unwrap() = name;
         let over = (over && target != wanted).then_some(wanted);
-        self.open = Some(OpenFile { w: BufWriter::with_capacity(1 << 20, file), target, over, mtime: mtime(e), written: 0 });
+        self.open = Some(OpenFile { w: BufWriter::with_capacity(1 << 20, file), target, over, mtime: mtime(e), mode, written: 0 });
         Ok(true)
     }
 
     fn data(&mut self, b: &[u8]) -> io::Result<()> {
         self.check_cancel()?;
-        if let Some(s) = self.small.as_mut() {
+        if let Some((_, to)) = self.link.as_mut() {
+            to.extend_from_slice(b);
+        } else if let Some(s) = self.small.as_mut() {
             s.data.extend_from_slice(b);
         } else if let Some(o) = self.open.as_mut() {
             if let Err(x) = o.w.write_all(b) {
@@ -300,8 +318,12 @@ impl rarchive::Sink for DiskSink<'_> {
     }
 
     fn end(&mut self, _: &rarchive::Entry) -> io::Result<()> {
+        if let Some((rel, to)) = self.link.take() {
+            self.sh.links.lock().unwrap().add(rel, to);
+            return Ok(());
+        }
         if let (Some(s), Some(pool)) = (self.small.take(), self.pool) {
-            return pool.submit(s.wanted, s.data, s.mtime).map_err(|x| self.fail(x));
+            return pool.submit(s.wanted, s.data, s.mtime, s.mode).map_err(|x| self.fail(x));
         }
         let Some(o) = self.open.take() else { return Ok(()) };
         // flush + close (+ the antivirus scan) at normal priority; `file` drops before this
@@ -319,6 +341,7 @@ impl rarchive::Sink for DiskSink<'_> {
             timeconv::set_created(&file, t);
             let _ = file.set_modified(t);
         }
+        links::set_mode(&file, o.mode);
         drop(file);
         if let Some(Err(x)) = o.over.map(|old| crate::put_over(&target, &old)) {
             let _ = std::fs::remove_file(&target);
@@ -384,6 +407,8 @@ mod hold_tests {
             relinked: Default::default(),
             reporting: Default::default(),
             born: Instant::now() - Duration::from_secs(10),
+            links: Default::default(),
+            new_dirs: Default::default(),
         }
     }
 
@@ -444,8 +469,13 @@ pub(crate) fn extract(
     let names = names::Names::of(&a);
     // Validate every name before writing anything.
     let (mut total, mut small) = (0u64, 0usize);
+    let mut new_dirs = std::collections::HashSet::new();
     for e in a.entries() {
         let rel = sanitize(&names.of_entry(e))?;
+        // looked at before the first write: the writers make the folders of their files too, in any order
+        if e.is_dir && links::mode_of(e.attributes).is_some() && let Some(r) = rel.as_deref() && std::fs::symlink_metadata(dest.join(r)).is_err() {
+            new_dirs.insert(r.to_path_buf());
+        }
         if !e.is_dir && rel.as_deref().is_some_and(|r| only.wants(r)) {
             total += e.size;
             small += (e.size <= parwrite::SMALL) as usize;
@@ -485,6 +515,8 @@ pub(crate) fn extract(
         relinked: Mutex::new(std::collections::HashMap::new()),
         reporting: AtomicU64::new(0),
         born: std::time::Instant::now(),
+        links: Mutex::default(),
+        new_dirs,
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
         let current = sh.current.lock().unwrap().clone();
@@ -498,7 +530,7 @@ pub(crate) fn extract(
         let (tx, rx) = std::sync::mpsc::channel();
         let (a, sh) = (&a, &sh);
         s.spawn(move || {
-            let mut r = a.extract_parallel(rarchive::threads(), || DiskSink { sh, open: None, pool: pool.as_ref(), small: None });
+            let mut r = a.extract_parallel(rarchive::threads(), || DiskSink { sh, open: None, pool: pool.as_ref(), small: None, link: None });
             if let Some(pool) = pool {
                 if r.is_err() {
                     pool.abandon();
@@ -539,6 +571,8 @@ pub(crate) fn extract(
     }
     *sh.current.lock().unwrap() = String::new();
     report(progress, &sh);
-    Ok(sh.stats.into_inner().unwrap())
+    let mut stats = sh.stats.into_inner().unwrap();
+    sh.links.into_inner().unwrap().make(dest, only, &sh.mark, &mut sh.relinked.into_inner().unwrap(), &mut stats)?;
+    Ok(stats)
 }
 
