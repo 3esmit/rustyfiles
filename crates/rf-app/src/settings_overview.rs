@@ -14,7 +14,7 @@ use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
 
 use crate::settings::{self, Settings};
 use crate::settings_nav::{Place, Sub};
-use crate::settings_view::{button, mark_found, open_place, path_text, shell};
+use crate::settings_view::{WORDS_MIN, button, mark_found, open_place, path_text, shell};
 use crate::t;
 use crate::theme::{self, Palette};
 
@@ -172,16 +172,20 @@ fn row(p: &Palette, title: String, line: String, right: Vec<AnyElement>) -> AnyE
                 .pl_4()
                 .pr_2()
                 .py_2()
-                .gap_3()
+                .gap_x_3()
+                .gap_y(space::SM)
                 .items_center()
+                // (as on the pages' cards, what stands at the right goes under the words when both don't fit: the taskbar layout's
+                // long value left its title one letter wide in a tile of two columns)
+                .flex_wrap()
                 .child(
                     v_flex()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(WORDS_MIN))
                         .child(div().text_sm().whitespace_normal().child(title))
                         .when(!line.is_empty(), |d| d.child(typography::CAPTION.apply(div()).whitespace_normal().text_color(p.text_secondary).child(line))),
                 )
-                .children(right),
+                .child(h_flex().flex_shrink_0().max_w_full().ml_auto().gap_3().items_center().children(right)),
         )
         .into_any_element()
 }
@@ -208,7 +212,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 return None;
             }
             let (value, control) = value_and_control(t.id, p, s, cx);
-            let mut right: Vec<AnyElement> = control.into_iter().map(|c| div().flex_shrink_0().child(c).into_any_element()).collect();
+            let mut right: Vec<AnyElement> = control.into_iter().map(|c| div().min_w_0().child(c).into_any_element()).collect();
             right.push(go_button(p, ("ov-go", i), sub, mark));
             Some(row(p, title, value, right))
         })
