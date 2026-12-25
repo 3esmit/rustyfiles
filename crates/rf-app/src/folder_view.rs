@@ -8044,12 +8044,38 @@ impl FolderView {
         // the mark of a compared split tab (Shift+F2) in the cell's own space, beside the name: in a corner it covered the name or
         // the picture (issue 1889). Only a Photos picture, which fills its whole cell, keeps it in the corner (see `finish_cell`).
         let mark = g.compare_marks.as_ref().and_then(|m| self.compare_mark_of(m, ei)).map(|m| compare::badge(m, vi));
-        let beside_name = |label: AnyElement, mark: Option<Stateful<Div>>| -> AnyElement {
-            match mark {
-                // (the name's own width, so that the mark and the name are centred together under the picture)
-                Some(m) => h_flex().w_full().justify_center().items_start().child(m.mt(px(1.))).child(div().flex_shrink_1().min_w_0().child(label)).into_any_element(),
-                None => label,
+        // OneDrive & co.: the sync state beside a tile's name, as File Explorer shows it in its icon views (issue 1745: once an
+        // online-only picture is no longer faded, this is what tells it from a downloaded one). The states of the Status column.
+        let sync_mark = {
+            use rf_core::sortkeys::{SYNC_ALWAYS_HERE, SYNC_AVAILABLE, SYNC_ONLINE_ONLY, sync_rank};
+            let state = match sync_rank(e) {
+                SYNC_ONLINE_ONLY => Some((L::Cloud, p.accent, t!("Yalnızca çevrimiçi"))),
+                SYNC_ALWAYS_HERE => Some((L::CircleCheck, gpui::rgb(0x2EA043).into(), t!("Her zaman bu cihazda"))),
+                SYNC_AVAILABLE => Some((L::CircleCheck, p.text_tertiary, t!("Bu cihazda kullanılabilir"))),
+                _ => None,
+            };
+            state.map(|(icon_name, color, tip)| {
+                div()
+                    .id(("tile-sync", vi))
+                    .flex_shrink_0()
+                    .px_0p5()
+                    .child(Icon::new(icon_name).size(icon::SM).text_color(color))
+                    .tooltip(move |_, cx| rf_ui::tooltip::label(tip.clone(), cx))
+            })
+        };
+        let beside_name = |label: AnyElement, mark: Option<Stateful<Div>>, sync: Option<Stateful<Div>>| -> AnyElement {
+            if mark.is_none() && sync.is_none() {
+                return label;
             }
+            // (the name's own width, so that the marks and the name are centred together under the picture)
+            h_flex()
+                .w_full()
+                .justify_center()
+                .items_start()
+                .children(mark.map(|m| m.mt(px(1.))))
+                .children(sync.map(|m| m.mt(px(1.))))
+                .child(div().flex_shrink_1().min_w_0().child(label))
+                .into_any_element()
         };
         // Settings › "Show checkboxes when selecting items" in every layout, not only Details (issues 650, 667)
         let show_checkboxes = cx.global::<crate::settings::Settings>().show_checkboxes;
@@ -8105,7 +8131,7 @@ impl FolderView {
             match style {
             // (compact: the 4 px around the picture, the gap under it and half the cell's padding go, see COMPACT_TILE_SAVE)
             GridStyle::Tiles if crate::settings::compact_items() => {
-                v_flex().px_1().py(px(2.)).items_center().child(div().size(visual_px).relative().flex().items_center().justify_center().child(visual).when_some(tag_dot, |d, c| d.child(crate::tags::corner_dot(c, p.card_bg)))).child(beside_name(label, mark)).children(size_line)
+                v_flex().px_1().py(px(2.)).items_center().child(div().size(visual_px).relative().flex().items_center().justify_center().child(visual).when_some(tag_dot, |d, c| d.child(crate::tags::corner_dot(c, p.card_bg)))).child(beside_name(label, mark, sync_mark)).children(size_line)
             }
             // (Photos has no tile of this kind: its pictures are `photo_cell`s, what is not a picture is drawn as Tiles)
             GridStyle::Tiles | GridStyle::Photos => v_flex()
@@ -8113,7 +8139,7 @@ impl FolderView {
                 .gap_1()
                 .items_center()
                 .child(div().size(visual_px + px(4.)).relative().flex().items_center().justify_center().child(visual).when_some(tag_dot, |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))))
-                .child(beside_name(label, mark))
+                .child(beside_name(label, mark, sync_mark))
                 .children(size_line),
             GridStyle::Cards => h_flex()
                 .px_2()
