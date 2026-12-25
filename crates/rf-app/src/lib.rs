@@ -1068,6 +1068,34 @@ fn plain_folder_launch(args: &[String]) -> Option<String> {
     (in_full && !device).then(|| path.to_string())
 }
 
+/// A folder or file named on the command line as a full path. A relative name (`.`, `..`, `Photos`) is read from the
+/// folder this launch ran in, here, before it can be handed to the running window: that window has a folder of its
+/// own, so a relative name sent there opens the wrong place or nothing (issue 5696). Options, shell names and
+/// addresses with a colon are not paths and pass through. Pure.
+fn launch_arg_path(arg: &str, cwd: Option<&std::path::Path>) -> String {
+    if arg.is_empty() || arg.contains(':') || arg.starts_with('/') || arg.starts_with('\\') || arg.starts_with('-') || !std::path::Path::new(arg).is_relative() {
+        return arg.to_string();
+    }
+    let Some(cwd) = cwd else { return arg.to_string() };
+    let mut full = cwd.to_path_buf();
+    for part in std::path::Path::new(arg).components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = full.pop();
+            }
+            std::path::Component::Normal(name) => full.push(name),
+            _ => return arg.to_string(),
+        }
+    }
+    full.to_string_lossy().into_owned()
+}
+
+/// `launch_arg_path` read from this launch's own folder.
+fn full_launch_path(arg: &str) -> String {
+    launch_arg_path(arg, std::env::current_dir().ok().as_deref())
+}
+
 /// Whether a plain folder launch is handed to the running instance before the rest of the start-up: the settings, logging, the
 /// registry upkeep and the other things this process would do only to end a moment later. Not when a copy is started for a test
 /// (`RUSTYFILES_MULTI_INSTANCE`), when rustyfiles is the default file manager (the shell then names a file to select a moment after
@@ -1098,7 +1126,7 @@ fn early_handover() -> bool {
 
 #[cfg(test)]
 mod early_handover_tests {
-    use super::{hands_over_early, plain_folder_launch};
+    use super::{hands_over_early, launch_arg_path, plain_folder_launch};
 
     fn one(a: &str) -> Vec<String> {
         vec![a.to_string()]
@@ -1137,6 +1165,19 @@ mod early_handover_tests {
         assert_eq!(plain_folder_launch(&[]), None);
         assert_eq!(plain_folder_launch(&[r"D:\a".to_string(), r"D:\b".to_string()]), None, "two folders are two tabs: the full start-up opens the rest");
         assert_eq!(plain_folder_launch(&[r"D:\a".to_string(), "--new-window".to_string()]), None);
+    }
+
+    #[test]
+    fn a_relative_launch_path_is_read_from_the_folder_it_ran_in() {
+        let cwd = std::path::Path::new("work").join("docs");
+        let cwd_text = cwd.to_string_lossy().into_owned();
+        assert_eq!(launch_arg_path(".", Some(&cwd)), cwd_text);
+        assert_eq!(launch_arg_path("..", Some(&cwd)), "work");
+        assert_eq!(launch_arg_path("photos", Some(&cwd)), cwd.join("photos").to_string_lossy().into_owned());
+        assert_eq!(launch_arg_path(".", None), ".");
+        for a in [r"D:\Photos", "shell:Downloads", "--help", r"/select,D:\a.txt", "ftp://host/dir"] {
+            assert_eq!(launch_arg_path(a, Some(&cwd)), a, "{a:?}");
+        }
     }
 
     #[test]
@@ -1592,6 +1633,8 @@ pub fn main() {
     let explicit_this_pc = win_e || arg.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(workspace::WIN_E_PLACE));
     // Win+E starting a fresh process opens where File Explorer is set to open (This PC or Home).
     let arg = if win_e { Some(workspace::win_e_place().to_string()) } else { arg };
+    // a relative folder is read from here, not from the running window it may be handed to (issue 5696)
+    let arg = arg.map(|a| full_launch_path(&a));
     // several folders on the command line (issue 125): a first one that is gone (moved, renamed) is passed over, not handed to Explorer
     // with its error, and the first one that is there opens instead; `first_taken` is how many arguments that used up
     let mut first_taken = 1;
@@ -1600,7 +1643,7 @@ pub fn main() {
             let later = std::env::args()
                 .enumerate()
                 .skip(2)
-                .map(|(i, x)| (i, decode_file_uri_arg(x.trim().trim_matches('"'))))
+                .map(|(i, x)| (i, full_launch_path(&decode_file_uri_arg(x.trim().trim_matches('"')))))
                 .find(|(_, x)| !x.is_empty() && !x.starts_with("--") && is_dir_bounded(PathBuf::from(x), std::time::Duration::from_secs(2)) == Some(true));
             match later {
                 Some((i, x)) => {
@@ -1620,6 +1663,7 @@ pub fn main() {
     let dashed_select = all_args.first().is_some_and(|a| a.eq_ignore_ascii_case("--select") || a.to_ascii_lowercase().starts_with("--select="));
     let mut select = {
         select_arg(&all_args)
+            .map(|file| full_launch_path(&file))
             // bounded like the folder check below: an offline share must not hold the window
             .filter(|file| {
                 PathBuf::from(file)
@@ -1781,7 +1825,7 @@ pub fn main() {
     let more_folders: Vec<String> = if matches!(start, Some(Location::Path(_))) && select.is_none() {
         std::env::args()
             .skip(first_taken + 1)
-            .map(|a| a.trim().trim_matches('"').to_string())
+            .map(|a| full_launch_path(a.trim().trim_matches('"')))
             .filter(|a| !a.is_empty() && !a.starts_with("--"))
             .collect()
     } else {
