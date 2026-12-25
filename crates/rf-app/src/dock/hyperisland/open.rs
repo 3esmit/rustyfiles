@@ -1,24 +1,37 @@
 //! A notice can name an item to select or an address for its own installed program.
-//! Nothing here runs on receipt of the line or on the Dock's interface thread.
+//! Check each button off the Dock's thread after acceptance and again on the click.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rf_win::dock::hyperisland::notice::{Notice, Target};
+use rf_win::dock::hyperisland::notice::{Action, Notice, Target, Verb};
 
-pub(super) fn follow(notice: Notice) {
+fn file_or_folder(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() || m.is_dir())
+}
+
+fn executable(path: &Path) -> bool {
+    path.is_absolute() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+pub(super) fn available(app: &str, action: &Action) -> bool {
+    action.target(app, file_or_folder, |id| crate::addons::program(id).is_some_and(|p| executable(&p))).is_some()
+}
+
+pub(super) fn follow(notice: Notice, action: Option<Action>) {
     let mut program = None;
-    let target = notice.target(
-        |p| p.metadata().is_ok_and(|m| m.is_file() || m.is_dir()),
-        |id| {
-            program = crate::addons::program(id);
-            program.is_some()
-        },
-    );
+    let installed = |id: &str| {
+        program = crate::addons::program(id);
+        program.is_some()
+    };
+    let target = match &action {
+        Some(a) => a.target(&notice.app, file_or_folder, installed),
+        None => notice.target(file_or_folder, installed),
+    };
     match target {
         Some(Target::Select(path)) => select(path),
-        Some(Target::Address(address)) => {
-            if let Some(mut cmd) = program.and_then(|exe| address_command(exe, address)) {
+        Some(Target::Address(verb, address)) => {
+            if let Some(mut cmd) = program.and_then(|exe| address_command(exe, verb, address)) {
                 let _ = cmd.spawn();
             }
         }
@@ -26,13 +39,13 @@ pub(super) fn follow(notice: Notice) {
     }
 }
 
-fn address_command(exe: PathBuf, address: &str) -> Option<Command> {
+fn address_command(exe: PathBuf, verb: Verb, address: &str) -> Option<Command> {
     // Even a damaged installation record must never send an address through a batch interpreter.
-    if !exe.is_absolute() || !exe.extension()?.eq_ignore_ascii_case("exe") {
+    if !executable(&exe) {
         return None;
     }
     let mut cmd = Command::new(exe);
-    cmd.arg("--open").arg(address);
+    cmd.arg(match verb { Verb::Open => "--open", Verb::Copy => "--copy" }).arg(address);
     Some(cmd)
 }
 
@@ -75,11 +88,13 @@ mod tests {
     fn the_address_is_a_single_argument_even_with_quotes_and_switches() {
         let exe = Path::new(r"C:\add ons\hypersnip.exe");
         let address = r#"hypersnip:show "a b" --other & more"#;
-        let cmd = address_command(exe.into(), address).unwrap();
-        assert_eq!(cmd.get_program(), exe.as_os_str());
-        assert!(cmd.get_args().eq([OsStr::new("--open"), OsStr::new(address)]));
+        for (verb, flag) in [(Verb::Copy, "--copy"), (Verb::Open, "--open")] {
+            let cmd = address_command(exe.into(), verb, address).unwrap();
+            assert_eq!(cmd.get_program(), exe.as_os_str());
+            assert!(cmd.get_args().eq([OsStr::new(flag), OsStr::new(address)]));
+        }
         for bad in [r"C:\test.cmd", r"C:\test.bat", "hypersnip.exe"] {
-            assert!(address_command(bad.into(), address).is_none());
+            assert!(address_command(bad.into(), Verb::Copy, address).is_none());
         }
     }
 

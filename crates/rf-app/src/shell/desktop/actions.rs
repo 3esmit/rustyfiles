@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use futures::channel::oneshot;
-use gpui_kit::*;
+use gpui::*;
 use rf_core::Location;
 use rf_core::desktop::items::{ItemId, Origin};
 use rf_core::desktop::virtuals::VirtualKind;
@@ -230,7 +230,7 @@ impl DesktopView {
         .detach();
     }
 
-    fn make_links(&mut self, targets: Vec<PathBuf>, dir: PathBuf, style: Style, at: Option<(i32, i32)>, cx: &mut Context<Self>) {
+    pub(super) fn make_links(&mut self, targets: Vec<PathBuf>, dir: PathBuf, style: Style, at: Option<(i32, i32)>, cx: &mut Context<Self>) {
         let (tx, rx) = oneshot::channel::<Vec<PathBuf>>();
         let word = t!("Kısayol").to_string();
         let spawned = std::thread::Builder::new().name("rf-op-shortcuts".into()).spawn(move || {
@@ -238,7 +238,8 @@ impl DesktopView {
             let mut made = Vec::new();
             for target in targets {
                 let Some(name) = target.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-                let file = links::unique(&links::base_name(&name, style, &word), |n| dir.join(n).exists());
+                let base = crate::ops::short_shortcut_name(&target).unwrap_or_else(|| links::base_name(&name, style, &word));
+                let file = links::unique(&base, |n| dir.join(n).exists());
                 let link = dir.join(file);
                 match rf_win::shortcut::create(&link, &target) {
                     Ok(()) => made.push(link),
@@ -317,6 +318,13 @@ impl DesktopView {
         if let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) {
             // (the folder view's path: inalterm when it is the terminal chosen, off the UI thread; a Discord report, 2026-12-19)
             crate::ctx_menu::open_terminal(dir);
+        }
+    }
+
+    /// "Open in terminal as administrator" on the desktop's empty space.
+    pub(super) fn open_terminal_admin_here(&mut self) {
+        if let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) {
+            crate::ctx_menu::open_terminal_admin(dir);
         }
     }
 

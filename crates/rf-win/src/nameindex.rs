@@ -268,12 +268,15 @@ fn flags_of(a: u32, tag: u32) -> u8 {
     }
     if a & attrs::REPARSE_POINT != 0 {
         f |= REPARSE;
-        // A cloud sync folder (OneDrive, Proton Drive, pCloud, …: the Windows Cloud Files API
-        // reparse tags 0x9000xxxx) is a reparse point whose files are all there — its name
+        // A cloud sync folder (OneDrive, Proton Drive, pCloud, ...: the Windows Cloud Files API
+        // reparse tags 0x9000_X01A) is a reparse point whose files are all there - its name
         // records are local metadata, and walking it is how its files get into the index at
         // all (issue 885). It is told from a junction or a symlink by the tag, which the walk
-        // reads (dwReserved0 of WIN32_FIND_DATAW, ReparseTag of FILE_ID_BOTH_DIR_INFO).
-        if tag & 0xF000_0000 == 0x9000_0000 {
+        // reads (dwReserved0 of WIN32_FIND_DATAW, ReparseTag of FILE_ID_BOTH_DIR_INFO). The
+        // match is the exact Cloud Files family, as in listing.rs: the wider 0x9000xxxx also
+        // took in Windows Sandbox's base image (0x9000_1018), and walking that leaks kernel
+        // handles in wcifs.sys until the machine is restarted (issue 5489).
+        if tag & !0x0000_F000 == 0x9000_001A {
             f |= CLOUD;
         }
     }
@@ -314,9 +317,15 @@ fn list(dir: &Path) -> Listing {
         if name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16] {
             return;
         }
-        let s = String::from_utf16_lossy(name);
-        out.names.extend_from_slice(s.as_bytes());
-        out.lens.push(s.len().min(u16::MAX as usize) as u16);
+        // (UTF-8 straight from UTF-16, with the same replacement for unpaired surrogates as
+        // String::from_utf16_lossy, without a String allocation per entry)
+        let start = out.names.len();
+        for c in char::decode_utf16(name.iter().copied()) {
+            let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+            let mut buf = [0u8; 4];
+            out.names.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
+        out.lens.push((out.names.len() - start).min(u16::MAX as usize) as u16);
         out.flags.push(flags_of(attrs, tag));
         out.ids.push(id);
     };
@@ -468,38 +477,47 @@ fn list_with_ids(dir: &Path, push: &mut impl FnMut(&[u16], u32, u32, u64)) -> Op
     };
     let w = crate::wide::long_path(dir);
     let h = unsafe { CreateFileW(windows::core::PCWSTR(w.as_ptr()), GENERIC_READ.0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, None) }.ok()?;
-    // u64 elements: the records hold 8-byte fields
-    let mut buf = vec![0u64; 8 * 1024];
-    let bytes = buf.len() * 8;
-    let mut first = true;
-    let ok;
-    loop {
-        let class = if first { FileIdExtdDirectoryRestartInfo } else { FileIdExtdDirectoryInfo };
-        if unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr() as *mut _, bytes as u32) }.is_err() {
-            // ERROR_NO_MORE_FILES ends a listing; anything on the first call means "not here"
-            ok = !first;
-            break;
+    // u64 elements: the records hold 8-byte fields. One buffer per worker thread instead of 64 KB
+    // zeroed and freed for every folder of a walk.
+    thread_local! {
+        static LIST_BUF: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    LIST_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < 8 * 1024 {
+            buf.resize(8 * 1024, 0);
         }
-        first = false;
-        let base = buf.as_ptr() as *const u8;
-        let mut off = 0usize;
+        let bytes = buf.len() * 8;
+        let mut first = true;
+        let ok;
         loop {
-            let info = unsafe { &*(base.add(off) as *const FILE_ID_EXTD_DIR_INFO) };
-            let name = unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), info.FileNameLength as usize / 2) };
-            // on NTFS the file id is the file record number in the first 8 bytes, what the
-            // change journal names; the last 8 are the sequence, which the journal leaves out
-            let id = u64::from_le_bytes(info.FileId.Identifier[0..8].try_into().unwrap());
-            push(name, info.FileAttributes, info.ReparsePointTag, id);
-            if info.NextEntryOffset == 0 {
+            let class = if first { FileIdExtdDirectoryRestartInfo } else { FileIdExtdDirectoryInfo };
+            if unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr() as *mut _, bytes as u32) }.is_err() {
+                // ERROR_NO_MORE_FILES ends a listing; anything on the first call means "not here"
+                ok = !first;
                 break;
             }
-            off += info.NextEntryOffset as usize;
+            first = false;
+            let base = buf.as_ptr() as *const u8;
+            let mut off = 0usize;
+            loop {
+                let info = unsafe { &*(base.add(off) as *const FILE_ID_EXTD_DIR_INFO) };
+                let name = unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), info.FileNameLength as usize / 2) };
+                // on NTFS the file id is the file record number in the first 8 bytes, what the
+                // change journal names; the last 8 are the sequence, which the journal leaves out
+                let id = u64::from_le_bytes(info.FileId.Identifier[0..8].try_into().unwrap());
+                push(name, info.FileAttributes, info.ReparsePointTag, id);
+                if info.NextEntryOffset == 0 {
+                    break;
+                }
+                off += info.NextEntryOffset as usize;
+            }
         }
-    }
-    unsafe {
-        let _ = CloseHandle(h);
-    }
-    ok.then_some(())
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        ok.then_some(())
+    })
 }
 
 struct Build<'a> {
@@ -538,8 +556,19 @@ pub fn skipped(dir: &Path) -> bool {
 
 /// [`skipped`] without looking into the folder (the MFT build knows the folder's contents already).
 fn skipped_by_rule(dir: &Path) -> bool {
-    let Some(name) = dir.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return false };
-    if SKIP_NAMES.contains(&name.as_str()) {
+    let Some(raw) = dir.file_name().map(|n| n.to_string_lossy()) else { return false };
+    let lowered;
+    let name: &str = if raw.is_ascii() {
+        raw.as_ref()
+    } else {
+        lowered = raw.to_lowercase();
+        &lowered
+    };
+    if if raw.is_ascii() {
+        SKIP_NAMES.iter().any(|s| raw.eq_ignore_ascii_case(s))
+    } else {
+        SKIP_NAMES.contains(&name)
+    } {
         return true;
     }
     {
@@ -551,7 +580,22 @@ fn skipped_by_rule(dir: &Path) -> bool {
             }
         }
     }
-    name == "windows" && std::env::var_os("WINDIR").is_some_and(|w| Path::new(&w).eq(dir) || w.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy()))
+    let is = |s: &str| if raw.is_ascii() { raw.eq_ignore_ascii_case(s) } else { name == s };
+    if is("containers") && is_sandbox_containers(dir) {
+        return true;
+    }
+    is("windows") && std::env::var_os("WINDIR").is_some_and(|w| Path::new(&w).eq(dir) || w.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy()))
+}
+
+/// Windows Sandbox's base image, `%ProgramData%\Microsoft\Windows\Containers`: opening the
+/// folders inside it leaks a kernel handle per folder in wcifs.sys, so the index never goes
+/// in, tagged or not (issue 5489). The folder itself is still listed by name.
+fn is_sandbox_containers(dir: &Path) -> bool {
+    let lower = dir.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    match std::env::var_os("ProgramData") {
+        Some(pd) => lower == format!("{}\\microsoft\\windows\\containers", pd.to_string_lossy().trim_end_matches('\\').to_lowercase()),
+        None => lower.ends_with("\\microsoft\\windows\\containers"),
+    }
 }
 
 fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
@@ -1056,8 +1100,8 @@ impl Index {
             }
         });
         let mut hits = found.into_inner().unwrap();
-        hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        Some(hits.into_iter().take(max).map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect())
+        keep_best_hits(&mut hits, max);
+        Some(hits.into_iter().map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect())
     }
 
     fn depth(&self, mut i: u32) -> u32 {
@@ -1510,6 +1554,35 @@ impl Index {
     }
 }
 
+/// Keep only the requested ranked hits. The score, depth and node id give a total order.
+fn keep_best_hits(hits: &mut Vec<(i32, u32, u32)>, max: usize) {
+    let compare = |a: &(i32, u32, u32), b: &(i32, u32, u32)| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2));
+    if max == 0 {
+        hits.clear();
+        return;
+    }
+    // A small result limit need not sort thousands of hits that will be thrown away.
+    // Keep the normal sort for small lists or when most of the hits are wanted.
+    if hits.len() >= 256 && max <= hits.len() / 4 {
+        // The plain sort is already linear on ordered input. Keep that advantage.
+        if hits.is_sorted_by(|a, b| compare(a, b).is_le()) {
+            hits.truncate(max);
+            return;
+        }
+        if hits.is_sorted_by(|a, b| compare(a, b).is_ge()) {
+            let start = hits.len() - max;
+            hits.copy_within(start.., 0);
+            hits.truncate(max);
+            hits.reverse();
+            return;
+        }
+        hits.select_nth_unstable_by(max, compare);
+        hits.truncate(max);
+    }
+    hits.sort_unstable_by(compare);
+    hits.truncate(max);
+}
+
 /// FNV-1a over the position file's first 48 bytes: a torn write fails it.
 fn pos_checksum(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x0100_0000_01b3))
@@ -1602,6 +1675,7 @@ mod tests {
         assert!(enters(flags_of(dir, 0x9000_601a)), "a OneDrive folder is searched (issue 1634)");
         assert!(!enters(flags_of(dir, 0xA000_0003)), "a junction is listed, not entered");
         assert!(!enters(flags_of(dir, 0xA000_000C)), "a symbolic link is listed, not entered");
+        assert!(!enters(flags_of(dir, 0x9000_1018)), "a Windows Sandbox image folder is listed, not entered (issue 5489)");
         assert!(!enters(flags_of(attrs::REPARSE_POINT, 0x9000_601a)), "a cloud file is no folder");
     }
 
@@ -1610,7 +1684,9 @@ mod tests {
         let dir = attrs::DIRECTORY | attrs::REPARSE_POINT;
         // OneDrive's own tag, measured with fsutil (issue 885), and the family's first tag
         assert_eq!(flags_of(dir, 0x9000_601a) & CLOUD, CLOUD);
-        assert_eq!(flags_of(dir, 0x9000_0001) & CLOUD, CLOUD);
+        assert_eq!(flags_of(dir, 0x9000_001a) & CLOUD, CLOUD);
+        // Windows Sandbox's image tag is in the same 0x9000 range but is no cloud folder (issue 5489)
+        assert_eq!(flags_of(dir, 0x9000_1018) & CLOUD, 0);
         // a junction and a symlink are reparse points of another family: listed, never entered
         assert_eq!(flags_of(dir, 0xA000_0003) & CLOUD, 0);
         assert_eq!(flags_of(dir, 0xA000_000C) & CLOUD, 0);
@@ -1739,6 +1815,26 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[test]
+    fn keeping_the_best_hits_matches_a_full_sort() {
+        for len in [0u32, 1, 59, 60, 61, 255, 256, 257, 600, 2000] {
+            let mut mixed: Vec<(i32, u32, u32)> = (0..len).map(|i| (((i * 17) % 7) as i32 - 3, (i * 13) % 11, i)).collect();
+            mixed.reverse();
+            let ordered: Vec<_> = (0..len).map(|i| (1, 2, i)).collect();
+            let reversed: Vec<_> = ordered.iter().rev().copied().collect();
+            for hits in [&mixed, &ordered, &reversed] {
+                for max in [0, 1, 7, 60, len as usize / 4, len as usize / 4 + 1, len as usize, len as usize + 1, usize::MAX] {
+                    let mut expected = hits.clone();
+                    expected.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+                    expected.truncate(max);
+                    let mut got = hits.clone();
+                    keep_best_hits(&mut got, max);
+                    assert_eq!(got, expected, "len {len}, max {max}");
+                }
+            }
+        }
+    }
+
     /// The ranked search as it ran with its names scored on one thread.
     fn ranked_on_one_thread(ix: &Index, pattern: &str, max: usize, rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Vec<(i32, PathBuf, bool)> {
         let (matched, _) = ix.name_matches(pattern);
@@ -1777,7 +1873,7 @@ mod tests {
         }
         let ix = Index::build(&root, &AtomicBool::new(false));
         let rank = |name: &str| name.contains('a').then(|| (name.len() % 3) as i32);
-        for max in [10, 700, 5000] {
+        for max in [0, 10, 60, 150, 151, 700, 5000] {
             let got = ix.search_ranked_entries("a", None, false, false, max, &rank).unwrap();
             assert_eq!(got, ranked_on_one_thread(&ix, "a", max, &rank), "max {max}");
         }
