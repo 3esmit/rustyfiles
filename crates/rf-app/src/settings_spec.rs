@@ -706,6 +706,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("quick_search_recent", Some(HyperSearch), Top),
     p("quick_search_bar", Some(HyperSearch), Top),
     p("quick_search_bar_moved", Some(HyperSearch), Child),
+    p("quick_search_allow_fullscreen", Some(HyperSearch), Top),
     // 1.8 search/files
     p("name_index", Some(SearchFiles), Top),
     p("index_hard_drives", Some(SearchFiles), Child),
@@ -1393,6 +1394,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("cursor_blur_hide", "Hızlıyken gerçek imleci gizle", Shown::Switch),
     ("cursor_shake", "Sallayınca imleci büyüt", Shown::Switch),
     ("quick_search_bar", "Çubuk görünümü", Shown::Switch),
+    ("quick_search_allow_fullscreen", "Tam ekran uygulamaların üzerinde aç", Shown::Switch),
     ("quick_search_bookmarks", "Chrome ve Edge yer imlerini de ara", Shown::Switch),
     ("quick_search_file_limit", "Gösterilen dosya ve klasör sayısı", Shown::Name),
     ("quick_search_recent", "Boşken son kullanılanları göster", Shown::Switch),
