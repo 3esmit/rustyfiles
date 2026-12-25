@@ -13,6 +13,9 @@ use velopack::{VelopackAsset, VelopackAssetFeed};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
 pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
+/// Where the nightly builds are published. A repository of their own: an installed copy reads only the ten newest releases of
+/// [`REPO`], so a build a day there would push the stable release out of that list (and be announced everywhere a release is).
+const NIGHTLY_REPO: &str = "https://github.com/gelenmedya/rustyfiles-nightly";
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
 pub const APP_ID: &str = "velopack.rustyfiles";
 
@@ -312,17 +315,47 @@ fn update_channel() -> crate::settings::UpdateChannel {
 /// is published. The feed's assets carry their version, so the channel's rule (`UpdateChannel::accepts`) is applied there.
 struct ChannelSource {
     inner: GithubSource,
+    /// [`NIGHTLY_REPO`], asked by the Nightly channel only.
+    nightly: Option<GithubSource>,
     channel: crate::settings::UpdateChannel,
+}
+
+fn is_nightly(version: &str) -> bool {
+    version.split_once('-').is_some_and(|(_, pre)| pre.starts_with("nightly"))
+}
+
+/// The two feeds of the Nightly channel as one. One that cannot be read leaves the other's releases, and only both failing is a
+/// failed check. The difference packages are left out: each is made from the release before it in its OWN repository, so a chain
+/// across the two never fits, and Velopack would download it before it turned to the full package. Pure.
+fn nightly_feed<E: std::fmt::Display>(releases: Result<VelopackAssetFeed, E>, nightlies: Result<VelopackAssetFeed, E>) -> Result<VelopackAssetFeed, E> {
+    let mut feed = match (releases, nightlies) {
+        (Ok(mut all), Ok(more)) => {
+            all.Assets.extend(more.Assets);
+            all
+        }
+        (Ok(one), Err(e)) | (Err(e), Ok(one)) => {
+            log::warn!("update: one of the two feeds of the Nightly channel could not be read: {e}");
+            one
+        }
+        (Err(e), Err(_)) => return Err(e),
+    };
+    feed.Assets.retain(|a| a.Type.eq_ignore_ascii_case("Full"));
+    Ok(feed)
 }
 
 impl UpdateSource for ChannelSource {
     fn get_release_feed(&self, channel: &str, app: &velopack::bundle::Manifest, staged_user_id: &str) -> Result<VelopackAssetFeed, velopack::Error> {
-        let mut feed = self.inner.get_release_feed(channel, app, staged_user_id)?;
+        let releases = self.inner.get_release_feed(channel, app, staged_user_id);
+        let mut feed = match &self.nightly {
+            Some(nightly) => nightly_feed(releases, nightly.get_release_feed(channel, app, staged_user_id))?,
+            None => releases?,
+        };
         feed.Assets.retain(|a| self.channel.accepts(&a.Version));
         Ok(feed)
     }
     fn download_release_entry(&self, asset: &VelopackAsset, local_file: &Path, progress_sender: Option<std::sync::mpsc::Sender<i16>>) -> Result<(), velopack::Error> {
-        self.inner.download_release_entry(asset, local_file, progress_sender)
+        let from = self.nightly.as_ref().filter(|_| is_nightly(&asset.Version)).unwrap_or(&self.inner);
+        from.download_release_entry(asset, local_file, progress_sender)
     }
 }
 
@@ -336,7 +369,8 @@ fn manager() -> Option<UpdateManager> {
     // whenever the channel is not Stable, and the feed is then narrowed to the channel's own releases
     let channel = update_channel().effective(env!("CARGO_PKG_VERSION"));
     let prereleases = channel != crate::settings::UpdateChannel::Stable;
-    UpdateManager::new(ChannelSource { inner: GithubSource::new(REPO, None, prereleases), channel }, None, None).ok()
+    let nightly = (channel == crate::settings::UpdateChannel::Nightly).then(|| GithubSource::new(NIGHTLY_REPO, None, true));
+    UpdateManager::new(ChannelSource { inner: GithubSource::new(REPO, None, prereleases), nightly, channel }, None, None).ok()
 }
 
 /// This build's version (Velopack's when installed, else the crate's). Read once.
@@ -1269,6 +1303,25 @@ mod waiting_tests {
         assert!(!newer_than_waiting("garbage", "1.4.0"));
         assert!(!newer_than_waiting("1.4.0", "garbage"));
         assert!(!newer_than_waiting("1.4.0-", "1.4.0-beta.1"));
+    }
+
+    #[test]
+    fn the_nightly_channel_reads_both_feeds_and_takes_full_packages_only() {
+        let feed = |v: &[(&str, &str)]| {
+            let assets = v.iter().map(|(version, kind)| VelopackAsset { Version: version.to_string(), Type: kind.to_string(), ..Default::default() }).collect();
+            Ok::<_, String>(VelopackAssetFeed { Assets: assets })
+        };
+        let versions = |f: Result<VelopackAssetFeed, String>| f.unwrap().Assets.into_iter().map(|a| a.Version).collect::<Vec<_>>();
+        let releases = || feed(&[("1.3.5-beta.1", "Full"), ("1.3.5-beta.1", "Delta"), ("1.3.4", "Full")]);
+        let nightlies = || feed(&[("1.3.5-nightly.20261227.gabc1234", "Full")]);
+        assert_eq!(versions(nightly_feed(releases(), nightlies())), ["1.3.5-beta.1", "1.3.4", "1.3.5-nightly.20261227.gabc1234"]);
+        assert_eq!(versions(nightly_feed(releases(), Err("offline".into()))), ["1.3.5-beta.1", "1.3.4"]);
+        assert_eq!(versions(nightly_feed(Err("offline".into()), nightlies())), ["1.3.5-nightly.20261227.gabc1234"]);
+        assert!(nightly_feed(Err("a".to_string()), Err("b".to_string())).is_err());
+        // a nightly is newer than the betas of its version and older than the version itself
+        assert!(newer_than_waiting("1.3.5-nightly.20261227.gabc1234", "1.3.5-beta.2"));
+        assert!(newer_than_waiting("1.3.5", "1.3.5-nightly.20261227.gabc1234"));
+        assert!(is_nightly("1.3.5-nightly.20261227.gabc1234") && !is_nightly("1.3.5-beta.2") && !is_nightly("1.3.5"));
     }
 
     #[test]
