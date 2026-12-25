@@ -283,6 +283,47 @@ impl Burst {
     }
 }
 
+/// A maker of the shell's own picture in a process of its own, which the program registers (`set_outside_shell`): the helper is the
+/// program's exe, so rf-app starts it. It answers `None` when the helper has no picture, dies or takes too long.
+static OUTSIDE_SHELL: std::sync::OnceLock<fn(&Path, u32) -> Option<Bgra>> = std::sync::OnceLock::new();
+
+/// Registers the maker of the shell's pictures outside this process (once; a second call is ignored).
+pub fn set_outside_shell(f: fn(&Path, u32) -> Option<Bgra>) {
+    let _ = OUTSIDE_SHELL.set(f);
+}
+
+/// The shell's picture made in this process, for the helper that [`set_outside_shell`]'s maker asks: a folder's preview (or its icon),
+/// a file's own picture or nothing. Blocking.
+pub fn shell_picture_here(path: &Path, size: u32) -> Option<Bgra> {
+    keep_gdiplus_alive();
+    shell_image(path, size, if path.is_dir() { Kind::Thumbnail } else { Kind::ThumbnailOnly }).ok()
+}
+
+/// Whether the shell's picture of `path` would load a DLL from outside Windows that must not run in this process: a PDF's provider, or
+/// for a folder the provider of any file in it.
+///
+/// WHY a folder (issue 5483: a folder of folders with PDFs ended the program): the shell draws a folder's first files on its preview,
+/// and loads their providers into the process that asks, exactly as for the files themselves.
+fn loads_foreign_provider(path: &Path) -> bool {
+    if path.is_dir() {
+        return holds_foreign(path, foreign_picture_provider);
+    }
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) && foreign_picture_provider("pdf")
+}
+
+/// How many names of a folder are looked at by [`holds_foreign`]; a folder with more counts as holding such a file.
+const FOREIGN_LOOK: usize = 2000;
+
+/// Whether a file directly in `folder` (the shell does not look deeper) has an extension that `foreign` says yes to.
+fn holds_foreign(folder: &Path, foreign: impl Fn(&str) -> bool) -> bool {
+    let Ok(entries) = std::fs::read_dir(folder) else { return false };
+    entries.flatten().enumerate().any(|(i, e)| {
+        i >= FOREIGN_LOOK
+            || Path::new(&e.file_name()).extension().and_then(|x| x.to_str()).is_some_and(|x| x.len() <= 32 && foreign(&x.to_ascii_lowercase()))
+                && e.file_type().is_ok_and(|t| !t.is_dir())
+    })
+}
+
 /// The folder of [`stand_in`]s.
 fn stand_in_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("rustyfiles-icon-types")
@@ -404,13 +445,24 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
         return Ok(b);
     }
     // The same for a PDF with a provider from outside Windows: Adobe's PDFShell64.dll ended the program seven times on one folder
-    // of PDFs (issue 5483). A PDF Windows cannot draw (a password) still goes to the shell.
+    // of PDFs (issue 5483). A PDF Windows cannot draw (a password) goes to the shell in the helper process below.
     if matches!(kind, Kind::Thumbnail | Kind::ThumbnailOnly)
         && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
         && foreign_picture_provider("pdf")
         && let Some(b) = pdf_first_page(path, size)
     {
         return Ok(b);
+    }
+    // What is left that would load such a DLL is asked of the shell in a process of its own: a crash there costs one picture.
+    if matches!(kind, Kind::Thumbnail | Kind::ThumbnailOnly)
+        && let Some(outside) = OUTSIDE_SHELL.get()
+        && loads_foreign_provider(path)
+    {
+        return match (outside(path, size), kind) {
+            (Some(b), _) => Ok(b),
+            (None, Kind::Thumbnail) => shell_image(path, size, Kind::Icon),
+            (None, _) => Err(anyhow::anyhow!("no picture for {}", path.display())),
+        };
     }
     keep_gdiplus_alive();
     // A provider that never answers must not hold a worker for good (issue 2193): the shell call is made on a thread of its own,
@@ -1499,6 +1551,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(super::is_common_picture(Path::new("a.JPG")) && super::is_common_picture(Path::new("b.png")));
         assert!(!super::is_common_picture(Path::new("c.mp4")) && !super::is_common_picture(Path::new("d")));
+    }
+
+    /// Issue 5483: a folder is judged by the files directly in it, as the shell draws only those on its preview.
+    #[test]
+    fn a_folder_with_a_file_of_a_foreign_provider_is_told_from_one_without() {
+        let dir = std::env::temp_dir().join(format!("rf-foreign-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("deep")).unwrap();
+        std::fs::create_dir_all(dir.join("a folder.pdf")).unwrap();
+        std::fs::write(dir.join("deep").join("a.pdf"), b"").unwrap();
+        std::fs::write(dir.join("a.txt"), b"").unwrap();
+        let holds = || super::holds_foreign(&dir, |e| e == "pdf");
+        assert!(!holds(), "only a folder of that name, and a file deeper down");
+        std::fs::write(dir.join("b.PDF"), b"").unwrap();
+        assert!(holds());
+        assert!(!super::holds_foreign(&dir, |_| false));
+        assert!(!super::holds_foreign(&dir.join("not there"), |_| true));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
