@@ -125,6 +125,16 @@
           "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.1/inalterm-0.2.1-arm64.zip",
           "sha256": "11b500df32680ba1fda5858c24b41d2a16afc3e8e526e4e147ac2a20fc8402c8",
           "size": 16590357
+        },
+        "macos-arm64": {
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.1/inalterm-0.2.1-macos-arm64.zip",
+          "sha256": "7ea5a3769aff26594c12a0af6e66776b650897e530b2e10a2a6a421e64c10112",
+          "size": 26306377
+        },
+        "macos-x64": {
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.1/inalterm-0.2.1-macos-x64.zip",
+          "sha256": "7ea5a3769aff26594c12a0af6e66776b650897e530b2e10a2a6a421e64c10112",
+          "size": 26306377
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/inalterm/main/crates/inalterm/assets/icon.svg"

@@ -4335,32 +4335,82 @@ pub mod look {
         pub fn same_raw_aspect(_a: (u32, u32), _b: (u32, u32)) -> bool { true }
     }
 
+    /// The pages of a PDF for DirectLook and the preview pane, as `rf_win::look::pdf` gives them from Windows' own engine: here
+    /// poppler draws them (`pdfinfo` for the pages and their sizes, `pdftoppm` for a page), the way the pictures made from a PDF's
+    /// pages are drawn (convert_documents.rs). Without poppler's programs a PDF does not open and the log says which package is missing.
     pub mod pdf {
-        use std::path::Path;
+        use std::path::{Path, PathBuf};
         use crate::thumbs::Bgra;
 
         pub const MAX_WIDTH: u32 = 4096;
+
+        /// The tallest page picture drawn: a page far narrower than it is tall would be 4096 px wide and enormous.
+        const MAX_HEIGHT: u32 = 16_384;
 
         #[derive(Debug, PartialEq, Eq)]
         pub enum PdfError { Password, Unreadable }
         impl std::fmt::Display for PdfError {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("PDF password error")
+                f.write_str(match self {
+                    PdfError::Password => "PDF password error",
+                    PdfError::Unreadable => "PDF cannot be read",
+                })
             }
         }
         impl std::error::Error for PdfError {}
 
         pub fn end_process_after_use(_code: i32) {}
 
-        pub struct Pdf;
+        pub struct Pdf {
+            path: PathBuf,
+            info: crate::convert_documents::PdfInfo,
+        }
+
         impl Pdf {
-            pub fn open(_path: &Path, _password: Option<&str>) -> anyhow::Result<Pdf> {
-                anyhow::bail!("PDF preview not implemented on Linux yet")
+            pub fn open(path: &Path, password: Option<&str>) -> anyhow::Result<Pdf> {
+                // poppler takes a password only on its command line, where every user of the computer can read it (`ps`): it is
+                // never sent. Nothing asks for one yet (DirectLook says the PDF has a password and stops).
+                if password.is_some() {
+                    return Err(PdfError::Password.into());
+                }
+                if let Err(e) = crate::convert_documents::need_poppler() {
+                    log::warn!("pdf: {e}");
+                    return Err(PdfError::Unreadable.into());
+                }
+                match crate::convert_documents::pdf_info(path) {
+                    Ok(info) => Ok(Pdf { path: path.to_path_buf(), info }),
+                    Err(e) => {
+                        let said = format!("{e:#}");
+                        log::warn!("pdf: {}: {said}", path.display());
+                        Err(if said.to_lowercase().contains("password") { PdfError::Password } else { PdfError::Unreadable }.into())
+                    }
+                }
             }
-            pub fn page_count(&self) -> u32 { 0 }
-            pub fn page_size(&self, _index: u32) -> anyhow::Result<(f32, f32)> { Ok((0.0, 0.0)) }
-            pub fn render(&self, _index: u32, _width: u32) -> anyhow::Result<Bgra> {
-                anyhow::bail!("PDF preview not implemented on Linux yet")
+
+            pub fn page_count(&self) -> u32 {
+                self.info.pages
+            }
+
+            /// The page's size in DIPs (96 to the inch), as Windows' engine says it: poppler says it in points (72 to the inch).
+            pub fn page_size(&self, index: u32) -> anyhow::Result<(f32, f32)> {
+                let (w, h) = *self.info.sizes.get(index as usize).ok_or_else(|| anyhow::anyhow!("page {index} is not in the PDF"))?;
+                Ok(((w * 96.0 / 72.0) as f32, (h * 96.0 / 72.0) as f32))
+            }
+
+            /// Page `index` (0-based) exactly `width` pixels wide (16 to [`MAX_WIDTH`]), on white.
+            pub fn render(&self, index: u32, width: u32) -> anyhow::Result<Bgra> {
+                anyhow::ensure!(index < self.info.pages, "page {index} is not in the PDF");
+                let want = width.clamp(16, MAX_WIDTH);
+                if let Some(&(w, h)) = self.info.sizes.get(index as usize) {
+                    let want_h = (f64::from(want) * h / w.max(1.0)).round();
+                    anyhow::ensure!(want_h <= f64::from(MAX_HEIGHT), "page {index} is too tall to draw {want} px wide");
+                }
+                let mut img = crate::convert_documents::render_page(&self.path, index + 1, want)?;
+                if img.width() != want {
+                    let h = (f64::from(want) * f64::from(img.height()) / f64::from(img.width().max(1))).round().max(1.0) as u32;
+                    img = image::imageops::resize(&img, want, h, image::imageops::FilterType::Triangle);
+                }
+                Ok(crate::thumbnails::to_bgra(&img))
             }
         }
     }

@@ -1254,6 +1254,9 @@ pub struct Settings {
     /// Where the Open/Save window of other apps opens (issue 1022): centered on the monitor of the app that asked, or at the
     /// top-left of that monitor's work area.
     pub dialog_placement: DialogPlacement,
+    /// Open / Save dialogs start in the active rustyfiles window's folder when the calling app did not explicitly choose one (issue 5544).
+    /// Off by default to preserve per-app remembered folders.
+    pub dialog_auto_jump: bool,
     pub sidebar_open: bool,
     /// The sidebar as a narrow strip of icons (drag it narrow to get there).
     pub sidebar_rail: bool,
@@ -1544,6 +1547,8 @@ pub struct Settings {
     pub last_tab_close: LastTabClose,
     /// The x on the tabs (a discussion of 2026-11-30: off, the room goes to the title; a middle click or Ctrl+W still closes a tab).
     pub tab_close_buttons: bool,
+    /// The icon and the name stand in the middle of a tab instead of at its left (issue 4420).
+    pub tab_title_centered: bool,
     /// A double click on a tab closes it (issue 2906). Off: the second click only brings the tab forward, as before.
     pub double_click_closes_tab: bool,
     /// With the window maximized, the room above the tabs belongs to them: the pointer thrown to the top of the screen lands on a tab
@@ -1682,6 +1687,10 @@ pub struct Settings {
     /// Thin lines between the rows and columns of Details, in every folder (issue 3063). None by default.
     #[serde(default)]
     pub grid_lines: GridLines,
+    /// The unit of the Size column in Details (issue 5810: files side by side in KB, MB and GB are hard to compare). Automatic: each
+    /// size has the unit that suits it, as everywhere else.
+    #[serde(default)]
+    pub size_column_unit: SizeUnit,
     /// "Selected files" (Settings → Files → Display): how strongly a selected file or folder is filled with the accent colour, in
     /// percent; 0 is the quiet grey fill (issue 5235: the selected item was hard to find in a long list). 0 by default.
     #[serde(default)]
@@ -1860,6 +1869,9 @@ pub struct Settings {
     pub fix_name_characters: bool,
     /// F2 on several items edits their names in place, all at once (issue 435); off: the bulk rename window opens.
     pub rename_several_in_place: bool,
+    /// How F2 numbers several items that were given the same name (issue 5754: a name without the space before the number). " (1)", as
+    /// File Explorer writes it, by default.
+    pub same_name_number: SameNameNumber,
     /// A new file or folder opens its inline rename box as soon as it is listed, its name selected, so the name can be typed
     /// right away (discussion 2907). On by default, matching Explorer; off: the new item is only selected.
     pub rename_new_item: bool,
@@ -1884,6 +1896,9 @@ pub struct Settings {
     /// The Columns view starts at the folder that was opened (in the sidebar, the address bar, the bookmarks or on Home), with no
     /// columns for the folders above it, as the Mac app's option does (issues 1862, 5478). Off: folders above it come first.
     pub column_view_start_at_folder: bool,
+    /// A click on the empty space of an earlier column of the Columns view leaves the columns after it open (issue 3573). Off: that
+    /// column's folder becomes the list's and they close, as in Finder.
+    pub column_view_keep_open: bool,
     /// How wide each item of the List (filled row by row) is: a stop of the Size slider, `folder_view::LIST_WIDTHS` and then "as wide
     /// as the longest name". 1, the width the List always had, unless the slider was moved (issue 797).
     pub list_item_width: u8,
@@ -1958,6 +1973,7 @@ pub struct Settings {
     pub preview_compare: bool,
     /// The preview pane draws PDF files itself, with the pages of DirectLook, instead of through the preview handler of the installed
     /// PDF program (issue 5047: Adobe's takes a while for every file). Off: that handler may have a search and a toolbar of its own.
+    /// On by default on Linux, which has no such handler: a PDF would never be shown there otherwise.
     pub preview_pdf_own: bool,
     /// Folder sizes also on network drives and shares (a discussion of 2026-11-30: off keeps the network quiet while local folders
     /// are measured). Only counts while `calculate_folder_sizes` is on.
@@ -2625,6 +2641,33 @@ pub struct Settings {
     pub settings_page: String,
 }
 
+/// Settings -> Files: the number after the name of several items renamed to one name with F2 (issue 5754).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SameNameNumber {
+    /// "name (1)", as File Explorer.
+    #[default]
+    Spaced,
+    /// "name(1)".
+    Tight,
+    /// "name1".
+    Plain,
+    /// "name_01".
+    Underscore,
+}
+
+impl SameNameNumber {
+    /// What stands between the name and its extension for the number `n`.
+    pub fn text(self, n: u32) -> String {
+        match self {
+            Self::Spaced => format!(" ({n})"),
+            Self::Tight => format!("({n})"),
+            Self::Plain => n.to_string(),
+            Self::Underscore => format!("_{n:02}"),
+        }
+    }
+}
+
 /// Settings -> General: closing the window's only tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -2656,6 +2699,31 @@ impl GridLines {
     /// A line after each column.
     pub fn columns(self) -> bool {
         matches!(self, Self::Vertical | Self::Both)
+    }
+}
+
+/// Settings -> Files: the unit of the Size column in Details (issue 5810).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SizeUnit {
+    #[default]
+    Auto,
+    Bytes,
+    Kb,
+    Mb,
+    Gb,
+}
+
+impl SizeUnit {
+    /// The unit as `rf_core::format::size_in_step` takes it.
+    pub fn step(self) -> Option<usize> {
+        match self {
+            Self::Auto => None,
+            Self::Bytes => Some(0),
+            Self::Kb => Some(1),
+            Self::Mb => Some(2),
+            Self::Gb => Some(3),
+        }
     }
 }
 
@@ -2715,6 +2783,7 @@ impl Default for Settings {
             picker_see_through: false,
             picker_size: None,
             dialog_placement: DialogPlacement::default(),
+            dialog_auto_jump: false,
             sidebar_open: true,
             sidebar_rail: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
@@ -2826,6 +2895,7 @@ impl Default for Settings {
             reuse_new_tab: false,
             last_tab_close: LastTabClose::Window,
             tab_close_buttons: true,
+            tab_title_centered: false,
             double_click_closes_tab: false,
             tabs_reach_top: true,
             menu_side_buttons: true,
@@ -2876,6 +2946,7 @@ impl Default for Settings {
             compact_items: false,
             alternating_rows: false,
             grid_lines: GridLines::Off,
+            size_column_unit: SizeUnit::Auto,
             selection_accent: 0,
             scroll_past_end: false,
             heatmap: false,
@@ -2954,6 +3025,7 @@ impl Default for Settings {
             warn_extension_change: true,
             fix_name_characters: true,
             rename_several_in_place: false,
+            same_name_number: SameNameNumber::Spaced,
             rename_new_item: true,
             rename_arrows: false,
             select_on_hover: false,
@@ -2964,6 +3036,7 @@ impl Default for Settings {
             vertical_tabs_collapsed: false,
             list_columns_first: false,
             column_view_start_at_folder: false,
+            column_view_keep_open: false,
             list_item_width: 1,
             ctrl_wheel_layouts: false,
             ctrl_wheel_scrolls: false,
@@ -2999,7 +3072,7 @@ impl Default for Settings {
             folder_sizes_button: false,
             preview_folder_size_on_request: false,
             preview_compare: false,
-            preview_pdf_own: false,
+            preview_pdf_own: cfg!(target_os = "linux"),
             folder_sizes_on_network: true,
             folder_sizes_everything: false,
             duplicates_min_mb: 1,
@@ -4048,5 +4121,35 @@ mod inactive_tab_style_tests {
             InactiveTabStyle::Off,
             "an unknown value falls back to off"
         );
+    }
+}
+
+#[cfg(test)]
+mod preview_pdf_tests {
+    use super::Settings;
+
+    #[test]
+    fn the_preview_pane_draws_pdf_files_itself_where_there_is_no_preview_handler() {
+        // Linux has no preview handler of an installed PDF program to hand the file to: without this a PDF would never be shown there
+        assert_eq!(Settings::default().preview_pdf_own, cfg!(target_os = "linux"));
+        // a settings file with no word of it (every file written before the setting) gets that default, and one that says off stays off
+        let unsaid: Settings = toml::from_str("").unwrap();
+        assert_eq!(unsaid.preview_pdf_own, cfg!(target_os = "linux"));
+        let off: Settings = toml::from_str("preview_pdf_own = false").unwrap();
+        assert!(!off.preview_pdf_own);
+    }
+}
+
+#[cfg(test)]
+mod dialog_auto_jump_tests {
+    use super::Settings;
+
+    #[test]
+    fn dialog_auto_jump_defaults_off_and_round_trips() {
+        assert!(!Settings::default().dialog_auto_jump);
+        assert!(!Settings::parse_lenient("").unwrap().dialog_auto_jump);
+        let s = Settings { dialog_auto_jump: true, ..Default::default() };
+        let saved = toml::to_string_pretty(&s).unwrap();
+        assert!(Settings::parse_lenient(&saved).unwrap().dialog_auto_jump);
     }
 }

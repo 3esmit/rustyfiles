@@ -3125,6 +3125,13 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     ));
     v.push(card(
         p,
+        L::MoveHorizontal,
+        t!("Sekmenin simgesi ve adı ortada"),
+        Some(t!("Kapalıyken solda dururlar. Dikey sekmelerde her zaman soldadırlar.")),
+        sw("tab-title-centered", p, s.tab_title_centered, |s, v| s.tab_title_centered = v),
+    ));
+    v.push(card(
+        p,
         L::X,
         t!("Sekmeye çift tıklayınca kapat"),
         Some(t!("Kapalıyken çift tık sekmeyi yalnızca öne getirir. Sabitlenmiş sekmeler kapanmaz.")),
@@ -4864,6 +4871,25 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         )),
         (ag(AppearanceGroup::Files), card(
             p,
+            L::HardDrive,
+            t!("Boyut sütununun birimi"),
+            Some(t!("Ayrıntılar görünümünde bütün boyutlar aynı birimle yazılır, böylece kolayca karşılaştırılır. Otomatikte her boyut kendine uygun birimle yazılır.")),
+            dropdown(
+                "size-column-unit",
+                p,
+                s.size_column_unit,
+                vec![
+                    (crate::settings::SizeUnit::Auto, t!("Otomatik").into()),
+                    (crate::settings::SizeUnit::Bytes, t!("Bayt").into()),
+                    (crate::settings::SizeUnit::Kb, "KB".into()),
+                    (crate::settings::SizeUnit::Mb, "MB".into()),
+                    (crate::settings::SizeUnit::Gb, "GB".into()),
+                ],
+                |s, v| s.size_column_unit = v,
+            ),
+        )),
+        (ag(AppearanceGroup::Files), card(
+            p,
             L::Paintbrush,
             t!("Seçili dosyalar"),
             Some(t!("Seçili dosya ve klasörler vurgu rengiyle bu güçte doldurulur; uzun listelerde daha kolay bulunurlar.")),
@@ -5989,6 +6015,13 @@ fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("Sütun görünümünde soldaki üst klasör sütunlarını gizler.")),
             sw("columns-at-folder", p, s.column_view_start_at_folder, |s, v| s.column_view_start_at_folder = v),
         ),
+        card(
+            p,
+            L::Columns3,
+            t!("Boş yere tıklayınca sonraki sütunlar açık kalsın"),
+            Some(t!("Sütun görünümünde önceki bir sütunun boş yerine tıklamak o klasöre dönmez. Kapalıyken klasöre dönülür ve sağındaki sütunlar kapanır.")),
+            sw("columns-keep-open", p, s.column_view_keep_open, |s, v| s.column_view_keep_open = v),
+        ),
         // (Discussion 730: Downloads small in one pane, a new archive opened big in the other)
         card(
             p,
@@ -6436,6 +6469,20 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Seçili öğelerin adları birlikte düzenlenir: kutuda yazılan ya da silinen hepsinde olur, sağ tık sıra numarası ve tarih ekler. Kapalıyken toplu yeniden adlandırma penceresi açılır.")),
         sw("multi-rename", p, s.rename_several_in_place, |s, v| s.rename_several_in_place = v),
     ));
+    // (issue 5754: "Project(1).jpg, Project1.jpg, Project_01.jpg")
+    let number = {
+        use crate::settings::SameNameNumber as N;
+        let name = t!("ad");
+        let choices = [N::Spaced, N::Tight, N::Plain, N::Underscore].map(|n| (n, format!("{name}{}", n.text(1)))).to_vec();
+        card(
+            p,
+            L::TextCursorInput,
+            t!("Aynı adı alan öğelerin numarası"),
+            Some(t!("F2 ile birden çok öğeye aynı ad verilince her birinin sonuna eklenen numara")),
+            dropdown("same-name-number", p, s.same_name_number, choices, |s, v| s.same_name_number = v),
+        )
+    };
+    v.push(needs_on(p, "same-name-number-on", s.rename_several_in_place, t!("F2 birden çok öğeyi yerinde yeniden adlandırır"), number, |_, cx| settings::update(cx, |s| s.rename_several_in_place = true)));
     v.push(card(
         p,
         L::TextCursorInput,
@@ -8600,7 +8647,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         set_dialogs(!dialogs_on);
         window.refresh();
     });
-    let (pp, see_through, rail, placement) = (*p, s.picker_see_through, s.picker_sidebar_rail, s.dialog_placement);
+    let (pp, see_through, rail, placement, auto_jump) = (*p, s.picker_see_through, s.picker_sidebar_rail, s.dialog_placement, s.dialog_auto_jump);
     // (the Open / Save window is matte unless it shows the window's own material, and Mica is never matte: the switch does something
     // only while the window is HyperGlass or Acrylic, `workspace::picker_matte`)
     let glass_window = matches!(s.backdrop_in_use(), BackdropPref::Glass | BackdropPref::Acrylic);
@@ -8653,6 +8700,13 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                         ],
                         |s, v| s.dialog_placement = v,
                     ),
+                )),
+                // issue 5544: open directly in the active rustyfiles folder unless the calling app explicitly passed a directory
+                Kid::of(sub(
+                    &pp,
+                    t!("Aç / Kaydet penceresi açık rustyfiles klasöründe başlasın"),
+                    Some(t!("Açıkken, çağıran program kendi klasörünü belirtmediyse pencere son etkin rustyfiles sekmesinin klasöründe açılır. Kaydet pencerelerindeki dosya adı korunur.")),
+                    switch("dialog-auto-jump", &pp, auto_jump, move |_, cx| settings::update(cx, |s| s.dialog_auto_jump = !auto_jump)),
                 )),
             ];
             // the folders some apps' Open / Save windows always start in (set with the pin button of the dialog)
