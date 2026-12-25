@@ -5871,6 +5871,26 @@ impl FolderView {
         });
     }
 
+    /// "Make default for subfolders" (issue 3590): this folder's layout and Details columns become
+    /// the default its subfolders open with, until one of them is given a layout of its own. A
+    /// subfolder's own remembered layout still wins inside it, and this folder's own remembered
+    /// layout (set before or after) covers only this folder: the default is what the folders
+    /// inside it get. With one layout everywhere (`sync_layout`) there is no folder default to
+    /// set, since every folder already shares that one.
+    pub fn make_folder_default(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = own_layout_key(self.location()) else { return };
+        let columns = if self.own_cols.is_some() { self.own_cols.clone() } else { crate::layouts::columns(&p, cx) };
+        crate::layouts::set_default(&p, crate::layouts::FolderDefault { layout: self.layout_now(), columns }, cx);
+    }
+
+    /// "Remove folder default" (issue 3590): drops this folder's default, and with it every
+    /// subfolder's inheritance from it. A subfolder's own remembered layout and any default a
+    /// deeper folder handed down are left as they are.
+    pub fn remove_folder_default(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = own_layout_key(self.location()) else { return };
+        crate::layouts::remove_default(&p, cx);
+    }
+
     /// Settings › the default row or icon size changed: a folder shown with the defaults (no layout of its own) takes the new size
     /// now, not only when it is opened again (issue 878: "no visible effect").
     ///
@@ -6003,11 +6023,17 @@ impl FolderView {
 
     fn apply_folder_layout_inner(&mut self, cx: &mut Context<Self>) {
         self.pending_layout_properties = None;
-        // the folder's own Details columns, when it keeps its own layout (issues 755, 1084)
+        // the folder's own Details columns, when it keeps its own layout (issues 755, 1084); else
+        // the columns of the nearest folder default above this one that hands columns down
+        // (issue 3590): a folder's own remembered columns above cover only that folder, and a
+        // default without columns of its own leaves these as they were
         self.own_cols = (!cx.global::<crate::settings::Settings>().sync_layout)
             .then(|| own_layout_key(self.location()))
             .flatten()
-            .and_then(|p| crate::layouts::columns(&p, cx))
+            .and_then(|p| match crate::layouts::columns(&p, cx) {
+                Some(c) => Some(c),
+                None => crate::layouts::covering_default_columns(&p, cx),
+            })
             .map(|mut c| {
                 c.follow_settings(&cx.global::<crate::settings::Settings>().columns);
                 c
@@ -6113,9 +6139,23 @@ enum KnownKind {
 fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (crate::layouts::FolderLayout, bool) {
     match crate::layouts::get(p, cx) {
             Some(l) => (l, false),
-            // Adaptive, like Explorer's folder types: Pictures and Videos as a grid, Downloads
-            // newest first in date groups (the rest is decided once the folder is listed)
-            None if s.default_view == crate::settings::DefaultView::Adaptive && known_kind(p).is_some() => {
+            // the nearest folder above this one that hands a default down (issue 3590): a folder's
+            // own remembered layout above covers only itself, so this is consulted only when there
+            // is none, and it stands ahead of the Settings default and the adaptive choice
+            None => match crate::layouts::covering_default(p, cx) {
+                Some((_, d)) => (d.layout, false),
+                None => folder_layout_from_settings(p, s),
+            },
+        }
+}
+
+/// The layout a folder with no remembered layout of its own and no folder default above it opens
+/// with: the Settings default, with the adaptive choice for a known kind of folder (Explorer's
+/// folder types). Split out of `folder_layout_for` (issue 3590) so the folder-default arm reads
+/// as one line; the behaviour is unchanged.
+fn folder_layout_from_settings(p: &Path, s: &crate::settings::Settings) -> (crate::layouts::FolderLayout, bool) {
+    match s.default_view {
+        crate::settings::DefaultView::Adaptive if known_kind(p).is_some() => {
                 let grid = known_kind(p) != Some(KnownKind::Downloads);
                 (
                     crate::layouts::FolderLayout {
@@ -6135,7 +6175,7 @@ fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (
                     false,
                 )
             }
-            None => (
+            _ => (
                 crate::layouts::FolderLayout {
                     view: match s.default_view {
                         crate::settings::DefaultView::Grid => 1,
