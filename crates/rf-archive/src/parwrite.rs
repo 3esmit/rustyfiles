@@ -47,6 +47,7 @@ struct Shared {
     stop: AtomicBool,
     queued: Mutex<u64>,
     room: Condvar,
+    mark: crate::zone::Mark,
     /// Folders already created.
     made: Mutex<HashSet<PathBuf>>,
 }
@@ -59,7 +60,7 @@ pub(crate) struct ParWriter {
 
 /// Creates `wanted` (or a free variant of its name: never overwrites) with `data`.
 /// Returns whether the name had to change.
-pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, made: &Mutex<HashSet<PathBuf>>) -> Result<bool> {
+pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, mark: &crate::zone::Mark, made: &Mutex<HashSet<PathBuf>>) -> Result<bool> {
     // each folder once (asking the file system again per file costs two calls through the
     // antivirus filter)
     if let Some(parent) = wanted.parent() {
@@ -86,6 +87,7 @@ pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, m
     };
     let res = file.write_all(data).with_context(|| crate::tr::tr("Yazılamadı: {path}").replace("{path}", &target.display().to_string()));
     if res.is_ok() {
+        crate::zone::put(mark, &target);
         if let Some(t) = mtime {
             timeconv::set_created(&file, t);
             let _ = file.set_modified(t);
@@ -101,7 +103,8 @@ pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, m
 
 impl ParWriter {
     pub(crate) fn new(threads: usize) -> Self {
-        let sh = Arc::new(Shared::default());
+        // (made on the thread that extracts: the mark is that extraction's)
+        let sh = Arc::new(Shared { mark: crate::MARK.with(|m| m.borrow().clone()), ..Default::default() });
         let (tx, rx) = sync_channel::<Job>(1024);
         let rx = Arc::new(Mutex::new(rx));
         let threads = (0..threads.max(1))
@@ -178,7 +181,7 @@ fn worker(rx: &Mutex<Receiver<Job>>, sh: &Shared) {
         };
         let n = job.data.len() as u64;
         if !sh.stop.load(Ordering::Relaxed) && !sh.failed.load(Ordering::Relaxed) {
-            match write_new(&job.wanted, &job.data, job.mtime, &sh.made) {
+            match write_new(&job.wanted, &job.data, job.mtime, &sh.mark, &sh.made) {
                 Ok(renamed) => {
                     sh.files.fetch_add(1, Ordering::Relaxed);
                     sh.bytes.fetch_add(n, Ordering::Relaxed);

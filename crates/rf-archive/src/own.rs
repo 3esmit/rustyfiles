@@ -75,6 +75,7 @@ struct Shared<'a> {
     only: &'a crate::Only,
     /// `Options::max_bytes`: the most all the writers may write.
     max: u64,
+    mark: crate::zone::Mark,
     done: AtomicU64,
     cancel: AtomicBool,
     stats: Mutex<ExtractStats>,
@@ -313,6 +314,7 @@ impl rarchive::Sink for DiskSink<'_> {
                 return Err(self.fail(anyhow::Error::new(x.into_error()).context(crate::tr::tr("Yazılamadı: {path}").replace("{path}", &target.display().to_string()))));
             }
         };
+        crate::zone::put(&self.sh.mark, &target);
         if let Some(t) = o.mtime {
             timeconv::set_created(&file, t);
             let _ = file.set_modified(t);
@@ -373,6 +375,7 @@ mod hold_tests {
             names: Box::leak(Box::default()),
             only,
             max: u64::MAX,
+            mark: None,
             done: Default::default(),
             cancel: Default::default(),
             stats: Default::default(),
@@ -472,6 +475,7 @@ pub(crate) fn extract(
         names: &names,
         only,
         max: crate::MAX_BYTES.with(|m| m.get()),
+        mark: crate::MARK.with(|m| m.borrow().clone()),
         done: AtomicU64::new(0),
         // a cancel that is already pending stops the first member
         cancel: AtomicBool::new(cancelled()),
