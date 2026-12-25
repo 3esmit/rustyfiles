@@ -1536,6 +1536,12 @@ pub struct Settings {
     /// Programs (lower-case names, "myapp.exe") whose Open / Save windows stay Windows' own (issue 371). Added with the dialog's
     /// own button, removed in Settings › Advanced; mirrored to the file the dialog DLL reads (`rf_dialog::proto::windows_apps_path`).
     pub dialog_windows_apps: Vec<String>,
+    /// Built-in programs turned off again (lower-case names, issue 3325): the ones in
+    /// `rf_dialog::proto::BUILT_IN_WINDOWS_APPS` that keep Windows' dialog by default, but that this user asked to get the rustyfiles
+    /// picker back anyway. Empty by default, so every built-in starts on Windows' dialog; what the DLL reads is the built-ins
+    /// minus this list (`picker::effective_windows_apps`).
+    pub dialog_windows_off: Vec<String>,
+
     /// Last window placement: [x, y, width, height, maximized (0/1)].
     pub window: Option<[f32; 5]>,
     /// Display UUID and the normal window's origin relative to that display.
@@ -2911,6 +2917,7 @@ impl Default for Settings {
             dialog_folders: Default::default(),
             dialog_last_folders: Default::default(),
             dialog_windows_apps: Vec::new(),
+            dialog_windows_off: Vec::new(),
             window: None,
             window_display: None,
             date_format: DatePref::Application,

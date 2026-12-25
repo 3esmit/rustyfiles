@@ -8879,6 +8879,35 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             })
             .detach();
         });
+        // The built-ins (issue 3325): programs whose picker read Windows' dialog by default because the wrapper failed inside
+        // them. Each carries a switch: off, the program gets the rustyfiles picker again (the mirror in picker.rs drops it from
+        // the file the DLL reads). The list starts empty, so every built-in starts on.
+        let off = s.dialog_windows_off.clone();
+        let built_ins: Vec<String> = rustyfiles_dialog::proto::BUILT_IN_WINDOWS_APPS.iter().map(|a| a.to_lowercase()).collect();
+        let built_in_rows: Vec<AnyElement> = built_ins
+            .iter()
+            .enumerate()
+            .map(|(i, app)| {
+                let key = app.clone();
+                let on = !off.iter().any(|o| o.eq_ignore_ascii_case(app));
+                sub(
+                    &pp,
+                    app.trim_end_matches(".exe"),
+                    Some(t!("Bu programda Windows'un Aç / Kaydet penceresi açılır.")),
+                    switch(("dlg-built-in", i), &pp, on, move |_, cx| {
+                        let key = key.clone();
+                        crate::settings::update(cx, move |s| {
+                            if s.dialog_windows_off.iter().any(|o| o.eq_ignore_ascii_case(&key)) {
+                                s.dialog_windows_off.retain(|o| !o.eq_ignore_ascii_case(&key));
+                            } else {
+                                s.dialog_windows_off.push(key);
+                                s.dialog_windows_off.sort();
+                            }
+                        });
+                    }),
+                )
+            })
+            .collect();
         let list = expander(
             "dlg-windows-apps",
             p,
@@ -8887,7 +8916,8 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             None,
             Some(add),
             move || {
-                apps.iter()
+                let mut rows = built_in_rows;
+                rows.extend(apps.iter()
                     .enumerate()
                     .map(|(i, app)| {
                         let key = app.clone();
@@ -8901,7 +8931,8 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                             }),
                         )
                     })
-                    .collect()
+                    .collect::<Vec<AnyElement>>());
+                rows
             },
             cx,
         );

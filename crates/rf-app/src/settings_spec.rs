@@ -234,6 +234,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dialog_auto_jump", Some(WindowsDialogs), Child),
     p("dialog_folders", Some(WindowsDialogs), Child),
     p("dialog_windows_apps", Some(WindowsDialogs), Top),
+    p("dialog_windows_off", Some(WindowsDialogs), Child),
     p("dialog_last_folders", Some(WindowsDialogs), State),
     p("picker_preview_open", Some(WindowsDialogs), State),
     p("picker_size", Some(WindowsDialogs), State),
