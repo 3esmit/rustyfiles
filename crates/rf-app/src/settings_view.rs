@@ -7139,14 +7139,14 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
         section(p, t!("Tuş düzenleri")),
     ];
-    // (Total Commander's function keys in the file list, off by default; its two switches do something only with the keys on, so
+    // (Total Commander's keys in the file list. Space marks there and F3 opens the preview (issue 5728). Off by default. Its two switches do something only with the keys on so
     // they are the expander's children, dimmed while it is off: they were live rows that did nothing then)
     v.push(toggle_expander(
         "tc-keys",
         p,
         L::Keyboard,
         t!("Total Commander tuşları"),
-        Some(t!("Dosya listesinde F5 ve F6 seçimi diğer panele kopyalar ve taşır (tek panelde bir klasör sorarlar), F7 yeni klasör açar, Insert imleçteki öğeyi işaretleyip bir alta geçer. Yenileme Ctrl+R ile yapılır; paneller arasında Tab ya da komut paletiyle geçilir.")),
+        Some(t!("Dosya listesinde F5 ve F6 seçimi diğer panele kopyalar ve taşır. Tek panelde bir klasör sorarlar. F7 yeni klasör açar. F8 seçimi siler. Insert imleçteki öğeyi işaretleyip bir alta geçer. Boşluk imleçteki öğeyi işaretler ve yerinde kalır. Yıldız tuşu tümünü işaretler ya da işaretleri kaldırır. F3 önizlemeyi açar. Yenileme Ctrl+R ile yapılır. Paneller arasında Tab ya da komut paletiyle geçilir.")),
         s.tc_keys,
         |s, v| s.tc_keys = v,
         || {
