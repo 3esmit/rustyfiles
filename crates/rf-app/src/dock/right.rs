@@ -23,10 +23,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::clock::{self, ClockLines};
 use rf_win::dock::monitors::Content;
 use rf_win::dock::panel as geo;
@@ -344,7 +343,20 @@ impl RightIsland {
         let cursor = if super::host::vertical(cx) { (cursor.1, cursor.0) } else { cursor };
         let Some((first, step, button, glass)) = self.status_geo(cx) else { return false };
         let Some(i) = self.status_buttons(cx).iter().position(|s| *s == which) else { return false };
-        rf_win::dock::layout::Rect::from_xywh(first + i as i32 * step, glass.top + (glass.height() - button) / 2, button, button).contains(cursor.0, cursor.1)
+        // (a wider battery block moves the buttons after it and is wider itself: `status_widths`)
+        let Some(unit) = super::host::side_unit_on(self.mon, cx) else { return false };
+        let widths = self.status_widths(cx);
+        let extra = |w: f32| rf_win::dock::layout::px(w - plan::BUTTON, unit);
+        let left = first + i as i32 * step + widths[..i].iter().map(|w| extra(*w)).sum::<i32>();
+        rf_win::dock::layout::Rect::from_xywh(left, glass.top + (glass.height() - button) / 2, button + extra(widths[i]), button).contains(cursor.0, cursor.1)
+    }
+
+    /// The widths of the island's own buttons, in their order (dock units): `plan::BUTTON`, and the battery block's wider one
+    /// (`plan::BATTERY_BLOCK_BUTTON`) with `dock_battery_block` on a horizontal dock (along a side edge the column keeps its width,
+    /// and the block's button stays square).
+    fn status_widths(&self, cx: &App) -> Vec<f32> {
+        let block = battery_block_wide(cx);
+        self.status_buttons(cx).iter().map(|s| if *s == Status::Battery && block { plan::BATTERY_BLOCK_BUTTON } else { plan::BUTTON }).collect()
     }
 
     /// The left button went down on one of the island's own buttons: the pointer is looked at until it is up again.
@@ -433,7 +445,7 @@ impl RightIsland {
             return 2.0 * plan::SIDE_PAD + status + clock + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
         }
         if self.mon.is_home() {
-            plan::right_width_for(&self.lines, self.status_buttons(cx).len()) + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
+            plan::right_width_with(&self.lines, &self.status_widths(cx)) + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
         } else {
             plan::right_width_secondary(plan::clock_width(&self.lines), self.content.bell)
         }
@@ -600,7 +612,7 @@ impl RightIsland {
     fn controls(&self, cx: &App) -> Vec<[f32; 4]> {
         let clock_width = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { plan::clock_width(&self.lines) };
         if self.mon.is_home() {
-            let mut c = super::empty::right_controls(clock_width, super::tray_strip::shape(cx), self.tray_extra, self.status_buttons(cx).len());
+            let mut c = super::empty::right_controls_with(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx));
             // the "Show desktop" strip after the bell (the last box), the island's full height
             if show_desktop_on(cx)
                 && let Some(bell) = c.last().copied()
@@ -642,7 +654,7 @@ impl RightIsland {
         let (controls, first_button) = if self.mon.is_home() {
             let shape = super::tray_strip::shape(cx);
             let cells = shape.map_or(0, |s| s.visible + usize::from(s.chevron));
-            (super::empty::right_controls(clock_w, shape, self.tray_extra, self.status_buttons(cx).len()), cells)
+            (super::empty::right_controls_with(clock_w, shape, self.tray_extra, &self.status_widths(cx)), cells)
         } else {
             (super::empty::right_controls_secondary(clock_w, self.content.bell), 0)
         };
@@ -760,11 +772,30 @@ fn network_button(icon: L, pal: Palette, k: f32) -> gpui::AnyElement {
 }
 
 /// The battery button: its symbol alone, or (`dock_battery_level`) a smaller symbol over the percentage, both coloured when the
-/// battery charges or runs low (see `cc_model::battery_tone`). The same 32 px square either way, so the island keeps its width.
+/// battery charges or runs low (see `cc_model::battery_tone`), or (`dock_battery_block`) a filled block (`battery_level_block`), which on a
+/// horizontal dock has a wider button (`battery_block_wide`).
 fn battery_button(cx: &App, pal: Palette, k: f32) -> gpui::AnyElement {
     let icon = super::sysstate::battery_icon(cx);
     let level = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_battery_level);
     let snap = cx.try_global::<super::sysstate::SysState>().map(|s| s.battery);
+    let block = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_battery_block);
+    if let Some(snap) = snap.filter(|_| block) {
+        let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
+        let width = if battery_block_wide(cx) { plan::BATTERY_BLOCK_BUTTON } else { plan::BUTTON };
+        return div()
+            .id("dock-battery")
+            .w(px(width * k))
+            .h(px(plan::BUTTON * k))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8. * k))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(pressed))
+            .child(battery_level_block(&super::cc_model::battery_block(&snap), pal, k))
+            .into_any_element();
+    }
     let Some(snap) = snap.filter(|_| level) else { return icon_button("dock-battery", icon, pal, k).into_any_element() };
     let color: gpui::Hsla = match super::cc_model::battery_tone(&snap) {
         super::cc_model::BatteryTone::Plain => pal.text().hsla(),
@@ -791,6 +822,125 @@ fn battery_button(cx: &App, pal: Palette, k: f32) -> gpui::AnyElement {
         );
     }
     b.into_any_element()
+}
+
+/// Whether the battery button is the battery block's wider one (`dock_battery_block`, a horizontal dock, a battery to show).
+fn battery_block_wide(cx: &App) -> bool {
+    !super::host::vertical(cx)
+        && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_battery_block)
+        && cx.try_global::<super::sysstate::SysState>().is_some_and(|s| s.battery.present)
+}
+
+/// `dock_battery_block`: the level as Samsung's One UI 7 shows it, a rounded block, its track the text's colour faint, filled from
+/// the left (`cc_model::battery_block`'s tone) as far as the level, and in it the state's small picture and the number in the
+/// island's own dark (on the dark glass) or light (on the light glass), so they read on the fill and on the track alike. The whole
+/// width of the button's square: smaller, the picture before the number could not be made out.
+fn battery_level_block(b: &super::cc_model::BatteryBlock, pal: Palette, k: f32) -> gpui::AnyElement {
+    use super::cc_model::BatteryTone;
+    const W: f32 = 32.;
+    // (19 high it stood out above the other symbols; 16 is about Windows' own battery's height)
+    const H: f32 = 16.;
+    const R: f32 = 5.;
+    let fill: Hsla = match b.tone {
+        BatteryTone::Plain => pal.text().hsla(),
+        BatteryTone::Charging => gpui::rgb(0x3fb950).into(),
+        BatteryTone::Low => gpui::rgb(0xf0a030).into(),
+        BatteryTone::Critical => gpui::rgb(0xf0504a).into(),
+    };
+    // (the colours at full strength jumped out of the island; half their saturation reads as the state without shouting)
+    let mut fill = fill;
+    fill.s *= 0.55;
+    let mut track = pal.text().hsla();
+    track.a *= 0.4;
+    // (dark on the dark glass's white fill, white on the light glass's dark one; the palette turns between the two)
+    let ink = super::look::Tint::mix(super::look::Tint::new(0x101010, 1.0), super::look::Tint::new(0xffffff, 1.0), pal.mix).hsla();
+    // (painted as the block's own shape cut off at the level, not as a bar rounded on its left: at a few percent such a bar is
+    // narrower than the corner, and its square ends stuck out over the block's rounded edge)
+    let level = b.fill;
+    let bar = canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+            let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            let outline = super::cc_model::battery_fill_outline(w, h, R * k, w * level);
+            if outline.len() < 3 {
+                return;
+            }
+            let pts: Vec<Point<Pixels>> = outline.iter().map(|&(a, b)| point(px(x + a), px(y + b))).collect();
+            let mut path = PathBuilder::fill();
+            path.add_polygon(&pts, true);
+            if let Ok(path) = path.build() {
+                window.paint_path(path, fill);
+            }
+        },
+    )
+    .absolute()
+    .left_0()
+    .top_0()
+    .size_full();
+    let glyph = b.glyph.map(|g| match g {
+        L::Zap => filled_bolt(ink, 11. * k),
+        L::TriangleAlert => bold_exclamation(ink, 11. * k),
+        _ => Icon::new(g).size(px(11. * k)).text_color(ink).into_any_element(),
+    });
+    let content = h_flex()
+        .absolute()
+        .left_0()
+        .top_0()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap(px(1. * k))
+        .children(glyph)
+        .child(div().text_size(px(11. * k)).line_height(px(H * k)).font_weight(gpui::FontWeight::BOLD).text_color(ink).child(SharedString::from(b.number.clone())));
+    div().relative().w(px(W * k)).h(px(H * k)).rounded(px(R * k)).bg(track).child(bar).child(content).into_any_element()
+}
+
+/// A bare, bold "!" for the battery block when the battery is all but empty (Lucide's own sit in a circle or a triangle, which at a
+/// dozen pixels in a 16 px block read as a blot). As narrow as the mark itself, so it sits close to the number.
+fn bold_exclamation(color: Hsla, size: f32) -> gpui::AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            // on a 10 by 24 grid: a stroke narrowing downwards, and a dot under it
+            const STROKE: [(f32, f32); 4] = [(2.5, 2.), (7.5, 2.), (6.5, 15.5), (3.5, 15.5)];
+            const DOT: [(f32, f32); 4] = [(2.75, 18.), (7.25, 18.), (7.25, 22.), (2.75, 22.)];
+            let s = f32::from(bounds.size.height) / 24.;
+            let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+            for part in [&STROKE, &DOT] {
+                let pts: Vec<Point<Pixels>> = part.iter().map(|&(a, b)| point(px(x + a * s), px(y + b * s))).collect();
+                let mut b = PathBuilder::fill();
+                b.add_polygon(&pts, true);
+                if let Ok(path) = b.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
+    .w(px(size * 10. / 24.))
+    .h(px(size))
+    .into_any_element()
+}
+
+/// Lucide's bolt filled (its own is an outline, which at a dozen pixels reads as a scribble).
+fn filled_bolt(color: Hsla, size: f32) -> gpui::AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            // Lucide's bolt on its 24 grid, as a polygon
+            const BOLT: [(f32, f32); 6] = [(4., 14.), (14., 2.), (12., 10.), (20., 10.), (10., 22.), (12., 14.)];
+            let s = f32::from(bounds.size.width) / 24.;
+            let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+            let pts: Vec<Point<Pixels>> = BOLT.iter().map(|&(a, b)| point(px(x + a * s), px(y + b * s))).collect();
+            let mut b = PathBuilder::fill();
+            b.add_polygon(&pts, true);
+            if let Ok(path) = b.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(size))
+    .into_any_element()
 }
 
 /// The input language as the island reads it. `RUSTYFILES_DOCK_LANG=ENG` stands in for a second keyboard layout on a PC that has one,
@@ -844,7 +994,7 @@ fn ime_button(icon: Option<std::sync::Arc<RenderImage>>, pal: Palette, k: f32) -
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(pressed))
-        .child(gpui_kit::img(icon).size(px(20. * k)))
+        .child(gpui::img(icon).size(px(20. * k)))
         .into_any_element()
 }
 
@@ -1005,7 +1155,7 @@ impl RightIsland {
         if notches == 0 {
             return;
         }
-        let Some((after, muted)) = turn_system_volume(notches) else { return };
+        let Some((after, muted)) = turn_system_volume(notches, wheel_step(cx.try_global::<crate::settings::Settings>(), true)) else { return };
         cx.stop_propagation();
         // the tip above the symbol says the new level at once (the snapshot may not have it yet)
         if self.tip_on == Some(OwnTip::Status(Status::Volume))
@@ -1022,13 +1172,13 @@ impl RightIsland {
     }
 }
 
-/// Turns the system's volume by `notches` of the wheel: 2 % a notch from the level Windows reports, and an upward turn lifts the mute
+/// Turns the system's volume by `notches` of the wheel: `step` % a notch (2 unless the user picked another) from the level Windows reports, and an upward turn lifts the mute
 /// so the level can grow (issue 3420). The new level and whether it is muted come back for the tip or the icon to show at once (the
 /// snapshot may not have it yet); `None` when there is no sound device to turn. The volume symbol of the right island and, with
 /// `dock_scroll_volume_overall`, the wheel over a dock icon both turn the system by this one rule (issue 3604).
-pub(super) fn turn_system_volume(notches: i32) -> Option<(f32, bool)> {
+pub(super) fn turn_system_volume(notches: i32, step: u8) -> Option<(f32, bool)> {
     let now = rf_win::sysstatus::audio::snapshot().filter(|s| s.available)?;
-    let after = volume_after_notches(now.volume, notches);
+    let after = volume_after_notches(now.volume, notches, step);
     let unmute = wheel_unmutes(now.muted, notches, after);
     // (the user's own change: HyperIsland shows it, as it does for the volume keys)
     super::hyperisland::sources::note_user_change();
@@ -1054,9 +1204,22 @@ fn wheel_unmutes(muted: bool, notches: i32, after: f32) -> bool {
     muted && notches > 0 && after > 0.0
 }
 
-/// The volume after `notches` wheel notches from `volume` (0.0 to 1.0): 2 % a notch, as Windows' own symbol does.
-fn volume_after_notches(volume: f32, notches: i32) -> f32 {
-    ((volume * 50.0).round() + notches as f32).clamp(0.0, 50.0) / 50.0
+/// What a notch of the wheel turns a volume on the dock by, in hundredths: `dock_scroll_volume_step`, or while that is 0 (the
+/// default) each volume's own step: 2 for the system's, as over Windows' own symbol, and [`rf_win::appvolume::STEP`] for an app's.
+pub(super) fn wheel_step(settings: Option<&crate::settings::Settings>, system: bool) -> u8 {
+    match settings.map_or(0, |s| s.dock_scroll_volume_step) {
+        0 if system => 2,
+        0 => rf_win::appvolume::STEP as u8,
+        step => step.min(100),
+    }
+}
+
+/// The volume after `notches` wheel notches from `volume` (0.0 to 1.0): `step` % a notch (2 by default, as Windows' own symbol does).
+fn volume_after_notches(volume: f32, notches: i32, step: u8) -> f32 {
+    // shortcut: a step that doesn't divide 100 (only written by hand) leaves an uneven last step at the top; fine while the
+    // dropdown offers divisors of 100 only
+    let steps = 100.0 / f32::from(step.max(1));
+    ((volume * steps).round() + notches as f32).clamp(0.0, steps) / steps
 }
 
 /// What a click on the network or the volume symbol does (the symbols are the primary monitor's).
@@ -1237,7 +1400,7 @@ impl Render for RightIsland {
                 && status_order::drop_moves(at, insert)
             {
                 let x = insert as f32 * (plan::BUTTON + plan::RIGHT_GAP) - plan::RIGHT_GAP / 2.0;
-                let accent: Hsla = gpui_kit::rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into();
+                let accent: Hsla = gpui::rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into();
                 row = row.child(div().absolute().when(!vertical, |d| d.left(px(x * k - 1.0)).top(px(4. * k)).w(px(2.)).h(px((plan::BUTTON - 8.) * k))).when(vertical, |d| d.top(px(x * k - 1.0)).left(px(4. * k)).h(px(2.)).w(px((plan::BUTTON - 8.) * k))).rounded_full().bg(accent));
             }
             row
@@ -1324,12 +1487,29 @@ fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, buttons
 mod tests {
     #[test]
     fn a_wheel_notch_over_the_volume_symbol_is_two_percent() {
-        assert_eq!(super::volume_after_notches(0.40, 1), 0.42);
-        assert_eq!(super::volume_after_notches(0.40, -3), 0.34);
-        assert_eq!(super::volume_after_notches(0.99, 2), 1.0);
-        assert_eq!(super::volume_after_notches(0.01, -1), 0.0);
+        assert_eq!(super::volume_after_notches(0.40, 1, 2), 0.42);
+        assert_eq!(super::volume_after_notches(0.40, -3, 2), 0.34);
+        assert_eq!(super::volume_after_notches(0.99, 2, 2), 1.0);
+        assert_eq!(super::volume_after_notches(0.01, -1, 2), 0.0);
         // a level between steps comes to the nearest step first
-        assert_eq!(super::volume_after_notches(0.411, 1), 0.44, "0.411 is taken as the step 0.42, one notch up");
+        assert_eq!(super::volume_after_notches(0.411, 1, 2), 0.44, "0.411 is taken as the step 0.42, one notch up");
+        // a step the user picked (Settings > Dock)
+        assert_eq!(super::volume_after_notches(0.40, 1, 1), 0.41);
+        assert_eq!(super::volume_after_notches(0.40, -1, 5), 0.35);
+        assert_eq!(super::volume_after_notches(0.97, 1, 10), 1.0);
+    }
+
+    #[test]
+    fn the_wheel_step_is_each_volumes_own_unless_one_is_picked() {
+        use crate::settings::Settings;
+        let step = |v: u8| Settings { dock_scroll_volume_step: v, ..Default::default() };
+        assert_eq!(super::wheel_step(None, true), 2, "no setting read yet: the default");
+        assert_eq!(super::wheel_step(None, false), rf_win::appvolume::STEP as u8);
+        assert_eq!(super::wheel_step(Some(&step(0)), true), 2);
+        assert_eq!(super::wheel_step(Some(&step(0)), false), rf_win::appvolume::STEP as u8);
+        assert_eq!(super::wheel_step(Some(&step(1)), true), 1);
+        assert_eq!(super::wheel_step(Some(&step(1)), false), 1);
+        assert_eq!(super::wheel_step(Some(&step(250)), true), 100, "a number written by hand above the whole is the whole");
     }
 
     #[test]
