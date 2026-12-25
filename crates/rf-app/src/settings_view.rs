@@ -8484,6 +8484,14 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 |s, v| s.conflict_primary = v,
             ),
         ),
+        // (issues 1524 and 4288: the question on the status bar's strip was missed)
+        card(
+            p,
+            L::MessageSquare,
+            t!("Ad çakışmasını pencerenin ortasında sor"),
+            Some(t!("Kopyalanan ya da taşınan bir ad hedefte zaten varsa soru bir iletişim kutusunda açılır. İlerleme şeridi ya da kartı yerinde kalır.")),
+            sw("conflict-in-dialog", p, s.conflict_in_dialog, |s, v| s.conflict_in_dialog = v),
+        ),
         card(
             p,
             L::Gauge,
