@@ -1307,6 +1307,7 @@ mod waiting_tests {
 
     #[test]
     fn the_nightly_channel_reads_both_feeds_and_takes_full_packages_only() {
+        use super::{VelopackAsset, VelopackAssetFeed, is_nightly, nightly_feed};
         let feed = |v: &[(&str, &str)]| {
             let assets = v.iter().map(|(version, kind)| VelopackAsset { Version: version.to_string(), Type: kind.to_string(), ..Default::default() }).collect();
             Ok::<_, String>(VelopackAssetFeed { Assets: assets })
