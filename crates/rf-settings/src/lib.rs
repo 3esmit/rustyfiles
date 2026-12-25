@@ -2444,8 +2444,9 @@ pub struct Settings {
     /// The bottom dock's left island (Start and search) right before the apps instead of at the screen's left edge, the two centred
     /// together, as on Windows 11 (off). Issue 971.
     pub dock_left_centre: bool,
-    /// The space between Start and the apps while they are centred together, logical px (`layout::LEFT_CENTRE_SPACE`, 48, unless
-    /// chosen). Issue 971: the default room for the icons to grow looked like too big a gap with the magnification off.
+    /// The space between Start and the apps while they are centred together or the apps are on the left, logical px
+    /// (`layout::LEFT_CENTRE_SPACE`, 48, unless chosen). Issue 971: the default room for the icons to grow looked like too big a gap
+    /// with the magnification off. Issue 3158: it counts with `dock_apps_left` too, and 0 is touching.
     pub dock_left_centre_space: u8,
     /// Legacy combined switch migrated into `dock_hide_recycle_bin` and `dock_hide_downloads` on load; kept so older files still read cleanly.
     #[serde(skip_serializing_if = "std::ops::Not::not")]

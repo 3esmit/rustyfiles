@@ -109,7 +109,8 @@ pub struct Prefs {
     pub pins_main_only: bool,
     /// The bottom dock's apps beside Start and search instead of in the middle (issue 2004).
     pub apps_left: bool,
-    /// The bottom dock's left island right before the apps, the two centred together, with the space between them (issue 971).
+    /// The space between the bottom dock's left island and the apps when the two stand side by side: centred together (issue 971),
+    /// or with `apps_left` (issue 3158). `None`: the centred Dock.
     pub left_centre: Option<u8>,
     /// The side islands are as tall as the middle one.
     pub side_tall: bool,
@@ -178,7 +179,8 @@ impl Prefs {
             pins_main_only: s.dock_pins_main_only,
             all_desktops: s.dock_all_desktops,
             apps_left: s.dock_apps_left,
-            left_centre: s.dock_left_centre.then_some(s.dock_left_centre_space),
+            // (the space also counts with the apps on the left, which stand beside Start too: issue 3158)
+            left_centre: (s.dock_left_centre || s.dock_apps_left).then_some(s.dock_left_centre_space),
             side_tall: s.dock_side_tall,
             side_same: s.dock_side_same,
             side_size: s.dock_side_size,
@@ -220,6 +222,32 @@ impl Prefs {
     fn size_for(&self, home: bool) -> super::size_pref::DockSizePref {
         super::size_pref::monitor_size(self.size, self.other_same, self.other_size, home)
     }
+
+    /// The Dock is one piece of glass whenever it is up: the One bar style with the merged look, the only one that takes the islands'
+    /// own glass or fill away (`band_backdrop.rs`; under a blurred or solid bar, and under a followed theme without glass, each
+    /// island still draws its own, and two rounded pieces would lie over each other), and nothing that takes the bar away again
+    /// (`band_backdrop::wanted`: no room kept for the Dock, or the bar stepping back for a maximised window).
+    fn one_bar(&self) -> bool {
+        self.reserve && self.backdrop_always && !self.hide_maximized && !self.theme_solid && self.maximized_backdrop == crate::settings::DockMaximizedBackdrop::MergeBar
+    }
+
+    /// The space between the left island and the apps as the layout takes it, in dock units, for a dock of `unit` device px per unit
+    /// whose side islands have `side_unit`. It is the chosen one, but "Touching" (0) in the One bar is less than nothing (issue
+    /// 3158): the bar is one piece of glass there, and with the two parts' glass merely meeting, the padding each keeps at that seam
+    /// would still stand between Start's side and the apps as a gap of 20. So the two overlap, by [`touch_overlap_px`].
+    fn start_space(&self, unit: f32, side_unit: f32) -> Option<f32> {
+        let space = f32::from(self.left_centre?);
+        Some(if space == 0.0 && self.one_bar() { -(touch_overlap_px(unit, side_unit) as f32) / unit.max(0.01) } else { space })
+    }
+}
+
+/// How far the left island's glass and the middle one's overlap at "Touching" in the One bar, device px: as far as BOTH have nothing
+/// but padding there, the smaller of the left one's end padding and the middle one's start padding. Both windows are topmost and
+/// the one placed or raised last lies above the other, so whatever stood in the strip (a button's edge, an icon, its highlight)
+/// would be under the other window by chance. 2 px less: an island's click region reaches up to that far beyond its glass
+/// (`hit::EDGE_SLACK`, and the pixel the system's rounded region adds).
+fn touch_overlap_px(unit: f32, side_unit: f32) -> i32 {
+    ((plan::SIDE_PAD * side_unit).min(layout::DOCK_PADDING * unit).floor() as i32 - 2).max(0)
 }
 
 /// What differs between two readings of the settings.
@@ -261,7 +289,7 @@ pub fn changes(old: &Prefs, new: &Prefs) -> Changes {
         monitors: old.all_monitors != new.all_monitors,
         apps: old.apps_where != new.apps_where || old.pins_left != new.pins_left || old.pins_main_only != new.pins_main_only || old.all_desktops != new.all_desktops || old.window_titles != new.window_titles,
         // (a new corner radius: the islands' windows take new regions and their glass new corners, as when their height changes)
-        side: old.side_tall != new.side_tall || old.radius != new.radius || old.edge_gap != new.edge_gap || old.position != new.position || old.apps_left != new.apps_left || old.left_centre != new.left_centre,
+        side: old.side_tall != new.side_tall || old.radius != new.radius || old.edge_gap != new.edge_gap || old.position != new.position || old.apps_left != new.apps_left || old.left_centre != new.left_centre || old.one_bar() != new.one_bar(),
         side_size: old.side_same != new.side_same || old.side_size != new.side_size,
         status: old.status != new.status || old.position != new.position,
         search: old.search != new.search || old.start_main_only != new.start_main_only || old.position != new.position,
@@ -498,7 +526,7 @@ impl Host {
         let (mon, area) = self.area_of(dock)?;
         let size = fitted_factor(&self.prefs, &mon, dock.id.is_home());
         let side_size = fitted_side_factor(&self.prefs, &mon, dock.id.is_home());
-        Some(geo_for(&mon, area, dock.widths, size, side_size, self.prefs.side_tall, self.prefs.apps_left, self.prefs.left_centre, self.prefs.position))
+        Some(geo_for(&mon, area, dock.widths, size, side_size, self.prefs.side_tall, self.prefs.apps_left, self.prefs.start_space(rf_win::dock::size::unit(mon.scale(), size), rf_win::dock::size::unit(mon.scale(), side_size)), self.prefs.position))
     }
 
     /// The scale and the size factor a dock is drawn at.
@@ -563,12 +591,12 @@ fn secondary_area(monitor: MonitorInfo, edge: DockEdge, told: &[i32]) -> (Monito
 /// `side_tall`: the side islands are as tall as the middle one (the setting); the layout then gives them at least that height at rest.
 /// `apps_left`: the middle island beside the left one (the bottom edge only, issue 2004).
 /// `left_centre`: the left island this many design units before the middle one, the two centred together (the bottom edge only,
-/// issue 971).
-fn geo_for(mon: &MonitorInfo, area: Rect, widths: Widths, size: f32, side_size: f32, side_tall: bool, apps_left: bool, left_centre: Option<u8>, edge: DockEdge) -> Geo {
+/// issue 971), or with `apps_left` only that space between the two ([`Prefs::start_space`], issue 3158).
+fn geo_for(mon: &MonitorInfo, area: Rect, widths: Widths, size: f32, side_size: f32, side_tall: bool, apps_left: bool, left_centre: Option<f32>, edge: DockEdge) -> Geo {
     let scale = mon.scale();
     let unit = rf_win::dock::size::unit(scale, size);
     let side_unit = rf_win::dock::size::unit(scale, side_size);
-    let islands = layout::islands_sized_on_edge(area, unit, side_unit, widths, side_tall || edge == DockEdge::Right, edge, apps_left, left_centre.map(f32::from));
+    let islands = layout::islands_sized_on_edge(area, unit, side_unit, widths, side_tall || edge == DockEdge::Right, edge, apps_left, left_centre);
     Geo {
         scale,
         unit,
@@ -3208,7 +3236,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
 
     let lines = super::right::clock_lines(super::right::clock_seconds_on(cx), cx);
     let widths = Widths { left: plan::left_width(None), middle: plan::middle_width_at_rest(2, 0), right: plan::right_width(&lines) };
-    let geo = geo_for(&monitor, area, widths, size, side_size, prefs.side_tall, prefs.apps_left, prefs.left_centre, prefs.position);
+    let geo = geo_for(&monitor, area, widths, size, side_size, prefs.side_tall, prefs.apps_left, prefs.start_space(rf_win::dock::size::unit(scale, size), rf_win::dock::size::unit(scale, side_size)), prefs.position);
 
     let mut home = Dock {
         id: MonId::HOME,
@@ -3508,6 +3536,140 @@ mod tests {
         assert!(!super::hidden_for_fullscreen(true, Some(until), now + Duration::from_millis(1499)));
         assert!(super::hidden_for_fullscreen(true, Some(until), until), "the moment is over");
         assert!(!super::hidden_for_fullscreen(false, Some(until), now), "nothing full-screen in front: shown either way");
+    }
+
+    /// The space the layout is given between the left island and the apps (issue 3158): the chosen one with the apps on the left as
+    /// with Start and search in the middle, none for the centred Dock, and less than nothing only for "Touching" in the One bar.
+    #[test]
+    fn the_space_beside_start_is_the_chosen_one_and_touching_overlaps_only_in_the_one_bar() {
+        use rf_win::dock::layout::{self, Rect, Widths};
+        let one_bar = crate::settings::DockMaximizedBackdrop::MergeBar;
+        let bar_of = |space: u8, bar: bool| Settings { dock_apps_left: true, dock_left_centre_space: space, dock_reserve: true, dock_backdrop_always: bar, dock_backdrop_hide_maximized: false, dock_maximized_backdrop: one_bar, ..Default::default() };
+        let with = |space: u8, bar: bool| Prefs::of(&bar_of(space, bar));
+        // the centred Dock has no such space, whatever is stored
+        assert_eq!(Prefs::of(&Settings { dock_left_centre_space: 0, ..Default::default() }).start_space(1.0, 1.0), None);
+        assert_eq!(Prefs::of(&Settings { dock_left_centre: true, dock_left_centre_space: 20, ..Default::default() }).start_space(1.0, 1.0), Some(20.0));
+        for bar in [false, true] {
+            assert_eq!(with(8, bar).start_space(1.0, 1.0), Some(8.0));
+            assert_eq!(with(48, bar).start_space(1.0, 1.0), Some(48.0));
+        }
+        // separate islands: the glass meets
+        assert_eq!(with(0, false).start_space(1.0, 1.0), Some(0.0));
+        // the One bar: the two overlap by the smaller padding less the regions' 2 px, in the middle island's units
+        assert_eq!(with(0, true).start_space(1.0, 1.0), Some(-6.0));
+        assert_eq!(with(0, true).start_space(2.0, 1.0), Some(-3.0));
+        assert_eq!(with(0, true).start_space(0.5, 1.5), Some(-8.0), "small Dock, big side islands: the apps' padding is the smaller one");
+        // and only while the bar is really always there: not without the room kept for the Dock, not when it steps back for a
+        // maximised window
+        assert_eq!(Prefs::of(&Settings { dock_reserve: false, ..bar_of(0, true) }).start_space(1.0, 1.0), Some(0.0));
+        assert_eq!(Prefs::of(&Settings { dock_backdrop_hide_maximized: true, ..bar_of(0, true) }).start_space(1.0, 1.0), Some(0.0));
+        assert!(changes(&with(0, true), &Prefs::of(&Settings { dock_backdrop_hide_maximized: true, ..bar_of(0, true) })).side, "the islands are laid out again");
+        // and a Dock at the right edge takes none of it
+        let work = Rect::from_xywh(0, 0, 1920, 1080);
+        let w = Widths { left: 330.0, middle: 600.0, right: 280.0 };
+        let right = |space| layout::islands_sized_on_edge(work, 1.0, 1.0, w, false, DockEdge::Right, true, space);
+        assert_eq!(right(with(0, true).start_space(1.0, 1.0)), right(None));
+    }
+
+    /// Every step of "Space between Start and the apps" in every combination it meets (issue 3158; MCcover: "several conflicts
+    /// depending on which settings were chosen"): the Dock's style, the layout, the sizes of the Dock and of the side islands, and
+    /// the display's scaling. Nothing has a negative size or room to grow, no button's box lies under the other part's window,
+    /// and the default gives the pixels main gave.
+    #[test]
+    fn every_step_of_the_space_beside_start_holds_in_every_combination() {
+        use crate::settings::{DockMaximizedBackdrop as Bar, DockPosition};
+        use rf_win::dock::layout::{self, DOCK_PADDING, ICON_GAP, MARGIN_SIDE, MIDDLE_HEIGHT, MIDDLE_RESERVE, MIN_GAP, Rect, SIDE_HEIGHT, Widths, edge_axes, px};
+        // (the list of `dock_page::left_centre_space_choices`)
+        const STEPS: [u8; 8] = [0, 8, 12, 16, 20, 24, 32, 48];
+        const SIZES: [f32; 4] = [0.5, 0.85, 1.0, 1.5];
+        // how far the highlight's plate reaches beside a resting icon (`middle::highlight_pads`)
+        const PLATE: f32 = ICON_GAP * 0.8;
+        let w = Widths { left: 330.0, middle: 600.0, right: 280.0 };
+        // The Dock's styles, and whether the islands are one piece of glass in it: only the merged look of a bar that is always there.
+        let base = Settings { dock_reserve: true, dock_backdrop_hide_maximized: false, ..Default::default() };
+        let always = |bar| Settings { dock_backdrop_always: true, dock_maximized_backdrop: bar, ..base.clone() };
+        let styles = [
+            ("one bar, merged glass", true, always(Bar::MergeBar)),
+            ("one bar, blur", false, always(Bar::Blur)),
+            ("one bar, solid", false, always(Bar::Solid)),
+            ("one bar, merged glass, a followed theme without glass", false, Settings { dock_bar_app_theme: true, theme: crate::settings::ThemePref::Black, ..always(Bar::MergeBar) }),
+            ("one bar, merged glass, no room kept for the Dock", false, Settings { dock_reserve: false, ..always(Bar::MergeBar) }),
+            ("one bar, merged glass, away while a window is maximised", false, Settings { dock_backdrop_hide_maximized: true, ..always(Bar::MergeBar) }),
+            ("a bar only while a window is maximised", false, Settings { dock_maximized_backdrop: Bar::MergeBar, ..base.clone() }),
+            ("separate islands", false, Settings { dock_maximized_backdrop: Bar::Off, ..base.clone() }),
+        ];
+        // main's layout for the bottom edge, written out (`islands_sized_cross` at 7dded630, the default space): x, width and height
+        let on_main = |work: Rect, u: f32, su: f32, apps_left: bool, centre: bool| {
+            let (lw, mw, rw) = (px(w.left, su), px(w.middle, u), px(w.right, su));
+            let (side, gap) = (px(MARGIN_SIDE, u), px(MIN_GAP, u));
+            let (left, right) = (work.left + side, work.right - side - rw);
+            let (room_l, room_r) = (left + lw + gap, right - gap);
+            let mw = mw.min((room_r - room_l).max(0));
+            let centred = work.left + (work.width() - mw) / 2;
+            let x = if apps_left { room_l + px(MIDDLE_RESERVE, u).min((room_r - mw - room_l).max(0)) } else { centred.clamp(room_l, (room_r - mw).max(room_l)) };
+            let (left, x) = if centre && !apps_left {
+                let extra = px(MIDDLE_RESERVE, u).min((room_r - room_l - mw).max(0));
+                let group = lw + gap + extra + mw;
+                let start = (work.left + (work.width() - group) / 2).clamp(left, (room_r - group).max(left));
+                (start, start + lw + gap + extra)
+            } else {
+                (left, x)
+            };
+            [(left, lw, px(SIDE_HEIGHT, su)), (x, mw, px(MIDDLE_HEIGHT, u)), (right, rw, px(SIDE_HEIGHT, su))]
+        };
+        let mut seen = 0;
+        // every size on a screen that holds them all, and the usual size on one too narrow for the apps
+        for (work, every_size) in [(Rect::from_xywh(0, 0, 3840, 2160), true), (Rect::from_xywh(0, 0, 1100, 1100), false)] {
+        for (style, merged, settings) in &styles {
+            for (apps_left, centre, position) in [(true, false, DockPosition::Bottom), (false, true, DockPosition::Bottom), (false, false, DockPosition::Bottom), (true, false, DockPosition::Right)] {
+                for step in STEPS {
+                    let prefs = Prefs::of(&Settings { dock_apps_left: apps_left, dock_left_centre: centre, dock_left_centre_space: step, dock_position: position, ..settings.clone() });
+                    let edge = prefs.position;
+                    for scale in [1.0f32, 1.25, 1.5, 2.0] {
+                        for (size, side_size) in SIZES.into_iter().flat_map(|a| SIZES.map(|b| (a, b))) {
+                            if !every_size && (scale, size, side_size) != (1.0, 1.0, 1.0) {
+                                continue;
+                            }
+                            let (u, su) = (scale * size, scale * side_size);
+                            // (as `geo_for` asks)
+                            let place = |space| layout::islands_sized_on_edge(work, u, su, w, edge == DockEdge::Right, edge, prefs.apps_left, space);
+                            let i = place(prefs.start_space(u, su));
+                            let at = format!("{style}, apps left {apps_left}, centred together {centre}, {position:?}, step {step}, {} px wide, scaling {scale}, Dock {size}, sides {side_size}: {i:?}", work.width());
+                            let (l, m, r) = (edge_axes(i.left, edge), edge_axes(i.middle, edge), edge_axes(i.right, edge));
+                            // nothing negative, and the three in their order
+                            assert!([l, m, r].iter().all(|x| x.width() > 0 && x.height() > 0), "{at}");
+                            assert!(layout::growth_room_on_edge(&i, u, edge) >= 0 && m.right <= r.left && l.left >= 0, "{at}");
+                            // The last button on the left ends before the middle island's window begins (its region starts a pixel
+                            // before its glass), and the first app's box begins after the left island's window ends (up to 2 px
+                            // after its glass).
+                            let button_end = l.right - px(super::plan::SIDE_PAD, su);
+                            assert!(button_end <= m.left - 1, "{at}");
+                            assert!(m.left + px(DOCK_PADDING, u) >= l.right + 2, "{at}");
+                            // "Touching": glass against glass, and only the one piece of glass lets the two overlap.
+                            let beside = (apps_left || centre) && edge == DockEdge::Bottom;
+                            if step == 0 && beside {
+                                assert_eq!(l.right - m.left, if *merged { super::touch_overlap_px(u, su) } else { 0 }, "{at}");
+                            }
+                            // The first app's highlight is outside the left island's window too. Only "Touching" in the one piece
+                            // of glass lets it reach over that window, and then over its padding alone.
+                            let plate = m.left + px(DOCK_PADDING - PLATE, u);
+                            assert!(plate >= l.right + 2 || (step == 0 && *merged && beside && plate >= button_end), "{at}");
+                            // the default: main's pixels (across the edge only the heights, which the edge gap does not move)
+                            if step == 48 {
+                                if edge == DockEdge::Bottom {
+                                    assert_eq!([l, m, r].map(|x| (x.left, x.width(), x.height())), on_main(work, u, su, apps_left, centre), "{at}");
+                                } else {
+                                    assert_eq!(i, layout::islands_sized_on_edge(work, u, su, w, true, edge, false, None), "{at}");
+                                }
+                            }
+                            seen += 1;
+                        }
+                    }
+                }
+            }
+        }
+        }
+        assert_eq!(seen, 8 * 4 * 8 * (4 * 16 + 1));
     }
 
     /// A full-screen program that comes in front while auto-hide slides the dock away lets the slide finish; a slide that brings the

@@ -185,7 +185,8 @@ pub struct Keys {
     pub pins_left: bool,
     /// The bottom dock's apps beside Start and search (issue 2004): the islands are laid out again.
     pub apps_left: bool,
-    /// The bottom dock's left island right before the apps, and the space between them (issue 971): the islands are laid out again.
+    /// The space between the bottom dock's left island and the apps, when they are centred together (issue 971) or the apps are on
+    /// the left (issue 3158): the islands are laid out again.
     pub left_centre: Option<u8>,
     /// The previews and the menu of the middle island's icons: read from the file when they are asked for.
     pub hover_previews: bool,
@@ -301,7 +302,7 @@ impl Keys {
             text_color: s.dock_text_color.clone(),
             pins_left: s.dock_pins_left,
             apps_left: s.dock_apps_left,
-            left_centre: s.dock_left_centre.then_some(s.dock_left_centre_space),
+            left_centre: (s.dock_left_centre || s.dock_apps_left).then_some(s.dock_left_centre_space),
             hover_previews: s.dock_hover_previews,
             hyperisland: s.dock_hyperisland,
             app_menu: s.dock_app_menu,
