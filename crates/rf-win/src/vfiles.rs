@@ -202,11 +202,19 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
     let mut folders: HashMap<String, Option<String>> = HashMap::new();
     let mut used: HashSet<String> = HashSet::new();
     let (mut out, mut tops) = (Vec::new(), Vec::new());
+    // (an item that another one is under can only be a folder, whatever its attributes say: issue 5524's list is "PasteFile\x7f" and
+    // a file in it)
+    let parents: HashSet<String> = items
+        .iter()
+        .filter_map(|i| safe_rel(&i.name))
+        .flat_map(|rel| rel.ancestors().skip(1).map(|p| p.to_string_lossy().to_lowercase()).collect::<Vec<_>>())
+        .collect();
     for (index, item) in items.iter().enumerate() {
         let Some(rel) = safe_rel(&item.name) else { continue };
+        let is_dir = item.is_dir || parents.contains(&rel.to_string_lossy().to_lowercase());
         let mut parts: Vec<String> = rel.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         let first = parts[0].clone();
-        let folder = item.is_dir || parts.len() > 1;
+        let folder = is_dir || parts.len() > 1;
         let known = if folder { folders.get(&first.to_lowercase()).cloned() } else { None };
         let name = known.unwrap_or_else(|| {
             let there = !used.contains(&first.to_lowercase()) && taken(&dest.join(&first));
@@ -230,7 +238,7 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
         out.push(Planned {
             index,
             path: parts.iter().fold(dest.to_path_buf(), |p, s| p.join(s)),
-            is_dir: item.is_dir,
+            is_dir,
             size: item.size,
             modified: item.modified,
             replace: clash == Clash::Replace,
@@ -1251,6 +1259,34 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("rapor.pdf")).unwrap(), b"hello");
         assert!(dir.join("Klasor").is_dir());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What OTi's SmartData offers (issue 5524): a folder, then the file in it, and contents for the second only. The folder is one
+    /// even without the attribute: another entry is under it.
+    #[test]
+    fn a_folder_entry_and_the_file_in_it_are_written() {
+        for (n, folder) in [true, false].into_iter().enumerate() {
+            let dir = scratch(&format!("oti-{n}"));
+            let told: [Told; 2] = [("PasteFile\x7f", None, folder, None), ("PasteFile\x7f\\\x7f", Some(3), false, None)];
+            let files = vec![None, Some(b"one".to_vec())];
+            let data: IDataObject = Source { formats: formats(), ansi: true, group: group_ansi(&told), files, streams: true, storages: false }.into();
+            let got = write_all(&data, &dir, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+            assert_eq!(got.failed, 0, "attribute {folder}: {:?}", got.first_error);
+            assert_eq!(got.arrived, vec![dir.join("PasteFile\x7f")], "attribute {folder}");
+            assert_eq!(std::fs::read(dir.join("PasteFile\x7f").join("\x7f")).unwrap(), b"one");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Issue 5524: an item that another is under is a folder, at any depth and whatever the case.
+    #[test]
+    fn an_item_with_others_under_it_is_planned_as_a_folder() {
+        let item = |name: &str| Item { name: name.into(), is_dir: false, size: None, modified: None };
+        let dest = Path::new(r"D:\hedef");
+        let (planned, tops) = plan(&[item("A"), item(r"a\B"), item(r"a\b\c.txt"), item("d")], dest, &|_| false);
+        assert_eq!(planned.iter().map(|p| p.is_dir).collect::<Vec<_>>(), [true, true, false, false]);
+        assert_eq!(planned[2].path, dest.join(r"A\b\c.txt"), "under the folder's name, not beside it");
+        assert_eq!(tops, [dest.join("A"), dest.join("d")]);
     }
 
     #[test]
