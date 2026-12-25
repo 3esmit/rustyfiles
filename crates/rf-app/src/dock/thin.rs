@@ -85,7 +85,7 @@ pub fn window_titles() -> bool {
 
 /// What `TITLES` is for these settings: the switch, the One bar style, a dock at the bottom.
 pub fn titles_wanted(s: &Settings) -> bool {
-    s.dock_window_titles && s.dock_backdrop_always && s.dock_maximized_backdrop.is_on() && s.dock_position == crate::settings::DockPosition::Bottom
+    s.dock_window_titles && !s.dock_unified && s.dock_backdrop_always && s.dock_maximized_backdrop.is_on() && s.dock_position == crate::settings::DockPosition::Bottom
 }
 
 /// Called with the settings before the islands lay themselves out (the dock's start and each reading of the file).
@@ -298,8 +298,9 @@ pub fn set_entry_width(mon: MonId, width_px: Option<f32>, cx: &mut App) {
     }
     let Some(full) = host::visible_glass_rect_on(mon, Kind::Middle, cx) else { return };
     let full = rf_win::dock::layout::edge_axes(full, host::dock_edge(cx));
+    let width = width_px.map_or(full.width(), |width| width.round() as i32);
     if let Some(zone) = me(cx).and_then(|h| h.mon_mut(mon)).and_then(|m| m.zone.as_mut()) {
-        zone.set_entry_width(full, width_px.map_or(full.width(), |width| width.round() as i32));
+        zone.set_entry_width(full, width);
     }
 }
 
@@ -396,8 +397,8 @@ pub fn on_settings(cx: &mut App) {
         (
             s.dock_thin_when_maximized || titles_wanted(s) || s.dock_middle_low,
             (s.dock_thin_when_maximized && s.dock_keep_thin_on_hover) || s.dock_middle_low,
-            s.dock_maximized_backdrop.needs_maximized_watch(s.dock_backdrop_always, s.dock_backdrop_hide_maximized),
-            ((s.dock_backdrop_always || s.dock_backdrop_hide_maximized) && s.dock_maximized_backdrop.is_on()) || s.dock_middle_low,
+            !s.dock_unified && s.dock_maximized_backdrop.needs_maximized_watch(s.dock_backdrop_always, s.dock_backdrop_hide_maximized),
+            (!s.dock_unified && (s.dock_backdrop_always || s.dock_backdrop_hide_maximized) && s.dock_maximized_backdrop.is_on()) || s.dock_middle_low,
         )
     });
     let want_watch = want_thin || want_backdrop;
@@ -498,7 +499,8 @@ pub fn layout_applied(cx: &mut App) {
 
 fn zone_now(mon: MonId, cx: &App) -> Option<Zone> {
     let full = host::visible_glass_rect_on(mon, Kind::Middle, cx)?;
-    let (left, right) = (host::visible_glass_rect_on(mon, Kind::Left, cx)?, host::visible_glass_rect_on(mon, Kind::Right, cx)?);
+    let left = host::visible_glass_rect_on(mon, Kind::Left, cx).unwrap_or_default();
+    let right = host::visible_glass_rect_on(mon, Kind::Right, cx)?;
     let unit = host::dock_unit_on(mon, cx)?;
     let monitor = host::dock_monitors(cx).into_iter().find(|(id, _)| *id == mon)?.1.rect;
     let edge = host::dock_edge(cx);
@@ -733,7 +735,7 @@ fn open_anything(cx: &App) -> bool {
         super::app_menu::is_open(cx),
         super::island_menu::is_open_on(host::Kind::Middle, cx),
         super::hover_preview::is_shown(cx),
-    )
+    ) || super::panel::shared_start_open(cx)
 }
 
 fn reevaluate_all(cx: &mut App) {

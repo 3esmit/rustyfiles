@@ -20,6 +20,15 @@ it exits.
 
 A dot under an app means it is running; the app in front has a wider dot.
 
+## The one Dock (setting "Dock tarzı" / Dock style, "Tek ada" / One island)
+
+The fourth choice of the Dock style pick (Settings, Dock page, GENEL; issues 1864 and 3385: "unify the three islands", "merge side panels into the center dock"): the three islands are drawn as ONE Dock, one continuous glass pill behind them, while each island keeps its own settings, contents and behaviour exactly as it has them.
+
+* HOW. One glass, drawn by the backdrop window (`band_backdrop.rs`, the window the one bar uses) whose shape is the BOUNDING RECTANGLE of the three islands' glasses (`rf_win::dock::band_backdrop::union_rects`), at the Dock's corner radius, with its rim all round: it grows out of the middle island's own pill (`unified_frame`; the one bar's `merge_bar_frame` instead dissolves the rim and the radius as it fills the whole edge). The window is the pill itself, not a band: nothing of the screen is taken. The islands hand their own glass over as they do for the one bar (`pill_wipe_effects`, `IslandGlass::set_merged`), so there is no seam and no double glass.
+* JOINED. The side islands stand against the middle one with nothing between them (`rf_win::dock::layout::joined`): the middle does not move, the sides keep their own width and height and slide toward it (along the edge, so a right-edge dock joins one under the other). The room between them was the middle's to widen into, so it has none now (`growth_room` is 0) and the magnified icons make room among themselves instead.
+* NOTHING IS IMPOSED. The pill follows the islands as they are drawn now: a taller side island (`dock_side_tall`), independent side sizes, a thin middle, the dock on the right edge or another monitor. Their heights, panels, magnification, clicks and every setting stay theirs (the left island's own place settings have nothing left to move, since it stands against the middle).
+* WHEN IT STANDS. It is a look at rest: it needs no reserved band and no maximised window (`wanted_unified`), and hides only with the Dock (a full-screen program, auto hide). It writes `dock_unified` and leaves the one bar's fields (`dock_backdrop_always`, `dock_maximized_backdrop`) as they were, so another style chosen after it is exactly the look that was there before.
+
 **The Start button** (`start_button.rs`). The logo is four squares (8 px, 1.5 px apart, 1.2 px corners) filled with one diagonal gradient, light sky
 blue (`GRADIENT_FROM`, 0x7FDBFF) at the top left to a deeper blue (`GRADIENT_TO`, 0x0A84E0) at the bottom right; both colours live in that file only.
 The toolkit fills one shape with one gradient, so each square has the piece of the big gradient its place has (`square_stops`; its two ends sit a corner

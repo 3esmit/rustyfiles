@@ -56,6 +56,13 @@ pub struct LeftIsland {
     carry_watch: Option<gpui::Task<()>>,
     /// The release that ended a carry is not a click on the launcher it began on.
     swallow_click: bool,
+    /// Shared-window row dimensions, in logical px. The middle island is the only owner of its glass and hit region.
+    shared_room: (f32, f32),
+    /// Live dock magnification state from `MiddleIsland` when merged: `(pointer_in_leading, presence, strength)`.
+    shared_mag: Option<(f32, f32, rf_win::dock::magnify::Strength)>,
+    shared_sq_icon: f32,
+    shared_compact: bool,
+    shared_baseline: f32,
 }
 
 /// A pressed launcher. `moving`: the pointer has left the place of the press, so it is a drag and no longer a click.
@@ -135,6 +142,11 @@ impl LeftIsland {
             carry: None,
             carry_watch: None,
             swallow_click: false,
+            shared_room: (0.0, 0.0),
+            shared_mag: None,
+            shared_sq_icon: 1.0,
+            shared_compact: false,
+            shared_baseline: 12.0,
         };
         me.sync_hover_grow(cx);
         me.set_weather_source(city, location, cx);
@@ -143,6 +155,84 @@ impl LeftIsland {
 
     pub fn width(&self) -> f32 {
         island_width(self.base_width(), self.pins_n)
+    }
+
+    pub(super) fn rehost(&mut self, glass: Rc<RefCell<IslandGlass>>, cx: &mut Context<Self>) {
+        self.glass = glass;
+        cx.notify();
+    }
+
+    pub(super) fn set_shared_room(&mut self, length: f32, height: f32) {
+        self.shared_room = (length, height);
+    }
+
+    pub(super) fn set_shared_magnify(&mut self, pointer: Option<f32>, presence: f32, strength: rf_win::dock::magnify::Strength, sq_icon: f32, compact: bool, baseline: f32) {
+        self.shared_sq_icon = sq_icon.clamp(0.4, 1.0);
+        self.shared_compact = compact;
+        self.shared_baseline = baseline.max(0.0);
+        self.shared_mag = pointer
+            .filter(|_| presence > 0.001 && strength != rf_win::dock::magnify::Strength::Off)
+            .map(|p| (p, presence, strength));
+    }
+
+    fn merged_icon_size(sq_icon: f32) -> f32 {
+        plan::MERGED_ICON * sq_icon.clamp(0.4, 1.0)
+    }
+
+    /// Length (in dock units) reclaimed from Start / Search icon when compact thin mode shrinks them by `sq_icon`.
+    pub(super) fn leading_compact_removed(&self, sq_icon: f32, cx: &App) -> f32 {
+        let icon = Self::merged_icon_size(sq_icon);
+        if icon >= plan::MERGED_ICON - 0.01 {
+            return 0.0;
+        }
+        let vertical = super::host::vertical(cx);
+        let shown = plan::shown_search(self.search);
+        let show_logo = vertical || self.mon.is_home() || plan::secondary_logo(shown);
+        let button = vertical || shown == Some(Search::Button);
+        let icons = usize::from(show_logo) + usize::from(shown.is_some() && button);
+        icons as f32 * (plan::MERGED_ICON - icon)
+    }
+
+    /// Extra length (in dock units) wanted by the merged leading icons (Start, Search icon, left launchers) under magnification.
+    pub(super) fn leading_magnify_extra(&self, pointer: f32, presence: f32, strength: rf_win::dock::magnify::Strength, sq_icon: f32, compact: bool, cx: &App) -> f32 {
+        if presence <= 0.001 || strength == rf_win::dock::magnify::Strength::Off {
+            return 0.0;
+        }
+        let vertical = super::host::vertical(cx);
+        let shown = plan::shown_search(self.search);
+        let show_logo = vertical || self.mon.is_home() || plan::secondary_logo(shown);
+        let button = vertical || shown == Some(Search::Button);
+        let base_icon = Self::merged_icon_size(sq_icon);
+        let slot_w = if compact { base_icon } else { plan::MERGED_ICON };
+        let mut cur = plan::MERGED_PAD;
+        let mut extra = 0.0f32;
+        if show_logo {
+            let f = rf_win::dock::magnify::factor(pointer - (cur + slot_w / 2.0), strength, presence);
+            extra += (f - 1.0) * base_icon;
+            cur += slot_w;
+        }
+        if shown.is_some() {
+            if show_logo {
+                cur += plan::MERGED_GAP;
+            }
+            if button {
+                let f = rf_win::dock::magnify::factor(pointer - (cur + slot_w / 2.0), strength, presence);
+                extra += (f - 1.0) * base_icon;
+            }
+        }
+        if self.pins_n > 0 {
+            let removed = if compact { self.leading_compact_removed(sq_icon, cx) } else { 0.0 };
+            let mut pcur = self.wanted_length(cx) - removed - pins_extra(self.pins_n) - plan::left_trailing_pad(true) + PIN_START_GAP;
+            for i in 0..self.pins_n {
+                if i > 0 {
+                    pcur += PIN_GAP;
+                }
+                let f = rf_win::dock::magnify::factor(pointer - (pcur + PIN / 2.0), strength, presence);
+                extra += (f - 1.0) * PIN;
+                pcur += PIN;
+            }
+        }
+        extra.max(0.0)
     }
 
     /// How many launchers stand at the island's right end (the pinned apps that are not running, with `dock_pins_left`).
@@ -289,7 +379,7 @@ impl LeftIsland {
     fn sync_hover_grow(&mut self, cx: &App) {
         self.button.set_speed(super::plan::animation_speed(cx.try_global::<crate::settings::Settings>()));
         let grow = cx.try_global::<crate::settings::Settings>().is_none_or(|s| start_hover_grows(s.dock_hover()));
-        self.button.set_hover_grow(grow, self.now_ms(), crate::settings::animations());
+        self.button.set_hover_grow(!super::host::leading_is_merged(self.mon, cx) && (grow), self.now_ms(), crate::settings::animations());
     }
 
     /// Where the pointer is now relative to the logo (told by the probe in `render` on every mouse move and when the pointer leaves
@@ -336,15 +426,16 @@ impl LeftIsland {
 
     /// Opens the dock's glass context menu anchored at the current cursor X position.
     fn open_glass_menu(&self, cx: &mut App) {
-        let Some((x, _)) = rf_win::dock::panel::cursor() else { return };
+        let Some((x, y)) = rf_win::dock::panel::cursor() else { return };
+        let merged = super::host::leading_is_merged(self.mon, cx);
         super::island_menu::open(
             super::island_menu::MenuRequest {
-                kind: Kind::Left,
+                kind: if merged { Kind::Middle } else { Kind::Left },
                 spot: super::island_menu::Spot::Glass,
                 mon: self.mon,
                 offered: Vec::new(),
                 tray: false,
-                anchor_x: x as f32,
+                anchor_x: if merged && super::host::vertical(cx) { y as f32 } else { x as f32 },
                 glass: self.glass.clone(),
                 ime: None,
             },
@@ -415,11 +506,8 @@ impl LeftIsland {
     }
 
     fn wanted_length(&self, cx: &App) -> f32 {
-        if !super::host::vertical(cx) { return self.width(); }
-        let search = plan::shown_search(self.search).is_some();
-        2.0 * plan::SIDE_PAD + plan::LOGO
-            + if search { plan::LOGO_GAP + plan::SEARCH_BUTTON } else { 0.0 }
-            + if self.weather.is_some() { plan::WEATHER_GAP + 36.0 } else { 0.0 }
+        let temp = self.weather.map(|o| o.text());
+        plan::left_length(self.mon.is_home(), self.search, super::host::vertical(cx), super::host::leading_is_merged(self.mon, cx), temp.as_deref(), self.condition_text())
             + pins_extra(self.pins_n)
     }
 
@@ -642,7 +730,8 @@ impl Render for LeftIsland {
         }
         // a layout that changed the display's room (a monitor, a size) may take the condition line away or give it back: the width is
         // reported again from a task, never from inside this render
-        if self.sync_room(cx) | self.sync_content(cx) || (self.wanted_length(cx) - self.reported).abs() > 0.5 {
+        if self.sync_room(cx) | self.sync_content(cx)
+            || super::host::left_width_on(self.mon, cx).and_then(|w| width_to_report(w, self.wanted_length(cx))).is_some() {
             cx.spawn(async move |this, cx| {
                 let _ = this.update(cx, |me, cx| me.report_width(cx));
             })
@@ -661,13 +750,48 @@ impl Render for LeftIsland {
             window.request_animation_frame();
         }
         // every length below is a dock unit (the default size's logical px) times the side islands' size factor
-        let k = super::host::side_size_on(self.mon, cx);
+        let merged = super::host::leading_is_merged(self.mon, cx);
+        let k = if merged {
+            let (length, height) = self.shared_room;
+            super::host::size_on(self.mon, cx)
+                .min(length / self.wanted_length(cx).max(1.0))
+                .min(height / rf_win::dock::layout::SIDE_HEIGHT)
+                .max(0.01)
+        } else {
+            super::host::side_size_on(self.mon, cx)
+        };
         let me = cx.entity();
         let mon = self.mon;
         let logo_glass = self.glass.clone();
         let vertical = super::host::vertical(cx);
+        let shown = plan::shown_search(self.search);
+        let show_logo = vertical || self.mon.is_home() || plan::secondary_logo(shown);
+        let button = vertical || shown == Some(Search::Button);
+        let compact_thin = merged && self.shared_compact;
+        let lead_pad = if merged { plan::MERGED_PAD } else { plan::SIDE_PAD };
+        let lead_gap = if merged { plan::MERGED_GAP } else { plan::LOGO_GAP };
+        let merged_base = Self::merged_icon_size(self.shared_sq_icon);
+        let logo_base = if merged { merged_base } else { plan::LOGO };
+        let search_btn_base = if merged { merged_base } else { plan::SEARCH_BUTTON };
+        let slot_w = if merged && !compact_thin { plan::MERGED_ICON } else { logo_base };
+        let non_compact_pad = if merged && !compact_thin { (plan::MERGED_ICON - logo_base).max(0.0) * 0.5 } else { 0.0 };
+        let shared_mag = if merged { self.shared_mag } else { None };
+        let mag_at = |center: f32| -> f32 {
+            match shared_mag {
+                Some((p, presence, strength)) => rf_win::dock::magnify::factor(p - center, strength, presence),
+                None => 1.0,
+            }
+        };
+        let logo_mag = if show_logo { mag_at(plan::MERGED_PAD + slot_w / 2.0) } else { 1.0 };
+        let search_center = plan::MERGED_PAD + if show_logo { slot_w + plan::MERGED_GAP } else { 0.0 } + slot_w / 2.0;
+        let search_mag = if shown.is_some() && button { mag_at(search_center) } else { 1.0 };
+        let compact_removed = if compact_thin { self.leading_compact_removed(self.shared_sq_icon, cx) } else { 0.0 };
+        let pins_base = if self.pins_n > 0 { self.wanted_length(cx) - compact_removed - pins_extra(self.pins_n) - plan::left_trailing_pad(merged) + PIN_START_GAP } else { 0.0 };
+        let logo_size = logo_base * logo_mag;
+        let logo_k = k * (logo_size / plan::LOGO);
         let start_icon_path = cx.try_global::<crate::settings::Settings>().map(|s| s.dock_start_icon.clone()).unwrap_or_default();
-        let icon_px = ((plan::LOGO * k * scale_factor * start_button::OVERSHOOT).ceil() as u32).clamp(24, 256);
+        let peak_mul = if merged { (plan::MERGED_ICON / plan::LOGO) * rf_win::dock::magnify::MAX_PEAK } else { 1.0 };
+        let icon_px = ((plan::LOGO * k * scale_factor * start_button::OVERSHOOT * peak_mul).ceil() as u32).clamp(24, 256);
         self.sync_custom_icon(&start_icon_path, icon_px, cx);
         let logo_el = if let Some(media) = self.custom_icon.as_ref() {
             let (img, next_ms) = if crate::settings::animations() {
@@ -688,14 +812,17 @@ impl Render for LeftIsland {
                 })
                 .detach();
             }
-            start_button::custom_logo(img.clone(), frames, k, scale_factor).into_any_element()
+            start_button::custom_logo(img.clone(), frames, logo_k, scale_factor).into_any_element()
         } else {
-            start_button::logo(frames, k, scale_factor, pal.mix, crate::seasonal::on_dock(cx), cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_start_logo_round)).into_any_element()
+            start_button::logo(frames, logo_k, scale_factor, pal.mix, crate::seasonal::on_dock(cx), cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_start_logo_round)).into_any_element()
         };
         let logo = div()
             .id("dock-logo")
             .relative()
-            .size(px(plan::LOGO * k))
+            .flex_shrink_0()
+            .size(px(logo_size * k))
+            .when(non_compact_pad > 0.0 && !vertical, |d| d.mx(px(non_compact_pad * k)))
+            .when(non_compact_pad > 0.0 && vertical, |d| d.my(px(non_compact_pad * k)))
             .flex()
             .items_center()
             .justify_center()
@@ -722,18 +849,21 @@ impl Render for LeftIsland {
                 }
             });
 
-        // on a narrow secondary monitor the field is a button: the search picture alone; the setting can make it a button anywhere, or
-        // hide it (`plan::shown_search`)
-        let shown = plan::shown_search(self.search);
-        // (issue 907: "Start only on the main screen" leaves the button off the other screens' docks, the vertical dock aside)
-        let show_logo = vertical || self.mon.is_home() || plan::secondary_logo(shown);
-        let button = vertical || shown == Some(Search::Button);
+        let search_btn_size = search_btn_base * search_mag;
+        let search_k = if button { k * (search_btn_size / plan::SEARCH_BUTTON) } else { k };
+        let field_align = if merged && !button && !vertical { ((logo_base - plan::SEARCH_H) * 0.5).max(0.0) } else { 0.0 };
         let search = shown.is_some().then(|| h_flex()
             .id("dock-search")
-            .when(!vertical && show_logo, |d| d.ml(px(plan::LOGO_GAP * k)))
-            .when(vertical, |d| d.mt(px(plan::LOGO_GAP * k)))
-            .w(px(if button { plan::SEARCH_BUTTON } else { plan::SEARCH_W } * k))
-            .h(px(if button { plan::SEARCH_BUTTON } else { plan::SEARCH_H } * k))
+            .flex_shrink_0()
+            .when(!vertical && show_logo, |d| d.ml(px((lead_gap + if button { non_compact_pad } else { 0.0 }) * k)))
+            .when(vertical && show_logo, |d| d.mt(px((lead_gap + if button { non_compact_pad } else { 0.0 }) * k)))
+            .when(button && !show_logo && non_compact_pad > 0.0 && !vertical, |d| d.ml(px(non_compact_pad * k)))
+            .when(button && !show_logo && non_compact_pad > 0.0 && vertical, |d| d.mt(px(non_compact_pad * k)))
+            .when(button && non_compact_pad > 0.0 && !vertical, |d| d.mr(px(non_compact_pad * k)))
+            .when(button && non_compact_pad > 0.0 && vertical, |d| d.mb(px(non_compact_pad * k)))
+            .when(field_align > 0.0, |d| d.mb(px(field_align * k)))
+            .w(px(if button { search_btn_size } else { plan::SEARCH_W } * k))
+            .h(px(if button { search_btn_size } else { plan::SEARCH_H } * k))
             .when(!button, |d| d.px(px(plan::FIELD_PAD_X * k)).gap(px(plan::FIELD_GAP * k)))
             .items_center()
             .when(button, |d| d.justify_center())
@@ -741,7 +871,7 @@ impl Render for LeftIsland {
             .bg(pal.field_fill().hsla())
             .relative()
             // the New Year's frost (seasonal.rs)
-            .when(crate::seasonal::on_dock(cx), |d| d.child(crate::seasonal::frost(if button { plan::SEARCH_BUTTON } else { plan::SEARCH_H } * k / 2.0, pal.mix < 0.5)))
+            .when(crate::seasonal::on_dock(cx), |d| d.child(crate::seasonal::frost(if button { search_btn_size } else { plan::SEARCH_H } * k / 2.0, pal.mix < 0.5)))
             // (away: the panel's field stands in its place, same size, same look, with the keyboard; this one keeps its room, so the
             // weather does not move, and takes the press for the panel's field, which lies under this window: the text cursor over it,
             // and a press gives the keyboard to the panel's field and does not close the panel)
@@ -756,7 +886,7 @@ impl Render for LeftIsland {
                     })
             })
             .when(!field_hidden, |d| d.cursor_pointer().hover(move |s| s.bg(pressed)).active(move |s| s.bg(plate)))
-            .child(Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).text_color(secondary))
+            .child(Icon::new(L::Search).size(px(plan::FIELD_ICON * search_k)).text_color(secondary))
             // what is being typed in the panel above is shown here too; the panel's own field takes the keys (this window is never
             // activated, so it cannot)
             .when(!button, |d| {
@@ -841,18 +971,20 @@ impl Render for LeftIsland {
                     let (running, in_front) = (app.running(), app.active);
                     let (dw, dh) = super::look::running_dot_size(in_front);
                     let dot = pal.running_dot(in_front).hsla();
+                    let pin_mag = mag_at(pins_base + i as f32 * (PIN + PIN_GAP) + PIN / 2.0);
+                    let pk = k * pin_mag;
                     let face: AnyElement = match picture {
-                        Some(im) => gpui::img(im).size(px(24. * k)).into_any_element(),
-                        None => text_14(div(), k).child(plan::initial(&app.name)).into_any_element(),
+                        Some(im) => gpui::img(im).size(px(24. * pk)).into_any_element(),
+                        None => text_14(div(), pk).child(plan::initial(&app.name)).into_any_element(),
                     };
                     row = row.child(
                         div()
                             .id(("dock-left-pin", i))
-                            .size(px(PIN * k))
+                            .size(px(PIN * pk))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(8. * k))
+                            .rounded(px(8. * pk))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover))
                             .active(move |s| s.bg(plate))
@@ -862,8 +994,8 @@ impl Render for LeftIsland {
                                 d.child(
                                     div()
                                         .absolute()
-                                        .when(!vertical, |d| d.bottom(px(1. * k)).left(px((PIN - dw) / 2. * k)).w(px(dw * k)).h(px(dh * k)))
-                                        .when(vertical, |d| d.right(px(1. * k)).top(px((PIN - dw) / 2. * k)).w(px(dh * k)).h(px(dw * k)))
+                                        .when(!vertical, |d| d.bottom(px(1. * k)).left(px((PIN * pin_mag - dw) / 2. * k)).w(px(dw * k)).h(px(dh * k)))
+                                        .when(vertical, |d| d.right(px(1. * k)).top(px((PIN * pin_mag - dw) / 2. * k)).w(px(dh * k)).h(px(dw * k)))
                                         .rounded_full()
                                         .bg(dot),
                                 )
@@ -900,25 +1032,35 @@ impl Render for LeftIsland {
                 row
             });
 
+        // The shared row is only content. The middle window paints the one glass and handles gestures on its empty parts.
         // the New Year's snow on the island's glass (seasonal.rs; the box is exactly the glass), none while the merged bar has it
-        let snow = (grown.is_none() && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx))
+        let snow = (!merged && grown.is_none() && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx))
             .then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
-        // where an icon in the hand can go (`drop_hint.rs`: nothing at rest). The box is exactly the glass.
-        let hint = super::drop_hint::overlay(super::drop_hint::left(cx), pal, None, px(rf_win::dock::layout::radius() * k), true);
-        super::host::island_box(pal, fallback, k)
-            .children(snow)
+        // where an icon in the hand can go (`drop_hint.rs`: nothing at rest). The box is exactly the glass; the shared row has no
+        // glass of its own (the middle island's does, and its hint is the middle island's).
+        let hint = if merged { None } else { super::drop_hint::overlay(super::drop_hint::left(cx), pal, None, px(rf_win::dock::layout::radius() * k), true) };
+        (if merged { div().size_full() } else { super::host::island_box(pal, fallback, k).children(snow) })
             .children(hint)
             // a right click on the glass between and around the controls (or Shift+Right-click anywhere on the island): dock menu
             // (the controls are told from the glass by their boxes, `empty.rs::left_controls`, which mirror the row below: padding,
             // logo, gap, field; change one, change both)
-            .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.right_click(ev.position, ev.modifiers.shift, cx)))
-            // a double click on the same glass shows the desktop (again: brings the windows back), as the island's menu says
-            .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.left_down(ev.position, ev.click_count, cx)))
-            // A shortcut, a program or a folder dropped anywhere on the island becomes one of its own launchers (from a file list,
-            // the desktop, or the Start panel, whose classic apps are dragged as their shortcut files). The island lights up under it.
-            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill).rounded(px(rf_win::dock::layout::radius() * k)))
-            .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| super::own_pins::pin_left_paths(paths.paths().to_vec(), cx)))
-            .child(h_flex().size_full().when(!vertical, |d| d.px(px(plan::SIDE_PAD * k))).when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k))).items_center().when(show_logo, |d| d.child(logo)).children(search).children(weather).children(launchers))
+            .when(!merged, |d| d
+                .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.right_click(ev.position, ev.modifiers.shift, cx)))
+                // a double click on the same glass shows the desktop (again: brings the windows back), as the island's menu says
+                .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.left_down(ev.position, ev.click_count, cx)))
+                // A shortcut, a program or a folder dropped anywhere on the island becomes one of its own launchers (from a file list,
+                // the desktop, or the Start panel, whose classic apps are dragged as their shortcut files). The island lights up under it.
+                .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill).rounded(px(rf_win::dock::layout::radius() * k)))
+                .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| super::own_pins::pin_left_paths(paths.paths().to_vec(), cx))))
+            .child(h_flex().size_full()
+                .when(!vertical, |d| d.pl(px(lead_pad * k)).pr(px(plan::left_trailing_pad(merged) * k)))
+                .when(vertical, |d| d.flex_col().pt(px(lead_pad * k)).pb(px(plan::left_trailing_pad(merged) * k)))
+                .when(!merged, |d| d.items_center())
+                .when(merged, |d| {
+                    d.items_end()
+                        .when(!vertical, |d| d.pb(px(self.shared_baseline * k)))
+                        .when(vertical, |d| d.pr(px(self.shared_baseline * k)))
+                }).when(show_logo, |d| d.child(logo)).children(search).children(weather).children(launchers))
     }
 }
 
