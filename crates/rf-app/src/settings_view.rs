@@ -5208,13 +5208,6 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v.push((ag(AppearanceGroup::Window), card(p, L::PanelBottom, t!("Durum çubuğunu göster"), None, sw("statusbar", p, s.show_statusbar, |s, v| s.show_statusbar = v))));
     v.push((ag(AppearanceGroup::Window), card(
         p,
-        L::PanelTop,
-        t!("Pencere başlığında \" - rustyfiles\" gizle"),
-        Some(t!("Görev çubuğu ve Alt+Tab'da yalnızca klasör adı görünür")),
-        sw("hide-app-name-in-title", p, s.hide_app_name_in_title, |s, v| s.hide_app_name_in_title = v),
-    )));
-    v.push((ag(AppearanceGroup::Window), card(
-        p,
         L::Clock,
         t!("Durum çubuğunda toplam medya süresi"),
         Some(t!("Video veya ses dosyaları seçildiğinde durum çubuğunda toplam süreyi gösterir")),
@@ -5227,6 +5220,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Durum çubuğunda performans bilgisi"),
         Some(t!("Klasörün listelenme süresi ve çizim yöntemi (GPU / CPU)")),
         sw("perf-info", p, s.show_perf_info, |s, v| s.show_perf_info = v),
+    )));
+    v.push((ag(AppearanceGroup::Window), card(
+        p,
+        L::PanelTop,
+        t!("Pencere başlığında \" - rustyfiles\" gizle"),
+        Some(t!("Görev çubuğu ve Alt+Tab'da yalnızca klasör adı görünür")),
+        sw("hide-app-name-in-title", p, s.hide_app_name_in_title, |s, v| s.hide_app_name_in_title = v),
     )));
     v.push((ag(AppearanceGroup::Preview), card(p, L::PanelRight, t!("Önizleme paneli"), Some("Alt+P"), sw("preview", p, s.preview_open, |s, v| s.preview_open = v))));
     v.push((ag(AppearanceGroup::Preview), card(
