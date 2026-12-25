@@ -2095,7 +2095,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Tüm sekmeleri kapat", "Close all tabs"),
     ("Bölmeyi yan yana böl", "Split pane side by side"),
     ("Bölmeyi üst üste böl", "Split pane top and bottom"),
-    ("Terminalde yönetici olarak aç", "Open in terminal as administrator"),
+    ("Terminalde yönetici olarak aç", "Open in Terminal as administrator"),
     ("Düzenleyicide aç", "Open in editor"),
     ("Açık / koyu tema", "Light / dark theme"),
     ("Yıl", "Year"),
