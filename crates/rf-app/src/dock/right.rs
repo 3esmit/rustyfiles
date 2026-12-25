@@ -1049,7 +1049,7 @@ fn without_date(lines: ClockLines, hide_date: bool) -> ClockLines {
 }
 
 /// The setting "Masaüstünü göster şeridi" (issue 127).
-fn show_desktop_on(cx: &App) -> bool {
+pub(super) fn show_desktop_on(cx: &App) -> bool {
     cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_show_desktop)
 }
 

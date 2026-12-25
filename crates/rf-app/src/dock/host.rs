@@ -1095,7 +1095,8 @@ pub fn set_side_squeeze(mon: MonId, sq: &Squeeze, cx: &mut App) {
         });
     })
     .detach();
-    // (the gaps beside a side island are as high as its glass)
+    // (the gaps beside a side island are as high as its glass, and so is the room beside its "Show desktop" strip)
+    super::corners::refresh(cx);
     super::gaps::refresh(cx);
     // (and an open panel stands on its glass: it follows the top edge)
     super::panel::side_glass_moved(mon, cx);
@@ -1514,17 +1515,30 @@ fn sync_tone_watch(cx: &mut App) {
     }
 }
 
-/// The monitors whose bottom corners are ours now (see `rf_win::dock::corners`): each as `(dock id, monitor rect, DPI scale)`. An
-/// auto-hidden dock counts: its corners work while it is away. The taskbar's state is read now, not from the last layout.
-pub(super) fn corner_monitors(cx: &App) -> Vec<(u32, Rect, f32)> {
+/// The monitors whose bottom corners are ours now (see `rf_win::dock::corners`). An auto-hidden dock counts: its corners work while it
+/// is away. The taskbar's state is read now, not from the last layout.
+///
+/// The room beside the "Show desktop" strip belongs to the strip (issue 3286) only while the dock is there and keeps other windows out
+/// of its band: else that room would take clicks from the window that lies in it.
+pub(super) fn corner_monitors(cx: &App) -> Vec<rf_win::dock::corners::Want> {
     let Some(host) = cx.try_global::<Host>() else { return Vec::new() };
     let hidden = crate::shell::taskbar_hide::in_force(cx) || crate::shell::live::holds_edges();
+    let strip = super::right::show_desktop_on(cx);
     host.docks
         .iter()
         .filter(|d| rf_win::dock::corners::wanted(hidden, d.fullscreen))
         .map(|d| {
             let mon = host.area_of(d).map_or(d.monitor, |(m, _)| m);
-            (d.id.0, mon.rect, mon.scale())
+            let beside = strip && d.id.is_home() && host.prefs.reserve && !d.tucked && !d.sliding;
+            rf_win::dock::corners::Want {
+                mon: d.id.0,
+                monitor: mon.rect,
+                scale: mon.scale(),
+                strip: beside
+                    .then(|| current_glass_rect_on(d.id, Kind::Right, cx))
+                    .flatten()
+                    .and_then(|glass| rf_win::dock::corners::beside_strip(glass, mon.rect, host.prefs.position)),
+            }
         })
         .collect()
 }
