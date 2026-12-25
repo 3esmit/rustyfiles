@@ -86,6 +86,7 @@ pub mod nameindex;
 pub mod netprobe;
 pub mod organize;
 pub mod osver;
+pub mod vblank;
 pub mod pkgverbs;
 pub mod portable;
 pub mod neighbours;
