@@ -10493,6 +10493,20 @@ impl FolderView {
         self.name_fixed(cx).unwrap_or_else(|| 180. + self.spare_width(cx))
     }
 
+    /// How far the rename box of a Details row reaches past the Name column so that the whole of `typed` shows, as in Explorer: as far as
+    /// the list goes. In a narrow column the start of the name scrolled out of the box while typing (issue 6023).
+    fn details_rename_grow(&self, typed: &str, icon: f32, window: &Window, cx: &App) -> f32 {
+        let s = cx.global::<crate::settings::Settings>();
+        // the cell's padding, the icon and the gap after it, as the row sets them
+        let mut chrome = icon + if s.windows_file_explorer_theme { 22. + 8. + 6. } else { 16. + 8. };
+        if s.show_checkboxes {
+            chrome += 16. + 8.;
+        }
+        let run = window.text_style().to_run(typed.len());
+        let typed_w = f32::from(window.text_system().layout_line(typed, crate::settings::list_text_px(window), &[run], None).width);
+        rename_grow(self.name_now(cx), typed_w + chrome, f32::from(self.content_width) - 20. - self.gutter())
+    }
+
     /// Which Details columns show: the ones turned on that make sense here (git inside a
     /// repository, sync with cloud files, location in search), then as many as fit the pane
     /// in priority order — the name column keeps at least 180 px.
@@ -11441,6 +11455,8 @@ impl FolderView {
             };
             let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
             let renaming_row = rename_input.is_some();
+            // the box grows over the columns after Name, which stay where they are, when the name being typed is wider than its column
+            let grow = rename_input.as_ref().map_or(0., |inp| self.details_rename_grow(&inp.value(cx), f32::from(row_icons.side), window, cx));
             let hand = hand_cursor(single_click, e.is_dir());
             let name_el: AnyElement = match rename_input {
                 // the box grows to the left (border + padding) so the text keeps its place
@@ -11587,6 +11603,7 @@ impl FolderView {
                     h_flex()
                         .h_full()
                         .map(|d| match name_w {
+                            _ if grow > 0. => d.w(px(self.name_now(cx) + grow)).flex_shrink_0(),
                             Some(w) => d.w(px(w)).flex_shrink_0(),
                             None => d.flex_1().min_w(px(180.)),
                         })
@@ -11605,11 +11622,12 @@ impl FolderView {
                             Self::name_target(d, vi, ei, true, hover_select, hand, cx)
                         } else { d.into_any_element() }))
                         .child(name_el)
+                        // (the badges leave their room to a rename box that has outgrown the column)
                         // encrypted: an archive member that needs a password, or an EFS file
-                        .children((e.attrs & rf_core::attrs::ENCRYPTED != 0).then(|| Icon::new(L::Lock).size(icon::XS).text_color(p.text_secondary)))
-                        .children(tag_dots)
-                        .children(git_badge)
-                        .children(compare_marks.as_ref().and_then(|m| self.compare_mark_of(m, ei)).map(|m| compare::badge(m, vi)))
+                        .children((grow == 0. && e.attrs & rf_core::attrs::ENCRYPTED != 0).then(|| Icon::new(L::Lock).size(icon::XS).text_color(p.text_secondary)))
+                        .children(tag_dots.filter(|_| grow == 0.))
+                        .children(git_badge.filter(|_| grow == 0.))
+                        .children(compare_marks.as_ref().filter(|_| grow == 0.).and_then(|m| self.compare_mark_of(m, ei)).map(|m| compare::badge(m, vi)))
                         // (not while the rename box is there: it took half the column with the box, which then showed only part
                         // of the name and scrolled it, issue 449)
                         // Right-clicking the blank space to the right of the name opens the folder's background menu only when
@@ -11628,10 +11646,10 @@ impl FolderView {
                                     }),
                             )
                         })
-                        .children(cloud_badge),
+                        .children(cloud_badge.filter(|_| grow == 0.)),
                 )
                 // the columns after Name: clipped to what the pane shows and scrolled sideways together (issues 342, 372)
-                .child(div().h_full().flex().items_center().flex_shrink(1.).min_w_0().overflow_hidden().child(h_flex().h_full().items_center().flex_shrink_0().relative().left(px(-h_off))
+                .child(div().h_full().flex().items_center().flex_shrink(1.).min_w_0().mr(px(-grow)).overflow_hidden().child(h_flex().h_full().items_center().flex_shrink_0().relative().left(px(-h_off - grow))
                 .children({
                     // in the order of the headers (dragged by the user)
                     let mut cells: Vec<(ColKey, AnyElement)> = Vec::new();
@@ -14827,6 +14845,12 @@ fn folders_follow(spec: SortSpec, s: &crate::settings::Settings) -> SortSpec {
 fn rename_column_width(base: f32, typed: f32, chrome: f32) -> f32 {
     base.max((typed + chrome).clamp(LIST_COL_MIN, LIST_COL_MAX))
 }
+
+/// How much wider than its column (`base`) the cell of a Details row being renamed is, to hold `wanted` within `most`. Pure.
+fn rename_grow(base: f32, wanted: f32, most: f32) -> f32 {
+    (wanted.min(most) - base).ceil().max(0.)
+}
+
 /// The List's item widths at the Size slider's stops (the second, 240, is the width it always had); the stop after the last is "as
 /// wide as the longest name" (issue 797).
 const LIST_WIDTHS: [f32; 4] = [180., 240., 320., 420.];
@@ -16039,7 +16063,7 @@ mod row_press_tests {
 
 #[cfg(test)]
 mod rename_column_tests {
-    use super::{LIST_COL_MAX, LIST_COL_MIN, rename_column_width};
+    use super::{LIST_COL_MAX, LIST_COL_MIN, rename_column_width, rename_grow};
 
     #[test]
     fn folders_follow_the_direction_only_when_asked() {
@@ -16071,6 +16095,14 @@ mod rename_column_tests {
         assert!(!to(2, 1, true), "no item below the last");
         assert!(!to(0, 1, false), "none above the first");
         assert!(!to(0, 4, true), "in a grid the next item is beside this one");
+    }
+
+    #[test]
+    fn the_details_rename_box_grows_past_its_column_within_the_list() {
+        assert_eq!(rename_grow(200., 150., 600.), 0., "a name that fits leaves the row as it is");
+        assert_eq!(rename_grow(200., 320.4, 600.), 121.);
+        assert_eq!(rename_grow(200., 2000., 600.), 400., "no further than the list");
+        assert_eq!(rename_grow(200., 320., 0.), 0., "nothing before the list has been measured");
     }
 
     #[test]
