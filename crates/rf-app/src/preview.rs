@@ -1699,7 +1699,8 @@ fn render_extra_sized(p: &Palette, x: &Extra, tall: bool) -> AnyElement {
             v_flex()
                 .id("pv-archive")
                 .w_full()
-                .when(!tall, |d| d.max_h(px(300.)))
+                // (its own height, and the pane scrolls: as the thing in the pane that could shrink, it was cut to a row or two)
+                .when(!tall, |d| d.max_h(px(300.)).flex_shrink_0())
                 .when(tall, |d| d.h_full())
                 .overflow_y_scroll()
                 .p_2()
@@ -2063,7 +2064,7 @@ impl Preview {
         if !cx.global::<crate::settings::Settings>().preview_details {
             return self.with_scrollbar(col.into_any_element());
         }
-        self.with_scrollbar(col.child(div().w_full().h(px(1.)).bg(p.divider)).child(props).children(hash_section).into_any_element())
+        self.with_scrollbar(col.child(div().w_full().h(px(1.)).flex_shrink_0().bg(p.divider)).child(props).children(hash_section).into_any_element())
     }
 }
 
