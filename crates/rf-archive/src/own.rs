@@ -73,6 +73,8 @@ struct Shared<'a> {
     dest: &'a Path,
     names: &'a names::Names,
     only: &'a crate::Only,
+    /// Its attributes are not where a ZIP and a 7z have them.
+    rar: bool,
     /// `Options::max_bytes`: the most all the writers may write.
     max: u64,
     mark: crate::zone::Mark,
@@ -233,15 +235,16 @@ impl rarchive::Sink for DiskSink<'_> {
         if !self.sh.only.wants(&rel) {
             return Ok(false);
         }
+        let attributes = if self.sh.rar { links::attributes_of_rar(e) } else { e.attributes };
         if e.is_link {
-            if links::is_link(e.attributes) && links::can_make(e.size) {
+            if links::is_link(attributes) && links::can_make(e.size) {
                 self.link = Some((rel, Vec::new()));
                 return Ok(true);
             }
             self.sh.stats.lock().unwrap().skipped += 1;
             return Ok(false);
         }
-        let mode = links::mode_of(e.attributes);
+        let mode = links::mode_of(attributes);
         let at = {
             let mut relinked = self.sh.relinked.lock().unwrap_or_else(|p| p.into_inner());
             match crate::unlinked(self.sh.dest, &rel, e.is_dir, &mut relinked) {
@@ -397,6 +400,7 @@ mod hold_tests {
             dest,
             names: Box::leak(Box::default()),
             only,
+            rar: false,
             max: u64::MAX,
             mark: None,
             done: Default::default(),
@@ -461,6 +465,7 @@ mod room_tests {
 /// cancellation.
 pub(crate) fn extract(
     a: rarchive::Archive,
+    rar: bool,
     dest: &Path,
     only: &crate::Only,
     progress: &mut dyn FnMut(Progress),
@@ -473,7 +478,7 @@ pub(crate) fn extract(
     for e in a.entries() {
         let rel = sanitize(&names.of_entry(e))?;
         // looked at before the first write: the writers make the folders of their files too, in any order
-        if e.is_dir && links::mode_of(e.attributes).is_some() && let Some(r) = rel.as_deref() && std::fs::symlink_metadata(dest.join(r)).is_err() {
+        if e.is_dir && links::mode_of(if rar { links::attributes_of_rar(e) } else { e.attributes }).is_some() && let Some(r) = rel.as_deref() && std::fs::symlink_metadata(dest.join(r)).is_err() {
             new_dirs.insert(r.to_path_buf());
         }
         if !e.is_dir && rel.as_deref().is_some_and(|r| only.wants(r)) {
@@ -504,6 +509,7 @@ pub(crate) fn extract(
         dest,
         names: &names,
         only,
+        rar,
         max: crate::MAX_BYTES.with(|m| m.get()),
         mark: crate::MARK.with(|m| m.borrow().clone()),
         done: AtomicU64::new(0),

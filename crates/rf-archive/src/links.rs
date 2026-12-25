@@ -32,8 +32,24 @@ fn symlink(_: &Path, _: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// Whether a ZIP or 7z member is a link by its attributes: a Unix mode is in their upper half. (A RAR member's are not looked at: what its
-/// link points to is not handed over.)
+/// The attributes of a RAR member as a ZIP or 7z has them: a Unix mode in the upper half. rarchive does not say which system made it, but
+/// Windows' own flags never look like one: the kind of the member would be right, and "temporary" set where the owner's read bit is.
+///
+/// What a link points to is the data of the member up to RAR 4. In RAR 5 it is in a record that rarchive does not hand over: such a link
+/// stays without a mode, and is left out.
+pub(crate) fn attributes_of_rar(e: &rarchive::Entry) -> u64 {
+    let kind = match (e.is_dir, e.is_link) {
+        (true, _) => 0o040000,
+        // (the unpack version: 15 to 36 up to RAR 4)
+        (_, true) if e.algo >= 15 => 0o120000,
+        (_, true) => return 0,
+        _ => 0o100000,
+    };
+    let unix = e.attributes <= 0xFFFF && e.attributes & 0o170000 == kind && e.attributes & 0o400 != 0;
+    if unix { e.attributes << 16 } else { 0 }
+}
+
+/// Whether a member is a link by its attributes: a Unix mode is in their upper half.
 pub(crate) fn is_link(attributes: u64) -> bool {
     (attributes >> 16) & 0o170000 == 0o120000
 }
@@ -43,7 +59,7 @@ pub(crate) fn can_make(size: u64) -> bool {
     cfg!(not(windows)) && (1..=LONGEST).contains(&size)
 }
 
-/// The Unix mode of a ZIP or 7z member, when it has one.
+/// The Unix mode of a member by its attributes, when it has one.
 pub(crate) fn mode_of(attributes: u64) -> Option<u32> {
     let mode = (attributes >> 16) as u32 & 0xFFFF;
     let known = match mode & 0o170000 {
@@ -254,12 +270,18 @@ mod tests {
         tb.into_inner().unwrap();
     }
 
-    /// The same members as a ZIP, a 7z and a tar.
+    fn make_rar(path: &Path, members: &[Member]) {
+        let members: Vec<Member> = members.iter().map(|&(name, mode, data)| (name.trim_end_matches('/'), mode, data)).collect();
+        fs::write(path, crate::rar::fixture::rar4(&members)).unwrap();
+    }
+
+    /// The same members as a ZIP, a 7z, a tar and a RAR 4.
     fn archives(dir: &Path, members: &[Member]) -> Vec<PathBuf> {
-        let at = ["a.zip", "a.7z", "a.tar"].map(|n| dir.join(n));
+        let at = ["a.zip", "a.7z", "a.tar", "a.rar"].map(|n| dir.join(n));
         make_zip(&at[0], members);
         make_7z(&at[1], members);
         make_tar(&at[2], members);
+        make_rar(&at[3], members);
         at.to_vec()
     }
 
@@ -330,8 +352,39 @@ mod tests {
                 ("app/anyone.txt", 0o666),
                 ("app/big.bin", 0o750),
             ] {
+                // (a RAR's file that not even its owner may read can be one from Windows by its attributes: it gets the usual permissions)
+                let want = if name == "app/nobody.txt" && arch.extension().unwrap() == "rar" { 0o666 } else { want };
                 assert_eq!(mode(&dest.join(name)), want & !umask, "{what}: {name}");
             }
+        }
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// RAR 5: the permissions are set, and only for a member made on Unix.
+    #[test]
+    fn a_rar_5_from_unix_keeps_its_permissions() {
+        use crate::rar::fixture::{Item, volume};
+        let out = tmp("rar5");
+        let umask = umask(&out);
+        let arch = out.join("a.rar");
+        let big = vec![b'b'; parwrite::SMALL as usize + 1];
+        // 0x8020: a file on a Windows server whose disk checks its data; 0x4010: an encrypted folder there
+        let items = [
+            Item::Unix("bin", DIR | 0o700, b""),
+            Item::Unix("bin/run.sh", FILE | 0o4755, b"#!/bin/sh\n"),
+            Item::Unix("bin/big", FILE | 0o750, &big),
+            Item::Unix("secret.txt", FILE | 0o600, b"s"),
+            Item::Unix("server.txt", 0x8020, b"w"),
+            Item::Unix("vault", 0x4010, b""),
+            Item::Unix("plain.txt", 0x20, b"w"),
+            Item::File("old.txt", b"o"),
+        ];
+        fs::write(&arch, volume(&items, 0, false)).unwrap();
+        let dest = out.join("out");
+        let st = unpack(&arch, &dest);
+        assert_eq!((st.files, st.dirs, st.skipped), (6, 2, 0));
+        for (name, want) in [("bin", 0o700), ("bin/run.sh", 0o755), ("bin/big", 0o750), ("secret.txt", 0o600), ("server.txt", 0o666), ("vault", 0o777), ("plain.txt", 0o666), ("old.txt", 0o666)] {
+            assert_eq!(mode(&dest.join(name)), want & !umask, "{name}");
         }
         let _ = fs::remove_dir_all(&out);
     }
@@ -707,7 +760,7 @@ mod tests {
     #[test]
     fn a_marked_archive_stays_marked_when_it_is_changed() {
         let out = tmp("edited");
-        for arch in archives(&out, &[("run", FILE | 0o755, "#!/bin/sh\n"), ("a.txt", FILE | 0o644, "a")]) {
+        for arch in archives(&out, &[("run", FILE | 0o755, "#!/bin/sh\n"), ("a.txt", FILE | 0o644, "a")]).into_iter().filter(|a| crate::is_editable(a)) {
             mark(&arch);
             crate::rename(&arch, "a.txt", "b.txt", &Options::default(), &mut |_| {}, &|| false).unwrap();
             let dest = beside(&arch, "out");
