@@ -103,6 +103,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Yeni sekme", "New tab"),
     ("Sonraki sekme", "Next tab"),
     ("Önceki sekme", "Previous tab"),
+    ("Son kullanım sırasına göre sonraki sekme", "Next tab in recently used order"),
+    ("Son kullanım sırasına göre önceki sekme", "Previous tab in recently used order"),
     ("Yeni pencere", "New window"),
     ("Sekmeyi kapat", "Close tab"),
     ("Kapatılan sekmeyi yeniden aç", "Reopen closed tab"),
