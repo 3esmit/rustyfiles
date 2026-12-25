@@ -13,7 +13,10 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DIBSECTION, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP,
     HGDIOBJ, ReleaseDC,
 };
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END, THREAD_PRIORITY_BELOW_NORMAL,
+    THREAD_PRIORITY_NORMAL,
+};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
     SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
@@ -205,6 +208,81 @@ pub fn set_video_thumbnail(f: fn(&Path, u32) -> Option<Bgra>) {
     let _ = VIDEO_THUMBNAIL.set(f);
 }
 
+thread_local! {
+    /// Set on a pool worker while it is making the tiles of a folder that was just opened (`Burst`).
+    static BURST_TILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn in_burst() -> bool {
+    BURST_TILE.with(|c| c.get())
+}
+
+/// After a folder opens, its first tiles are the ones the user is looking at: for this long they are made at normal
+/// priority instead of the background one (issue 1342). After it the workers are back in background mode, however much
+/// is left in the folder. 48 cold PNGs at 256 px on 8 cores: 2.7 s through the shell in background mode, 0.64 s here.
+const BURST: std::time::Duration = std::time::Duration::from_millis(2000);
+/// The pool counts as quiet after this long with nothing to do: only a folder that was just opened gets a burst, not
+/// a folder being scrolled through for minutes (whose workers never go idle for this long).
+const QUIET: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether the workers may run at normal priority right now, and until when.
+struct Burst {
+    until: Mutex<Option<std::time::Instant>>,
+    quiet_since: Mutex<Option<std::time::Instant>>,
+}
+
+impl Default for Burst {
+    fn default() -> Self {
+        // a pool that has just been made is quiet: the first folder opened in the app gets its burst too
+        Self { until: Mutex::new(None), quiet_since: Mutex::new(Some(std::time::Instant::now())) }
+    }
+}
+
+impl Burst {
+    /// Called when a worker finds nothing left to do. The burst is not cut short by it: the grid asks for its tiles a
+    /// frame at a time, so the queue is empty between frames while the folder is still being filled.
+    fn quiet(&self) {
+        let mut q = self.quiet_since.lock();
+        if q.is_none() {
+            *q = Some(std::time::Instant::now());
+        }
+    }
+
+    fn start(&self) {
+        let mut u = self.until.lock();
+        let now = std::time::Instant::now();
+        // A deadline that already ran out is replaced: no worker may have called `wanted` since the last folder ended,
+        // and the spent deadline would otherwise refuse the next folder opened within the same breath (issue 1342).
+        if u.is_none_or(|t| now >= t) {
+            *u = Some(now + BURST);
+        }
+    }
+
+    /// Called for every request the pool is given: only the first of a folder that was just opened starts a burst.
+    fn arm(&self) {
+        let mut q = self.quiet_since.lock();
+        let quiet = q.is_some_and(|t| t.elapsed() >= QUIET);
+        *q = None;
+        drop(q);
+        if quiet {
+            self.start();
+        }
+    }
+
+    /// Whether the next picture should be made at normal priority.
+    fn wanted(&self) -> bool {
+        let mut u = self.until.lock();
+        match *u {
+            Some(t) if std::time::Instant::now() < t => true,
+            Some(_) => {
+                *u = None;
+                false
+            }
+            None => false,
+        }
+    }
+}
+
 /// The folder of [`stand_in`]s.
 fn stand_in_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("rustyfiles-icon-types")
@@ -281,6 +359,19 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
         if crate::psd_thumb::handles(path)
             && let Some(b) = crate::psd_thumb::thumbnail(path, size)
         {
+            return Ok(b);
+        }
+        // An ordinary picture file (JPEG, PNG, BMP, GIF, TIFF, WebP) decoded where the call is made: the shell hands a
+        // thumbnail of such a file over through its thumbnail cache, a handler and another apartment, and with several
+        // tiles asked for at once it is both slower and unsteadier (issue 1342). 48 cold tiles at 256 px, five
+        // alternating runs: PNG 1.4 s through the shell and 0.65 s here (2.2x), progressive JPEG 9.8 s and 3.7 s
+        // (2.6x), baseline JPEG 0.56 s and 0.47 s.
+        //
+        // Read by our own decoder rather than by WIC's: on a 6 MP progressive JPEG zune-jpeg took 130 to 230 ms a tile
+        // where WIC took 200 to 2400 ms, the same picture in the same process. Only while the folder's first tiles are
+        // being made at normal priority (`Burst`): in background mode the shell is the better deal, because it decodes
+        // in another process at its own priority.
+        if in_burst() && crate::pane_picture::handles(path) && let Some(b) = crate::look::decode::own_picture_thumbnail(path, size) {
             return Ok(b);
         }
     }
@@ -1176,6 +1267,7 @@ pub struct ThumbPool {
     wake_quick: Sender<()>,
     on_done: Arc<dyn Fn(Response) + Send + Sync>,
     lane: std::sync::OnceLock<Lane>,
+    burst: Arc<Burst>,
 }
 
 impl ThumbPool {
@@ -1194,29 +1286,62 @@ impl ThumbPool {
         // (the pictures of a portable device being made by the workers right now: see `DEVICE_AT_ONCE`)
         let device_busy = Arc::new(AtomicUsize::new(0));
         keep_gdiplus_alive();
+        let burst = Arc::new(Burst::default());
         for i in 0..=workers {
             let quick_only = i == workers;
             let stack = stack.clone();
             let device_busy = device_busy.clone();
             let rx = if quick_only { rx_quick.clone() } else { rx.clone() };
             let on_done = on_done.clone();
+            let burst = burst.clone();
             std::thread::Builder::new()
                 .name(if quick_only { "rf-thumb-quick".to_string() } else { format!("rf-thumb-{i}") })
                 .spawn(move || {
-                    if !foreground {
+                    // Background mode lowers CPU *and* I/O priority: never compete with the user's work. Except for
+                    // the first tiles of a folder the user has just opened, which are the ones they are looking at
+                    // (`Burst`): a tile made while the burst lasts is decoded here, which is the point of it (issue 1342).
+                    // A pool made for the foreground (`with_priority`, the desktop at sign-in) stays at normal priority
+                    // throughout, burst or not, and never decodes in-process — these are shell icons, not a folder's
+                    // tiles: `want` below holds such a worker at normal priority and off the burst.
+                    let mut normal = foreground;
+                    let set = |want: bool| {
                         unsafe {
-                            // Background mode lowers CPU *and* I/O priority: never compete with the user's work.
-                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                            let _ = SetThreadPriority(GetCurrentThread(), if want { THREAD_MODE_BACKGROUND_END } else { THREAD_MODE_BACKGROUND_BEGIN });
+                            let _ = SetThreadPriority(GetCurrentThread(), if want { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL });
                         }
-                        // (the shell calls this worker makes run on threads of their own: they start in background mode too)
-                        thumb_limit::set_background(true);
-                    }
+                        // (the shell calls this worker makes run on threads of their own: they follow this too)
+                        thumb_limit::set_background(!want);
+                    };
+                    set(foreground);
                     ensure_com();
                     while rx.recv().is_ok() {
                         loop {
                             let req = take_next(&mut stack.lock(), quick_only, &device_busy);
-                            let Some(req) = req else { break };
+                            let Some(req) = req else {
+                                burst.quiet();
+                                // Going idle ends this worker's part in the burst, whatever is left in the folder: its
+                                // next request is a new frame or a new folder, and `arm`/`start` decide then whether
+                                // that one is a burst. Without this the thread-local would stay set and the worker
+                                // would decode in-process at background priority — the case the burst exists to avoid.
+                                // A foreground worker instead returns to the priority it was made with.
+                                BURST_TILE.with(|c| c.set(false));
+                                if foreground {
+                                    set(true);
+                                    normal = true;
+                                } else {
+                                    set(false);
+                                    normal = false;
+                                }
+                                break;
+                            };
+                            let want = foreground || burst.wanted();
+                            if want != normal {
+                                set(want);
+                                normal = want;
+                                // In-process decoding is the burst's, not the foreground pool's: the desktop's workers
+                                // are at normal priority already and make shell icons, so the flag stays off for them.
+                                BURST_TILE.with(|c| c.set(!foreground && want));
+                            }
                             let started = std::time::Instant::now();
                             let image = make_or_read(&req);
                             if on_device(&req.path) {
@@ -1232,13 +1357,14 @@ impl ThumbPool {
                 })
                 .ok();
         }
-        Self { stack, wake, wake_quick, on_done, lane: std::sync::OnceLock::new() }
+        Self { stack, wake, wake_quick, on_done, lane: std::sync::OnceLock::new(), burst }
     }
 
     pub fn request(&self, req: Request) {
         if req.urgent {
             return self.request_urgent(req);
         }
+        self.burst.arm();
         let quick = is_quick(&req);
         let mut s = self.stack.lock();
         // Bound the backlog: drop the oldest (scrolled-away) requests.
@@ -1275,11 +1401,39 @@ impl ThumbPool {
         if let Some(l) = self.lane.get() {
             l.queue.lock().clear();
         }
+        // Navigating to another folder: what it asks for next is what the user is about to look at (issue 1342).
+        self.burst.start();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// Issue 1342: the tiles of a folder just opened are made at normal priority, and asking for them a frame at a time
+    /// (which empties the queue between frames) must not end that early.
+    #[test]
+    fn a_folder_just_opened_keeps_its_tiles_at_normal_priority() {
+        let b = super::Burst::default();
+        assert!(!b.wanted(), "a pool with nothing to do runs in background mode");
+        b.start();
+        assert!(b.wanted(), "an opened folder starts the burst");
+        b.quiet();
+        assert!(b.wanted(), "the queue empty between two frames is not the end of it");
+        b.start();
+        assert!(b.wanted(), "a second clear does not push the end further out");
+    }
+
+    /// A burst whose deadline has run out while the queue was empty is replaced when the next folder opens, rather
+    /// than leaving that folder with no burst until a worker happens to call `wanted` (issue 1342).
+    #[test]
+    fn an_expired_burst_is_replaced_when_the_next_folder_opens() {
+        let b = super::Burst::default();
+        b.start();
+        let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        *b.until.lock() = Some(expired);
+        b.start();
+        assert!(b.wanted(), "the next folder opens with a burst of its own");
+    }
+
     #[test]
     fn the_newest_frame_is_served_first_and_in_the_order_it_asked() {
         use std::time::{Duration, Instant};
