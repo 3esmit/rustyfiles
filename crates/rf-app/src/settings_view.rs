@@ -3132,6 +3132,19 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     ));
     v.push(card(
         p,
+        L::Eraser,
+        t!("Kullanılmayan sekmeleri kapat"),
+        Some(t!("Bu kadar süre öne gelmeyen sekme kendiliğinden kapanır; Ctrl+Shift+T geri açar. Sabitlenmiş sekmeler kapanmaz.")),
+        dropdown(
+            "close-unused-tabs",
+            p,
+            s.close_unused_tabs_hours,
+            vec![(0, t!("Hiçbir zaman").into()), (1, t!("1 saat sonra").into()), (24, t!("1 gün sonra").into()), (168, t!("1 hafta sonra").into())],
+            |s, v| s.close_unused_tabs_hours = v,
+        ),
+    ));
+    v.push(card(
+        p,
         L::ArrowUpToLine,
         t!("Pencere büyükken sekmeler ekranın üst kenarına kadar"),
         Some(t!("İmleci ekranın en üstüne atıp sekmeye tıklayabilirsiniz. Kapalıyken sekmelerin üstündeki şerit pencereyi tutup çekmek için kalır.")),
