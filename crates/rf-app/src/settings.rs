@@ -30,6 +30,7 @@ impl SettingsExt for Settings {
         rf_win::dock::preview::set_size(self.dock_preview_size.max(1) as f32 / 100.0);
         rf_win::dock::fullscreen::set_ignored_apps(&self.dock_fullscreen_ignored_apps);
         sync_name_index(self.name_index, &self.index_excluded, self.index_hard_drives, &self.index_drives, &self.index_clouds);
+        crate::folder_history::set_excluded(&self.history_excluded);
         crate::i18n::set(self.language);
         crate::i18n::set_layout(self.layout_direction, self.language);
         crate::aliases::set(self.folder_aliases.clone());

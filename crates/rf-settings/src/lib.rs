@@ -2102,6 +2102,8 @@ pub struct Settings {
     pub name_index: bool,
     /// Folders left out of the name index (searching inside them walks the disk).
     pub index_excluded: Vec<String>,
+    /// Folders left out of the folder history: a visit to one or to anything below it is not recorded (issue 5722).
+    pub history_excluded: Vec<String>,
     /// Hard drives (disks with a seek penalty) in the name index too: off by default, walking one is minutes of audible seeking.
     pub index_hard_drives: bool,
     /// The drive letters the name index covers, when the user chose them one by one ("C", "Z:").
@@ -3026,6 +3028,7 @@ impl Default for Settings {
             search_index: true,
             name_index: true,
             index_excluded: Vec::new(),
+            history_excluded: Vec::new(),
             index_hard_drives: false,
             index_drives: Vec::new(),
             index_clouds: Vec::new(),
@@ -3949,6 +3952,22 @@ mod thumbnail_tests {
         assert!(!s.thumbnails_for(true) && !s.thumbnails_for(false));
         s.hide_folder_thumbnails = false;
         assert!(!s.thumbnails_for(true) && !s.thumbnails_for(false));
+    }
+}
+
+#[cfg(test)]
+mod history_excluded_tests {
+    use super::Settings;
+
+    /// Issue 5722: empty unless the user adds a folder, also for a file from before the setting; a list survives a save.
+    #[test]
+    fn the_folders_left_out_of_the_history_survive_a_save() {
+        assert!(Settings::default().history_excluded.is_empty());
+        assert!(Settings::parse_lenient("name_index = true\n").unwrap().history_excluded.is_empty());
+        let s = Settings { history_excluded: vec![r"C:\Secret".into(), r"\\server\share".into()], ..Default::default() };
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert_eq!(back.history_excluded, s.history_excluded);
+        assert!(back.index_excluded.is_empty(), "a list of its own");
     }
 }
 

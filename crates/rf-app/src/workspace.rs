@@ -7304,6 +7304,9 @@ impl Workspace {
                 crate::folder_history::forget(Some(&p));
                 cx.notify();
             })));
+            items.push(Item::action(t!("Klasör geçmişine alma"), MenuIcon::Lucide(L::EyeOff), with(|_, p, _, cx| {
+                crate::settings::update(cx, |s| crate::folder_history::leave_out(&mut s.history_excluded, &p));
+            })));
         }
         // a folder of the user's own in the Drives section (issue 408); a drive is there already
         if !root {

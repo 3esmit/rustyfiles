@@ -5363,6 +5363,19 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         },
         cx,
     )));
+    // beside the sidebar's folder history row (its Clear is in the expander above; a list is no expander's child, design 4.4)
+    let history_title = t!("Klasör geçmişine alınmayan klasörler");
+    let history_desc = t!("Bu klasörlere ve altlarına yapılan ziyaretler kaydedilmez; eklenen klasörün geçmişteki kayıtları da silinir.");
+    note_setting(history_title, Some(history_desc));
+    v.push((ag(AppearanceGroup::Sidebar), folder_list(
+        p,
+        ("history-excl-rm", "history-excl-add"),
+        history_title,
+        history_desc.to_string(),
+        t!("Klasör geçmişine alınmayacak klasör"),
+        &s.history_excluded,
+        |s| &mut s.history_excluded,
+    )));
     let (bar_hidden, bar_extra) = (s.toolbar_hidden.clone(), s.toolbar_extra.clone());
     let commands = s.toolbar_commands.clone();
     let explorer = s.windows_file_explorer_theme;
@@ -9697,8 +9710,36 @@ fn name_index_status() -> String {
 
 /// The folders left out of the search index: the user's (removable) and the built-in ones.
 fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
+    let defaults = rf_win::nameindex::default_excluded_names().join(", ");
+    let desc = format!(
+        "{} {defaults}, Windows. {}",
+        t!("Her zaman:"),
+        t!("Bu klasörlerin içinde arama diskte yapılır. Bir klasörü sağ tıklayıp \"Aramada dizine alma\" ile de ekleyebilirsiniz.")
+    );
+    folder_list(
+        p,
+        ("idx-excl-rm", "idx-excl-add"),
+        t!("Dizine alınmayan klasörler"),
+        desc,
+        t!("Dizine alınmayacak klasör"),
+        &s.index_excluded,
+        |s| &mut s.index_excluded,
+    )
+}
+
+/// A list of folders, each removable, under a title with "Add folder…": the index's exclusions and the folder history's
+/// (issue 5722).
+fn folder_list(
+    p: &Palette,
+    (rm_id, add_id): (&'static str, &'static str),
+    title: &'static str,
+    desc: String,
+    pick_title: &'static str,
+    dirs: &[String],
+    of: fn(&mut Settings) -> &mut Vec<String>,
+) -> AnyElement {
     let mut list = v_flex().py_1();
-    for (i, dir) in s.index_excluded.iter().enumerate() {
+    for (i, dir) in dirs.iter().enumerate() {
         let d = dir.clone();
         list = list.child(
             h_flex()
@@ -9711,19 +9752,18 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
                 .child(div().flex_1().min_w_0().text_sm().text_ellipsis().overflow_hidden().whitespace_nowrap().child(dir.clone()))
                 .child(
                     div()
-                        .id(("idx-excl-rm", i))
+                        .id((rm_id, i))
                         .p_1()
                         .rounded(theme::RADIUS_SM)
                         .hover(|st| st.bg(p.pressed))
                         .child(Icon::new(L::X).size(icon::SM).text_color(p.text_secondary))
                         .on_click(move |_, _, cx| {
                             let d = d.clone();
-                            settings::update(cx, |s| s.index_excluded.retain(|e| *e != d));
+                            settings::update(cx, |s| of(s).retain(|e| *e != d));
                         }),
                 ),
         );
     }
-    let defaults = rf_win::nameindex::default_excluded_names().join(", ");
     shell(p)
         .child(
             h_flex()
@@ -9737,37 +9777,28 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().text_sm().child(t!("Dizine alınmayan klasörler")))
-                        .child(div().text_xs().text_color(p.text_secondary).child(format!(
-                            "{} {defaults}, Windows. {}",
-                            t!("Her zaman:"),
-                            t!("Bu klasörlerin içinde arama diskte yapılır. Bir klasörü sağ tıklayıp \"Aramada dizine alma\" ile de ekleyebilirsiniz.")
-                        ))),
+                        .child(div().text_sm().child(title))
+                        .child(div().text_xs().text_color(p.text_secondary).child(desc)),
                 )
-                .child(button("idx-excl-add", p, t!("Klasör ekle…"), |_, cx| {
+                .child(button(add_id, p, t!("Klasör ekle…"), move |_, cx| {
                     // The dialog runs on the shell thread, never inside this click: its modal loop pumped the window's messages
                     // while the click still held the app, and the next one crashed it (issue 188: "click the Add Folders... Button
                     // ... crashes the App").
                     let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
-                    let title = t!("Dizine alınmayacak klasör").to_string();
+                    let title = pick_title.to_string();
                     rf_win::sta::run(move |owner| {
                         let _ = tx.send(rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::Folder));
                     });
                     cx.spawn(async move |cx| {
                         let Ok(Some(dir)) = rx.await else { return };
-                        let d = dir.to_string_lossy().trim_end_matches('\\').to_string();
                         cx.update(|cx| {
-                            settings::update(cx, |s| {
-                                if !s.index_excluded.iter().any(|e| e.eq_ignore_ascii_case(&d)) {
-                                    s.index_excluded.push(d);
-                                }
-                            });
+                            settings::update(cx, |s| crate::folder_history::leave_out(of(s), &dir));
                         });
                     })
                     .detach();
                 })),
         )
-        .when(!s.index_excluded.is_empty(), |d| d.child(div().h(px(1.)).bg(p.divider)).child(list))
+        .when(!dirs.is_empty(), |d| d.child(div().h(px(1.)).bg(p.divider)).child(list))
         .into_any_element()
 }
 

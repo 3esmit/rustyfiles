@@ -315,6 +315,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("sidebar_rail", Some(AppearanceSidebar), Top),
     p("sidebar_user_folders", Some(AppearanceSidebar), Top),
     p("sidebar_recent", Some(AppearanceSidebar), Top),
+    p("history_excluded", Some(AppearanceSidebar), Top),
     p("sidebar_groups_on", Some(AppearanceSidebar), Top),
     p("sidebar_groups", Some(AppearanceSidebar), State),
     p("projects_on", Some(AppearanceSidebar), Top),
