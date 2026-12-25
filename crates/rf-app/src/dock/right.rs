@@ -37,6 +37,10 @@ use super::host::{Kind, MonId};
 use super::look::Palette;
 use super::plan;
 
+/// How long files are held over the "Show desktop" strip before the desktop is shown: as over an app's icon before its window comes
+/// forward (`middle.rs`, `drag_over_icon`). Shorter, and a file carried across the corner would hide every window.
+const DESKTOP_HOLD: Duration = Duration::from_millis(700);
+
 pub struct RightIsland {
     glass: Rc<RefCell<IslandGlass>>,
     /// The monitor whose dock this island is on.
@@ -64,6 +68,9 @@ pub struct RightIsland {
     lang: rf_win::inputlang::Current,
     /// The own control the pointer rests on, for its tooltip (`own_hover`).
     tip_on: Option<OwnTip>,
+    /// Files are held over the "Show desktop" strip: the task that shows the desktop after a moment. It stays until they leave the
+    /// strip, so one visit shows it once (`drag_over_strip`).
+    desktop_hold: Option<Task<()>>,
     /// The icons of the IMEs the button has shown, by text service (`rf_win::inputlang::ImeTool::clsid`): read once each, on a worker.
     ime_icons: std::collections::HashMap<String, Option<std::sync::Arc<RenderImage>>>,
     /// A part of a wheel notch turned over the volume symbol and not used yet (a touchpad turns in small parts).
@@ -159,7 +166,7 @@ impl RightIsland {
             })
             .detach();
         }
-        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), vol_rest: 0.0, tip_on: None, ime_icons: Default::default() };
+        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), vol_rest: 0.0, tip_on: None, desktop_hold: None, ime_icons: Default::default() };
         cx.observe_global::<super::sysstate::SysState>(|_, cx| cx.notify()).detach();
         island.start_clock(cx);
         island
@@ -625,6 +632,28 @@ impl RightIsland {
         }
     }
 
+    /// Files are held over the "Show desktop" strip (`over`) or have left it. After [`DESKTOP_HOLD`] there the desktop is shown and the
+    /// files can be let go on it, as over the end of Windows' taskbar (issue 5493: the strip took no notice of them). It is what a
+    /// click there does.
+    fn drag_over_strip(&mut self, over: bool, cx: &mut Context<Self>) {
+        if !over {
+            self.desktop_hold = None;
+            return;
+        }
+        if self.desktop_hold.is_some() {
+            return;
+        }
+        self.desktop_hold = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DESKTOP_HOLD).await;
+            let _ = this.update(cx, |_, cx| {
+                // (the files are still in the hand; leaving the strip has ended this task)
+                if cx.has_active_drag() {
+                    crate::shell::keylayer::toggle_show_desktop();
+                }
+            });
+        }));
+    }
+
     /// The pointer rests on (`on`) or left one of the island's own controls: the tray's tooltip window shows its name above it, as
     /// Windows' taskbar does for its symbols and its clock (issue 147: "The icons in the right dock don't show a tooltip when hovering
     /// over them"). A toolkit tooltip cannot be used: it is drawn inside the island's window, which is cut to the island's shape.
@@ -1055,7 +1084,7 @@ fn show_desktop_on(cx: &App) -> bool {
 
 /// The "Show desktop" strip: a thin bar with a hairline on its left, as at the end of Windows' taskbar. A click minimizes every window
 /// and shows the desktop, the next one brings them back (Win+D's own toggle, `shell::keylayer`).
-fn show_desktop_strip(pal: Palette, k: f32, vertical: bool) -> impl IntoElement {
+fn show_desktop_strip(pal: Palette, k: f32, vertical: bool) -> Stateful<Div> {
     div()
         .id("dock-show-desktop")
         .when(!vertical, |d| d.ml(px(plan::RIGHT_GAP * k)).w(px((plan::SHOW_DESKTOP_W + plan::SIDE_PAD) * k)).mr(px(-plan::SIDE_PAD * k)).h(px(plan::BUTTON * k)))
@@ -1068,6 +1097,7 @@ fn show_desktop_strip(pal: Palette, k: f32, vertical: bool) -> impl IntoElement 
         .when(vertical, |d| d.border_t_1())
         .border_color(pal.separator().hsla())
         .hover(move |s| s.bg(pal.hover_fill().hsla()))
+        .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(pal.hover_fill().hsla()))
         .on_click(|_, _, _| crate::shell::keylayer::toggle_show_desktop())
 }
 
@@ -1274,6 +1304,10 @@ impl Render for RightIsland {
         // (an island places its clicks, its magnification and its region from its left edge: it is not mirrored for a right-to-left
         // language, as a dock reads the same both ways; `i18n::set`)
         window.keep_left_to_right(true);
+        // (a file drag that ended or left the island's window tells the strip nothing)
+        if self.desktop_hold.is_some() && !cx.has_active_drag() {
+            self.desktop_hold = None;
+        }
         let (pal, fallback) = super::host::frame_palette(&self.glass, window);
         // While a panel's glass has grown out of this island (grow_host.rs) the island's own glass is put away and the whole row stays on
         // the panel's glass: the island paints no fill of its own over it (nothing of the row fades, so no frames are asked for).
@@ -1460,7 +1494,10 @@ impl Render for RightIsland {
                                 super::tray_tip::press(cx);
                                 cx.stop_propagation();
                             })
-                            .child(show_desktop_strip(pal, k, vertical)),
+                            // (on the strip, not on this box: the strip reaches past it to the island's end, where the pointer goes)
+                            .child(show_desktop_strip(pal, k, vertical).on_drag_move::<ExternalPaths>(cx.listener(|me, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
+                                me.drag_over_strip(ev.bounds.contains(&ev.event.position), cx)
+                            }))),
                     )
                 }),
         )
