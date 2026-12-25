@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rf_core::syncstate::{SyncMark, SyncState, SyncStatus, icon_reference};
@@ -32,6 +33,9 @@ use crate::overlays::Pidl;
 use crate::wide::wide;
 
 type Job = Box<dyn FnOnce() + Send>;
+
+/// How long the answer for one batch is waited for.
+const LONGEST: Duration = Duration::from_secs(30);
 
 fn worker() -> &'static Mutex<mpsc::Sender<Job>> {
     static WORKER: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
@@ -154,6 +158,7 @@ fn folder_of(dir: &Path) -> Option<IShellFolder> {
 /// Blocking (about 10 ms an item with OneDrive): call off the UI thread, for the items on screen only.
 pub fn read(dir: &Path, names: Vec<String>, cancel: Arc<AtomicBool>) -> Vec<(String, SyncStatus)> {
     let dir = dir.to_path_buf();
+    let stop = cancel.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     let job = move || {
         let mut out = Vec::new();
@@ -181,5 +186,13 @@ pub fn read(dir: &Path, names: Vec<String>, cancel: Arc<AtomicBool>) -> Vec<(Str
     if worker().lock().send(Box::new(job)).is_err() {
         return Vec::new();
     }
-    rx.recv().unwrap_or_default()
+    // (a sync program that never answers holds only the thread above: the caller's is given back when the folder is left, or after a while)
+    let asked = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(out) => return out,
+            Err(mpsc::RecvTimeoutError::Timeout) if !stop.load(Ordering::Relaxed) && asked.elapsed() < LONGEST => {}
+            Err(_) => return Vec::new(),
+        }
+    }
 }
