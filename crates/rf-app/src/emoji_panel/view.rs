@@ -522,12 +522,15 @@ impl Panel {
                 {
                     // Move the search caret when typing in the box; Down/Up/Enter still act on results (issue 5981).
                     let rtl = rf_ui::input::first_strong_is_rtl(&c.query.text);
-                    match key {
-                        ClipKey::Left => { c.query.move_horizontal(true, false, false, rtl); }
-                        ClipKey::Right => { c.query.move_horizontal(false, false, false, rtl); }
-                        ClipKey::Home => { c.query.move_edge(true, false); }
-                        ClipKey::End => { c.query.move_edge(false, false); }
-                        _ => {}
+                    let moved = match key {
+                        ClipKey::Left => c.query.move_horizontal(true, false, false, rtl),
+                        ClipKey::Right => c.query.move_horizontal(false, false, false, rtl),
+                        ClipKey::Home => c.query.move_edge(true, false),
+                        _ => c.query.move_edge(false, false),
+                    };
+                    // Past the end of the text the key goes on into the results, as it did before the box had a caret.
+                    if !moved && c.query.head == c.query.text.len() {
+                        if c.query.running && c.browse.is_some() { c.query.waiting.push(key); } else { self.navigate(key, cx); }
                     }
                 } else if c.query.running && c.browse.is_some() {
                     c.query.waiting.push(key);
