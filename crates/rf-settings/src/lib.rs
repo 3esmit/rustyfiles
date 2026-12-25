@@ -1679,6 +1679,9 @@ pub struct Settings {
     /// rows next to each other are told apart.
     #[serde(default)]
     pub alternating_rows: bool,
+    /// Thin lines between the rows and columns of Details, in every folder (issue 3063). None by default.
+    #[serde(default)]
+    pub grid_lines: GridLines,
     /// "Selected files" (Settings → Files → Display): how strongly a selected file or folder is filled with the accent colour, in
     /// percent; 0 is the quiet grey fill (issue 5235: the selected item was hard to find in a long list). 0 by default.
     #[serde(default)]
@@ -2633,6 +2636,29 @@ pub enum LastTabClose {
     Home,
 }
 
+/// Settings -> Files: the grid lines of Details (issue 3063).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GridLines {
+    #[default]
+    Off,
+    Horizontal,
+    Vertical,
+    Both,
+}
+
+impl GridLines {
+    /// A line under each row.
+    pub fn rows(self) -> bool {
+        matches!(self, Self::Horizontal | Self::Both)
+    }
+
+    /// A line after each column.
+    pub fn columns(self) -> bool {
+        matches!(self, Self::Vertical | Self::Both)
+    }
+}
+
 /// Settings -> General: what a new tab opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -2849,6 +2875,7 @@ impl Default for Settings {
             command_bar_height: 0,
             compact_items: false,
             alternating_rows: false,
+            grid_lines: GridLines::Off,
             selection_accent: 0,
             scroll_past_end: false,
             heatmap: false,

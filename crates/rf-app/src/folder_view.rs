@@ -10991,6 +10991,7 @@ impl FolderView {
             self.name_targets.clear();
         }
         let alternating = prefs.alternating_rows;
+        let grid_lines = prefs.grid_lines;
         let single_click = prefs.single_click;
         // (see render_col_rows)
         let a11y = window.is_a11y_active();
@@ -11376,6 +11377,7 @@ impl FolderView {
                         .when(!cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.px_2().gap_2())
                         .items_center()
                         .overflow_hidden()
+                        .when(grid_lines.columns(), |d| d.relative().child(column_line(&p)))
                         // Settings → "Show checkboxes when selecting items"
                         .when(checkboxes, |d| d.child(self.selection_check(vi, selected, "rowgrp", &p, cx)))
                         .child(div().flex_shrink_0().on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.icon_hit = true)).child(download_marked(link_marked(
@@ -11516,8 +11518,16 @@ impl FolderView {
                     cells.push((ColKey::Size, cell.into_any_element()));
                     }
                     cells.extend(show_duration.then(|| (ColKey::Duration, self.duration_cell(ei, cw[DURATION_COL], &p, cx))));
-                    in_col_order(&col_places, cells, prop_cells)
+                    let cells = in_col_order(&col_places, cells, prop_cells);
+                    // (a box around each cell only where there is a line to draw)
+                    if grid_lines.columns() {
+                        cells.into_iter().map(|c| h_flex().h_full().flex_shrink_0().relative().child(c).child(column_line(&p)).into_any_element()).collect()
+                    } else {
+                        cells
+                    }
                 })))
+                // laid over the row, so that it takes no room and the row's height stays as it is (issue 3063)
+                .when(grid_lines.rows(), |d| d.child(div().absolute().bottom_0().left_0().right_0().h(px(1.)).bg(p.divider)))
                 .on_hover(cx.listener(move |this, on: &bool, window, cx| {
                     this.item_hover(vi, *on, window, cx);
                     if hover_select && !names_only {
@@ -14345,6 +14355,11 @@ impl ColumnsStart {
 fn restrict_column_scroll(mut list: UniformList) -> UniformList {
     list.style().restrict_scroll_to_axis = Some(true);
     list
+}
+
+/// The grid line at the end of a Details cell (issue 3063), where the header has the line of its resize handle.
+fn column_line(p: &Palette) -> Div {
+    crate::rtl::at_trailing_edge(div().absolute().top_0().h_full().w(px(1.)).bg(p.divider), gpui::layout_rtl())
 }
 
 /// A read-only column (ancestor or next folder) in the columns view.
