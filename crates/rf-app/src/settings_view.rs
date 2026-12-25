@@ -5208,6 +5208,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v.push((ag(AppearanceGroup::Window), card(p, L::PanelBottom, t!("Durum çubuğunu göster"), None, sw("statusbar", p, s.show_statusbar, |s, v| s.show_statusbar = v))));
     v.push((ag(AppearanceGroup::Window), card(
         p,
+        L::PanelTop,
+        t!("Pencere başlığında \" - rustyfiles\" gizle"),
+        Some(t!("Görev çubuğu ve Alt+Tab'da yalnızca klasör adı görünür")),
+        sw("hide-app-name-in-title", p, s.hide_app_name_in_title, |s, v| s.hide_app_name_in_title = v),
+    )));
+    v.push((ag(AppearanceGroup::Window), card(
+        p,
         L::Clock,
         t!("Durum çubuğunda toplam medya süresi"),
         Some(t!("Video veya ses dosyaları seçildiğinde durum çubuğunda toplam süreyi gösterir")),
