@@ -2154,6 +2154,9 @@ pub struct Settings {
     pub name_index: bool,
     /// Folders left out of the name index (searching inside them walks the disk).
     pub index_excluded: Vec<String>,
+    /// The folder names the index leaves out by itself ("appdata", "node_modules", …) that are indexed after all (issue 1230).
+    /// Empty: none.
+    pub index_let_in: Vec<String>,
     /// Hard drives (disks with a seek penalty) in the name index too: off by default, walking one is minutes of audible seeking.
     pub index_hard_drives: bool,
     /// The drive letters the name index covers, when the user chose them one by one ("C", "Z:").
@@ -3156,6 +3159,7 @@ impl Default for Settings {
             search_index: true,
             name_index: true,
             index_excluded: Vec::new(),
+            index_let_in: Vec::new(),
             index_hard_drives: false,
             index_drives: Vec::new(),
             index_clouds: Vec::new(),

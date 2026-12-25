@@ -707,6 +707,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("index_drives", Some(SearchFiles), Child),
     p("index_clouds", Some(SearchFiles), Child),
     p("index_excluded", Some(SearchFiles), Child),
+    p("index_let_in", Some(SearchFiles), Child),
     p("search_index", Some(SearchFiles), Top),
     p("search_as_you_type", Some(SearchFiles), Top),
     p("search_max_results", Some(SearchFiles), State),

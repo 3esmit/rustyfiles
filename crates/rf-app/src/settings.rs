@@ -29,7 +29,7 @@ impl SettingsExt for Settings {
         rf_win::dock::layout::set_edge_gap(self.dock_edge_gap as f32);
         rf_win::dock::preview::set_size(self.dock_preview_size.max(1) as f32 / 100.0);
         rf_win::dock::fullscreen::set_ignored_apps(&self.dock_fullscreen_ignored_apps);
-        sync_name_index(self.name_index, &self.index_excluded, self.index_hard_drives, &self.index_drives, &self.index_clouds);
+        sync_name_index(self.name_index, &self.index_excluded, &self.index_let_in, self.index_hard_drives, &self.index_drives, &self.index_clouds);
         crate::i18n::set(self.language);
         crate::i18n::set_layout(self.layout_direction, self.language);
         crate::aliases::set(self.folder_aliases.clone());
@@ -1304,8 +1304,8 @@ theme = \"dark\"
 
 /// Starts or stops the name index when the setting changes. The first start waits a few seconds
 /// so it never competes with opening the window.
-fn sync_name_index(on: bool, excluded: &[String], hard_drives: bool, drives: &[String], clouds: &[String]) {
-    use std::sync::atomic::{AtomicU8, Ordering};
+fn sync_name_index(on: bool, excluded: &[String], let_in: &[String], hard_drives: bool, drives: &[String], clouds: &[String]) {
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
     // DirectLook reads these settings too: the index is rustyfiles' (a second indexer would walk
     // every drive again and write the same index files)
     if crate::background::side_process() {
@@ -1317,6 +1317,7 @@ fn sync_name_index(on: bool, excluded: &[String], hard_drives: bool, drives: &[S
     static HARD_DRIVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static DRIVES: parking_lot::Mutex<Option<Vec<String>>> = parking_lot::Mutex::new(None);
     static CLOUDS: parking_lot::Mutex<Option<Vec<String>>> = parking_lot::Mutex::new(None);
+    static LET_IN: parking_lot::Mutex<Option<Vec<String>>> = parking_lot::Mutex::new(None);
     let list_changed = {
         let mut e = EXCLUDED.lock();
         let excluded_changed = e.as_deref() != Some(excluded);
@@ -1350,6 +1351,12 @@ fn sync_name_index(on: bool, excluded: &[String], hard_drives: bool, drives: &[S
             // a letter taken in or out is another set of roots, started anew like a changed list
             changed = true;
         }
+        let mut l = LET_IN.lock();
+        if l.as_deref() != Some(let_in) {
+            rf_win::nameindex::set_let_in(let_in);
+            *l = Some(let_in.to_vec());
+            changed = true;
+        }
         changed
     };
     let want = if on { 2 } else { 1 };
@@ -1358,15 +1365,31 @@ fn sync_name_index(on: bool, excluded: &[String], hard_drives: bool, drives: &[S
     if was == want && !(on && list_changed && was != 0) {
         return;
     }
+    // One change at a time, and only the newest: two switches in a row started two sets of indexes beside each other, and nothing
+    // ever stopped the first.
+    static NEWEST: AtomicU64 = AtomicU64::new(0);
+    static TURN: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let mine = NEWEST.fetch_add(1, Ordering::Relaxed) + 1;
     if !on {
-        std::thread::spawn(rf_win::indexer::stop);
+        std::thread::spawn(move || {
+            let _turn = TURN.lock();
+            if NEWEST.load(Ordering::Relaxed) == mine {
+                rf_win::indexer::stop();
+            }
+        });
         return;
     }
     let delay = if was == 0 { 5 } else { 0 };
+    // what the user chose to leave out or in: the saved indexes made with other choices are made again (issue 1230)
+    let choices: Vec<String> = excluded.iter().chain(clouds).chain(let_in).cloned().collect();
     let drives = drives.to_vec();
     let clouds = clouds.to_vec();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(delay));
+        let _turn = TURN.lock();
+        if NEWEST.load(Ordering::Relaxed) != mine {
+            return;
+        }
         // extra instances (tests, the speed test's) leave it to the main one
         // (RUSTYFILES_INDEX=1 indexes there too, for testing)
         let extra = (std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() || std::env::var_os("RUSTYFILES_INSTANCE").is_some()) && std::env::var_os("RUSTYFILES_INDEX").is_none();
@@ -1378,6 +1401,7 @@ fn sync_name_index(on: bool, excluded: &[String], hard_drives: bool, drives: &[S
             Some(cfg) => cfg.join("index"),
             None => std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, std::path::PathBuf::from).join("rustyfiles").join("index"),
         };
+        rf_win::indexer::forget_made_otherwise(&dir, &choices);
         // RUSTYFILES_INDEX_ROOTS="E:\;F:\" picks the roots (testing)
         let roots = match std::env::var("RUSTYFILES_INDEX_ROOTS") {
             Ok(v) => v.split(';').filter(|s| !s.is_empty()).map(std::path::PathBuf::from).collect(),
