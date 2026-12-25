@@ -999,6 +999,12 @@ mod hypersnip_tests {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_addons_agent_builds_with_platform_certificates() {
+        // Without ureq's platform-verifier feature this panics: Linux opened Add-ons with no response.
+        drop(super::agent_with(std::time::Duration::from_secs(1)));
+    }
+
+    #[test]
     fn an_addons_systems_come_from_the_names_of_its_files() {
         let parse = |files: &str| -> super::AddonInfo {
             serde_json::from_str(&format!(r#"{{"id":"a","name":"A","version":"1","license":"MIT","source":"","files":{{{files}}}}}"#)).unwrap()
