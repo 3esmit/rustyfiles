@@ -1729,7 +1729,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
         }
         (None, Some(h)) => {
             let mut row = h_flex().gap_2().flex_wrap().items_center();
-            // a program of its own (HyperTask): opened from here. It had no other way in (Discord, 2026-12-10: "I don't even know how
+            // a program of its own (HyperTask, RustyWallpaper): opened from here. It had no other way in (Discord, 2026-12-10: "I don't even know how
             // to start it"). HyperDownload is not: it runs in the background and its window is the app's Downloads page.
             let program = (id != crate::hyperdownload::ID && id != "hyperdrive").then(|| addons::program(&id)).flatten();
             let can_open = program.is_some();

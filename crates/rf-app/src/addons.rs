@@ -204,7 +204,11 @@ const INSTALLED: &str = "installed.json";
 /// The add-ons that are programs of their own, with a window, and the name of their Start menu entry. Without one they were not
 /// found by a search in Start (Windows' or the Dock's), which reads the Start menu's shortcuts (2026-12-16). HyperDownload is not
 /// here: started on its own it has no window, its downloads show in rustyfiles.
-const IN_START: [(&str, &str); 2] = [("inalterm", "inalterm"), ("hypertask", "HyperTask")];
+const IN_START: [(&str, &str); 3] = [
+    ("inalterm", "inalterm"),
+    ("hypertask", "HyperTask"),
+    ("rustywallpaper", "RustyWallpaper"),
+];
 
 /// The user's Start menu programs folder.
 fn start_menu_dir() -> Option<PathBuf> {
@@ -1037,6 +1041,21 @@ mod tests {
         assert_eq!(super::downloads_in(&releases), Some(123), "every file of every release");
         assert_eq!(super::downloads_in(&serde_json::json!([])), Some(0), "no release yet");
         assert_eq!(super::downloads_in(&serde_json::json!({"message": "Not Found"})), None, "an error is not a count of zero");
+    }
+
+    #[test]
+    fn a_start_menu_entry_names_each_windowed_add_on_once() {
+        assert!(
+            super::IN_START.contains(&("rustywallpaper", "RustyWallpaper")),
+            "installing RustyWallpaper from the add-ons page leaves a Start menu shortcut"
+        );
+        for (i, (id, name)) in super::IN_START.iter().enumerate() {
+            assert!(!super::IN_START[i + 1..].iter().any(|(o, _)| o == id), "duplicate id {id}");
+            assert!(
+                !super::IN_START[i + 1..].iter().any(|(_, n)| n.eq_ignore_ascii_case(name)),
+                "two add-ons would rewrite one shortcut: {name}"
+            );
+        }
     }
 
     #[test]
