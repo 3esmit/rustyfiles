@@ -1371,7 +1371,7 @@ impl Preview {
                 // with the setting on, what is in the folder (issue 4163); read off this thread, and not to the end when the
                 // selection goes on
                 let s = cx.global::<crate::settings::Settings>();
-                (s.preview_folder_contents && !in_archive).then(|| {
+                s.preview_folder_contents.then(|| {
                     let shown = rf_core::entry::Filter {
                         show_hidden: s.show_hidden,
                         show_system: s.show_system_files,
@@ -1384,12 +1384,17 @@ impl Preview {
                     cx.background_spawn(async move {
                         let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
                         let mut all = Vec::new();
-                        // (a drive that is not there is left alone: on Linux listing one mounts it, which is for opening it)
-                        if !p.is_dir() {
-                            return None;
+                        match crate::archive_view::split_inside(&p) {
+                            // a folder inside an archive is not on disk: the archive's own list has what is in it
+                            Some((archive, _)) if crate::archive_view::password_gate(&archive).is_some() => return None,
+                            Some((archive, inner)) => all = crate::archive_view::list_inside(&archive, &inner).ok()?,
+                            // (a drive that is not there is left alone: on Linux listing one mounts it, which is for opening it)
+                            None if !p.is_dir() => return None,
+                            // (a folder that cannot be read has no list: opening it says why)
+                            None => {
+                                rf_win::list_dir(&p, 512, &stopped, &mut |b| all.extend(b)).ok()?;
+                            }
                         }
-                        // (a folder that cannot be read has no list: opening it says why)
-                        rf_win::list_dir(&p, 512, &stopped, &mut |b| all.extend(b)).ok()?;
                         if stopped() {
                             return None;
                         }
