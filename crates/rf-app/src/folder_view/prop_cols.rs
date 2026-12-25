@@ -131,9 +131,9 @@ fn label_of(name: &str) -> String {
 
 // ------------------------------------------------------------------ the view's state
 
-/// Drag payload of a property column's edge.
+/// Drag payload of a property column's edge: the view it belongs to, as `ColumnResize`.
 #[derive(Clone)]
-pub(super) struct PropResize;
+pub(super) struct PropResize(EntityId);
 
 enum Ev {
     /// A value arrived (repaint).
@@ -372,7 +372,7 @@ impl FolderView {
                                     this.props.drag = Some((ix, f32::from(ev.position.x), cur));
                                 }),
                             )
-                            .on_drag(PropResize, |_, _, _, cx| cx.new(|_| ColumnGhost)),
+                            .on_drag(PropResize(cx.entity_id()), |_, _, _, cx| cx.new(|_| ColumnGhost)),
                     )
                     .into_any_element(),
             );
@@ -383,6 +383,9 @@ impl FolderView {
     /// The mouse moves while a property column's edge is dragged.
     pub(super) fn props_drag_move(&mut self, e: &DragMoveEvent<PropResize>, cx: &mut Context<Self>) {
         let Some((ix, sx, sw)) = self.props.drag else { return };
+        if e.drag(cx).0 != cx.entity_id() {
+            return;
+        }
         let mut widths: Vec<u16> = self.props_chosen(cx).iter().map(|c| c.width).collect();
         if widths.get(ix).is_none() {
             return;
@@ -404,7 +407,7 @@ impl FolderView {
                 if v.props.save_gen != generation {
                     return;
                 }
-                v.props.drag = None;
+                // (the drag stays: the button may still be held after a pause, issue 5994)
                 if let Some(n) = v.name_live.take() {
                     v.update_cols(cx, |c| c.name_width = n.round().clamp(120., 4000.) as u16);
                 }

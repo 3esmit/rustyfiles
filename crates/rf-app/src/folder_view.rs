@@ -1071,9 +1071,10 @@ fn location_fit_width(widest: f32) -> u16 {
     (widest + 16. + 12.).round().clamp(70., 1000.) as u16
 }
 
-/// Drag payload of a details-header column edge.
+/// Drag payload of a details-header column edge: the view it belongs to. Every view hears a drag's moves, and the other pane
+/// must not follow them.
 #[derive(Clone)]
-struct ColumnResize;
+struct ColumnResize(EntityId);
 struct ColumnGhost;
 
 #[derive(Clone)]
@@ -10788,7 +10789,7 @@ impl FolderView {
                         this.col_drag = Some((ix, f32::from(ev.position.x), cur));
                     }),
                 )
-                .on_drag(ColumnResize, |_, _, _, cx| cx.new(|_| ColumnGhost))
+                .on_drag(ColumnResize(cx.entity_id()), |_, _, _, cx| cx.new(|_| ColumnGhost))
         };
         let vis = self.visible_cols(cx);
         let (show_tags, show_git, show_sync) = (vis.tags, vis.git, vis.sync);
@@ -10843,6 +10844,9 @@ impl FolderView {
             .border_color(p.divider)
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ColumnResize>, _, cx| {
                 let Some((ix, sx, sw)) = this.col_drag else { return };
+                if e.drag(cx).0 != cx.entity_id() {
+                    return;
+                }
                 let dx = crate::rtl::widened(sx, f32::from(e.event.position.x), gpui::layout_rtl());
                 // The columns after Name scroll sideways (issues 342, 372): a column may grow past the pane's edge, and the Name column
                 // may take the pane up to a strip of the others. Nothing is hidden any more for being too wide.
@@ -11116,7 +11120,8 @@ impl FolderView {
     }
 
     /// Writes dragged column widths to Settings once the drag pauses (a save per move would
-    /// rewrite settings.toml dozens of times a second).
+    /// rewrite settings.toml dozens of times a second). The drag itself goes on: the button may still be held after a pause, and
+    /// the edge has to follow the pointer again (issue 5994).
     fn schedule_col_save(&mut self, cx: &mut Context<Self>) {
         self.col_save_gen += 1;
         let generation = self.col_save_gen;
@@ -11127,16 +11132,13 @@ impl FolderView {
                     return;
                 }
                 if let Some(n) = v.name_live.take() {
-                    v.col_drag = None;
                     v.update_cols(cx, |c| c.name_width = n.round().clamp(120., 4000.) as u16);
                 }
                 if let Some(n) = v.location_live.take() {
-                    v.col_drag = None;
                     v.col_dragged &= !(1 << LOCATION_COL);
                     v.update_cols(cx, |c| c.location_width = n.round().clamp(70., 1000.) as u16);
                 }
                 if let Some(w) = v.col_live.take() {
-                    v.col_drag = None;
                     // only the columns that were dragged: the live widths of the others are measured ones, and storing them would
                     // end their being automatic
                     let dragged = std::mem::take(&mut v.col_dragged);
