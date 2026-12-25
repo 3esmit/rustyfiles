@@ -507,7 +507,18 @@ pub fn minimize(hwnd: isize) {
 pub fn perform(action: ClickAction, launch: Option<&Launch>) -> anyhow::Result<()> {
     match action {
         ClickAction::Start => match launch {
-            Some(l) => start(l),
+            Some(l) => {
+                // QQ and Weixin keep their signed-in main window hidden in the tray after the user closes it. Starting the program
+                // again shows a sign-in screen, so bring the existing hidden window back first when no tray host callback handled it.
+                if let Some(exe) = resolve_tray_chat_program(l)
+                    && let Some(hwnd) = crate::tasklist::hidden_main_window_for_program(&exe)
+                {
+                    restore_hidden_main_window(hwnd);
+                } else {
+                    start(l)?;
+                }
+                Ok(())
+            }
             None => Ok(()),
         },
         ClickAction::Raise(h) => {
@@ -518,6 +529,51 @@ pub fn perform(action: ClickAction, launch: Option<&Launch>) -> anyhow::Result<(
             minimize(h);
             Ok(())
         }
+    }
+}
+
+/// Whether the executable is one of the tray-resident chat clients (QQ / Weixin / WeChat) that hide their signed-in main window
+/// to the tray on close and open a new login screen if launched a second time.
+pub fn is_tray_chat_program(path: &std::path::Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        name.eq_ignore_ascii_case("qq.exe") || name.eq_ignore_ascii_case("weixin.exe") || name.eq_ignore_ascii_case("wechat.exe")
+    })
+}
+
+/// Resolves the target executable of a Dock launch entry when it points to a tray-resident chat client (supporting both direct
+/// `.exe` pins and `.lnk` shortcuts).
+pub fn resolve_tray_chat_program(launch: &Launch) -> Option<std::path::PathBuf> {
+    match launch {
+        Launch::Exe { path, .. } => is_tray_chat_program(path).then(|| path.clone()),
+        Launch::Link(lnk) => {
+            crate::shell::ensure_com();
+            let info = super::pins::read_link(lnk)?;
+            is_tray_chat_program(&info.target).then_some(info.target)
+        }
+        Launch::Packaged(_) => None,
+    }
+}
+
+/// Shows a hidden main window again and gives it the foreground. `SW_SHOW` keeps a maximized window maximized; `SW_RESTORE` is only
+/// for a hidden window that is also minimized.
+pub fn restore_hidden_main_window(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, SW_SHOW, ShowWindow};
+    let_it_come_forward();
+    let h = HWND(hwnd as *mut _);
+    if !unsafe { IsWindow(Some(h)).as_bool() } {
+        return;
+    }
+    let minimized = unsafe { IsIconic(h).as_bool() };
+    unsafe {
+        let _ = ShowWindow(h, if minimized { SW_RESTORE } else { SW_SHOW });
+    }
+    if minimized {
+        wait_restored(h, std::time::Duration::from_millis(400));
+    }
+    crate::window::bring_to_front(hwnd);
+    unsafe {
+        let _ = BringWindowToTop(h);
     }
 }
 
@@ -610,6 +666,20 @@ mod tests {
     #[test]
     fn nothing_to_start_is_not_an_error() {
         assert!(perform(ClickAction::Start, None).is_ok());
+    }
+
+    #[test]
+    fn only_qq_and_weixin_use_the_tray_chat_restore_path() {
+        assert!(is_tray_chat_program(std::path::Path::new(r"C:\Program Files\Tencent\QQNT\QQ.exe")));
+        assert!(is_tray_chat_program(std::path::Path::new(r"C:\Program Files\Tencent\Weixin\Weixin.exe")));
+        assert!(is_tray_chat_program(std::path::Path::new(r"C:\Program Files\Tencent\WeChat\WeChat.exe")));
+        assert!(!is_tray_chat_program(std::path::Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe")));
+        assert!(!is_tray_chat_program(std::path::Path::new(r"C:\Program Files\Tencent\QQNT\QQEX.exe")));
+        assert_eq!(
+            resolve_tray_chat_program(&Launch::Exe { path: PathBuf::from(r"C:\Program Files\Tencent\QQNT\QQ.exe"), args: String::new() }),
+            Some(PathBuf::from(r"C:\Program Files\Tencent\QQNT\QQ.exe"))
+        );
+        assert_eq!(resolve_tray_chat_program(&Launch::Packaged("Example.App".into())), None);
     }
 
     #[test]

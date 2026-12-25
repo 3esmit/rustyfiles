@@ -95,7 +95,6 @@ mod reorder;
 mod right;
 pub mod size_pref;
 pub mod cc_card;
-pub mod menu_card;
 pub mod status_card;
 pub(crate) mod side_card;
 pub(crate) mod size_slider;
@@ -109,7 +108,7 @@ mod task_feed;
 mod tone;
 mod tray_overflow;
 pub(crate) mod tray_feed;
-mod tray_source;
+pub(crate) mod tray_source;
 mod tray_strip;
 mod tray_tip;
 // the weather's condition in words, and Settings' card for the weather from the PC's position
