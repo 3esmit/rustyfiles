@@ -1805,7 +1805,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Kopyalama, taşıma, sıkıştırma 10 saniyeden uzun sürdüyse ve rustyfiles önde değilse", "When copying, moving or compressing took over 10 seconds and rustyfiles isn't in front"),
     ("rustyfiles'ı aç", "Open rustyfiles"),
     ("Çıkış", "Exit"),
-    ("İşlem tamamlandı", "Operation finished"),
+    // (not "Operation finished": cut short to "Operation F…" it read as "Operation failed")
+    ("İşlem tamamlandı", "Completed successfully"),
     ("İşlem başarısız oldu", "Operation failed"),
     ("Parola", "Password"),
     ("Parola boş olamaz", "The password can't be empty"),
