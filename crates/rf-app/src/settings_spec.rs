@@ -842,6 +842,10 @@ pub(crate) enum Needs {
     Switcher,
     /// The dock runs and takes the programs' tray icons (`shell_tray_host`, M28): with no tray host there are no icons to arrange.
     TrayHost,
+    /// The dock runs with Start and the apps side by side ("Everything at the left" or "Start and search in the middle"): the
+    /// space between the two is a setting only then; with Start at the left and the apps in the middle the screen decides it, and
+    /// the row looked broken (issue 3158).
+    StartBeside,
     /// rustyfiles is the Windows shell: the two keys left to another program (issue 4296) are Windows' own otherwise.
     AsShell,
     /// The same, and our clipboard history (which takes Win+V while it is on) off.
@@ -874,13 +878,15 @@ impl Needs {
             Needs::WinKey => s.dock_enabled && s.dock_own_start && s.shell_win_key,
             Needs::Switcher => s.dock_enabled && s.shell_own_switcher,
             Needs::TrayHost => s.dock_enabled && s.shell_tray_host,
+            Needs::StartBeside => s.dock_enabled && (s.dock_apps_left || s.dock_left_centre),
             Needs::AsShell => as_shell(),
             Needs::AsShellNoHistory => as_shell() && !s.shell_clip_panel,
         }
     }
 
     /// What turns the need on with one press, for the line's Turn on (design 4.5), where one switch meets it (the Dock's own
-    /// switch has its line of its own; auto-hide, HyperIsland and the glass are choices the line only names).
+    /// switch has its line of its own; auto-hide, HyperIsland, the glass and the taskbar's layout are choices the line only
+    /// names: a button there would move the whole Dock).
     pub(crate) fn fix(self) -> Option<fn(&mut Settings)> {
         match self {
             Needs::Taskbar => Some(|s| s.shell_hide_taskbar = true),
@@ -891,7 +897,7 @@ impl Needs {
             }),
             Needs::Switcher => Some(|s| s.shell_own_switcher = true),
             Needs::TrayHost => Some(|s| s.shell_tray_host = true),
-            Needs::Nothing | Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::AsShell | Needs::AsShellNoHistory => None,
+            Needs::Nothing | Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::StartBeside | Needs::AsShell | Needs::AsShellNoHistory => None,
         }
     }
 
@@ -904,6 +910,7 @@ impl Needs {
             Needs::HyperIsland => t!("HyperIsland kapalı: bu ayar yalnızca HyperIsland açıkken işe yarar."),
             Needs::Glass => t!("Dock düz ya da performans kipindeyken cam yoktur: bu ayar yalnızca Dock'un adaları camken işe yarar."),
             Needs::Taskbar => t!("Windows görev çubuğu gizlenmiyor: bu ayar yalnızca “Dock çalışırken Windows görev çubuğunu gizle” açıkken işe yarar."),
+            Needs::StartBeside => t!("Görev çubuğu düzeni “Başlat solda, uygulamalar ortada”: bu ayar yalnızca Başlat ile uygulamalar yan yana dururken işe yarar."),
             Needs::AsShell => t!("Yalnızca rustyfiles Windows kabuğuyken işe yarar."),
             Needs::AsShellNoHistory => t!("rustyfiles pano geçmişi açıkken Win+V onundur."),
             Needs::OwnStart => t!("Windows'un Başlat menüsü seçili: bu ayar yalnızca “rustyfiles Başlat menüsünü kullan” açıkken işe yarar."),

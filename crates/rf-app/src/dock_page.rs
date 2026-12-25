@@ -613,10 +613,11 @@ pub(crate) fn entries() -> Vec<Entry> {
             "dock-left-centre-space",
             "dock_left_centre_space",
             Start,
-            dock,
+            // (with Start at the left and the apps in the middle it does nothing: the row says so, issue 3158)
+            Needs::StartBeside,
             L::MoveHorizontal,
             t!("Başlat ile uygulamalar arasındaki boşluk"),
-            Some(t!("Başlat ve arama ortadayken uygulamalarla aralarındaki boşluk. Büyütme açıkken küçük bir boşluk, simgelerin üzerine gelince büyüyeceği yeri azaltır.")),
+            Some(t!("Başlat ve arama ile uygulamalar arasındaki boşluk; uygulamalar soldayken de, Başlat ve arama ortadayken de geçerlidir. Büyütme açıkken küçük bir boşluk, simgelerin üzerine gelince büyüyeceği yeri azaltır.")),
             Control::Pick(|s| s.dock_left_centre_space, |s, v| s.dock_left_centre_space = v, left_centre_space_choices),
         ),
         e(
@@ -1780,10 +1781,11 @@ fn animation_speed_choices() -> Vec<(u8, String)> {
 }
 
 /// In logical px (`Settings::dock_left_centre_space`): from the least gap between two islands to the default, which keeps the whole
-/// room for the icons to grow (issue 971).
+/// room for the icons to grow (issue 971). Before those, "Touching" (issue 3158: "fully adjustable from touching").
 fn left_centre_space_choices() -> Vec<(u8, String)> {
     let default = rf_win::dock::layout::LEFT_CENTRE_SPACE as u8;
-    let mut v: Vec<(u8, String)> = [8u8, 12, 16, 20, 24, 32].into_iter().map(|n| (n, format!("{n} px"))).collect();
+    let mut v: Vec<(u8, String)> = vec![(0, t!("Bitişik").into())];
+    v.extend([8u8, 12, 16, 20, 24, 32].into_iter().map(|n| (n, format!("{n} px"))));
     v.push((default, format!("{default} px ({})", t!("Varsayılan"))));
     v
 }
@@ -2523,7 +2525,7 @@ mod tests {
     #[test]
     fn everything_but_the_dock_switch_needs_the_dock() {
         let off = Settings { dock_enabled: false, ..Default::default() };
-        let on = Settings { dock_enabled: true, dock_autohide: true, dock_hyperisland: true, ..Default::default() };
+        let on = Settings { dock_enabled: true, dock_autohide: true, dock_hyperisland: true, dock_apps_left: true, ..Default::default() };
         for e in entries() {
             // (the two keys left to other programs need the Windows shell, which a test never is: inert either way)
             if e.section == Section::Keys {
@@ -2539,7 +2541,7 @@ mod tests {
                 assert!(e.needs.met(&off), "the switch that starts the dock must work while the dock is off");
                 assert_eq!(e.state(&off), RowState::Live);
             } else {
-                assert!(matches!(e.needs, Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::Taskbar | Needs::OwnStart | Needs::WinKey | Needs::Switcher | Needs::TrayHost), "{}", e.field);
+                assert!(matches!(e.needs, Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::Taskbar | Needs::OwnStart | Needs::WinKey | Needs::Switcher | Needs::TrayHost | Needs::StartBeside), "{}", e.field);
                 assert!(!e.needs.met(&off), "{} must not be usable while the dock is off", e.field);
                 assert!(e.needs.met(&on));
                 assert!(!e.needs.reason().is_empty());
@@ -2556,6 +2558,33 @@ mod tests {
             assert_eq!(e.state(&shown), RowState::Inert, "{f} does nothing while the dock never hides");
         }
         assert_eq!(entries().into_iter().find(|e| e.field == "dock_autohide").unwrap().needs, Needs::DockOn);
+    }
+
+    /// The space between Start and the apps is a setting only while the two stand side by side (issue 3158): the row is inert
+    /// with Start at the left and the apps in the middle, comes alive with the layout chosen on the same page, and has no button
+    /// that would change the layout for the user.
+    #[test]
+    fn the_space_beside_start_is_inert_while_start_and_the_apps_are_apart() {
+        let e = entries().into_iter().find(|e| e.field == "dock_left_centre_space").unwrap();
+        assert_eq!(e.needs, Needs::StartBeside);
+        let layout = entries().into_iter().find(|e| e.field == "dock_apps_left").unwrap();
+        let Control::Pick(_, set_layout, _) = layout.control else { panic!("the taskbar's layout is a list") };
+        let mut s = Settings { dock_enabled: true, ..Default::default() };
+        for (choice, state) in [(0, RowState::Inert), (1, RowState::Live), (2, RowState::Live), (0, RowState::Inert)] {
+            set_layout(&mut s, choice);
+            assert_eq!(e.state(&s), state, "layout {choice}");
+        }
+        // the Dock off: inert in every layout (the page then shows the Dock's own line, whatever else the row needs)
+        for choice in 0..3 {
+            let mut off = Settings { dock_enabled: false, ..Default::default() };
+            set_layout(&mut off, choice);
+            assert_eq!(e.state(&off), RowState::Inert, "layout {choice}");
+            assert!(!Needs::DockOn.met(&off));
+        }
+        // the line names the layout and has no "Turn on"; nothing is stored differently for it
+        assert!(Needs::StartBeside.fix().is_none());
+        assert!(!Needs::StartBeside.reason().is_empty());
+        assert_eq!(Settings::default().dock_left_centre_space, rf_win::dock::layout::LEFT_CENTRE_SPACE as u8);
     }
 
     /// Writes a control once with a value other than the current one.
