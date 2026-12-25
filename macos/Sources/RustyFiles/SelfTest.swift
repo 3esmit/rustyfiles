@@ -702,6 +702,13 @@ enum SelfTest {
         }
     }
 
+    private final class LeftOutTold: LeftOutListener, @unchecked Sendable {
+        private let lock = NSLock()
+        private var told: [String] = []
+        var lines: [String] { lock.withLock { told } }
+        func linksLeftOut(place: String, count: UInt64) { lock.withLock { told.append("\(place) \(count)") } }
+    }
+
     /// 13b. links and permissions out of an archive: one link leads to a file beside it, one out of the folder.
     private static func archiveLinks(_ root: URL, then done: @escaping () -> Void) {
         let fm = FileManager.default
@@ -718,7 +725,11 @@ enum SelfTest {
         p.currentDirectoryURL = root
         try? p.run()
         p.waitUntilExit()
+        // (kept for the rest of the tests: the app's own would put a message over the window)
+        let told = LeftOutTold()
+        setLeftOutListener(listener: told)
         _ = try? Archive.open(path: zip.path, password: nil).extractAll(dest: out.path)
+        check(told.lines == ["packed.zip 1"], "the app is told of a link that an extraction left out")
         let made = out.appendingPathComponent("packed")
         func leads(_ name: String) -> String? { try? fm.destinationOfSymbolicLink(atPath: made.appendingPathComponent(name).path) }
         check(leads("in") == "run.sh" && leads("out") == nil, "a link in an archive is made, one that leads outside is left out")

@@ -89,6 +89,45 @@ enum ArchiveStore {
     }
 }
 
+/// Says that an extraction left links out: the files that came out don't show it.
+final class LeftOutLinks: LeftOutListener {
+    /// Not told yet, by archive (or by the folder its files were brought to).
+    @MainActor private static var waiting: [String: Int] = [:]
+    @MainActor private static var telling = false
+
+    func linksLeftOut(place: String, count: UInt64) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                Self.waiting[place, default: 0] += Int(count)
+                guard !Self.telling else { return }
+                Self.telling = true
+                // (several items dragged to another app come one by one: one message for all of them)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { MainActor.assumeIsolated { Self.tell() } }
+            }
+        }
+    }
+
+    @MainActor private static func tell() {
+        let n = waiting.values.reduce(0, +), places = waiting.keys.sorted().map { "“\($0)”" }.joined(separator: ", ")
+        waiting = [:]
+        let title = n == 1 ? String(localized: "1 link was left out") : String(localized: "\(n) links were left out")
+        let why = String(localized: "A link that leads outside the folder is not created, and neither is one that this disk or this type of archive doesn’t support. Everything else is there.")
+        Log.write("\(title): \(places)")
+        let told = {
+            telling = !waiting.isEmpty
+            if telling { tell() }
+        }
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain }) else {
+            StatusCenter.shared.failed(title: title, message: places + "\n" + why)
+            return told()
+        }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = places + "\n\n" + why
+        alert.beginSheetModal(for: window) { _ in told() }
+    }
+}
+
 /// Disk images (.dmg): macOS mounts them (hdiutil); the mounted disk is then a folder like any.
 enum DiskImages {
     struct Failure: LocalizedError {
