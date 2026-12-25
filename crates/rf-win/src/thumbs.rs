@@ -304,11 +304,18 @@ pub fn shell_picture_here(path: &Path, size: u32) -> Option<Bgra> {
 ///
 /// WHY a folder (issue 5483: a folder of folders with PDFs ended the program): the shell draws a folder's first files on its preview,
 /// and loads their providers into the process that asks, exactly as for the files themselves.
-fn loads_foreign_provider(path: &Path) -> bool {
+fn loads_foreign_provider(path: &Path) -> Result<bool, thumb_limit::NoAnswer> {
     if path.is_dir() {
-        return holds_foreign(path, foreign_picture_provider);
+        return holds_foreign_within(thumb_limit::LIMIT, path, foreign_picture_provider);
     }
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) && foreign_picture_provider("pdf")
+    Ok(path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) && foreign_picture_provider("pdf"))
+}
+
+/// [`holds_foreign`] with a time limit: a share can answer for the folder itself and never list it, and the worker that waited for
+/// the list would be held for good, as with the shell's own call (issue 2193).
+fn holds_foreign_within(wait: std::time::Duration, folder: &Path, foreign: impl Fn(&str) -> bool + Send + 'static) -> Result<bool, thumb_limit::NoAnswer> {
+    let f = folder.to_path_buf();
+    thumb_limit::run_within(wait, folder, move || holds_foreign(&f, foreign))
 }
 
 /// How many names of a folder are looked at by [`holds_foreign`]; a folder with more counts as holding such a file.
@@ -456,13 +463,22 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
     // What is left that would load such a DLL is asked of the shell in a process of its own: a crash there costs one picture.
     if matches!(kind, Kind::Thumbnail | Kind::ThumbnailOnly)
         && let Some(outside) = OUTSIDE_SHELL.get()
-        && loads_foreign_provider(path)
     {
-        return match (outside(path, size), kind) {
-            (Some(b), _) => Ok(b),
-            (None, Kind::Thumbnail) => shell_image(path, size, Kind::Icon),
-            (None, _) => Err(anyhow::anyhow!("no picture for {}", path.display())),
-        };
+        match loads_foreign_provider(path) {
+            Ok(false) => {}
+            Ok(true) => {
+                return match (outside(path, size), kind) {
+                    (Some(b), _) => Ok(b),
+                    (None, Kind::Thumbnail) => shell_image(path, size, Kind::Icon),
+                    (None, _) => Err(anyhow::anyhow!("no picture for {}", path.display())),
+                };
+            }
+            // (the helper is not asked either: it would wait for the same share, and a few such waits switch it off for every folder)
+            Err(why) => {
+                log::warn!("thumbnail: the folder {} was not listed ({why:?})", path.display());
+                return Err(anyhow::anyhow!("the folder did not answer: {why:?}"));
+            }
+        }
     }
     keep_gdiplus_alive();
     // A provider that never answers must not hold a worker for good (issue 2193): the shell call is made on a thread of its own,
@@ -1569,6 +1585,25 @@ mod tests {
         assert!(!super::holds_foreign(&dir, |_| false));
         assert!(!super::holds_foreign(&dir.join("not there"), |_| true));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder whose list never comes must not hold the worker (issue 5483), and one that answers is still judged.
+    #[test]
+    fn a_folder_that_is_never_listed_is_given_up_on() {
+        use std::time::{Duration, Instant};
+        // (an ending of its own: calls given up on are counted by drive and ending, for every test here)
+        let dir = std::env::temp_dir().join(format!("rf-stalled-folder.t{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.pdf"), b"").unwrap();
+        assert_eq!(super::holds_foreign_within(Duration::from_secs(5), &dir, |e| e == "pdf"), Ok(true));
+        let started = Instant::now();
+        let stalled = super::holds_foreign_within(Duration::from_millis(100), &dir, |_| {
+            std::thread::sleep(Duration::from_secs(3));
+            true
+        });
+        assert_eq!(stalled, Err(super::thumb_limit::NoAnswer::TooSlow));
+        assert!(started.elapsed() < Duration::from_secs(2), "not waited out: {:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
