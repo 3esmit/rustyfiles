@@ -1706,6 +1706,8 @@ fn toolbar_icon_of(key: &str) -> L {
         "rename" => L::TextCursorInput,
         "share" => L::Share2,
         "ferry" => L::Send,
+        "rotateleft" => L::RotateCcwSquare,
+        "rotateright" => L::RotateCwSquare,
         "delete" => L::Trash,
         "props" => L::Wrench,
         "edit" => L::FilePen,
@@ -5523,7 +5525,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         move || {
             use crate::toolbar_layout::{Look, SEP};
             // (key, id, label, off unless asked for)
-            const BUTTONS: [(&str, &str, &str, bool); 38] = [
+            const BUTTONS: [(&str, &str, &str, bool); 40] = [
                 ("new", "tb-new", "Yeni", false),
                 ("newfolder", "tb-newfolder", "Yeni klasör", true),
                 ("cut", "tb-cut", "Kes", false),
@@ -5532,6 +5534,8 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 ("rename", "tb-rename", "Yeniden adlandır", false),
                 ("share", "tb-share", "Paylaş", false),
                 ("ferry", "tb-ferry", "Ferry ile gönder", true),
+                ("rotateleft", "tb-rotateleft", "Sola döndür", true),
+                ("rotateright", "tb-rotateright", "Sağa döndür", true),
                 ("delete", "tb-delete", "Sil", false),
                 ("props", "tb-props", "Özellikler", false),
                 ("edit", "tb-edit", "Metin düzenleyicide düzenle", true),
