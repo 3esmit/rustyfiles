@@ -72,6 +72,11 @@ impl RenameInput {
         self.state().read(cx).value()
     }
 
+    /// The text the last edit took out ([`InputState::replaced`]).
+    pub(crate) fn replaced(&self, cx: &App) -> Option<SharedString> {
+        self.state().read(cx).replaced()
+    }
+
     pub(crate) fn insert(&self, text: String, window: &mut Window, cx: &mut App) {
         self.state().update(cx, |s, cx| s.insert(text, window, cx));
     }

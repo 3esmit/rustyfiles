@@ -57,6 +57,8 @@ pub struct InputState {
     composition: Option<Composition>,
     undo: Vec<Value>,
     redo: Vec<Value>,
+    /// What the last edit took out of the text; `None` when that is not known (undo, several carets).
+    replaced: Option<SharedString>,
     typing: Option<Instant>,
     layout: Option<layout::Layout>,
     visual_path: std::cell::OnceCell<Vec<usize>>,

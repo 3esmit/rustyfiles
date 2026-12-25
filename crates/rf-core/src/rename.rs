@@ -505,13 +505,22 @@ fn shown_ext_len(text: &str, original: &str) -> usize {
 /// The edit that turned the leading name `before` into `after`, done to `name`. An edit in front of the leading name's extension is made
 /// in front of this name's own one and never reaches into it: counted over the whole name, deleting a long .mp4's name took the
 /// extension off a shorter .png beside it (Discord, 2026-12-25). An edit of the extension itself is made as [`apply_edit`] places it.
-/// `name_ext`, `lead_ext`: the extensions the two names had at the start ([`shown_ext_len`]). Pure.
-pub fn carry_edit(name: &str, name_ext: &str, before: &str, after: &str, lead_ext: &str) -> String {
+/// `name_ext`, `lead_ext`: the extensions the two names had at the start ([`shown_ext_len`]). `replaced`: the text the edit took out, where
+/// the box knows it: a whole name typed over is a new name for all of them. Told from the two texts alone, "Report" typed over with "R"
+/// was a deletion at the end, and the other names kept their letters (Discord, 2026-12-25). Pure.
+pub fn carry_edit(name: &str, name_ext: &str, before: &str, after: &str, lead_ext: &str, replaced: Option<&str>) -> String {
     let (stem, ext) = before.split_at(before.len() - shown_ext_len(before, lead_ext));
+    let all = !before.is_empty() && replaced == Some(before);
     let Some(after_stem) = after.strip_suffix(ext) else {
+        if all {
+            return after.to_string();
+        }
         return apply_edit(name, &edit_between(before, after));
     };
     let (own, keep) = name.split_at(name.len() - shown_ext_len(name, name_ext));
+    if all || (!stem.is_empty() && replaced == Some(stem)) {
+        return format!("{after_stem}{keep}");
+    }
     apply_edit(own, &edit_between(stem, after_stem)) + keep
 }
 
@@ -602,7 +611,7 @@ mod tests {
             let mut names: Vec<String> = others.iter().map(|(n, _)| n.to_string()).collect();
             for now in steps {
                 for (n, (_, ext)) in names.iter_mut().zip(others) {
-                    *n = carry_edit(n, ext, &before, now, lead_ext);
+                    *n = carry_edit(n, ext, &before, now, lead_ext, None);
                 }
                 before = now.to_string();
             }
@@ -623,6 +632,25 @@ mod tests {
         assert_eq!(typed("a.mp4", ".mp4", &[("v1.2", "")], &["a_x.mp4"]), ["v1.2_x"]);
         // the extension itself edited in the leading name: placed as before
         assert_eq!(typed("a.txt", ".txt", &[("bb.txt", ".txt")], &["a.tx", "a.t", "a.", "a.m", "a.md"]), ["bb.md"]);
+    }
+
+    /// Discord, 2026-12-25: Ctrl+A and a new name that shares its first or last letter with the old one.
+    #[test]
+    fn a_whole_name_typed_over_is_the_new_name_of_all() {
+        let carry = |name: &str, ext: &str, before: &str, after: &str, lead: &str, replaced: &str| carry_edit(name, ext, before, after, lead, Some(replaced));
+        // the name part selected, its first letter typed again
+        assert_eq!(carry("Shot.png", ".png", "Report.mp4", "R.mp4", ".mp4", "Report"), "R.png");
+        // and its last one
+        assert_eq!(carry("Shot.png", ".png", "Report.mp4", "t.mp4", ".mp4", "Report"), "t.png");
+        // folders, or hidden extensions: the box holds the name alone
+        assert_eq!(carry("Holiday", "", "Trip", "T", "", "Trip"), "T");
+        // the extension selected as well: gone from the leading name, and from the others
+        assert_eq!(carry("Shot.png", ".png", "Report.mp4", "R", ".mp4", "Report.mp4"), "R");
+        // pasted over with a name that has the same extension: the others keep their own
+        assert_eq!(carry("Shot.png", ".png", "Report.mp4", "Rome.mp4", ".mp4", "Report.mp4"), "Rome.png");
+        // a part typed over, or one letter deleted, is an edit in place as before
+        assert_eq!(carry("Shot 1.png", ".png", "Report 1.mp4", "Report 2.mp4", ".mp4", "1"), "Shot 2.png");
+        assert_eq!(carry("Shot.png", ".png", "Report.mp4", "Repor.mp4", ".mp4", "t"), "Sho.png");
     }
 
     #[test]

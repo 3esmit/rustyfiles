@@ -147,14 +147,15 @@ impl FolderView {
 
     /// The leading box changed: the same edit is made in the other names.
     fn multi_sync(&mut self, cx: &mut Context<Self>) {
-        let Some(now) = self.renaming.as_ref().map(|(_, i)| crate::rtl::strip_edit_marks(&crate::folder_view::strip_rename_newlines(&i.value(cx)))) else { return };
+        let own = |text: &str| crate::rtl::strip_edit_marks(&crate::folder_view::strip_rename_newlines(text));
+        let Some((now, replaced)) = self.renaming.as_ref().map(|(_, i)| (own(&i.value(cx)), i.replaced(cx).map(|t| own(&t)))) else { return };
         let Some(m) = self.multi.as_mut() else { return };
         if now == m.before {
             return;
         }
         let lead_ext = m.items.iter().find(|i| i.ei == m.lead).map(|i| i.shown_ext.clone()).unwrap_or_default();
         for it in &mut m.items {
-            it.text = if it.ei == m.lead { now.clone() } else { rename::carry_edit(&it.text, &it.shown_ext, &m.before, &now, &lead_ext) };
+            it.text = if it.ei == m.lead { now.clone() } else { rename::carry_edit(&it.text, &it.shown_ext, &m.before, &now, &lead_ext, replaced.as_deref()) };
         }
         m.before = now;
         cx.notify();
