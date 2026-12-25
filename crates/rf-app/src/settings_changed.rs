@@ -4,7 +4,8 @@
 //! its default and a reset of that one row: the Overview's "Settings changed from their defaults" opens it, and a page's own
 //! "Changed N" chip opens it for that page alone. The other chips narrow the search's results (or, with an empty box, list every
 //! setting) to the new, the experimental and the ones that ask for administrator rights. Private and bookkeeping fields never
-//! count: the list is `settings_reset::changed_all`, the reset-all's own list.
+//! count: the list is `settings_reset::changed_all`, the reset-all's own list, plus DirectLook's own file
+//! (`settings_reset::look_changed_on` for its two pages, issue 6082: its settings were counted nowhere here).
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -13,6 +14,7 @@ use gpui::{AnyElement, InteractiveElement as _, IntoElement, ParentElement, Stat
 use rf_ui::tokens::{space, typography};
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
+use crate::look::config::LookSettings;
 use crate::settings::{self, Settings};
 use crate::settings_nav::Sub;
 use crate::t;
@@ -123,6 +125,26 @@ pub(crate) fn changed_now(s: &Settings) -> Vec<Changed> {
     })
 }
 
+/// DirectLook's settings that differ from their defaults, one row each on the page that draws it (issue 6082). No row names
+/// them yet, so they are counted under their page, as a field of `settings.toml` with no label is; the page's own reset puts
+/// them back. Its bookkeeping never counts: `look_changed_on` names only the fields a page reset touches.
+pub(crate) fn look_changed(look: &LookSettings) -> Vec<Changed> {
+    [Sub::LookWindow, Sub::LookContent]
+        .into_iter()
+        .flat_map(|sub| crate::settings_reset::look_changed_on(look, sub).into_iter().map(move |f| Changed { sub, title: None, fields: vec![f], now: None, default: None }))
+        .collect()
+}
+
+/// Every changed setting of both files, in the left list's order of pages. DirectLook's rows are worked out fresh: its file
+/// has no change count of its own, and its switches update this process's copy as they are used.
+pub(crate) fn changed_all_now(s: &Settings, look: &LookSettings) -> Vec<Changed> {
+    let mut out = changed_now(s);
+    out.extend(look_changed(look));
+    let order = |sub: Sub| crate::settings_nav::SUBS.iter().position(|i| i.sub == sub).unwrap_or(usize::MAX);
+    out.sort_by_key(|c| order(c.sub));
+    out
+}
+
 /// `s` with `fields` back at their defaults: through the Dock's own setter where the row is the Dock's (its style keeps the backdrop
 /// it needs), else by the default's value as the file would hold it.
 pub(crate) fn reset_row(s: &Settings, fields: &[&'static str]) -> Option<Settings> {
@@ -196,8 +218,8 @@ pub(crate) fn chips(p: &Palette, active: Option<Filter>, page: Option<Sub>) -> A
 }
 
 /// The page's own "Changed N" chip, under its title (design 4.2; only while N > 0): opens the Changed view for this page.
-pub(crate) fn page_chip(p: &Palette, s: &Settings, sub: Sub) -> Option<AnyElement> {
-    let n = changed_now(s).iter().filter(|c| c.sub == sub).count();
+pub(crate) fn page_chip(p: &Palette, s: &Settings, look: &LookSettings, sub: Sub) -> Option<AnyElement> {
+    let n = changed_all_now(s, look).iter().filter(|c| c.sub == sub).count();
     if n == 0 {
         return None;
     }
@@ -230,8 +252,8 @@ pub(crate) fn page_chip(p: &Palette, s: &Settings, sub: Sub) -> Option<AnyElemen
 
 /// The Changed view (design 4.6): the rows that differ, grouped by page, each with its value now and its default, a reset, and a
 /// way to its page. `page`: only that page's (its "Changed N" chip). A field no row names is counted under its page.
-pub(crate) fn view(p: &Palette, s: &Settings, page: Option<Sub>) -> Vec<AnyElement> {
-    let rows: Vec<Changed> = changed_now(s).into_iter().filter(|c| page.is_none_or(|x| x == c.sub)).collect();
+pub(crate) fn view(p: &Palette, s: &Settings, look: &LookSettings, page: Option<Sub>) -> Vec<AnyElement> {
+    let rows: Vec<Changed> = changed_all_now(s, look).into_iter().filter(|c| page.is_none_or(|x| x == c.sub)).collect();
     if rows.is_empty() {
         return vec![typography::BODY.apply(div()).pt_4().px_1().text_color(p.text_secondary).child(t!("Varsayılanından farklı bir ayar yok.")).into_any_element()];
     }
@@ -308,7 +330,8 @@ pub(crate) fn view(p: &Palette, s: &Settings, page: Option<Sub>) -> Vec<AnyEleme
 
 #[cfg(test)]
 mod tests {
-    use super::{Filter, changed, keeps, reset_row};
+    use super::{Filter, changed, keeps, look_changed, reset_row};
+    use crate::look::config::LookSettings;
     use crate::settings::Settings;
     use crate::settings_nav::Sub;
 
@@ -337,6 +360,17 @@ mod tests {
         // private and bookkeeping fields never count
         let private = Settings { settings_page: "dock/dock".into(), whats_new_seen: "1.0.0".into(), ..Default::default() };
         assert!(changed(&private).is_empty());
+    }
+
+    /// Issue 6082: DirectLook's own settings count too, on their pages, and its bookkeeping does not.
+    #[test]
+    fn directlooks_settings_count_in_the_changed_list() {
+        assert!(look_changed(&LookSettings::default()).is_empty(), "nothing differs from the defaults");
+        let look = LookSettings { look_loop: true, look_topmost: true, look_volume: 0.5, look_topmost_settled: false, ..LookSettings::default() };
+        let rows = look_changed(&look);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().any(|c| c.sub == Sub::LookContent && c.fields == ["look_loop"]), "{rows:?}");
+        assert!(rows.iter().any(|c| c.sub == Sub::LookWindow && c.fields == ["look_topmost"]), "{rows:?}");
     }
 
     #[test]
