@@ -3781,6 +3781,9 @@ pub const EN: &[(&str, &str)] = &[
     ("Yeni proje", "New project"),
     ("Projeler", "Projects"),
     ("3B modeller", "3D models"),
+    ("Seslerin dalga biçimi", "Sound waveforms"),
+    ("Izgarada, ses dosyalarının kutucuğunda. Çalma açıkken dalga biçimi boyunca ilerleyerek seste ileri geri gidebilirsiniz.", "In the grid, on a sound file's tile. With playing on, move along the waveform to skip through the sound."),
+    ("Göster ve işaretçi üzerindeyken çal", "Show, and play under the pointer"),
     ("Yeni sekme  (Ctrl+T) · sağ tık: tüm sekmeler", "New tab  (Ctrl+T) · right-click: all tabs"),
     // Disk usage's Duplicates tab (issue 1378)
     ("Kullanım", "Usage"),
