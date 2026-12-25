@@ -1480,6 +1480,10 @@ pub fn main() {
     }
     // Velopack (installer / updater): first, it may run an install hook and exit
     installer::startup();
+    // `--snip` while rustyfiles already runs: the running one takes it, without the wait for a start (issue 2810)
+    if snip::is_arg(std::env::args().nth(1).as_deref()) && snip::hand_over() {
+        return;
+    }
     // A folder opened while rustyfiles already runs: handed over before anything else of the start is done (see `early_handover`)
     if early_handover() {
         return;
@@ -1565,7 +1569,7 @@ pub fn main() {
     // `--dock`: the dock (see dock/), a process of its own that lives beside the main rustyfiles. `--shell` is the same process under
     // its new name, the shell host (see shell/): the one with the desktop cover, the shell mode and the probe.
     let dock = shell::is_host_arg(std::env::args().nth(1).as_deref());
-    // `--snip`: our own screen snip and nothing else (see snip/): no window of the app, no forwarding to a running copy
+    // `--snip` with no rustyfiles running to take it: our own screen snip and nothing else (see snip/), no window of the app
     let snip_only = snip::is_arg(std::env::args().nth(1).as_deref());
     // `--no-window`: the main app with no window, started by the dock so that its search has the file index (see search_pipe)
     let no_window = std::env::args().nth(1).as_deref() == Some(search_pipe::START_ARG);
