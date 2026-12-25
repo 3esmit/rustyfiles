@@ -650,8 +650,9 @@ fn no_results(p: &Palette, all: &[Found], query: &str) -> Vec<AnyElement> {
 fn collect(p: &Palette, s: &Settings, cx: &mut App) -> Vec<Found> {
     COLLECT.with(|c| *c.borrow_mut() = Some(Vec::new()));
     // every old page once: its marks say which sub-page each row is noted under
-    for (page, _, _) in PAGES {
-        let _ = page_parts(page, p, s, cx);
+    // (a page that gives no rows any more, the speed test's, would only be found twice)
+    for (page, _, _) in PAGES.iter().filter(|x| !sources_of(x.0).is_empty()) {
+        let _ = page_parts(*page, p, s, cx);
     }
     COLLECT.with(|c| c.borrow_mut().take()).unwrap_or_default()
 }
@@ -701,6 +702,9 @@ const SOURCES: &[(Page, &[Sub])] = &[
     (Page::Appearance, &[Sub::AppearanceTheme, Sub::AppearanceGlass, Sub::AppearanceText, Sub::AppearanceWindow, Sub::Tabs, Sub::AppearanceBars, Sub::AppearanceSidebar, Sub::FilesView, Sub::FilesPreview, Sub::AppearanceHome]),
     (Page::Advanced, &[Sub::FilesArchives, Sub::GeneralBackup, Sub::WindowsStartup, Sub::FilesCopy, Sub::FilesDelete, Sub::Performance, Sub::WindowsExplorer, Sub::Admin, Sub::WindowsDialogs, Sub::Diagnostics, Sub::Developer, Sub::Privacy]),
     (Page::Look, &[Sub::LookWindow, Sub::LookContent]),
+    // (nothing: the speed test's cards come with Diagnostics' other rows from Page::Advanced; from here too they showed twice,
+    // Discord, Mystic, 2026-12-25)
+    (Page::Speed, &[]),
     // (About's update rows went to System › Updates, its help rows to Help and tips: design 1.11 and 1.12, M21)
     (Page::About, &[Sub::About, Sub::Updates, Sub::GeneralStartup]),
     // (each installed add-on's settings on a page of its own, after the store: design 1.10, M23)
@@ -10709,6 +10713,13 @@ mod placement_tests {
         assert!(!shows_page("arşiv", None), "a search: the results");
         assert!(shows_page("arşiv", Some("arşiv")), "a result picked for this query: its page");
         assert!(!shows_page("arşivler", Some("arşiv")), "the query changed since: the results again");
+    }
+
+    /// The speed test showed twice on Diagnostics: its old page and Page::Advanced both gave it (Discord, Mystic, 2026-12-25).
+    #[test]
+    fn only_one_page_gives_diagnostics_its_rows() {
+        let from: Vec<_> = super::PAGES.iter().map(|x| x.0).filter(|&pg| super::sources_of(pg).contains(&crate::settings_nav::Sub::Diagnostics)).collect();
+        assert!(from == [super::Page::Advanced]);
     }
 
     /// Guard 9's `#id` part (design 4.13, 5.2): every field a row is known by (the Dock's and the desktop's tables, the labels) opens
