@@ -251,7 +251,8 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         });
         out.push(row(p, title.clone(), line, vec![undo, go_button(p, ("ov-recent", i), sub, Some(title))]));
     }
-    let changed = drawn(s, |d| d.differ);
+    // (DirectLook's own file counts too, issue 6082: worked out fresh, as it has no change count of its own)
+    let changed = drawn(s, |d| d.differ) + crate::settings_changed::look_changed(&crate::look::config::get(cx).clone()).len();
     if changed > 0 {
         // (the Changed view, design 4.6, M29: grouped by page, each with its own reset; the reset-all stays on Backup and reset)
         let title = t!("Varsayılandan farklı ayarlar: {n}").replace("{n}", &changed.to_string());
