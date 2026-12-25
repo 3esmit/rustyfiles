@@ -251,6 +251,9 @@ pub struct MiddleIsland {
     settle: Option<(Vec<reorder::Slide>, u64, u32)>,
     /// The mouse-up that ends a drag also ends a "click" on the icon it was let go over: that click is not one.
     swallow_click: bool,
+    /// The button that just came up (right, middle) was an icon's: the row's handler, which comes next, leaves it alone. The icon is
+    /// drawn on whole pixels and `last_icons` is not, so at its very edge both could take the same click.
+    icon_took: bool,
     /// The right button that cancelled a drag is not a request for a menu (see `reorder::RightGuard`).
     right: reorder::RightGuard,
     /// Every slot as it was drawn last (x, width; the window's units): what a drag measures the pointer against.
@@ -354,6 +357,7 @@ impl MiddleIsland {
             drag: None,
             settle: None,
             swallow_click: false,
+            icon_took: false,
             right: reorder::RightGuard::default(),
             last_slots: Vec::new(),
             drag_watch: None,
@@ -753,14 +757,15 @@ impl MiddleIsland {
         self.frozen = self.bell_x.or(self.pointer_x).map(|x| (x, self.presence.value(now)));
     }
 
-    /// A left button went down at `at` (the window's logical px), either on the empty glass or on an item-aligned strip at the screen edge.
-    /// The second click on the empty glass shows the desktop; an edge strip is routed to its item. The icons stand still either way.
+    /// A left button went down at `at` (the window's logical px), either on the empty glass or in the room round an item.
+    /// The second click on the empty glass shows the desktop; the room is routed to its item. The icons stand still either way.
     fn pressed_at(&mut self, at: Point<Pixels>, clicks: usize, cx: &mut Context<Self>) {
         let raw_at = at;
         let at = if host::vertical(cx) { point(at.y, at.x) } else { at };
         let k = host::size_on(self.mon, cx);
         let point = (f32::from(at.x) / k, f32::from(at.y) / k);
-        let edge_ix = super::empty::edge_owner(&self.last_icons, point, self.last_edge);
+        // (a press the icon itself has taken, just before this, is not the room's as well)
+        let edge_ix = if self.press_at.is_none() { super::empty::cell_owner(&self.last_icons, point, self.last_glass[1], self.last_edge) } else { None };
         self.edge_pressed_ix = edge_ix;
         if let Some(ix) = edge_ix {
             self.item_pressed(ix, raw_at, cx);
@@ -784,11 +789,11 @@ impl MiddleIsland {
         let at = if host::vertical(cx) { point(at.y, at.x) } else { at };
         let k = host::size_on(self.mon, cx);
         let point = (f32::from(at.x) / k, f32::from(at.y) / k);
-        let edge_release = super::empty::edge_owner(&self.last_icons, point, self.last_edge);
+        let edge_release = super::empty::cell_owner(&self.last_icons, point, self.last_glass[1], self.last_edge);
         let edge_down = self.edge_pressed_ix.take().or_else(|| {
             edge_release.filter(|ix| self.press_at.is_some_and(|(pressed_ix, _, _)| pressed_ix == *ix))
         });
-        let edge_click = edge_down.filter(|ix| super::empty::item_at_edge(&self.last_icons, point, self.last_edge) == Some(*ix));
+        let edge_click = edge_down.filter(|ix| super::empty::item_at(&self.last_icons, point, self.last_glass[1], self.last_edge) == Some(*ix));
         let now = self.now_ms();
         if let Some(d) = self.drag.as_mut() {
             d.moved(f32::from(at.x) / k, f32::from(at.y) / k, self.last_glass, &self.last_slots, now);
@@ -1132,10 +1137,11 @@ impl MiddleIsland {
 
     /// A right click anywhere in the dock's window at `at` (logical px of the window): on the empty glass - or anywhere on the island
     /// with Shift held - opens the dock's menu (`island_menu`: Task Manager, the dock's quick switches). Without Shift, a click on an
-    /// icon (or its running mark) opens that app's menu.
+    /// icon or in the room round it opens that app's menu.
     fn row_right_click(&mut self, at: Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
         let at = if host::vertical(cx) { point(at.y, at.x) } else { at };
-        if self.right.row_up() || self.drag.is_some() {
+        let taken = std::mem::take(&mut self.icon_took);
+        if self.right.row_up() || self.drag.is_some() || taken {
             return;
         }
         let open_glass = |me: &Self, cx: &mut App| {
@@ -1161,9 +1167,9 @@ impl MiddleIsland {
         }
         let k = host::size_on(self.mon, cx);
         let point = (f32::from(at.x) / k, f32::from(at.y) / k);
-        // the running mark under an icon is outside the icon's element (so the icon's own handler did not hear this click) but it is
-        // the icon's: its menu
-        if let Some(ix) = super::empty::mark_owner(&self.last_icons, point) {
+        // the room round an icon is outside the icon's element (so the icon's own handler did not hear this click) but it is the
+        // icon's: its menu
+        if let Some(ix) = super::empty::cell_owner(&self.last_icons, point, self.last_glass[1], self.last_edge) {
             self.right_click(ix, cx);
         } else if super::empty::middle_is_empty(self.last_glass, &self.last_icons, point) {
             open_glass(self, cx);
@@ -1520,6 +1526,19 @@ impl MiddleIsland {
         self.right.press(carrying);
         if carrying {
             self.end_drag(false, cx);
+        }
+    }
+
+    /// The middle button came up at `at` (the window's logical px): in the room round an icon it is that icon's click.
+    fn row_middle_click(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.icon_took) {
+            return;
+        }
+        let at = if host::vertical(cx) { point(at.y, at.x) } else { at };
+        let k = host::size_on(self.mon, cx);
+        let point = (f32::from(at.x) / k, f32::from(at.y) / k);
+        if let Some(ix) = super::empty::cell_owner(&self.last_icons, point, self.last_glass[1], self.last_edge) {
+            self.middle_click(ix, cx);
         }
     }
 
@@ -2075,7 +2094,11 @@ impl Render for MiddleIsland {
                             d.child(div().absolute().bottom(u(2.0)).left(u(left)).w(u(dw)).h(u(dh)).rounded_full().bg(color))
                         })
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, ev: &MouseDownEvent, _, cx| me.item_pressed(ix, ev.position, cx)))
-                        .on_click(cx.listener(move |me, _, _, cx| me.click(ix, cx)))
+                        .on_click(cx.listener(move |me, _, _, cx| {
+                            // (the click is the icon's: `released_at`, which comes next, does not make another of the same press)
+                            me.press_at = None;
+                            me.click(ix, cx)
+                        }))
                         .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill))
                         .on_drag_move::<ExternalPaths>(cx.listener(move |me, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
                             me.drag_over_icon(ix, ev.bounds.contains(&ev.event.position), cx)
@@ -2086,9 +2109,13 @@ impl Render for MiddleIsland {
                             if ev.modifiers.shift {
                                 return;
                             }
+                            me.icon_took = true;
                             me.right_click(ix, cx);
                         }))
-                        .on_mouse_up(MouseButton::Middle, cx.listener(move |me, _, _, cx| me.middle_click(ix, cx)))
+                        .on_mouse_up(MouseButton::Middle, cx.listener(move |me, _, _, cx| {
+                            me.icon_took = true;
+                            me.middle_click(ix, cx)
+                        }))
                         .on_scroll(cx.listener(move |me, ev: &ScrollEvent, _, cx| me.item_scrolled(ix, ev, cx)))
                         .into_any_element()
                 }
@@ -2250,7 +2277,11 @@ impl Render for MiddleIsland {
                             d.child(div().absolute().when(!vertical, |d| d.bottom(u(-DOT_DROP - if labels { LABEL_H } else { 0.0 })).left(u((w - dw) / 2.0)).w(u(dw)).h(u(dh))).when(vertical, |d| d.right(u(-DOT_DROP - if labels { LABEL_H } else { 0.0 })).top(u((w - dw) / 2.0)).w(u(dh)).h(u(dw))).rounded_full().bg(color))
                         })
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, ev: &MouseDownEvent, _, cx| me.item_pressed(ix, ev.position, cx)))
-                        .on_click(cx.listener(move |me, _, _, cx| me.click(ix, cx)))
+                        .on_click(cx.listener(move |me, _, _, cx| {
+                            // (the click is the icon's: `released_at`, which comes next, does not make another of the same press)
+                            me.press_at = None;
+                            me.click(ix, cx)
+                        }))
                         // files dragged from anywhere and let go on an app: the app opens them (issue 41); the icon takes the dock's
                         // quiet highlight while they are over it
                         .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill))
@@ -2265,9 +2296,13 @@ impl Render for MiddleIsland {
                             if ev.modifiers.shift {
                                 return;
                             }
+                            me.icon_took = true;
                             me.right_click(ix, cx);
                         }))
-                        .on_mouse_up(MouseButton::Middle, cx.listener(move |me, _, _, cx| me.middle_click(ix, cx)))
+                        .on_mouse_up(MouseButton::Middle, cx.listener(move |me, _, _, cx| {
+                            me.icon_took = true;
+                            me.middle_click(ix, cx)
+                        }))
                         .on_scroll(cx.listener(move |me, ev: &ScrollEvent, _, cx| me.item_scrolled(ix, ev, cx)))
                         .into_any_element()
                 }
@@ -2325,6 +2360,7 @@ impl Render for MiddleIsland {
                     }))
                     .on_mouse_down(MouseButton::Right, cx.listener(|me, _, _, cx| me.right_down(cx)))
                     .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_right_click(ev.position, ev.modifiers.shift, cx)))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_middle_click(ev.position, cx)))
                     .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.pressed_at(ev.position, ev.click_count, cx)))
                     .on_mouse_up(MouseButton::Left, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.released_at(ev.position, cx)))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.released_at(ev.position, cx)))
