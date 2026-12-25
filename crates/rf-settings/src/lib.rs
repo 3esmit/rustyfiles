@@ -1271,8 +1271,10 @@ pub struct Settings {
     /// Width used only while the Windows File Explorer look is enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explorer_sidebar_width: Option<f32>,
-    /// Sidebar sections the user turned off ("drives", "cloud", "libraries", "network", "tags").
+    /// Sidebar sections the user turned off ("drives", "devices", "cloud", "libraries", "network", "tags").
     pub sidebar_hidden: Vec<String>,
+    /// Set once a build where "devices" has a switch of its own has read the file (see `migrate`).
+    pub sidebar_devices_split: bool,
     /// Sidebar sections folded shut with a click on their heading ("pinned", "folders", "drives", "devices", "cloud", "libraries",
     /// "network", "tags"): the heading stays, the rows under it go (issues 351 and 1050). Not a choice of Settings but where the user left the
     /// sidebar, kept across starts like its width.
@@ -2874,6 +2876,7 @@ impl Default for Settings {
             sidebar_extra_compact: false,
             explorer_sidebar_width: None,
             sidebar_hidden: Vec::new(),
+            sidebar_devices_split: false,
             sidebar_folded: Vec::new(),
             drive_places: Vec::new(),
             sidebar_groups: Vec::new(),
@@ -3937,6 +3940,15 @@ impl Settings {
                 self.sidebar_recycle_place = SidebarRecyclePlace::List;
             }
             self.sidebar_bin_in_list = false;
+        }
+        // The sidebar's devices went with its drives before they had a switch of their own (issue 4976): whoever had hidden the drives
+        // keeps the devices hidden too, once; shown again in Settings, they stay.
+        if !self.sidebar_devices_split {
+            let hides = |key: &str| self.sidebar_hidden.iter().any(|h| h == key);
+            if hides("drives") && !hides("devices") {
+                self.sidebar_hidden.push("devices".into());
+            }
+            self.sidebar_devices_split = true;
         }
         // "details" was the default before 0.3.3, so it says nothing about a choice: move it
         // once to "adaptive" (plain folders still open as details). Grid and columns stay.

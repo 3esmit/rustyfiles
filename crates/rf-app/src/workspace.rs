@@ -10922,7 +10922,7 @@ impl Workspace {
         }
         // phones and cameras under This PC (issue 49: "The phone also doesn't show up as a location in sidebar"); they are no roots of
         // the folder tree, so they are listed with the tree on too
-        let devices = if shown("drives") { self.places.read(cx).devices.clone() } else { Vec::new() };
+        let devices = if sidebar_lists_devices(&hidden) { self.places.read(cx).devices.clone() } else { Vec::new() };
         if !devices.is_empty() {
             col = col.child(self.sidebar_fold(header(t!("Cihazlar")), t!("Cihazlar"), "devices", folded("devices"), rail, p, cx));
         }
@@ -14658,6 +14658,11 @@ impl Render for Workspace {
     }
 }
 
+/// Whether the sidebar lists the phones and cameras, given the sections the user hid (`Settings::sidebar_hidden`).
+fn sidebar_lists_devices(hidden: &[String]) -> bool {
+    !hidden.iter().any(|h| h == "devices")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{breadcrumbs, format_selection_status, look_pair, parse_location, picture_opens_in_look, tab_hints, tab_path_shown, vertical_tabs_width, VTAB_COLLAPSED_W, VTAB_MAX_W, VTAB_MIN_W};
@@ -14666,6 +14671,16 @@ mod tests {
     use crate::workspace::tab_terminal_dir;
     use rf_core::Location;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn the_sidebars_devices_have_their_own_switch() {
+        let hide = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        assert!(super::sidebar_lists_devices(&hide(&[])));
+        // hiding the drives no longer takes the phones and cameras with them (issue 4976)
+        assert!(super::sidebar_lists_devices(&hide(&["drives"])));
+        assert!(!super::sidebar_lists_devices(&hide(&["devices"])));
+        assert!(!super::sidebar_lists_devices(&hide(&["network", "devices"])));
+    }
 
     #[test]
     fn the_sidebar_may_be_dragged_wider_than_420_px_while_the_list_keeps_its_room() {

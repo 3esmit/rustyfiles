@@ -5443,6 +5443,11 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 sub(&pp, t!("Güvenle çıkar düğmesi"), Some(t!("USB sürücülerin ve disklerin satırının sonunda; kapalıyken Güvenle çıkar yalnızca sağ tık menüsündedir")), switch("sb-eject", &pp, eject, move |_, cx| {
                     settings::update(cx, |s| s.sidebar_eject_button = !eject)
                 })),
+                // phones and cameras, apart from the drives (issue 4976)
+                sub(&pp, t!("Cihazlar"), None, switch("sb-devices", &pp, shown("devices"), {
+                    let on = shown("devices");
+                    move |_, cx| settings::update(cx, |s| show_section(s, "devices", !on))
+                })),
                 sub(&pp, t!("Bulut ve Linux"), None, switch("sb-cloud", &pp, shown("cloud"), {
                     let on = shown("cloud");
                     move |_, cx| settings::update(cx, |s| show_section(s, "cloud", !on))

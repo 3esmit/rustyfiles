@@ -46,6 +46,7 @@ use crate::settings_nav::Sub;
 /// - `whats_new_seen`: the version whose "What's new" page was already decided on; resetting it would show the page again.
 /// - `disk_list_width`: the disk usage page's divider, as it was last dragged.
 /// - `dock_one_switch`: set once a build with the one switch has read the file; the parts it held off are `migrate`'s business.
+/// - `sidebar_devices_split`: the devices hidden with the drives were given their own switch, once.
 /// - `parts_unnamed_in_old_file`: serde-skipped, the migration's working set; never in the file to begin with.
 pub(crate) const KEEP_ALWAYS: &[&str] = &[
     "disk_list_width",
@@ -57,7 +58,7 @@ pub(crate) const KEEP_ALWAYS: &[&str] = &[
     "live_wallpaper_offered", "parts_unnamed_in_old_file", "quick_setup_clicked", 
     "seasonal_notice", "seasonal_strip_seen", "star_asked", "starts", "tip_answered_ms", 
     "tips_done", "tips_waiting", "whats_new_seen", 
-    "seasonal_reset_done",
+    "seasonal_reset_done", "sidebar_devices_split",
 ];
 
 /// Fields no reset touches: this machine's own history, the same ones an export leaves out

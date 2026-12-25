@@ -836,6 +836,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("seasonal_notice", None, Bookkeeping),
     p("seasonal_strip_seen", None, Bookkeeping),
     p("seasonal_reset_done", None, Bookkeeping),
+    p("sidebar_devices_split", None, Bookkeeping),
     p("whats_new_seen", None, Bookkeeping),
     p("dock_one_switch", None, Bookkeeping),
     p("parts_unnamed_in_old_file", None, Bookkeeping),
