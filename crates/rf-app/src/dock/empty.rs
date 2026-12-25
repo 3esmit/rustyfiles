@@ -137,7 +137,8 @@ pub fn edge_boxes(icons: &[IconBox], edge: f32) -> Vec<Box4> {
 
 /// The item whose room `point` is in, its square aside (that has clicks of its own): from the glass's upper edge (`top`) down to the
 /// window edge, and half the gap to the next icon on each side, as a button of Windows' taskbar takes a click anywhere in its room
-/// (issue 5796). The glass at the row's ends and round a separator is nobody's: the double click and the dock's menu keep it.
+/// (issue 5796). The glass at the row's ends and round a separator is nobody's. In the gap between two icons the double click and the
+/// dock's menu come first ([`in_gap`]).
 pub fn cell_owner(icons: &[IconBox], point: (f32, f32), top: f32, edge: f32) -> Option<usize> {
     let side = rf_win::dock::layout::ICON_GAP / 2.0;
     icons
@@ -145,6 +146,12 @@ pub fn cell_owner(icons: &[IconBox], point: (f32, f32), top: f32, edge: f32) -> 
         .find(|b| empty_spot::contains([b.icon[0] - side, top, b.icon[2] + 2.0 * side, edge - top], point))
         .filter(|b| !empty_spot::contains(b.icon, point))
         .map(|b| b.ix)
+}
+
+/// The empty glass beside the icons, not above or below one: a double click there shows the desktop and a right click opens the dock's
+/// menu, though a single click is the nearer icon's.
+pub fn in_gap(glass: Box4, icons: &[IconBox], point: (f32, f32)) -> bool {
+    middle_is_empty(glass, icons, point) && !icons.iter().any(|b| point.0 >= b.icon[0] && point.0 < b.icon[0] + b.icon[2])
 }
 
 /// The item whose square or room is under the pointer; used to keep a press and release on the same item.
@@ -336,6 +343,11 @@ mod tests {
         assert_eq!(owner(20.0, 40.0), None, "the icon's own square has its own click");
         assert_eq!((owner(4.9, 40.0), owner(70.0, 40.0)), (None, None), "the row's end and the separator are the glass's");
         assert_eq!((owner(20.0, 19.9), owner(20.0, 100.0)), (None, None), "off the glass and past the edge");
+        // between two icons the double click and the dock's menu stay the glass's; above, on and below an icon they are not
+        let gap = |x, y| in_gap([0.0, 20.0, 120.0, 40.0], &icons, (x, y));
+        assert!(gap(32.0, 40.0) && gap(38.0, 40.0) && gap(70.0, 40.0), "between the icons and round the separator");
+        assert!(!gap(20.0, 22.0) && !gap(20.0, 40.0) && !gap(20.0, 58.0), "above, on and below an icon");
+        assert!(!gap(35.0, 70.0), "under the glass");
         // a press on the icon that is let go beside it stays on the same item
         assert_eq!(item_at(&icons, (20.0, 40.0), 20.0, 100.0), Some(0));
         assert_eq!(item_at(&icons, (32.0, 40.0), 20.0, 100.0), Some(0));
