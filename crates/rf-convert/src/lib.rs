@@ -31,7 +31,7 @@ pub mod video;
 
 pub use picture_more::{Deep, Frame, Metadata, encode_animation, encode_deep, holds_animation, prepare_exif, read_deep, read_exif};
 pub use table::{TableFormat, TableOptions, convert_table_file, table_targets};
-pub use audio::{AudioFormat, AudioOptions, audio_targets, is_audio};
+pub use audio::{AudioFormat, AudioOptions, audio_own_format, audio_targets, is_audio};
 pub use doc::{
     Block, Converted, DocFormat, Document, convert_document_file, convert_document_file_with_template, document_targets, is_document_source, natural_cmp, read_document,
     write_document, write_document_with_template,

@@ -1804,6 +1804,12 @@ fn audio_convert_menu(items: &[PathBuf], targets: &[rf_convert::AudioFormat]) ->
             })
         })
         .collect();
+    // the format the files are in already, with its options first, as for pictures (issue 2847: an MP3 at a lower bitrate)
+    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+    if let Some(own) = rf_convert::audio_own_format(exts.iter().map(String::as_str)) {
+        let items = items.to_vec();
+        rows.push(Item::action(format!("{}…", own.label()), icon(L::FileMusic), move |window, cx| audio_options_dialog(items.clone(), own, window, cx)));
+    }
     rows.push(Item::Separator);
     rows.push(Item::action(t!("Shift+tık: seçenekler"), MenuIcon::None, |_, _| {}).enabled(false));
     rows

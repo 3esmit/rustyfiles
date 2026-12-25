@@ -120,6 +120,14 @@ pub fn audio_targets<'a>(exts: impl IntoIterator<Item = &'a str>) -> Vec<AudioFo
     AudioFormat::ALL.into_iter().filter(|f| Some(*f) != all_are).collect()
 }
 
+/// The format every one of these files already is, the one [`audio_targets`] leaves out: offered apart, to write the files again at
+/// another bitrate or sample rate (issue 2847). `None` for a mixed selection, and for a format that is no target (Vorbis).
+pub fn audio_own_format<'a>(exts: impl IntoIterator<Item = &'a str>) -> Option<AudioFormat> {
+    let mut formats = exts.into_iter().map(AudioFormat::of_ext);
+    let first = formats.next()??;
+    formats.all(|f| f == Some(first)).then_some(first)
+}
+
 /// How audio is written.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AudioOptions {
@@ -770,6 +778,16 @@ mod tests {
         assert!(ext_list(&["wav", "png"]).is_empty(), "not all audio");
         assert!(ext_list(&[]).is_empty());
         assert!(is_audio("opus") && is_audio("aiff") && !is_audio("mp4") && !is_audio("txt"));
+    }
+
+    /// Issue 2847: what the targets leave out is offered as the files' own format, and only then.
+    #[test]
+    fn the_own_format_is_the_one_every_file_is() {
+        assert_eq!(audio_own_format(["mp3", "mp3"]), Some(AudioFormat::Mp3));
+        assert_eq!(audio_own_format(["m4a", "aac"]), Some(AudioFormat::M4a));
+        assert_eq!(audio_own_format(["mp3", "wav"]), None);
+        assert_eq!(audio_own_format(["ogg"]), None, "read but not written");
+        assert_eq!(audio_own_format([]), None);
     }
 
     fn sine(rate: u32, secs: f32, freq: f32, channels: usize) -> Vec<f32> {
