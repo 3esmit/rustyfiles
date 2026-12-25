@@ -1019,6 +1019,10 @@ pub const EN: &[(&str, &str)] = &[
     ("Aramada dizine alma", "Leave out of the search index"),
     ("Dizine alınmayan klasörler", "Folders left out of the index"),
     ("Her zaman:", "Always:"),
+    (
+        "Bu adlardaki klasörler her sürücüde dizinin dışında kalır. Birini kapatırsanız içindekiler de aramada bulunur; dizin büyür ve yeniden hazırlanır.",
+        "Folders with these names stay out of the index on every drive. Switch one off to find what is in them too; the index grows and is made again.",
+    ),
     ("Bu klasörlerin içinde arama diskte yapılır. Bir klasörü sağ tıklayıp \"Aramada dizine alma\" ile de ekleyebilirsiniz.", "Searching inside these folders walks the disk. You can also right-click a folder and choose \"Leave out of the search index\"."),
     ("Klasör ekle…", "Add folder…"),
     ("Dizine alınmayacak klasör", "Folder to leave out of the index"),

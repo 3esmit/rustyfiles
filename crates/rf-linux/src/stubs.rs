@@ -813,6 +813,9 @@ pub mod nameindex {
         &[".git", "node_modules", "target", ".cache", "__pycache__"]
     }
     pub fn set_excluded(dirs: &[PathBuf]) { crate::indexer::set_excluded(dirs); }
+    /// (none to switch off: what else is left out is KDE's setting)
+    pub fn optional_excluded_names() -> &'static [&'static str] { &[] }
+    pub fn set_let_in(_names: &[String]) {}
 }
 
 pub mod neighbours {

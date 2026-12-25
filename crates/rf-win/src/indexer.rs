@@ -339,8 +339,8 @@ pub fn start(roots: Vec<PathBuf>, dir: PathBuf) {
     *service().lock() = Some(Service { slots, cancel, threads });
 }
 
-/// Throws away the saved indexes in `dir` that were made while other folders were left out than `left_out` (the user's choices, as
-/// paths), so that the next [`start`] walks those roots anew. A saved index is only brought up to date with what changed on the disk:
+/// Throws away the saved indexes in `dir` that were made while other folders were left out than `left_out` (the user's choices:
+/// paths, and names that count on every drive), so that the next [`start`] walks those roots anew. A saved index is only brought up to date with what changed on the disk:
 /// it kept the contents of a folder left out since, and answered "nothing found" inside one let in again (issue 1230). The choices
 /// are kept beside the indexes, so one made while rustyfiles did not run, or while the index was off, counts too. Stops a running
 /// set when there is something to throw away: it would save its indexes again.
@@ -359,7 +359,10 @@ pub fn forget_made_otherwise(dir: &Path, left_out: &[String]) {
     }
     stop();
     // (by the files' names, not by the roots of today: a drive that is not indexed now can be again later)
-    let files: HashSet<PathBuf> = changed.iter().flat_map(|c| Path::new(c).ancestors()).map(|root| file_for(dir, root)).collect();
+    let mut files: HashSet<PathBuf> = changed.iter().flat_map(|c| Path::new(c).ancestors()).map(|root| file_for(dir, root)).collect();
+    if changed.iter().any(|c| !Path::new(c).is_absolute()) {
+        files.extend(std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|f| f.extension().is_some_and(|x| x == "rfidx")));
+    }
     // (one that could not be removed: the choices are not noted, so the next start tries again)
     if !files.iter().map(|f| remove_saved(f)).fold(true, |all, gone| all & gone) {
         return;
@@ -1017,6 +1020,9 @@ mod tests {
         save();
         forget_made_otherwise(&dir, &[]);
         assert_eq!(there(), [false, false, false, true], "let in again");
+        save();
+        forget_made_otherwise(&dir, &list(&["AppData"]));
+        assert_eq!(there(), [false; 4], "a name counts on every drive");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

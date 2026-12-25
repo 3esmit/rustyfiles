@@ -9873,6 +9873,40 @@ fn name_index_status() -> String {
     s
 }
 
+/// The folder names the index leaves out by itself, one switch each: on is left out (issue 1230). None on Linux.
+fn index_names(p: &Palette, s: &Settings) -> Option<AnyElement> {
+    let names = rf_win::nameindex::optional_excluded_names();
+    if names.is_empty() {
+        return None;
+    }
+    let mut rows = v_flex().py_1().child(div().pl(px(56.)).pr_4().py_1().text_xs().text_color(p.text_secondary).child(t!(
+        "Bu adlardaki klasörler her sürücüde dizinin dışında kalır. Birini kapatırsanız içindekiler de aramada bulunur; dizin büyür ve yeniden hazırlanır."
+    )));
+    for &name in names {
+        let left_out = !s.index_let_in.iter().any(|n| n.eq_ignore_ascii_case(name));
+        rows = rows.child(
+            h_flex()
+                .min_h(px(40.))
+                .pl(px(56.))
+                .pr_4()
+                .gap_3()
+                .items_center()
+                .child(Icon::new(L::FolderX).size(icon::SM).text_color(p.text_secondary))
+                .child(div().flex_1().min_w_0().text_sm().child(if name == "appdata" { "AppData" } else { name }))
+                .child(switch(ElementId::Name(SharedString::from(format!("idx-name-{name}"))), p, left_out, move |_, cx| {
+                    settings::update(cx, |s| {
+                        if left_out {
+                            s.index_let_in.push(name.to_string());
+                        } else {
+                            s.index_let_in.retain(|n| !n.eq_ignore_ascii_case(name));
+                        }
+                    });
+                })),
+        );
+    }
+    Some(rows.into_any_element())
+}
+
 /// The folders left out of the search index: the user's (removable) and the built-in ones.
 fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
     let mut list = v_flex().py_1();
@@ -9946,6 +9980,7 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
                 })),
         )
         .when(!s.index_excluded.is_empty(), |d| d.child(div().h(px(1.)).bg(p.divider)).child(list))
+        .when_some(index_names(p, s), |d, names| d.child(div().h(px(1.)).bg(p.divider)).child(names))
         .into_any_element()
 }
 
