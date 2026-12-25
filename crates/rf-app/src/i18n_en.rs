@@ -2650,6 +2650,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Program ekle…", "Add program…"),
     ("Yol yaz…", "Type a path…"),
     ("Çift tıklamada ilk programla aç", "Open with the first program on a double click"),
+    ("\"Birlikte aç\" menüsünde yalnızca bu programları göster", "Show only these programs under \"Open with\""),
     (
         "Windows'un kendi uygulamaları klasörü değil, yalnızca dosyayı açsın",
         "Windows' own apps open the one file, not its folder",
