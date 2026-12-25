@@ -3352,7 +3352,7 @@ impl FolderView {
             let e = &self.entries[ei as usize];
             let selected = self.selected.contains(&ei);
             let heat = heat_now.and_then(|now| entry_heat(e, now, p.dark));
-            let picture = row_icons.render(&self.images, self.parent_of(ei), e, None, cx);
+            let picture = self.row_picture(&row_icons, ei, None, cx);
             let overlay = self.overlay_of(ei, row_icons.side, cx);
             let e = &self.entries[ei as usize];
             let is_dir = e.is_dir();
@@ -7471,6 +7471,10 @@ impl FolderView {
                 }
             })
         });
+        let thumb = thumb.or_else(|| {
+            let root = self.drive_root(ei)?.to_string_lossy();
+            self.images.update(cx, |c, cx| c.shell_icon(&root, thumb_px, cx))
+        });
         // an item of a shell folder with no file on disk (a phone's, through Windows' portable devices): the shell's own picture of it
         // by its parsing name, a photo's or a video's thumbnail as Explorer shows it (issue 1192: only the type's icon was drawn)
         let thumb = thumb.or_else(|| {
@@ -9567,6 +9571,23 @@ impl FolderView {
         self.places.update(cx, |p, cx| p.refresh(cx));
     }
 
+    /// The drive an item of a shell folder is (This PC lists them). It has no folder it stands in, so a picture asked for by folder and
+    /// name never came, and the drives under This PC were drawn as plain folders (issue 3419).
+    fn drive_root(&self, ei: u32) -> Option<&Path> {
+        if !matches!(self.location(), Location::Shell { .. }) {
+            return None;
+        }
+        let path = self.shell_items.get(ei as usize)?.fs_path.as_deref()?;
+        is_drive_root(path).then_some(path)
+    }
+
+    /// The icon of a row of a list (Details, Columns).
+    fn row_picture(&self, icons: &icons::RowIcons, ei: u32, animated_row: Option<usize>, cx: &mut Context<Self>) -> AnyElement {
+        self.drive_root(ei)
+            .and_then(|root| icons.drive(&self.images, root, cx))
+            .unwrap_or_else(|| icons.render(&self.images, self.parent_of(ei), &self.entries[ei as usize], animated_row, cx))
+    }
+
     /// The icon the list shows for `path`, one of the selected rows, once it has come (Windows' icon of its type).
     pub(crate) fn row_icon_of(&self, path: &Path, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let ei = self.selected.iter().copied().find(|&i| self.path_of(i).as_deref() == Some(path))?;
@@ -11308,7 +11329,7 @@ impl FolderView {
             // (hidden, a cloud file not on this PC, or cut: issue 201)
             let dim = e.is_hidden() || e.is_cloud_placeholder() || (crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
             let name: SharedString = crate::rtl::display_text(&self.row_label(e, ext, renamed.as_ref())).into();
-            let picture = row_icons.render(&self.images, self.parent_of(ei), e, Some(ei as usize), cx);
+            let picture = self.row_picture(&row_icons, ei, Some(ei as usize), cx);
             let overlay = self.overlay_of(ei, row_icons.side, cx);
             let e = &self.entries[ei as usize];
             let git_state = self.git.as_ref().and_then(|g| rf_win::git::state_for_child(g, self.parent_of(ei)?, &e.name));
@@ -14218,6 +14239,9 @@ mod tile_tests {
         assert_eq!(typing_starts_search(true, true, false, false, false), None);
 
         let mtp_item = ShellChild { name: "IMG_1.jpg".into(), parsing: "::{x}\\1".into(), is_folder: false, fs_path: None, size: Some(1), modified_ms: Some(1), created_ms: None };
+        for (path, drive) in [("C:\\", true), ("d:", true), (r"C:\Users", false), (r"\\server\share", false), ("", false)] {
+            assert_eq!(super::is_drive_root(std::path::Path::new(path)), drive, "{path}");
+        }
         assert!(!shell_items_have_paths(&[]));
         assert!(!shell_items_have_paths(std::slice::from_ref(&mtp_item)));
         let disk_backed = ShellChild { fs_path: Some(PathBuf::from(r"C:\Users\me\Pictures\IMG_1.jpg")), ..mtp_item.clone() };
@@ -14316,6 +14340,14 @@ fn acted_on_of(selected: &HashSet<u32>, cursor_acts: bool, under_cursor: Option<
         v.extend(rest);
     }
     v
+}
+
+/// Whether this is the root of a drive with a letter (`C:\`). Not a share, which has no folder above it either: Windows' picture of
+/// it would ask the network.
+fn is_drive_root(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let b = s.as_bytes();
+    b.first().is_some_and(u8::is_ascii_alphabetic) && matches!(&b[1..], b":" | b":\\")
 }
 
 fn shell_items_have_paths(items: &[rf_win::shellfolder::ShellChild]) -> bool {
