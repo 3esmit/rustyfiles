@@ -145,7 +145,7 @@ impl Names {
     pub(crate) fn name<'a>(&self, raw: &[u8], fallback: Cow<'a, str>) -> Cow<'a, str> {
         match &self.0 {
             Some(d) if in_codepage(raw, &fallback) => match d(raw) {
-                Some(s) => Cow::Owned(s),
+                Some(s) => Cow::Owned(slashes(&s)),
                 None => entry_name(raw, fallback),
             },
             _ => entry_name(raw, fallback),
@@ -173,8 +173,15 @@ fn in_codepage(raw: &[u8], fallback: &str) -> bool {
     // The reader drops a directory's trailing slash from the fallback while the header keeps
     // it (rarchive names a folder "Şirket", not "Şirket/"): compare without it, or every
     // legacy coded folder looks like a resolved Unicode Path name and stays CP437 mojibake.
-    let plain = decode_codepage(raw, 437);
-    plain.as_deref().map(|s| s.trim_end_matches(['/', '\\'])) == Some(fallback.trim_end_matches(['/', '\\']))
+    // It also turns every backslash into a slash, the second byte of a Shift JIS or Big5 letter
+    // such as 表 or 功 included (PR 5974), so both are compared with slashes only.
+    let plain = decode_codepage(raw, 437).map(|s| slashes(&s));
+    plain.as_deref().map(|s| s.trim_end_matches('/')) == Some(slashes(fallback).trim_end_matches('/'))
+}
+
+/// A backslash in a decoded name separates folders, as a slash does.
+fn slashes(name: &str) -> String {
+    name.replace('\\', "/")
 }
 
 /// Best name for an entry: valid UTF-8 bytes are UTF-8 (flagged or not); a name the reader
@@ -191,7 +198,7 @@ fn entry_name<'a>(raw: &[u8], fallback: Cow<'a, str>) -> Cow<'a, str> {
         return fallback;
     }
     match decode_codepage(raw, legacy_oem_codepage()) {
-        Some(s) => Cow::Owned(s),
+        Some(s) => Cow::Owned(slashes(&s)),
         None => fallback,
     }
 }
@@ -219,6 +226,17 @@ mod tests {
         // Path field into the fallback and that name must not be decoded again as OEM bytes.
         let raw = [0x83, 0x65, 0x83, 0x58, 0x83, 0x67];
         assert_eq!(entry_name(&raw, Cow::Borrowed("テスト")), "テスト");
+    }
+
+    #[test]
+    fn a_backslash_byte_is_a_letters_half_or_a_separator() {
+        // 表.txt in Shift JIS (the second byte is a backslash); the reader has turned it into a slash
+        assert!(in_codepage(b"\x95\x5C.txt", "ò/.txt"));
+        assert!(in_codepage(b"\x95\x5C.txt", "ò\\.txt"));
+        assert!(!in_codepage(b"\x95\x5C.txt", "表.txt"));
+        // one that is still there after decoding does separate folders (dir\ş.txt in CP857)
+        let names = Names(Some(Box::new(|n| decode_codepage(n, 857))));
+        assert_eq!(names.name(b"dir\\\x9F.txt", Cow::Borrowed("dir/ƒ.txt")), "dir/ş.txt");
     }
 
     #[test]
