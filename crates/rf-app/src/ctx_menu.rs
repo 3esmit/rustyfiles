@@ -1073,11 +1073,26 @@ impl FolderView {
         let mut v: Vec<Item> = Vec::new();
         v.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(me, mode, self.grid_style, cx)));
         if mp.sort {
-            v.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(me, sort, self.sort_offers(cx), self.property_sort_items(me, cx))));
+            let mut sort_menu = sort_items(me, sort, self.sort_offers(cx), self.property_sort_items(me, cx));
+            if self.can_pin_folder_layout(cx) {
+                sort_menu.push(Item::Separator);
+                sort_menu.push(
+                    Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                        .checked(self.is_folder_layout_pinned(cx)),
+                );
+            }
+            v.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_menu));
         }
         if mp.group_by {
             let mut group_menu = group_items(me, group, self.items_have_paths());
             group_menu.extend(self.property_group_items(me, cx));
+            if self.can_pin_folder_layout(cx) {
+                group_menu.push(Item::Separator);
+                group_menu.push(
+                    Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                        .checked(self.is_folder_layout_pinned(cx)),
+                );
+            }
             v.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
         }
         if mp.refresh {
@@ -1571,6 +1586,12 @@ impl FolderView {
                             v.push(Item::action(t!("Klasör varsayılanını kaldır"), icon(L::FolderX), act(&me, |v, _, cx| v.remove_folder_default(cx))));
                         }
                     }
+                } else if self.can_pin_folder_layout(cx) {
+                    v.push(Item::Separator);
+                    v.push(
+                        Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(&me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                            .checked(self.is_folder_layout_pinned(cx)),
+                    );
                 }
                 v
             }
@@ -3335,9 +3356,24 @@ impl FolderView {
             // view, sort and group on the folder background, as in a disk folder (issue 1084: a phone's folder had no way to sort)
             let mp = cx.global::<crate::settings::Settings>().menu.clone();
             menu.items.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(&me, self.view_mode, self.grid_style, cx)));
-            menu.items.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(&me, self.sort, self.sort_offers(cx), self.property_sort_items(&me, cx))));
+            let mut sort_menu = sort_items(&me, self.sort, self.sort_offers(cx), self.property_sort_items(&me, cx));
+            if self.can_pin_folder_layout(cx) {
+                sort_menu.push(Item::Separator);
+                sort_menu.push(
+                    Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(&me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                        .checked(self.is_folder_layout_pinned(cx)),
+                );
+            }
+            menu.items.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_menu));
             let mut group_menu = group_items(&me, self.group, self.items_have_paths());
             group_menu.extend(self.property_group_items(&me, cx));
+            if self.can_pin_folder_layout(cx) {
+                group_menu.push(Item::Separator);
+                group_menu.push(
+                    Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(&me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                        .checked(self.is_folder_layout_pinned(cx)),
+                );
+            }
             menu.items.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
             if mp.refresh {
                 menu.items.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(&me, |v, _, cx| v.refresh(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+R", cx)));

@@ -4383,6 +4383,8 @@ pub const EN: &[(&str, &str)] = &[
     // Separate theme icon for empty folders (issue 3583)
     ("Boş klasörler için ayrı tema simgesi kullan", "Use a separate theme icon for empty folders"),
     ("Açıkken, seçili tema klasöründeki icons\\folder-empty simgesi boş yerel klasörlerde kullanılır.", "When on, the selected theme folder's icons\\folder-empty icon is used for empty local folders."),
+    // Per-folder layout while the layout is the same in all folders (pull request 5798)
+    ("Bu klasörün düzenini koru", "Keep layout for this folder"),
 ];
 
 

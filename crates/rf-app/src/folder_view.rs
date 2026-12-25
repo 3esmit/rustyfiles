@@ -2190,6 +2190,8 @@ pub struct FolderView {
     ring: crate::convert_ring::RingState,
     /// The Details columns this folder was given in it (see [`FolderView::col_prefs`]); `None`: those of Settings.
     own_cols: Option<crate::settings::ColumnPrefs>,
+    /// True while `sync_layout` is on and the current folder is using its own pinned layout.
+    using_pinned_layout: bool,
     pub focus: FocusHandle,
     /// Re-select this name after the next load (e.g. after going up a level).
     reselect: Option<String>,
@@ -2797,6 +2799,7 @@ impl FolderView {
             drag_edge: None,
             ring: Default::default(),
             own_cols: None,
+            using_pinned_layout: false,
             focus: cx.focus_handle(),
             reselect: None,
             open_after_load: None,
@@ -5890,7 +5893,44 @@ impl FolderView {
             sort_property: property_sort.map(|(name, _)| name).or_else(|| self.pending_layout_properties.as_ref().and_then(|(sort, _)| sort.clone())),
             group_property: self.props.stored_group().or_else(|| self.pending_layout_properties.as_ref().and_then(|(_, group)| group.clone())),
             photo_group_off: self.photo_group_off,
+            pinned: false,
         }
+    }
+
+    pub fn can_pin_folder_layout(&self, cx: &App) -> bool {
+        cx.global::<crate::settings::Settings>().sync_layout && own_layout_key(self.location()).is_some()
+    }
+
+    pub fn is_folder_layout_pinned(&self, cx: &mut App) -> bool {
+        own_layout_key(self.location()).is_some_and(|p| crate::layouts::is_pinned(&p, cx))
+    }
+
+    /// Pins this folder's current layout (view, sort, group-by) when `sync_layout` is on, or unpins
+    /// it and falls back to the shared layout.
+    pub fn toggle_pin_folder_layout(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = own_layout_key(self.location()) else { return };
+        if crate::layouts::is_pinned(&p, cx) {
+            if let Some(mut l) = crate::layouts::get(&p, cx) {
+                l.pinned = false;
+                crate::layouts::set(&p, l, cx);
+            }
+            self.using_pinned_layout = false;
+            self.own_cols = None;
+            let s = cx.global::<crate::settings::Settings>().clone();
+            let shared = crate::layouts::get(std::path::Path::new(SHARED_LAYOUT), cx).unwrap_or_else(|| default_shared_layout(&s));
+            self.apply_layout_values(shared, false, cx);
+            self.restore_layout_properties(cx);
+            self.sortx_ensure(cx);
+            if !self.sortx_must_wait() {
+                self.rebuild_after_sort(cx);
+            }
+        } else {
+            let mut l = self.layout_now();
+            l.pinned = true;
+            crate::layouts::set(&p, l, cx);
+            self.using_pinned_layout = true;
+        }
+        cx.notify();
     }
 
     /// "Make this the default for all folders": the folder's view, sort and grouping become the
@@ -5953,11 +5993,13 @@ impl FolderView {
         let (row, grid) = (now.0.min(ROW_SIZES.len() as u8 - 1), now.1.min(GRID_SIZES.len() as u8 - 1));
         if cx.global::<crate::settings::Settings>().sync_layout {
             // (only the size that was changed: the other may have been chosen in the tab)
-            if before.0 != now.0 {
-                self.row_size = row;
-            }
-            if before.1 != now.1 {
-                self.grid_size = grid;
+            if !self.using_pinned_layout {
+                if before.0 != now.0 {
+                    self.row_size = row;
+                }
+                if before.1 != now.1 {
+                    self.grid_size = grid;
+                }
             }
             let key = std::path::Path::new(SHARED_LAYOUT);
             let mut shared = crate::layouts::get(key, cx).unwrap_or_else(|| self.layout_now());
@@ -6020,19 +6062,28 @@ impl FolderView {
         // "the same layout in all folders": one layout, kept for every new tab and the next start (Threads report: the size went back
         // to the second step after a restart; nothing was saved at all)
         if cx.global::<crate::settings::Settings>().sync_layout {
+            if let Some(p) = own_layout_key(self.location()).filter(|p| crate::layouts::is_pinned(p, cx)) {
+                let mut l = self.layout_now();
+                l.pinned = true;
+                crate::layouts::set(&p, l, cx);
+                return;
+            }
             let l = self.layout_now();
             crate::layouts::set(std::path::Path::new(SHARED_LAYOUT), l, cx);
             return;
         }
         match self.location().clone() {
             Location::Path(p) => {
-                let l = self.layout_now();
+                let mut l = self.layout_now();
+                l.pinned = crate::layouts::is_pinned(&p, cx);
                 crate::layouts::set(&p, l, cx);
             }
             // each shell folder (a phone's DCIM, Camera…) keeps its own sort and layout too (issue 1084)
             Location::Shell { parsing, .. } if !parsing.is_empty() => {
-                let l = self.layout_now();
-                crate::layouts::set(std::path::Path::new(&parsing), l, cx);
+                let p = std::path::Path::new(&parsing);
+                let mut l = self.layout_now();
+                l.pinned = crate::layouts::is_pinned(p, cx);
+                crate::layouts::set(p, l, cx);
             }
             // every search shares one (issue 165: "Would be nice if it remembered the last time I searched I asked for the results to
             // be sorted by date")
@@ -6075,39 +6126,48 @@ impl FolderView {
 
     fn apply_folder_layout_inner(&mut self, cx: &mut Context<Self>) {
         self.pending_layout_properties = None;
+        let s = cx.global::<crate::settings::Settings>().clone();
+        let here = own_layout_key(self.location());
+        let pinned_layout = if s.sync_layout {
+            here.as_deref().and_then(|p| crate::layouts::pinned(p, cx))
+        } else {
+            None
+        };
         // the folder's own Details columns, when it keeps its own layout (issues 755, 1084); else
         // the columns of the nearest folder default above this one that hands columns down
         // (issue 3590): a folder's own remembered columns above cover only that folder, and a
         // default without columns of its own leaves these as they were
-        self.own_cols = (!cx.global::<crate::settings::Settings>().sync_layout)
-            .then(|| own_layout_key(self.location()))
+        self.own_cols = (!s.sync_layout || pinned_layout.is_some())
+            .then_some(here)
             .flatten()
             .and_then(|p| match crate::layouts::columns(&p, cx) {
                 Some(c) => Some(c),
+                // (a folder kept apart from the shared layout has the columns it was given, or those of Settings)
+                None if s.sync_layout => None,
                 None => crate::layouts::covering_default_columns(&p, cx),
             })
             .map(|mut c| {
-                c.follow_settings(&cx.global::<crate::settings::Settings>().columns);
+                c.follow_settings(&s.columns);
                 c
             });
-        let s = cx.global::<crate::settings::Settings>().clone();
         let first = !std::mem::replace(&mut self.layout_seeded, true);
         if s.sync_layout {
+            if let Some(l) = pinned_layout {
+                self.using_pinned_layout = true;
+                self.apply_layout_values(l, false, cx);
+                return;
+            }
+            let leaving_pinned = std::mem::replace(&mut self.using_pinned_layout, false);
             // the tab keeps its own from folder to folder; a new tab (and every tab at a start) begins with the shared one
-            if first {
-                match crate::layouts::get(std::path::Path::new(SHARED_LAYOUT), cx) {
-                    Some(l) => self.apply_layout_values(l, false, cx),
-                    // nothing shared yet: the default sizes of Settings, as without sharing (issue 878)
-                    None => {
-                        self.row_size = s.default_row_size.min(ROW_SIZES.len() as u8 - 1);
-                        self.grid_size = s.default_grid_size.min(GRID_SIZES.len() as u8 - 1);
-                    }
-                }
+            if first || leaving_pinned {
+                let l = crate::layouts::get(std::path::Path::new(SHARED_LAYOUT), cx).unwrap_or_else(|| default_shared_layout(&s));
+                self.apply_layout_values(l, false, cx);
             } else {
                 self.pending_layout_properties = Some((self.props.stored_sort().map(|(name, _)| name), self.props.stored_group()));
             }
             return;
         }
+        self.using_pinned_layout = false;
         // search results: as the last search was sorted and laid out (else as the folder searched in, the tab's)
         if matches!(self.location(), Location::Search { .. }) {
             if let Some(l) = crate::layouts::get(std::path::Path::new(SEARCH_LAYOUT), cx) {
@@ -6131,6 +6191,9 @@ impl FolderView {
     fn column_sort(&self, dir: &Path, cx: &mut App) -> SortSpec {
         let s = cx.global::<crate::settings::Settings>().clone();
         if s.sync_layout {
+            if let Some(l) = crate::layouts::pinned(dir, cx) {
+                return SortSpec { key: l.sort, dir: if l.desc { SortDir::Desc } else { SortDir::Asc }, dirs_first: l.dirs_first, files_first: l.files_first };
+            }
             return self.sort;
         }
         let (l, _) = folder_layout_for(dir, &s, cx);
@@ -6223,34 +6286,40 @@ fn folder_layout_from_settings(p: &Path, s: &crate::settings::Settings) -> (crat
                         sort_property: None,
                         group_property: None,
                         photo_group_off: false,
+                        pinned: false,
                     },
                     false,
                 )
             }
             _ => (
-                crate::layouts::FolderLayout {
-                    view: match s.default_view {
-                        crate::settings::DefaultView::Grid => 1,
-                        crate::settings::DefaultView::Columns => 2,
-                        crate::settings::DefaultView::List => 4,
-                        crate::settings::DefaultView::Cards => 3,
-                        _ => 0,
-                    },
-                    sort: s.default_sort,
-                    desc: s.default_sort_desc,
-                    dirs_first: folder_order(s, s.default_sort_desc).0,
-                    files_first: folder_order(s, s.default_sort_desc).1,
-                    row_size: s.default_row_size.min(ROW_SIZES.len() as u8 - 1),
-                    grid_size: s.default_grid_size.min(GRID_SIZES.len() as u8 - 1),
-                    group: crate::settings_view::group_ix(&s.default_group) as u8,
-                    then: SortThen::from_list(s.default_sort, &s.default_sort_then),
-                    sort_property: None,
-                    group_property: None,
-                    photo_group_off: false,
-                },
+                default_shared_layout(s),
                 s.default_view == crate::settings::DefaultView::Adaptive,
             ),
         }
+}
+
+fn default_shared_layout(s: &crate::settings::Settings) -> crate::layouts::FolderLayout {
+    crate::layouts::FolderLayout {
+        view: match s.default_view {
+            crate::settings::DefaultView::Grid => 1,
+            crate::settings::DefaultView::Columns => 2,
+            crate::settings::DefaultView::List => 4,
+            crate::settings::DefaultView::Cards => 3,
+            _ => 0,
+        },
+        sort: s.default_sort,
+        desc: s.default_sort_desc,
+        dirs_first: folder_order(s, s.default_sort_desc).0,
+        files_first: folder_order(s, s.default_sort_desc).1,
+        row_size: s.default_row_size.min(ROW_SIZES.len() as u8 - 1),
+        grid_size: s.default_grid_size.min(GRID_SIZES.len() as u8 - 1),
+        group: crate::settings_view::group_ix(&s.default_group) as u8,
+        then: SortThen::from_list(s.default_sort, &s.default_sort_then),
+        sort_property: None,
+        group_property: None,
+        photo_group_off: false,
+        pinned: false,
+    }
 }
 
 fn known_kind(p: &std::path::Path) -> Option<KnownKind> {
@@ -11133,7 +11202,7 @@ impl FolderView {
         // with one layout everywhere a tab that was open before that was switched on still held its folder's own columns: a column
         // moved there changed Settings' layout, which this tab never drew (Discord, 2026-12-21: "with multiple tabs open it doesn't
         // follow")
-        if s.sync_layout {
+        if s.sync_layout && !self.using_pinned_layout {
             return &s.columns;
         }
         self.own_cols.as_ref().unwrap_or(&s.columns)
@@ -11150,7 +11219,7 @@ impl FolderView {
     /// with one layout everywhere, or where the place is not a folder (a search, a tag), those of Settings. A resize keeps
     /// only the widths for the folder. Which columns are on follows Settings until the folder chooses them itself.
     pub(crate) fn update_cols(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut crate::settings::ColumnPrefs)) {
-        let own = (!cx.global::<crate::settings::Settings>().sync_layout).then(|| own_layout_key(self.location())).flatten();
+        let own = (!cx.global::<crate::settings::Settings>().sync_layout || self.using_pinned_layout).then(|| own_layout_key(self.location())).flatten();
         match own {
             Some(dir) => {
                 let before = self.col_prefs(cx).clone();
@@ -16018,6 +16087,31 @@ mod shared_size_tests {
         assert_eq!(shared_sizes_after((2, 3), (1, 2), (1, 0)), (2, 0));
         assert_eq!(shared_sizes_after((2, 3), (1, 2), (4, 0)), (4, 0));
         assert_eq!(shared_sizes_after((2, 3), (1, 2), (1, 2)), (2, 3));
+    }
+
+    #[test]
+    fn default_shared_layout_maps_settings_defaults() {
+        let s = crate::settings::Settings {
+            default_view: crate::settings::DefaultView::Grid,
+            default_sort: rf_core::SortKey::Modified,
+            default_sort_desc: true,
+            folders_first: true,
+            files_first: false,
+            folders_follow_sort: false,
+            default_row_size: 2,
+            default_grid_size: 3,
+            default_group: "none".to_string(),
+            ..Default::default()
+        };
+        let l = super::default_shared_layout(&s);
+        assert_eq!(l.view, 1);
+        assert_eq!(l.sort, rf_core::SortKey::Modified);
+        assert!(l.desc);
+        assert!(l.dirs_first && !l.files_first);
+        assert_eq!(l.row_size, 2);
+        assert_eq!(l.grid_size, 3);
+        assert_eq!(l.group, 0);
+        assert!(!l.pinned);
     }
 }
 

@@ -534,6 +534,7 @@ impl RecycleView {
             sort_property: None,
             group_property: None,
             photo_group_off: false,
+            pinned: false,
         };
         crate::layouts::set(std::path::Path::new(BIN_LAYOUT), layout, cx);
         self.rearrange(false, cx);
