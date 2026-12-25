@@ -122,7 +122,7 @@ type PhotoKey = (u64, i32, i32, u32);
 /// The Recent list on Home: which items its created-at filter keeps. The list itself is a feed, not a folder, so it has no
 /// column headers; these are the two filters the user asked for (created and size).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum RecentWhen {
+pub(crate) enum RecentWhen {
     #[default]
     Any,
     Day,
@@ -131,9 +131,19 @@ enum RecentWhen {
 }
 
 impl RecentWhen {
-    const ALL: [Self; 4] = [Self::Any, Self::Day, Self::Week, Self::Month];
+    pub(crate) const ALL: [Self; 4] = [Self::Any, Self::Day, Self::Week, Self::Month];
 
-    fn label(self) -> &'static str {
+    /// How far back it reaches.
+    pub(crate) fn span_ms(self) -> Option<i64> {
+        match self {
+            Self::Any => None,
+            Self::Day => Some(86_400_000),
+            Self::Week => Some(7 * 86_400_000),
+            Self::Month => Some(30 * 86_400_000),
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Any => t!("Tümü"),
             Self::Day => t!("Son 24 saat"),
@@ -145,19 +155,13 @@ impl RecentWhen {
     /// Whether an item created at `created_ms` is kept; an unknown time is kept (nothing is hidden for a missing stamp).
     fn keeps(self, created_ms: Option<i64>, now_ms: i64) -> bool {
         let Some(at) = created_ms else { return true };
-        let age = now_ms.saturating_sub(at);
-        match self {
-            Self::Any => true,
-            Self::Day => age <= 86_400_000,
-            Self::Week => age <= 7 * 86_400_000,
-            Self::Month => age <= 30 * 86_400_000,
-        }
+        self.span_ms().is_none_or(|span| now_ms.saturating_sub(at) <= span)
     }
 }
 
 /// The Recent list's size filter. Folders and items whose size is unknown stay: the filter is about files it can judge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum RecentSize {
+pub(crate) enum RecentSize {
     #[default]
     Any,
     Small,
@@ -166,10 +170,20 @@ enum RecentSize {
 }
 
 impl RecentSize {
-    const ALL: [Self; 4] = [Self::Any, Self::Small, Self::Medium, Self::Large];
+    pub(crate) const ALL: [Self; 4] = [Self::Any, Self::Small, Self::Medium, Self::Large];
     const MB: u64 = 1024 * 1024;
 
-    fn label(self) -> &'static str {
+    /// The smallest and the largest size it keeps.
+    pub(crate) fn range(self) -> Option<(u64, u64)> {
+        match self {
+            Self::Any => None,
+            Self::Small => Some((0, Self::MB - 1)),
+            Self::Medium => Some((Self::MB, 100 * Self::MB)),
+            Self::Large => Some((100 * Self::MB + 1, u64::MAX)),
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Any => t!("Tümü"),
             Self::Small => t!("1 MB'tan küçük"),
@@ -183,12 +197,7 @@ impl RecentSize {
             return true;
         }
         let Some(bytes) = size else { return true };
-        match self {
-            Self::Any => true,
-            Self::Small => bytes < Self::MB,
-            Self::Medium => (Self::MB..=100 * Self::MB).contains(&bytes),
-            Self::Large => bytes > 100 * Self::MB,
-        }
+        self.range().is_none_or(|(least, most)| (least..=most).contains(&bytes))
     }
 }
 
@@ -1543,7 +1552,16 @@ type Extra<'a> = Option<&'a dyn Fn(u32) -> (u32, String)>;
 /// [`compute_view`] from entries already in sort order: filtering only (typing in the filter
 /// box of a 100,000-file folder costs a pass over the names, not a sort per keystroke).
 fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra) -> View {
+    view_of_kept(entries, sorted, None, filter, sort, then, group, extra)
+}
+
+/// [`view_from_sorted`] of the entries `keep` says yes to as well, for what an entry alone cannot tell (its folder).
+#[allow(clippy::too_many_arguments)]
+fn view_of_kept(entries: &[Entry], sorted: Arc<Vec<u32>>, keep: Option<&dyn Fn(u32) -> bool>, filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra) -> View {
     let mut v: Vec<u32> = filter.filter_indices(entries, &sorted);
+    if let Some(keep) = keep {
+        v.retain(|&i| keep(i));
+    }
     let mut rows = Vec::new();
     let mut row_of_vi = Vec::new();
     if group != GroupBy::None {
@@ -2197,6 +2215,10 @@ pub struct FolderView {
     /// `filter.query` was typed into the filter strip, not the search box: the two share it, and a tab brought back to the front
     /// gives it back to the one that wrote it (it went to the search box, whose closing then emptied the filter).
     pub(crate) query_by_filter: bool,
+    /// What the filter strip is set to for this tab (`filter.picks` is what the list makes of it).
+    pub(crate) choices: crate::workspace::filter_strip::Choices,
+    /// What `filter.picks` was made from; `None` when it is to be made again, as after a change of the tags.
+    pub(crate) picks_made_for: Option<(crate::workspace::filter_strip::Choices, Location)>,
     /// A recent item of the Home page pressed with the left button, and where: moved far enough, it is dragged out (`drag_paths_out`).
     home_press: Option<(PathBuf, Point<Pixels>)>,
     /// Where the right button went down on an item of the details or grid list: a move from there starts a drag with the right button
@@ -2553,6 +2575,7 @@ impl FolderView {
         cx.observe_global::<crate::tags::Tags>(|this, cx| {
             // (a sort by tag makes its ranks again; any other key: one comparison)
             this.sortx_tags_changed(cx);
+            this.picks_made_for = None;
             if let Location::Tag(id) = this.location().clone() {
                 let tags = &cx.global::<crate::tags::Tags>().0;
                 // (a tag deleted while its page is open: `load` takes the tab Home)
@@ -2778,6 +2801,8 @@ impl FolderView {
             pending_rename: false,
             picking: false,
             query_by_filter: false,
+            choices: Default::default(),
+            picks_made_for: None,
             home_press: None,
             right_press: None,
             home_selected: None,
@@ -5582,7 +5607,7 @@ impl FolderView {
                 }
             };
             let extra: Extra = if group.needs_extra() { Some(&key) } else { None };
-            match &self.sorted_cache {
+            let view = match &self.sorted_cache {
                 // the same entries in the same order: only the filter or grouping changed
                 Some((sort, generation, sorted)) if *sort == self.sort && *generation == self.entries_gen && sorted.len() == self.entries.len() => {
                     view_from_sorted(&self.entries, sorted.clone(), &self.filter, self.sort, self.sort_then, self.group, extra)
@@ -5592,6 +5617,13 @@ impl FolderView {
                     let ranks = self.sortx_ranks();
                     compute_view_ranked(&self.entries, &self.filter, self.sort, self.sort_then, self.group, extra, ranks.as_deref().map(|r| r.as_slice()))
                 }
+            };
+            match self.filter.picks.tagged_paths() {
+                Some(paths) => {
+                    let tagged = |i: u32| self.entries[i as usize].is_dir() || self.path_of(i).is_some_and(|p| paths.contains(&rf_core::navtree::norm(&p)));
+                    view_of_kept(&self.entries, view.sorted, Some(&tagged), &self.filter, self.sort, self.sort_then, self.group, extra)
+                }
+                None => view,
             }
         };
         self.install_view(view);
@@ -5740,7 +5772,13 @@ impl FolderView {
     fn try_install_view(&mut self, view: Option<View>) -> bool {
         match view {
             // (a grouping that needs the tag store or the parents was not computed off this thread)
-            Some(v) if v.len == self.entries.len() && v.spec == (self.filter.clone(), self.sort, self.group, self.sort_then) && !self.group.needs_extra() => {
+            // (nor a filter that needs them)
+            Some(v)
+                if v.len == self.entries.len()
+                    && v.spec == (self.filter.clone(), self.sort, self.group, self.sort_then)
+                    && !self.group.needs_extra()
+                    && self.filter.picks.tagged_paths().is_none() =>
+            {
                 self.install_view(v);
                 true
             }
@@ -6380,6 +6418,14 @@ impl FolderView {
     pub(crate) fn set_filter_query(&mut self, q: String, cx: &mut Context<Self>) {
         self.set_query(q, cx);
         self.query_by_filter = true;
+    }
+
+    pub(crate) fn set_picks(&mut self, picks: rf_core::entry::Picks, cx: &mut Context<Self>) {
+        if self.filter.picks != picks {
+            self.filter.picks = picks;
+            self.rebuild_visible();
+            cx.notify();
+        }
     }
 
     pub fn set_query(&mut self, q: String, cx: &mut Context<Self>) {
@@ -11931,7 +11977,7 @@ impl FolderView {
             empty_state(p, L::LoaderCircle, text, "").into_any_element()
         } else if shown == 0 && !self.loading {
             // (a search that found nothing is no empty folder)
-            let msg = if self.filter.query.is_empty() && !matches!(self.location(), Location::Search { .. }) { t!("Bu klasör boş") } else { t!("Eşleşen öğe yok") };
+            let msg = if self.filter.query.is_empty() && self.filter.picks.is_empty() && !matches!(self.location(), Location::Search { .. }) { t!("Bu klasör boş") } else { t!("Eşleşen öğe yok") };
             empty_state(p, L::FolderOpen, msg.to_string(), "").into_any_element()
         } else if self.view_mode == ViewMode::Columns {
             self.render_columns(p, cx)

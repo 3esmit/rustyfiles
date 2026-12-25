@@ -43,6 +43,9 @@ mod sidebar_groups_view;
 // the projects' heading over the pins (setting `projects_on`)
 #[path = "projects_view.rs"]
 mod projects_view;
+// the "Filter by" strip's choices beside its name box
+#[path = "filter_strip.rs"]
+pub(crate) mod filter_strip;
 
 // Alt+F1 / Alt+F2: the list of drives for the left or the right pane
 #[path = "drive_picker.rs"]
@@ -5710,6 +5713,7 @@ impl Workspace {
                     v.set_query(String::new(), cx)
                 }
             });
+            self.clear_choices(cx);
             self.focus_active(window, cx);
         }
         cx.notify();
@@ -5719,6 +5723,8 @@ impl Workspace {
         if !self.filter_bar {
             return None;
         }
+        self.apply_choices(cx);
+        let choices = self.render_choices(p, cx);
         // follow the folder: entering another folder clears its filter
         // (not the search box's text: that one stays in the box)
         let q = {
@@ -5761,6 +5767,7 @@ impl Workspace {
                         .child(crate::text_menu::input(&self.filter_input).form(p.hover)
                             .h(rf_ui::tokens::input::TOOLBAR_HEIGHT).clear_button(t!("Temizle"))),
                 )
+                .child(choices)
                 .into_any_element(),
         )
     }
