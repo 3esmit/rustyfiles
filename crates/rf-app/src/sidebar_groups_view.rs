@@ -7,6 +7,7 @@
 #[cfg(target_os = "linux")]
 use crate::gpui_platform_windows;
 use super::*;
+use rf_ui::tokens::icon;
 use crate::settings::SidebarGroup;
 use crate::sidebar_groups as groups;
 
@@ -84,10 +85,10 @@ impl Workspace {
                 .justify_center()
                 .rounded(px(4.))
                 .hover(|d| d.bg(p.hover))
-                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
+                .tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx))
                 // (a press on a button is not a press on the heading: it does not fold the group)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(Icon::new(icon).size(px(14.)).text_color(p.text_tertiary))
+                .child(Icon::new(icon).size(icon::SM).text_color(p.text_tertiary))
         };
         let add = {
             let name = name.clone();
@@ -122,7 +123,7 @@ impl Workspace {
             .child(div().flex_1().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().group_hover(group_id, move |s| s.text_color(hover_text)).child(name.clone()))
             .child(add)
             .child(more)
-            .child(Icon::new(if folded { L::ChevronRight } else { L::ChevronDown }).size(px(12.)).flex_shrink_0().text_color(p.text_tertiary))
+            .child(Icon::new(if folded { L::ChevronRight } else { L::ChevronDown }).size(icon::XS).text_color(p.text_tertiary))
             .on_click({
                 let name = name.clone();
                 cx.listener(move |_, _, _, cx| {
@@ -144,7 +145,7 @@ impl Workspace {
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
             // Windows' pointer says Link, as over the Pinned heading: the folders are not moved, the group only lists them
             .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
-                if ev.bounds.contains(&ev.event.position) && this.drag_has_dir(ev.drag(cx).paths()) {
+                if ev.bounds.contains(&ev.event.position) && this.drag_has_dir(ev, cx) {
                     gpui_platform_windows::dnd_hint::set(gpui_platform_windows::dnd_hint::LINK);
                 }
             }))
@@ -222,7 +223,7 @@ impl Workspace {
             .text_sm()
             .text_color(p.text_secondary)
             .hover(|d| d.bg(p.hover).text_color(p.text))
-            .child(Icon::new(L::Plus).size(px(14.)))
+            .child(Icon::new(L::Plus).size(icon::SM))
             .child(t!("Yeni grup"))
             .on_click(cx.listener(|_, _, window, cx| groups::new_group_dialog(Vec::new(), window, cx)))
             .into_any_element()
