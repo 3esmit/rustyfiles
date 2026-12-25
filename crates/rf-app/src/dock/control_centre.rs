@@ -2459,7 +2459,7 @@ impl Render for CcView {
         let words = Words::current();
         // The island's glass is growing into this panel (the setting "Paneller adalardan büyüyerek açılsın"): the motion decides what is
         // seen (the glass's shape, the content's opacity) and the panel's own 120 ms easing stays out of it (`grow_host.rs`).
-        let grown = super::grow_host::view_frame(PanelId::CONTROL_CENTRE, cx);
+        let grown = super::grow_host::view_frame(PanelId::CONTROL_CENTRE, window, cx);
         let panel_width = grown.map_or(f32::from(window.viewport_size().width), |frame| frame.area[2]).max(0.0);
         let fill = glass_watch::dock_panel_fill(dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
         let frame = match (self.anim, grown) {
