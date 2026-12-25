@@ -178,6 +178,14 @@ pub fn picture_targets<'a>(exts: impl IntoIterator<Item = &'a str>) -> Vec<Pictu
     PictureFormat::ALL.into_iter().filter(|f| Some(*f) != all_are).collect()
 }
 
+/// The format every one of these files already is, the one [`picture_targets`] leaves out: offered apart, to write the files again
+/// smaller or at another quality (issue 2847). `None` for a mixed selection, and for a format that is no target (HEIC).
+pub fn picture_own_format<'a>(exts: impl IntoIterator<Item = &'a str>) -> Option<PictureFormat> {
+    let mut formats = exts.into_iter().map(PictureFormat::of_ext);
+    let first = formats.next()??;
+    formats.all(|f| f == Some(first)).then_some(first)
+}
+
 /// How a picture is written.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PictureOptions {
@@ -428,6 +436,17 @@ mod tests {
         assert_eq!(picture_targets(["heic", "heic"]), PictureFormat::ALL);
         // two different ones: both stay
         assert!(picture_targets(["png", "jpg"]).contains(&PictureFormat::Png));
+    }
+
+    /// Issue 2847: what the targets leave out is offered as the files' own format, and only then.
+    #[test]
+    fn the_own_format_is_the_one_every_file_is() {
+        assert_eq!(picture_own_format(["jpg", "jpeg", "jfif"]), Some(PictureFormat::Jpeg));
+        assert_eq!(picture_own_format(["png"]), Some(PictureFormat::Png));
+        assert_eq!(picture_own_format(["png", "jpg"]), None);
+        assert_eq!(picture_own_format(["heic"]), None, "read but not written");
+        assert_eq!(picture_own_format(["jpg", "txt"]), None);
+        assert_eq!(picture_own_format([]), None);
     }
 
     #[test]
