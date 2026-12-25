@@ -289,7 +289,8 @@ fn ok_label(req: &Request) -> SharedString {
         return req.ok_label.replace('&', "").into();
     }
     match req.mode {
-        Mode::Open => t!("Aç"),
+        // (not "Open": the button picks the file for the app, and Open in the right-click menu opens it in its program, issue 1267)
+        Mode::Open => t!("Seç"),
         Mode::Save => t!("Kaydet"),
         Mode::Folder => t!("Klasörü seç"),
     }
@@ -1578,6 +1579,14 @@ mod tests {
         assert_eq!(renamed_for_type("my.photo.png", "*.png", "*.webp").as_deref(), Some("my.photo.webp"));
     }
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn the_button_of_an_open_dialog_selects_unless_the_app_names_it() {
+        use rustyfiles_dialog::proto::{Mode, Request};
+        let open = Request { mode: Mode::Open, ..Default::default() };
+        assert_eq!(super::ok_label(&open), crate::t!("Seç"));
+        assert_eq!(super::ok_label(&Request { ok_label: "&Open".into(), ..open }), "Open", "the app's own words stay");
+    }
 
     #[test]
     fn a_folder_typed_as_the_name_gives_the_save_name_back() {
