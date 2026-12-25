@@ -4275,6 +4275,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Kalın ayırıcılar", "Thick dividers"),
     ("İnce çerçeve", "Outlines"),
     ("Yumuşak dolgu", "Soft pills"),
+    // Per-folder layout override when sync_layout is on: English in both places (Turkish left for the maintainer)
+    ("Keep layout for this folder", "Keep layout for this folder"),
 ];
 
 
