@@ -6,10 +6,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::hyperisland::{self as rules, Activity, Form, TransferState};
 
 use super::super::panel_parts::Look;
@@ -36,6 +35,8 @@ pub struct HyperView {
     swap: Option<TrackSwap>,
     /// The playing program's icon as a picture, with the number it was made from.
     app_icon: Option<(u64, std::sync::Arc<RenderImage>)>,
+    /// Covers and icons that were replaced: given back to the toolkit once nothing draws them any more ([`Self::release_replaced`]).
+    replaced: Vec<std::sync::Arc<RenderImage>>,
     /// Redraws the track's bar once a second while it is shown and the music plays.
     ticker: Option<Task<()>>,
     /// The bar while the pointer is held on it: the place it shows, 0 to 1. The player is asked on release, once.
@@ -83,6 +84,14 @@ fn swap_at(t: f32) -> (f32, f32) {
     (moved, speed / 3.0)
 }
 
+/// The capsule's own paint: the Dock's solid fill when the Dock is set to have no glass (`solid`: its solid background, or popups
+/// that follow an app theme without HyperGlass), else the faint tint over the glass. Only the setting decides, not whether the glass
+/// is running at this moment: deciding on the glass's state turned the capsule into a dark slab on 1.3.4-beta.3 wherever its glass
+/// was slow to start or could not start (Mystic on Discord: "hyperglass also turned black in the update, it was glass before").
+fn capsule_background(fill: Hsla, glass_tint: Hsla, solid: bool) -> Hsla {
+    if solid { fill } else { glass_tint }
+}
+
 impl HyperView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // a click elsewhere (another program takes the foreground) puts the expanded form back
@@ -104,6 +113,7 @@ impl HyperView {
             last_music: None,
             swap: None,
             app_icon: None,
+            replaced: Vec::new(),
             ticker: None,
             scrub: None,
             bar: Rc::default(),
@@ -113,7 +123,8 @@ impl HyperView {
     fn app_icon_of(&mut self, aumid: &str) -> Option<std::sync::Arc<RenderImage>> {
         let art = super::sources::app_icon(aumid)?;
         if self.app_icon.as_ref().map(|c| c.0) != Some(art.id) {
-            self.app_icon = super::super::control_centre::art_image(&art).map(|i| (art.id, i));
+            let old = std::mem::replace(&mut self.app_icon, super::super::control_centre::art_image(&art).map(|i| (art.id, i)));
+            self.replaced.extend(old.map(|(_, i)| i));
         }
         self.app_icon.as_ref().map(|c| c.1.clone())
     }
@@ -176,7 +187,7 @@ impl HyperView {
         let hwnd = self.hwnd;
         let radius = radius.max(0.0);
         cx.spawn(async move |_, _| {
-            rf_win::glass::set_options(hwnd, rf_win::glass::GlassOptions { dark, radius_px: Some(radius), cut_corners: true, shape: Some(shape), shadow: None });
+            rf_win::glass::set_options(hwnd, rf_win::glass::GlassOptions { dark, radius_px: Some(radius), cut_corners: true, shape: Some(shape), shadow: None, notch_ear: None });
             let mut rc = windows::Win32::Foundation::RECT::default();
             let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(windows::Win32::Foundation::HWND(hwnd as *mut _), &mut rc) };
             rf_win::dock::hit::set_region(hwnd, &rf_win::dock::hit::parts(shape, radius, &[], rc.right - rc.left, rc.bottom - rc.top));
@@ -189,9 +200,17 @@ impl HyperView {
         let Activity::Music { title, .. } = a else { return None };
         let art = super::sources::cover_for(title)?;
         if self.cover.as_ref().map(|c| c.0) != Some(art.id) {
-            self.cover = super::super::control_centre::art_image(&art).map(|i| (art.id, i));
+            let old = std::mem::replace(&mut self.cover, super::super::control_centre::art_image(&art).map(|i| (art.id, i)));
+            self.replaced.extend(old.map(|(_, i)| i));
         }
         self.cover.as_ref().map(|c| c.1.clone())
+    }
+
+    /// Gives back the replaced pictures nothing holds any more. The island's window lives as long as the dock and GPUI keeps an
+    /// uploaded picture in the window's sprite atlas until it is told to drop it, so every track's cover stayed there. One that still
+    /// slides out ([`TrackSwap`]) waits: drawn again after the drop, it would be uploaded again and stay for good.
+    fn release_replaced(&mut self, cx: &mut Context<Self>) {
+        super::super::tray_strip::retire(take_unheld(&mut self.replaced), cx);
     }
 
     /// The compact form shows `a`: a new track right after another one starts a [`TrackSwap`] (unless Windows' animation effects
@@ -214,6 +233,7 @@ impl HyperView {
     pub fn on_hidden(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.last_music = None;
         self.swap = None;
+        self.release_replaced(cx);
         self.ticker = None;
         self.scrub = None;
         self.shown = false;
@@ -309,14 +329,14 @@ impl Render for HyperView {
         let kind = super::model(cx).and_then(|m| m.compact().map(Activity::kind));
         let radius = kind.map_or(cap[3] / 2.0, |k| rules::corner_radius(k, cap[3]));
         self.follow([cap[0] * scale, cap[1] * scale, cap[2] * scale, cap[3] * scale], radius * scale, look.dark, cx);
-        let plain = self.popup.as_ref().is_none_or(|g| g.fallback());
-        let fill = glass_watch::dock_panel_fill(look.dark, plain);
+        let fallback = self.popup.as_ref().is_none_or(|g| g.fallback());
+        let fill = glass_watch::dock_panel_fill(look.dark, fallback);
         let ink = Ink {
             text: look.pal.text().hsla(),
             quiet: look.pal.text_secondary().hsla(),
             accent: look.accent,
             // (the capsule IS the glass now: a faint deepening of it, so the island reads as one object on any wallpaper)
-            capsule: if look.dark { gpui_kit::black().opacity(0.28) } else { gpui_kit::white().opacity(0.35) },
+            capsule: if look.dark { gpui::black().opacity(0.28) } else { gpui::white().opacity(0.35) },
             track: look.pal.text_secondary().hsla().opacity(0.25),
         };
         let (form, compact, minimal) = super::model(cx).map_or((Form::Hidden, None, None), |m| (m.form(), m.compact().cloned(), m.minimal().cloned()));
@@ -330,7 +350,16 @@ impl Render for HyperView {
             self.scrub = None;
         }
         let app_icon = player.as_ref().and_then(|p| self.app_icon_of(&p.aumid));
-        let body = if form == Form::Expanded {
+        let notice_id = match &a {
+            Activity::AddOn(n) if n.v == 2 && form != Form::Hidden => cx.global::<super::Hyper>().notice_id,
+            _ => 0,
+        };
+        // Keep the compact row until the spring has made room for both lines and their hit boxes.
+        let body = if let Activity::AddOn(n) = &a && !n.actions.is_empty() && notice_id != 0 && cap[3] >= 96.0 {
+            self.note_track(&a, None);
+            let head = capsule(&a, None, minimal.as_ref(), ink);
+            notice_card(head, notice_id, &n.actions, &look, cx)
+        } else if form == Form::Expanded {
             expanded(&a, cover, player, app_icon, self.scrub, self.bar.clone(), ink, cx)
         } else {
             self.note_track(&a, cover.clone());
@@ -347,11 +376,12 @@ impl Render for HyperView {
                 }
             }
         };
+        self.release_replaced(cx);
         div()
             .id("hyperisland")
             .relative()
             .size_full()
-            .child(div().absolute().left(px(cap[0])).top(px(cap[1])).w(px(cap[2])).h(px(cap[3])).rounded(px(radius)).bg(fill).bg(ink.capsule))
+            .child(div().absolute().left(px(cap[0])).top(px(cap[1])).w(px(cap[2])).h(px(cap[3])).rounded(px(radius)).bg(capsule_background(fill, ink.capsule, super::super::look::plain() || super::super::look::popup_no_glass())))
             .text_size(px(13.))
             .text_color(ink.text)
             .track_focus(&self.focus)
@@ -372,8 +402,9 @@ impl Render for HyperView {
             .child(
                 // (the content fades in as the capsule opens: nothing is squeezed while it is still a pill)
                 div().absolute().left(px(cap[0])).top(px(cap[1])).w(px(cap[2])).h(px(cap[3])).overflow_hidden().opacity(if cap[3] < 20.0 { 0.0 } else { 1.0 }).child(body)
-                .id("hyperisland-body")
+                .id(("hyperisland-body", notice_id))
                 .cursor_pointer()
+                .when(notice_id != 0, |d| d.on_hover(move |over, _, cx| super::hover_notice(notice_id, *over, cx)))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     if ev.click_count >= 2 {
@@ -398,7 +429,7 @@ impl Render for HyperView {
                         let _ = this.update_in(cx, |this, window, cx| {
                             this.pending_click = None;
                             if let Some(n) = notice {
-                                cx.background_executor().spawn(async move { super::open::follow(n) }).detach();
+                                cx.background_executor().spawn(async move { super::open::follow(n, None) }).detach();
                                 return;
                             }
                             if matches!(super::model(cx).and_then(|m| m.compact()), Some(Activity::AddOn(_))) {
@@ -416,6 +447,45 @@ impl Render for HyperView {
     }
 }
 
+/// Give the words and the buttons separate lines, inset from the round ends even at maximum label length.
+fn notice_card(head: AnyElement, id: usize, actions: &[rules::notice::Action], look: &Look, cx: &mut Context<HyperView>) -> AnyElement {
+    let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
+    let mut buttons = h_flex().w_full().gap(px(8.)).justify_center();
+    for (i, action) in actions.iter().enumerate() {
+        let action = action.clone();
+        let button = div()
+            // A second check can finish during a press and change which action is first.
+            .id(("hi-action", actions.len() * 2 + i))
+            .min_w_0()
+            .max_w(relative(if actions.len() == 2 { 0.48 } else { 1.0 }))
+            .h(px(28.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .bg(look.pal.field_fill().hsla())
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(pressed))
+            .child(div().min_w_0().truncate().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(action.label.clone()))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.pending_click = None;
+            }))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                let action = action.clone();
+                cx.defer(move |cx| super::press_notice(id, action, cx));
+            }));
+        buttons = buttons.child(button);
+    }
+    v_flex().size_full().px(px(28.)).justify_center().gap(px(10.))
+        .child(div().w_full().h(px(rules::COMPACT_H)).flex_shrink_0().child(head))
+        .child(buttons)
+        .into_any_element()
+}
+
 /// The level as a line: the part that is filled in the accent colour. `None` width: it takes the room it is given.
 fn level_line(level: f32, width: Option<f32>, ink: Ink) -> Div {
     let fill = div().h_full().rounded_full().bg(ink.accent);
@@ -426,13 +496,20 @@ fn level_line(level: f32, width: Option<f32>, ink: Ink) -> Div {
     }
 }
 
+/// Takes out of `list` what only the list still holds.
+fn take_unheld<T>(list: &mut Vec<std::sync::Arc<T>>) -> Vec<std::sync::Arc<T>> {
+    let (unheld, held) = std::mem::take(list).into_iter().partition(|p| std::sync::Arc::strong_count(p) == 1);
+    *list = held;
+    unheld
+}
+
 /// The compact form: the activity's symbol on a small round plate, then either its level as a line across the capsule with the
 /// number at its end (the volume, the brightness), or its words, centred; the activity before it as a small circle at the end.
 fn capsule(a: &Activity, cover: Option<std::sync::Arc<RenderImage>>, minimal: Option<&Activity>, ink: Ink) -> AnyElement {
     let (main, second, level) = words_of(a);
     let plate = match cover {
         // (the track's cover, when it has one, in place of the symbol)
-        Some(c) => gpui_kit::img(c).size(px(24.)).flex_shrink_0().rounded(px(6.)).into_any_element(),
+        Some(c) => gpui::img(c).size(px(24.)).flex_shrink_0().rounded(px(6.)).into_any_element(),
         None => div().size(px(24.)).flex_shrink_0().rounded_full().bg(ink.accent.opacity(0.20)).flex().items_center().justify_center().child(Icon::new(icon_of(a)).size(px(13.)).text_color(ink.accent)).into_any_element(),
     };
     let mut row = h_flex().size_full().pl(px(6.)).pr(px(14.)).gap(px(10.)).items_center().justify_center().child(plate);
@@ -536,7 +613,7 @@ fn expanded(
 ) -> AnyElement {
     let (main, second, level) = words_of(a);
     let symbol = match cover {
-        Some(c) => gpui_kit::img(c).size(px(44.)).flex_shrink_0().rounded(px(9.)).into_any_element(),
+        Some(c) => gpui::img(c).size(px(44.)).flex_shrink_0().rounded(px(9.)).into_any_element(),
         None => div().size(px(32.)).flex_shrink_0().rounded_full().bg(ink.accent.opacity(0.18)).flex().items_center().justify_center().child(Icon::new(icon_of(a)).size(px(17.)).text_color(ink.accent)).into_any_element(),
     };
     // (which program plays, small, under the artist; with more than one, "Spotify · 2/3", and a click turns to the next)
@@ -546,7 +623,7 @@ fn expanded(
             .items_center()
             .text_size(px(11.))
             .text_color(ink.quiet)
-            .children(app_icon.map(|i| gpui_kit::img(i).size(px(13.)).flex_shrink_0()))
+            .children(app_icon.map(|i| gpui::img(i).size(px(13.)).flex_shrink_0()))
             .child(div().truncate().child(super::super::cc_model::media_source_line(&p.app, p.source, p.sources)));
         if p.sources < 2 {
             return line.into_any_element();
@@ -554,7 +631,7 @@ fn expanded(
         line.id("hi-source")
             .cursor_pointer()
             .hover(move |s| s.text_color(ink.text))
-            .child(Icon::new(L::Repeat).size(px(11.)).flex_shrink_0())
+            .child(Icon::new(L::Repeat).size(px(11.)))
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
                 // (not the player's click: the line turns the card, it does not open the program)
                 cx.stop_propagation();
@@ -606,11 +683,11 @@ fn expanded(
             .justify_center()
             // (play / pause: a white disc with a black symbol, as the switches' white knob, readable on any accent and any cover;
             // the accent fill with a white symbol was faint on light accents)
-            .when(big, |b| b.bg(gpui_kit::white()))
+            .when(big, |b| b.bg(gpui::white()))
             // (what the player does not allow is dimmed; it still takes the click, which would otherwise close the island)
             .when(!on, |b| b.opacity(0.35).cursor_default())
-            .when(on, |b| b.hover(move |s| s.bg(if big { gpui_kit::white().opacity(0.85) } else { ink.track })))
-            .child(Icon::new(icon).size(px(if big { 17. } else { 15. })).text_color(if big { gpui_kit::black() } else { ink.text }))
+            .when(on, |b| b.hover(move |s| s.bg(if big { gpui::white().opacity(0.85) } else { ink.track })))
+            .child(Icon::new(icon).size(px(if big { 17. } else { 15. })).text_color(if big { Hsla::black() } else { ink.text }))
             .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
                 cx.stop_propagation();
                 if on {
@@ -640,7 +717,18 @@ fn expanded(
 
 #[cfg(test)]
 mod tests {
-    use super::{Activity, bar_fraction, is_new_track, swap_at};
+    use super::{Activity, bar_fraction, capsule_background, is_new_track, swap_at, take_unheld};
+
+    #[test]
+    fn a_replaced_cover_is_given_back_once_nothing_draws_it() {
+        let (gone, sliding) = (std::sync::Arc::new(1), std::sync::Arc::new(2));
+        let mut list = vec![gone, sliding.clone()];
+        assert_eq!(take_unheld(&mut list).iter().map(|p| **p).collect::<Vec<_>>(), [1]);
+        assert_eq!(list.len(), 1, "the one that slides out waits");
+        drop(sliding);
+        assert_eq!(take_unheld(&mut list).len(), 1);
+        assert!(list.is_empty());
+    }
 
     #[test]
     fn the_pointer_on_the_bar_is_a_place_in_the_track() {
@@ -676,5 +764,15 @@ mod tests {
             assert!(m >= last, "the rows never move back");
             last = m;
         }
+    }
+
+    #[test]
+    fn the_capsule_is_solid_only_when_the_dock_is_set_to_have_no_glass() {
+        let fill = gpui::white();
+        let glass_tint = gpui::black().opacity(0.28);
+
+        assert_eq!(capsule_background(fill, glass_tint, true), fill, "the Dock's solid background");
+        // (with glass chosen the capsule keeps its tint while its glass starts or has failed, as before 1.3.4-beta.3: a dark slab then)
+        assert_eq!(capsule_background(fill, glass_tint, false), glass_tint);
     }
 }
