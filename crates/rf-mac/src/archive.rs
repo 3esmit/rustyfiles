@@ -193,6 +193,14 @@ pub fn smart_extract_target(archive: String, into: String) -> Vec<String> {
     vec![dest.display().to_string(), shown.display().to_string()]
 }
 
+/// Looks again at the links among `items`, which were extracted elsewhere and are now in the folder `dest`: a link that was in `dest`
+/// before can be on the way of one of them, and lead it outside. Those are deleted, nothing else. Returns how many.
+#[uniffi::export]
+pub fn recheck_links(dest: String, items: Vec<String>) -> u64 {
+    let items: Vec<PathBuf> = items.into_iter().map(PathBuf::from).collect();
+    rf_archive::recheck_links(Path::new(&dest), &items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

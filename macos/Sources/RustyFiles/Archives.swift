@@ -81,6 +81,12 @@ enum ArchiveStore {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
+
+    /// Whether `url` was written into a `scratchFolder()`.
+    nonisolated static func isScratch(_ url: URL) -> Bool {
+        let all = FileManager.default.temporaryDirectory.appendingPathComponent("rustyfiles-archives", isDirectory: true)
+        return url.standardizedFileURL.path.hasPrefix(all.standardizedFileURL.path + "/")
+    }
 }
 
 /// Disk images (.dmg): macOS mounts them (hdiutil); the mounted disk is then a folder like any.

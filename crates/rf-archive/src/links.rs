@@ -6,8 +6,9 @@
 //! When only some items are extracted, each can be moved on without the folders above it (a drag, a copy): its links have to stay in the
 //! folder that item is in.
 //!
-//! Not covered: a link is checked where it is made. When the files are then moved to another folder (`extract_asking` with a tar, a drag
-//! or a copy out of an archive), a link that was in that folder before can be on the way of one made here, and lead it outside.
+//! A link is checked where it is made. When the files are then moved to another folder (`extract_asking` with a tar, a drag or a copy out of
+//! an archive), a link that was in that folder before can be on the way of one made here, and lead it outside: [`recheck_links`] looks
+//! again there. Not covered: a copy that another program pastes, and copies out of an archive in the Linux app.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -114,6 +115,24 @@ impl Links {
         }
         Ok(())
     }
+}
+
+/// Looks at the links among `items` again, now that they are in the folder `dest`: one that leads outside from here is deleted. `items` are
+/// what an extraction just brought there (new files, links and folders), nothing that was there before. Returns how many links went.
+pub fn recheck_links(dest: &Path, items: &[PathBuf]) -> u64 {
+    let (mut gone, mut left) = (0, if cfg!(windows) { Vec::new() } else { items.to_vec() });
+    while let Some(p) = left.pop() {
+        let Ok(kind) = fs::symlink_metadata(&p).map(|m| m.file_type()) else { continue };
+        if kind.is_dir() {
+            left.extend(fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()));
+        } else if kind.is_symlink()
+            && let (Ok(to), Some(Ok(dir))) = (fs::read_link(&p), p.parent().map(|d| d.strip_prefix(dest)))
+            && !inside(dest, dir, &to, true)
+        {
+            gone += u64::from(fs::remove_file(&p).is_ok());
+        }
+    }
+    gone
 }
 
 /// Whether a link in the folder `dir` of `dest` that points to `to` stays in `dest`; `all`: the links of the archive are there.
@@ -529,6 +548,63 @@ mod tests {
             assert_eq!(fs::read(evil.join("in")).unwrap(), b"r", "{what}");
             assert_eq!(fs::read_link(evil.join("beside")).unwrap(), Path::new("../next.txt"), "{what}");
         }
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// A folder that already has links of its own: what comes out of an archive must not get out through them.
+    #[test]
+    fn a_link_that_was_there_does_not_lead_moved_ones_outside() {
+        let out = tmp("moved");
+        let away = out.join("away");
+        fs::create_dir_all(&away).unwrap();
+        fs::write(away.join("s.txt"), "secret").unwrap();
+        // the user's own links stay, wherever they lead
+        let folder = |name: &str| {
+            let d = out.join(name);
+            fs::create_dir_all(d.join("p")).unwrap();
+            symlink(&away, d.join("own")).unwrap();
+            symlink(&away, d.join("p/own")).unwrap();
+            d
+        };
+        let members = [
+            ("p/deep", LINK | 0o755, "own/s.txt"),
+            ("p/up", LINK | 0o755, "../own/s.txt"),
+            ("p/ok", LINK | 0o755, "f.txt"),
+            ("p/gone", LINK | 0o755, "nothing"),
+            ("p/f.txt", FILE | 0o644, "f"),
+            ("top", LINK | 0o755, "own/s.txt"),
+            ("fine", LINK | 0o755, "p/f.txt"),
+        ];
+        let check = |d: &Path, p: &str| {
+            for name in ["own".to_string(), "p/own".into()] {
+                assert_eq!(fs::read_link(d.join(&name)).unwrap(), away, "{}: {name}", d.display());
+            }
+            for name in [format!("{p}/deep"), format!("{p}/up"), "top".into()] {
+                let there = fs::symlink_metadata(d.join(&name)).is_ok();
+                // (in a folder of its own, `own` is not the user's: the link leads to nothing)
+                assert!(!there || p != "p" && name.ends_with("/deep"), "{}: {name}", d.display());
+            }
+            for (name, to) in [(format!("{p}/ok"), "f.txt"), (format!("{p}/gone"), "nothing"), ("fine".into(), "p/f.txt")] {
+                assert_eq!(fs::read_link(d.join(&name)).unwrap(), Path::new(to), "{}: {name}", d.display());
+            }
+        };
+        // a tar next to it: unpacked aside, then moved in, and its folder goes into the one with the same name
+        let tar = out.join("a.tar");
+        make_tar(&tar, &members);
+        let d = folder("tar");
+        let mut keep = |found: &[crate::Clash]| Some(vec![crate::Taken::KeepBoth; found.len()]);
+        let (st, _) = crate::extract_asking(&tar, &d, crate::Place::Folder, &Options::default(), &mut keep, &mut |_| {}, &|| false).unwrap();
+        check(&d, "p");
+        assert_eq!((st.files, st.skipped), (4, 3));
+        // copied out of the archive by the app: extracted elsewhere, then put into the folder under a free name
+        let (d, aside) = (folder("copied"), out.join("aside"));
+        unpack(&tar, &aside);
+        let items = [("p", "p 2"), ("top", "top"), ("fine", "fine")].map(|(from, to)| {
+            fs::rename(aside.join(from), d.join(to)).unwrap();
+            d.join(to)
+        });
+        assert_eq!(super::recheck_links(&d, &items), 2);
+        check(&d, "p 2");
         let _ = fs::remove_dir_all(&out);
     }
 
