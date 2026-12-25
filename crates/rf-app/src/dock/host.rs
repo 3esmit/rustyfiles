@@ -1518,8 +1518,9 @@ fn sync_tone_watch(cx: &mut App) {
 /// The monitors whose bottom corners are ours now (see `rf_win::dock::corners`). An auto-hidden dock counts: its corners work while it
 /// is away. The taskbar's state is read now, not from the last layout.
 ///
-/// The room beside the "Show desktop" strip belongs to the strip (issue 3286) only while the dock is there and keeps other windows out
-/// of its band: else that room would take clicks from the window that lies in it.
+/// The room beside the "Show desktop" strip belongs to the strip (issue 3286) only while the dock is on show and "Reserve room" is on.
+/// With it off a maximized window lies in that room for good, and would lose its clicks there. An auto-hidden dock keeps no room
+/// either (`Prefs::reserves`), but it counts here while it is out: it is over the window then anyway, and goes away again.
 pub(super) fn corner_monitors(cx: &App) -> Vec<rf_win::dock::corners::Want> {
     let Some(host) = cx.try_global::<Host>() else { return Vec::new() };
     let hidden = crate::shell::taskbar_hide::in_force(cx) || crate::shell::live::holds_edges();
