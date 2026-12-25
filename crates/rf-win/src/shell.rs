@@ -45,6 +45,31 @@ thread_local! {
     static UI_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// The window the opens started on this thread belong to (0: none), see [`set_open_owner`].
+    static OPEN_OWNER: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// The window in front when it is one of this process's, 0 otherwise. Called on the interface's thread at the click that opens a
+/// file, for [`set_open_owner`] on the thread that opens it.
+pub fn own_foreground_window() -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let fg = unsafe { GetForegroundWindow() };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+    if !fg.is_invalid() && pid == std::process::id() { fg.0 as isize } else { 0 }
+}
+
+/// Makes the opens of the calling thread belong to window `hwnd` (from [`own_foreground_window`]). Only for a worker thread the
+/// interface's thread does not wait for: the shell may send messages to the owner while it works.
+///
+/// WHY (issue 4867, measured by the reporter): opening an online-only file of a cloud folder (Files On-Demand) shows Windows' download
+/// window only when the launch has an owner window; with none it downloaded for seconds with no sign the double click worked, and a
+/// second double click started the program twice. File Explorer gives one.
+pub fn set_open_owner(hwnd: isize) {
+    OPEN_OWNER.with(|c| c.set(hwnd));
+}
+
 /// Marks the calling thread as the interface's (the GPUI thread of the app, DirectLook, the dock), first thing when the app runs.
 pub fn mark_ui_thread() {
     UI_THREAD.with(|c| c.set(true));
@@ -63,11 +88,30 @@ fn off_ui<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     std::thread::scope(|s| s.spawn(f).join()).unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
-fn exec(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
-    off_ui(|| exec_here(path, verb, args))
+/// Whether a plain open of `path` can bring up a window of the shell's own that the user must see: SmartScreen asking
+/// about a program, a script, a shortcut or a downloaded file (issue 5595). For anything else the shell's error box
+/// would only double ours: a file whose program was removed gets that box and then our Open with window (issue 1520).
+fn shell_may_ask(path: &Path, downloaded: bool) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    downloaded
+        || rf_core::openrules::runs_by_itself(&ext)
+        || matches!(ext.as_str(), "js" | "jse" | "wsf" | "wsh" | "msc" | "cpl" | "reg")
 }
 
-fn exec_here(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
+fn exec(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
+    // A plain open of something SmartScreen can ask about lets the shell show its prompt: with SEE_MASK_FLAG_NO_UI a
+    // downloaded program never got it and the launch failed silently as "cancelled" (issue 5595). Every other open
+    // and the other verbs (properties, openas) keep the flag: their errors are ours to say.
+    let no_ui = if verb.is_none() && shell_may_ask(path, crate::fileinfo::zone_blocked(path)) {
+        0
+    } else {
+        SEE_MASK_FLAG_NO_UI
+    };
+    off_ui(|| exec_here(path, verb, args, no_ui))
+}
+
+/// `no_ui`: `SEE_MASK_FLAG_NO_UI` for no window of the shell's own when it fails, 0 to let it show one.
+fn exec_here(path: &Path, verb: Option<&str>, args: Option<&str>, no_ui: u32) -> anyhow::Result<()> {
     ensure_com();
     let file = wide(path);
     let verb_w = verb.map(wide);
@@ -79,7 +123,8 @@ fn exec_here(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Res
     let (mon_mask, monitor) = launch_monitor();
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: mon_mask | if launch.address { SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI } else { SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI },
+        hwnd: windows::Win32::Foundation::HWND(OPEN_OWNER.with(|c| c.get()) as *mut _),
+        fMask: mon_mask | SEE_MASK_NOASYNC | no_ui | if launch.address { 0 } else { SEE_MASK_INVOKEIDLIST },
         lpVerb: verb_w.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: args_w.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
@@ -161,6 +206,11 @@ fn is_run_dialog_path(path: &Path) -> bool {
 /// which other programs rewrite: 360 Total Security points it at its own program and renames its `DelegateExecute`, after which the
 /// chooser never appeared from rustyfiles while it still did from Explorer (issue 1147, found by the reporter).
 pub fn open(path: &Path) -> anyhow::Result<()> {
+    // Issue 5076: Win32 path normalisation strips trailing dots and spaces from every component, so a file inside a folder like
+    // `Inc.` fails to open under its plain path (and `SHCreateItemFromParsingName` rejects `\\?\` paths too). Resolve to the 8.3
+    // short path first, or return a clear error when short names are disabled on the volume.
+    let path = crate::wide::openable_path(path)?;
+    let path = path.as_path();
     // A file straight under `\\server` can only be a shared printer (disk shares are folders): connect it as File Explorer's double
     // click does (issue 2488).
     if path.parent().is_some_and(|p| crate::network::server_root(p).is_some()) && path.to_str().is_some_and(|s| s.starts_with(r"\\")) {
@@ -263,6 +313,24 @@ fn no_app_opens(path: &Path) -> bool {
     !has_class(&ext)
 }
 
+/// Whether `ext` (no dot) is a file type Windows knows: `HKEY_CLASSES_ROOT\.<ext>` is there. The Save dialog adds the chosen type's
+/// extension to a name whose last part is none, as Windows' own does: the ".0" of "report_v2.0" is no type (issue 2567).
+pub fn is_known_ext(ext: &str) -> bool {
+    use windows::Win32::System::Registry::{HKEY, HKEY_CLASSES_ROOT, KEY_READ, RegCloseKey, RegOpenKeyExW};
+    if ext.is_empty() {
+        return false;
+    }
+    let key = wide(&format!(".{ext}"));
+    let mut h = HKEY::default();
+    if unsafe { RegOpenKeyExW(HKEY_CLASSES_ROOT, PCWSTR(key.as_ptr()), Some(0), KEY_READ, &mut h) }.is_err() {
+        return false;
+    }
+    unsafe {
+        let _ = RegCloseKey(h);
+    }
+    true
+}
+
 /// Whether the extension `ext` (".lnk") names a class of its own (`HKEY_CLASSES_ROOT\.lnk` = "lnkfile").
 fn has_class(ext: &str) -> bool {
     use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, RRF_RT_REG_SZ, RegGetValueW};
@@ -273,6 +341,40 @@ fn has_class(ext: &str) -> bool {
     r.is_ok() && buf[0] != 0
 }
 
+/// Windows' own part behind "Open with" (`OpenWith.exe`), as the registry names it for files of an unknown type.
+const CHOOSER_DELEGATE: &str = "{e44e9428-bdbc-4987-a099-40dc8fd255e7}";
+
+/// Whether the chooser may be asked for through the `openas` verb of `HKCR\Unknown` ([`explorer_chooser`]): on Windows 11, and only
+/// while that verb is still Windows' own. 360 Total Security renames its `DelegateExecute`, and the chooser then never appears
+/// (issue 1147).
+fn windows_chooser(win11: bool, delegate: Option<&str>) -> bool {
+    win11 && delegate.is_some_and(|d| d.eq_ignore_ascii_case(CHOOSER_DELEGATE))
+}
+
+/// The chooser File Explorer shows, with "Always" beside "Just once" (issue 5177). The verb is taken from the `Unknown` class
+/// whatever the file's own type is, so a type without an `openas` verb of its own (`.cmd`, issue 207) gets it too. `owner`: the
+/// window the chooser belongs to (the Properties window's "Change"), or none.
+fn explorer_chooser(path: &Path, owner: Option<windows::Win32::Foundation::HWND>) -> anyhow::Result<()> {
+    use windows::Win32::UI::Shell::SEE_MASK_CLASSNAME;
+    ensure_com();
+    let file = wide(path);
+    let (mon_mask, monitor) = launch_monitor();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: mon_mask | SEE_MASK_CLASSNAME | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: owner.unwrap_or_default(),
+        lpVerb: windows::core::w!("openas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpClass: windows::core::w!("Unknown"),
+        nShow: SW_SHOWNORMAL.0,
+        Anonymous: monitor,
+        ..Default::default()
+    };
+    // SAFETY: info and the path buffer outlive the call
+    unsafe { ShellExecuteExW(&mut info)? };
+    Ok(())
+}
+
 /// Shows the shell's "Open with" chooser for `path`, and opens the file with the app picked there (with "Always" the app becomes the
 /// type's default). Modal: run it on the STA shell thread.
 ///
@@ -281,10 +383,22 @@ fn has_class(ext: &str) -> bool {
 /// still tried when the chooser cannot be shown at all. Cancelling the chooser is not an error.
 ///
 /// OAIF_REGISTER_EXT matches the Properties chooser. Without it the right click chooser hid the Always choice on Windows 10
-/// (issue 2528).
+/// (issue 2528). Windows 11 leaves "Always" out of `SHOpenWithDialog` with any flags, so there File Explorer's own way comes first
+/// ([`explorer_chooser`], which returns once the chooser is up).
 pub fn open_with(path: &Path) -> anyhow::Result<()> {
     use windows::Win32::Foundation::ERROR_CANCELLED;
+    use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
     use windows::Win32::UI::Shell::{OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OAIF_REGISTER_EXT, OPENASINFO, SHOpenWithDialog};
+    // Issue 5076: direct "Open with" calls also need the 8.3 form for trailing-dot/space paths.
+    let path = crate::wide::openable_path(path)?;
+    let path = path.as_path();
+    let delegate = crate::bench::reg_string(HKEY_CLASSES_ROOT, r"Unknown\shell\openas\command", "DelegateExecute");
+    if windows_chooser(crate::osver::is_win11(), delegate.as_deref()) {
+        match off_ui(|| explorer_chooser(path, None)) {
+            Ok(()) => return Ok(()),
+            Err(e) => log::warn!("open with: File Explorer's chooser could not be shown ({e:#}); trying SHOpenWithDialog"),
+        }
+    }
     ensure_com();
     let file = wide(path);
     let info = OPENASINFO { pcszFile: PCWSTR(file.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT | OAIF_EXEC };
@@ -839,7 +953,17 @@ pub fn notify_updated(dir: &std::path::Path) {
 /// apps (SHOpenWithDialog's remarks; issue 1289): the chooser then also opens the file with the app picked, as "Open with" does.
 /// Modal: run it on the STA shell thread.
 pub fn open_with_dialog(owner: windows::Win32::Foundation::HWND, path: &Path) -> anyhow::Result<()> {
+    use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
     use windows::Win32::UI::Shell::{OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OAIF_REGISTER_EXT, OPENASINFO, SHOpenWithDialog};
+    // Windows 11 leaves "Always" out of SHOpenWithDialog here too, so "Change" only opened the file once and set no default (the
+    // user, 2026-12-23): File Explorer's own chooser first, as in `open_with` (issue 5177)
+    let delegate = crate::bench::reg_string(HKEY_CLASSES_ROOT, r"Unknown\shell\openas\command", "DelegateExecute");
+    if windows_chooser(crate::osver::is_win11(), delegate.as_deref()) {
+        match explorer_chooser(path, Some(owner)) {
+            Ok(()) => return Ok(()),
+            Err(e) => log::warn!("properties: File Explorer's chooser could not be shown ({e:#}); trying SHOpenWithDialog"),
+        }
+    }
     ensure_com();
     let file = wide(path);
     let info = OPENASINFO { pcszFile: PCWSTR(file.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT | OAIF_EXEC };
@@ -1078,6 +1202,19 @@ mod tests {
         }
     }
 
+    /// Issue 5595: only what SmartScreen can ask about lets the shell show its own window on a plain open; a plain
+    /// document keeps SEE_MASK_FLAG_NO_UI, so a missing program is not said twice (issue 1520).
+    #[test]
+    fn only_what_smartscreen_asks_about_lets_the_shell_show_a_window() {
+        for p in [r"C:\x\setup.exe", r"C:\x\run.BAT", r"C:\x\tool.msi", r"C:\x\link.lnk", r"C:\x\a.ps1", r"C:\x\a.js"] {
+            assert!(super::shell_may_ask(Path::new(p), false), "{p}");
+        }
+        assert!(super::shell_may_ask(Path::new(r"C:\x\photo.jpg"), true), "a downloaded file");
+        for p in [r"C:\x\photo.jpg", r"C:\x\notes.txt", r"C:\x\archive.zip", r"C:\x\noext"] {
+            assert!(!super::shell_may_ask(Path::new(p), false), "{p}");
+        }
+    }
+
     /// Issue 1520: "no application" from a type whose program is gone leads to the chooser; other failures stay errors.
     #[test]
     fn a_missing_program_is_told_from_other_open_failures() {
@@ -1087,6 +1224,17 @@ mod tests {
         assert!(!super::is_app_missing(0x8007_0005));
         let e = anyhow::Error::new(windows::core::Error::from_hresult(windows::core::HRESULT(0x8004_01F5u32 as i32))).context("open");
         assert!(super::app_missing(&e));
+    }
+
+    /// Issue 5177: Windows 11's own chooser (the one with "Always") is used only while its registry entry is Windows' own.
+    #[test]
+    fn windows_own_chooser_is_used_only_while_nothing_replaced_it() {
+        let own = "{e44e9428-bdbc-4987-a099-40dc8fd255e7}";
+        assert!(super::windows_chooser(true, Some(own)));
+        assert!(super::windows_chooser(true, Some(&own.to_uppercase())), "a CLSID is the same in capitals");
+        assert!(!super::windows_chooser(true, None), "360 Total Security renames the value (issue 1147)");
+        assert!(!super::windows_chooser(true, Some("{00000000-0000-0000-0000-000000000000}")), "another program's");
+        assert!(!super::windows_chooser(false, Some(own)), "Windows 10 has \"Always\" in SHOpenWithDialog (issue 2528)");
     }
 
     /// Issue 1147: a type nothing opens is told from one a program (a Store app too) opens, without Windows' fallback.

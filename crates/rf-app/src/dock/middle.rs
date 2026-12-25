@@ -31,10 +31,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::Icon;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L};
+use gpui::*;
+use rf_ui::FluentBuilder as _;
 use rf_win::dock::hover::Slot;
 use rf_win::dock::layout::{DockEdge, ICON_REST, MIDDLE_HEIGHT, radius};
 use rf_win::dock::magnify::{self, Frame, Presence};
@@ -148,6 +147,11 @@ fn wheel_target(s: Option<&Settings>, running: bool) -> WheelTarget {
     }
 }
 
+/// How long the bell takes to come in and go out: the animation setting at the chosen speed (a system call).
+fn bell_duration(cx: &App) -> u32 {
+    plan::hover_duration(crate::settings::animations(), plan::animation_speed(cx.try_global::<crate::settings::Settings>()))
+}
+
 pub struct MiddleIsland {
     glass: Rc<RefCell<IslandGlass>>,
     /// The monitor whose dock this island is on: its scale and size, its apps (`rf_win::dock::monitors`) and its thin state are its own.
@@ -185,7 +189,7 @@ pub struct MiddleIsland {
     drag_over: bool,
     /// The app icon files are being held over, and the wait after which its window comes forward (as the Windows taskbar does: the
     /// files can then be let go in the window). `None`: not over a running app.
-    drag_raise: Option<(usize, gpui_kit::Task<()>)>,
+    drag_raise: Option<(usize, gpui::Task<()>)>,
     /// The height of the bell over time (0 away, 1 over the dock).
     presence: Presence,
     /// Clock of the animation.
@@ -234,7 +238,7 @@ pub struct MiddleIsland {
     /// the order.
     last_groups: Vec<(String, Vec<Task>)>,
     /// The Settings › Dock choices the items were last shaped with (see `model::shape`).
-    last_shape: Option<(bool, bool, bool, String, bool, bool)>,
+    last_shape: Option<(model::HiddenPlaces, bool, String, bool, bool)>,
     /// The keys of every running app, on whichever monitor (this island may show only its own monitor's): what the recent apps
     /// leave out (`recent_apps::with_recents`).
     running_everywhere: Vec<String>,
@@ -252,7 +256,7 @@ pub struct MiddleIsland {
     /// Every slot as it was drawn last (x, width; the window's units): what a drag measures the pointer against.
     last_slots: Vec<(f32, f32)>,
     /// The look at Escape and the buttons while an icon is in the hand.
-    drag_watch: Option<gpui_kit::Task<()>>,
+    drag_watch: Option<gpui::Task<()>>,
     /// The icon in the hand as a picture under the pointer, while the pointer is off this island (on its way to the left one): the
     /// island cannot draw outside its own window (`rf_win::dock::ghost`).
     ghost: Option<rf_win::dock::ghost::Ghost>,
@@ -322,7 +326,7 @@ impl MiddleIsland {
             bell_x: None,
             drag_over: false,
             drag_raise: None,
-            presence: Presence::new(plan::hover_duration(crate::settings::animations())),
+            presence: Presence::new(bell_duration(cx)),
             t0: Instant::now(),
             reported: 0.0,
             frozen: None,
@@ -364,7 +368,7 @@ impl MiddleIsland {
         super::own_pins::register(cx.entity().downgrade(), cx);
         // the island's shape follows Settings › Dock (places, ignored apps, the line) at once, not at the next change of the windows
         cx.observe_global::<Settings>(|me: &mut Self, cx| {
-            let shape = cx.try_global::<Settings>().map(|s| (s.dock_hide_recycle_bin, s.dock_hide_downloads, s.dock_running_divider, s.dock_ignored_apps.clone(), s.dock_show_task_manager, s.dock_recent_apps));
+            let shape = cx.try_global::<Settings>().map(|s| (hidden_places(s, me.mon.is_home()), s.dock_running_divider, s.dock_ignored_apps.clone(), s.dock_show_task_manager, s.dock_recent_apps));
             if shape != me.last_shape {
                 me.last_shape = shape;
                 let (groups, foreground) = (me.last_groups.clone(), me.last_foreground);
@@ -384,7 +388,7 @@ impl MiddleIsland {
         // until the first refresh is done the dock shows the unhidden places so a hidden one does not flash at start-up
         let mut initial = model::merge(&[], Vec::new(), 0);
         if let Some(s) = cx.try_global::<Settings>() {
-            let hidden = model::HiddenPlaces { recycle_bin: s.dock_hide_recycle_bin, downloads: s.dock_hide_downloads };
+            let hidden = hidden_places(s, me.mon.is_home());
             initial = model::shape(initial, hidden, &s.dock_ignored_apps, s.dock_running_divider, s.dock_show_task_manager);
         }
         me.items = initial;
@@ -484,7 +488,7 @@ impl MiddleIsland {
         };
         // what the user left out of the island or wants a line in (Settings › Dock)
         if let Some(s) = cx.try_global::<Settings>() {
-            let hidden = model::HiddenPlaces { recycle_bin: s.dock_hide_recycle_bin, downloads: s.dock_hide_downloads };
+            let hidden = hidden_places(s, self.mon.is_home());
             items = model::shape(items, hidden, &s.dock_ignored_apps, s.dock_running_divider, s.dock_show_task_manager);
         }
         // the apps used last that are neither pinned nor running, behind a line of their own (Settings › Dock, off by default)
@@ -533,6 +537,7 @@ impl MiddleIsland {
         // the slides after a drop and a press stay as they are; apps that came or went change the indices they go by
         let same_shape = items.len() == self.items.len() && items.iter().zip(&self.items).all(|(a, b)| item_name(a) == item_name(b));
         self.items = items;
+        hover_preview::windows_changed(&self.glass, &self.items, cx);
         // (other windows, or the same ones under other icons)
         self.min_told = None;
         if !same_shape {
@@ -614,7 +619,7 @@ impl MiddleIsland {
         let env = host::env_on(self.mon, cx);
         let scale = env.unit();
         // the sizes the icons are kept at: the rest size, the peak of the magnification in force, the steps between
-        let peak = cx.global::<Settings>().dock_magnify.strength().peak();
+        let peak = cx.global::<Settings>().dock_hover().strength().peak();
         if self.scale_changed(cx) || peak > self.levels_peak + 0.001 {
             // the bitmaps were made for another unit (the monitor's scale or the dock's size changed) or for a weaker magnification:
             // ask again for all of them, and keep drawing the old ones until the new arrive
@@ -719,7 +724,7 @@ impl MiddleIsland {
         self.pointer_x = Some(x);
         if entering {
             // the setting is looked at when the bell starts, not on every mouse event (it is a system call)
-            self.presence.set_duration(plan::hover_duration(crate::settings::animations()));
+            self.presence.set_duration(bell_duration(cx));
             self.presence.set_bounce(plan::lively_bounce(cx.try_global::<crate::settings::Settings>()), now);
             self.presence.enter(now);
         }
@@ -737,7 +742,7 @@ impl MiddleIsland {
         self.frozen = None;
         if self.presence.is_in() {
             let now = self.now_ms();
-            self.presence.set_duration(plan::hover_duration(crate::settings::animations()));
+            self.presence.set_duration(bell_duration(cx));
             self.presence.leave(now);
             cx.notify();
         }
@@ -1017,8 +1022,9 @@ impl MiddleIsland {
             return;
         }
         let key = a.key.clone();
+        let step = super::right::wheel_step(cx.try_global::<Settings>(), target == WheelTarget::Overall);
         if target == WheelTarget::Overall {
-            if let Some((volume, muted)) = super::right::turn_system_volume(notches) {
+            if let Some((volume, muted)) = super::right::turn_system_volume(notches, step) {
                 self.volume_shown(key, Some(rf_win::appvolume::Level { volume, muted }), cx);
             }
             return;
@@ -1028,7 +1034,7 @@ impl MiddleIsland {
         let mut all: Vec<isize> = self.last_groups.iter().flat_map(|(_, tasks)| tasks.iter().map(|t| t.hwnd)).collect();
         all.extend(self.items.iter().filter_map(|i| if let DockItem::App(a) = i { Some(a.windows.iter().copied()) } else { None }).flatten());
         cx.spawn(async move |this, cx| {
-            let level = cx.background_executor().spawn(async move { rf_win::appvolume::nudge(&mine, &all, notches) }).await;
+            let level = cx.background_executor().spawn(async move { rf_win::appvolume::nudge(&mine, &all, notches, i32::from(step)) }).await;
             let _ = this.update(cx, |me, cx| me.volume_shown(key, level, cx));
         })
         .detach();
@@ -1060,14 +1066,16 @@ impl MiddleIsland {
             return;
         }
         // (with "Highlight" the plate follows the pointer: the island is drawn again)
-        if cx.global::<Settings>().dock_magnify.highlights() {
+        if cx.global::<Settings>().dock_hover().highlights() {
             cx.notify();
         }
         if on {
             self.hover_ix = Some(ix);
             let info = match (self.items.get(ix), self.icon_anchor_x(ix, cx)) {
                 (Some(DockItem::App(a)), Some(anchor_x)) if a.running() => {
-                    Some(hover_preview::IconInfo { app: a.clone(), icon: self.icon_for(ix, 48.0, cx), icon_small: self.icon_for(ix, 16.0, cx), anchor_x, glass: self.glass.clone() })
+                    let s = cx.global::<crate::settings::Settings>();
+                    let reach = rf_win::dock::preview::icon_reach(s.dock_magnify.strength().peak(), BASELINE + if s.dock_labels { LABEL_H } else { 0.0 });
+                    Some(hover_preview::IconInfo { app: a.clone(), icon: self.icon_for(ix, 48.0, cx), icon_small: self.icon_for(ix, 16.0, cx), anchor_x, reach, glass: self.glass.clone() })
                 }
                 _ => None,
             };
@@ -1395,7 +1403,8 @@ impl MiddleIsland {
         if cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_lock_icons) {
             return;
         }
-        let dur = if crate::settings::animations() { reorder::SLIDE_MS } else { 0 };
+        let speed = plan::animation_speed(cx.try_global::<crate::settings::Settings>());
+        let dur = if crate::settings::animations() { plan::paced(reorder::SLIDE_MS, speed) } else { 0 };
         let bounce = plan::lively_bounce(cx.try_global::<crate::settings::Settings>());
         let Some(drag) = reorder::Drag::begin(reorder::kinds(&self.items), ix, x, &self.last_slots, dur, bounce) else { return };
         self.drag = Some(drag);
@@ -1521,9 +1530,12 @@ impl MiddleIsland {
         }
     }
 
-    fn middle_click(&mut self, ix: usize) {
-        if let Some(DockItem::App(app)) = self.items.get(ix) {
-            super::actions::middle_click_app(app);
+    fn middle_click(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(DockItem::App(app)) = self.items.get(ix) else { return };
+        let close = cx.global::<Settings>().dock_middle_click_close;
+        match model::icon_middle_click(!app.windows.is_empty(), close) {
+            model::IconMiddleClick::CloseLast => super::actions::close_last_window(app),
+            model::IconMiddleClick::NewInstance => super::actions::middle_click_app(app),
         }
     }
 }
@@ -1555,6 +1567,20 @@ fn min_target_span(glass_left: i32, x: f32, w: f32, unit: f32) -> (i32, i32) {
 /// moving; otherwise only when the pointer moved by `MIN_MOVE` (logical px) or more.
 fn move_needs_frame(strength: magnify::Strength, entering: bool, delta: f32, settled: bool) -> bool {
     strength != magnify::Strength::Off && (entering || !settled || delta >= MIN_MOVE)
+}
+
+/// The extra pointer-region boxes of a frame (icons standing out of the glass, posed icons, and the strips from each icon down to
+/// the window edge), converted once from dock units into physical device pixels.
+fn region_boxes(
+    out_of_glass: &[[f32; 4]],
+    posed: &[[f32; 4]],
+    icons: &[super::empty::IconBox],
+    edge: f32,
+    scale: f32,
+    physical: impl Fn([f32; 4]) -> [f32; 4],
+) -> Vec<[f32; 4]> {
+    let edge_boxes = super::empty::edge_boxes(icons, edge);
+    out_of_glass.iter().chain(posed).chain(&edge_boxes).map(|b| physical(plan::to_device(*b, scale))).collect()
 }
 
 fn icon_count(slots: &[Slot]) -> usize {
@@ -1691,9 +1717,9 @@ impl Render for MiddleIsland {
         self.glass.borrow_mut().set_hidden(empty);
         // the palette follows the tone (what is behind the glass), the fill below it is the island's own while the glass is not running
         let (pal, fallback) = super::host::frame_palette(&self.glass, window);
-        let strength = cx.global::<Settings>().dock_magnify.strength();
+        let strength = cx.global::<Settings>().dock_hover().strength();
         // "Highlight": the icons do not grow, the one under the pointer stands on a plate as on Windows' taskbar
-        let highlight = cx.global::<Settings>().dock_magnify.highlights();
+        let highlight = cx.global::<Settings>().dock_hover().highlights();
         // (a file drag that ended or left the window without a drop on an icon: the magnification it held goes)
         if self.drag_over && !cx.has_active_drag() {
             self.drag_over = false;
@@ -1925,7 +1951,7 @@ impl Render for MiddleIsland {
                     let drawn_px = icon_side * scale;
                     let shown = self.icon_srcs.get(ix).and_then(|k| k.as_ref()).and_then(|(key, _)| self.levels.get(key).map(|l| l.pick(drawn_px).clone()).or_else(|| self.icons.get(key)));
                     let picture: AnyElement = match shown {
-                        Some(img) => gpui_kit::img(img).size_full().into_any_element(),
+                        Some(img) => gpui::img(img).size_full().into_any_element(),
                         None => div()
                             .size_full()
                             .rounded(u(icon_side * 0.22))
@@ -1967,10 +1993,11 @@ impl Render for MiddleIsland {
                         .w(u(icon_side))
                         .h(u(icon_side))
                         .child(picture)
-                        .when_some(badge, |d, (img, side)| d.child(gpui_kit::img(img).absolute().bottom(u(-1.0)).right(u(-1.0)).size(u(side))))
+                        // (the badge at the top right, the attention dot at the bottom right, as on the big icons: issue 3215)
+                        .when_some(badge, |d, (img, side)| d.child(gpui::img(img).absolute().top(u(-1.0)).right(u(-1.0)).size(u(side))))
                         .when(wants, |d| {
                             let r = (icon_side * 0.34).clamp(6.0, 9.0);
-                            d.child(div().absolute().top(u(-1.0)).right(u(-1.0)).size(u(r)).rounded_full().bg(look::attention_dot().hsla()).border(u(1.0)).border_color(gpui::hsla(0., 0., 1., 0.9)))
+                            d.child(div().absolute().bottom(u(-1.0)).right(u(-1.0)).size(u(r)).rounded_full().bg(look::attention_dot().hsla()).border(u(1.0)).border_color(gpui::hsla(0., 0., 1., 0.9)))
                         });
                     let hover_bg = pal.hover_fill().hsla();
                     div()
@@ -2066,7 +2093,7 @@ impl Render for MiddleIsland {
                             }
                             me.right_click(ix, cx);
                         }))
-                        .on_mouse_up(MouseButton::Middle, cx.listener(move |me, _, _, _| me.middle_click(ix)))
+                        .on_mouse_up(MouseButton::Middle, cx.listener(move |me, _, _, cx| me.middle_click(ix, cx)))
                         .on_scroll(cx.listener(move |me, ev: &ScrollEvent, _, cx| me.item_scrolled(ix, ev, cx)))
                         .into_any_element()
                 }
@@ -2079,8 +2106,8 @@ impl Render for MiddleIsland {
                     let under = shadow_o.zip(self.icon_srcs.get(ix).and_then(|k| k.as_ref())).and_then(|(o, (key, _))| Some((self.levels.get(key)?.shadow(drawn_px)?, o)));
                     let picture: AnyElement = match shown {
                         Some(img) => match under {
-                            Some((s, o)) => div().relative().size_full().child(super::icon_shadow::layer(s, o)).child(gpui_kit::img(img).size_full()).into_any_element(),
-                            None => gpui_kit::img(img).size_full().into_any_element(),
+                            Some((s, o)) => div().relative().size_full().child(super::icon_shadow::layer(s, o)).child(gpui::img(img).size_full()).into_any_element(),
+                            None => gpui::img(img).size_full().into_any_element(),
                         },
                         None => div()
                             .size_full()
@@ -2100,10 +2127,12 @@ impl Render for MiddleIsland {
                     // The badge and the attention dot are drawn on the picture as it is posed (grown, raised, moved), so they grow and move
                     // with the icon under the pointer; on the resting box they stayed behind while the icon rose over them.
                     let posed = w + 2.0 * grow * w;
-                    // an app whose window asks for attention (Discord on a message): a dot at the icon's top right, inside its box
+                    // an app whose window asks for attention (Discord on a message): a dot at the icon's bottom right, inside its box
                     let wants = matches!(item, DockItem::App(a) if self.wanting.contains(&a.key));
                     let dot = wants.then(|| (w * 0.26).clamp(7.0, 14.0) * posed / w);
-                    // the badge the app put on its taskbar button (a chat's unread count), at the icon's bottom right as on the taskbar
+                    // the badge the app put on its taskbar button (a chat's unread count), at the icon's top right: the outer side of the
+                    // icon on a dock at the bottom and on one at the right, as macOS draws it (issue 3215). The attention dot took the
+                    // bottom right in its place, so an app with both (Discord with an unread count, flashing) shows both
                     let badge = match item {
                         DockItem::App(a) => self.badges.iter().find(|p| p.key == a.key).and_then(|p| {
                             let (k, side) = rf_win::dock::badges::drawn(p.src, posed * scale, p.images.len() as u32);
@@ -2113,12 +2142,12 @@ impl Render for MiddleIsland {
                     };
                     let has_marks = badge.is_some() || dot.is_some();
                     let marks = |d: gpui::Div| {
-                        d.when_some(badge, |d, (img, side)| d.child(gpui_kit::img(img).absolute().bottom(u(0.0)).right(u(0.0)).size(u(side))))
+                        d.when_some(badge, |d, (img, side)| d.child(gpui::img(img).absolute().top(u(0.0)).right(u(0.0)).size(u(side))))
                             .when_some(dot, |d, r| {
                                 d.child(
                                     div()
                                         .absolute()
-                                        .top(u(0.0))
+                                        .bottom(u(0.0))
                                         .right(u(0.0))
                                         .size(u(r))
                                         .rounded_full()
@@ -2244,7 +2273,7 @@ impl Render for MiddleIsland {
                             }
                             me.right_click(ix, cx);
                         }))
-                        .on_mouse_up(MouseButton::Middle, cx.listener(move |me, _, _, _| me.middle_click(ix)))
+                        .on_mouse_up(MouseButton::Middle, cx.listener(move |me, _, _, cx| me.middle_click(ix, cx)))
                         .on_scroll(cx.listener(move |me, ev: &ScrollEvent, _, cx| me.item_scrolled(ix, ev, cx)))
                         .into_any_element()
                 }
@@ -2295,7 +2324,7 @@ impl Render for MiddleIsland {
                             super::thin::pointer_on_island(mon, cx);
                             return;
                         }
-                        let strength = cx.global::<Settings>().dock_magnify.strength();
+                        let strength = cx.global::<Settings>().dock_hover().strength();
                         // (dock units from the rest island's left edge)
                         let k = host::size_on(mon, cx);
                         // (the pointer is on the dock: a thin dock grows now, not at the next look at the cursor)
@@ -2322,7 +2351,7 @@ impl Render for MiddleIsland {
                             return;
                         }
                         me.drag_over = true;
-                        let strength = cx.global::<Settings>().dock_magnify.strength();
+                        let strength = cx.global::<Settings>().dock_hover().strength();
                         let k = host::size_on(mon, cx);
                         super::thin::pointer_on_island(mon, cx);
                         let (p, margin) = if vertical { (ev.event.position.y, 1) } else { (ev.event.position.x, 0) };
@@ -2405,6 +2434,15 @@ fn take_idle_pins(items: &mut Vec<DockItem>) -> Vec<rf_win::dock::DockApp> {
     out
 }
 
+/// The places one monitor's middle island leaves out. With `dock_places_main_only` a dock that is not on the main monitor has
+/// neither, whatever the two hide switches say; the main dock only follows those switches.
+fn hidden_places(s: &Settings, home: bool) -> model::HiddenPlaces {
+    if !home && s.dock_places_main_only {
+        return model::HiddenPlaces::ALL;
+    }
+    model::HiddenPlaces { recycle_bin: s.dock_hide_recycle_bin, downloads: s.dock_hide_downloads }
+}
+
 /// Takes the first `n` items of a merged list out: the left island's own launchers, which were merged in front of the pins. What is
 /// left is the middle island's list as it would be without them.
 fn split_own_left(mut items: Vec<DockItem>, n: usize) -> (Vec<DockItem>, Vec<rf_win::dock::DockApp>) {
@@ -2468,6 +2506,20 @@ mod tests {
     use super::split_idle_pins;
     use super::split_own_left;
     use super::take_idle_pins;
+
+    #[test]
+    fn the_places_are_on_the_main_docks_only_when_asked() {
+        use super::{Settings, hidden_places, model::HiddenPlaces};
+        let off = Settings::default();
+        assert_eq!(hidden_places(&off, true), HiddenPlaces::NONE);
+        assert_eq!(hidden_places(&off, false), HiddenPlaces::NONE, "off: every dock has both");
+        let on = Settings { dock_places_main_only: true, ..Default::default() };
+        assert_eq!(hidden_places(&on, true), HiddenPlaces::NONE);
+        assert_eq!(hidden_places(&on, false), HiddenPlaces::ALL);
+        let no_bin = Settings { dock_hide_recycle_bin: true, ..on };
+        assert_eq!(hidden_places(&no_bin, true), HiddenPlaces { recycle_bin: true, downloads: false }, "the main dock still follows the hide switches");
+        assert_eq!(hidden_places(&no_bin, false), HiddenPlaces::ALL);
+    }
 
     #[test]
     fn the_highlight_plate_stays_on_the_glass() {
@@ -2857,5 +2909,21 @@ mod tests {
         assert!(host.contains("d.tucked || d.fullscreen"), "away is tucked or full-screen");
         assert!(host.contains("visibility_changed"), "a visibility change re-tells at once");
         assert!(text.contains("pub fn visibility_changed"), "the middle island re-tells on a visibility change");
+    }
+
+    #[test]
+    fn edge_boxes_are_transformed_once_into_physical_device_pixels() {
+        let icon = super::super::empty::IconBox { ix: 0, icon: [20.0, 10.0, 44.0, 44.0], mark: [20.0, 54.0, 44.0, 7.0] };
+        let out_of_glass = [[10.0, 2.0, 44.0, 44.0]];
+        let posed = [[30.0, 4.0, 44.0, 44.0]];
+        let edge = 76.0; // 22 dock units below the icon's bottom (54.0)
+
+        // 150 % horizontal: scaled once by 1.5 (not twice by 2.25)
+        let horiz = super::region_boxes(&out_of_glass, &posed, &[icon], edge, 1.5, |b| b);
+        assert_eq!(horiz, vec![[15.0, 3.0, 66.0, 66.0], [45.0, 6.0, 66.0, 66.0], [30.0, 81.0, 66.0, 33.0]]);
+
+        // 150 % vertical: scaled once by 1.5 and swapped once onto the physical axes (not swapped back)
+        let vert = super::region_boxes(&out_of_glass, &posed, &[icon], edge, 1.5, |b| [b[1], b[0], b[3], b[2]]);
+        assert_eq!(vert, vec![[3.0, 15.0, 66.0, 66.0], [6.0, 45.0, 66.0, 66.0], [81.0, 30.0, 33.0, 66.0]]);
     }
 }

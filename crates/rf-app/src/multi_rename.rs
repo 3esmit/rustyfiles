@@ -3,7 +3,7 @@
 //!
 //! F2 on a selection of several items opens the usual rename box on one of them (the item under the cursor, the LEADING one); the
 //! other selected rows show the names they are getting, live. Every edit in the box (a character typed or deleted, a paste, a
-//! selection replaced) is made in the other names too, from their start or from their end (`rf_core::rename::apply_edit` says how it
+//! selection replaced) is made in the other names too, from their start or from their end (`rf_core::rename::carry_edit` says how it
 //! chooses), so Home, Delete takes the first character off all of them and typing at the end adds to all of them. A right click in
 //! the box inserts, at the cursor, a number (each item its place in the view, from the top), today's date, or the item's own date of
 //! creation or change. Enter (or a click elsewhere) applies the names with the bulk rename's swap-safe plan, each one undoable; Escape
@@ -11,8 +11,8 @@
 //!
 //! The pure part (the edit, the tokens) is `rf_core::rename`; this file holds the state of one such rename and its wiring.
 
-use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use gpui::*;
 use rf_core::rename::{self, RenameError};
 
 use crate::folder_view::{FolderView, RenameInput};
@@ -27,6 +27,9 @@ pub struct Item {
     pub text: String,
     /// The extension the list hides for it (with its dot), put back when the name is applied.
     pub hidden_ext: Option<String>,
+    /// The extension `text` shows (with its dot; empty for a folder, or when the list hides it): an edit of the names leaves it alone
+    /// (`rename::carry_edit`).
+    shown_ext: String,
 }
 
 /// The rename under way.
@@ -93,7 +96,9 @@ impl FolderView {
                     Some(ext) => name[..name.len() - ext.len()].to_string(),
                     None => name,
                 };
-                Item { ei, old: self.entry(ei).name.to_string(), text, hidden_ext }
+                let e = self.entry(ei);
+                let shown_ext = if e.is_dir() || hidden_ext.is_some() { String::new() } else { e.name[e.stem_len()..].to_string() };
+                Item { ei, old: e.name.to_string(), text, hidden_ext, shown_ext }
             })
             .collect();
         let lead_text = items.iter().find(|i| i.ei == lead).map(|i| i.text.clone()).unwrap_or_default();
@@ -104,15 +109,10 @@ impl FolderView {
         // the leading box holds the name in the isolate the row shows it in (issue 3527)
         let (lead_shown, name_at) = crate::rtl::edit_text(&lead_text);
         let (input, sub) = if self.uses_multiline_rename() {
-            let inp = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(1, crate::folder_view::grid_rename_max_rows())
-                    .submit_on_enter(true)
-                    .default_value(lead_shown.clone())
-            });
+            let max_rows = self.grid_rename_max_rows();
+            let inp = cx.new(|cx| crate::text_menu::rename_area(lead_shown.clone(), max_rows, window, cx));
             let sub = cx.subscribe_in(&inp, window, |this, state, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
-                    crate::folder_view::sanitize_textarea_newlines(state, window, cx);
                     crate::rtl::keep_edit_isolate(state, window, cx);
                     this.multi_sync(cx);
                 }
@@ -152,9 +152,9 @@ impl FolderView {
         if now == m.before {
             return;
         }
-        let edit = rename::edit_between(&m.before, &now);
+        let lead_ext = m.items.iter().find(|i| i.ei == m.lead).map(|i| i.shown_ext.clone()).unwrap_or_default();
         for it in &mut m.items {
-            it.text = if it.ei == m.lead { now.clone() } else { rename::apply_edit(&it.text, &edit) };
+            it.text = if it.ei == m.lead { now.clone() } else { rename::carry_edit(&it.text, &it.shown_ext, &m.before, &now, &lead_ext) };
         }
         m.before = now;
         cx.notify();
@@ -163,7 +163,7 @@ impl FolderView {
     /// A right click in the leading box: what can be inserted at the cursor.
     pub(crate) fn multi_rename_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item as MenuItem, Menu, MenuIcon};
-        use gpui_kit::assets::IconName as L;
+        use rf_ui::IconName as L;
         let me = cx.entity().downgrade();
         let row = |label: &'static str, icon: L, token: Token| {
             let me = me.clone();
@@ -232,7 +232,8 @@ impl FolderView {
         // one name for all of them: numbered as File Explorer numbers them, "name (1)", "name (2)"... (discussion 1214); a number that
         // another item of the folder (not one of these) already has is skipped
         let news: Vec<String> = pairs.iter().map(|(_, n)| n.clone()).collect();
-        if let Some(numbered) = rename::number_same_names(&news, |n| !olds.contains(&lower(n)) && dir.join(n).exists()) {
+        let style = cx.global::<crate::settings::Settings>().same_name_number;
+        if let Some(numbered) = rename::number_same_names(&news, |n| style.text(n), |n| !olds.contains(&lower(n)) && dir.join(n).exists()) {
             problems.clear();
             for ((old, new), n) in pairs.iter_mut().zip(numbered) {
                 *new = n;
@@ -342,8 +343,8 @@ mod tests {
         let mut m = Multi {
             lead: 0,
             items: vec![
-                Item { ei: 0, old: "a.txt".into(), text: "x".into(), hidden_ext: None },
-                Item { ei: 1, old: "b.txt".into(), text: "y".into(), hidden_ext: None },
+                Item { ei: 0, old: "a.txt".into(), text: "x".into(), hidden_ext: None, shown_ext: ".txt".into() },
+                Item { ei: 1, old: "b.txt".into(), text: "y".into(), hidden_ext: None, shown_ext: ".txt".into() },
             ],
             before: "x".into(),
             tokens: false,

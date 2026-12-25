@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use gpui_kit::{App, Window};
+use gpui::{App, Window};
 
 use crate::i18n::tx;
 
@@ -158,6 +158,9 @@ pub(crate) fn launch(program: PathBuf, arguments: Vec<Arg>, folder: Option<PathB
     if let Some(dir) = working_dir.filter(|p| p.is_dir()).or(folder).or_else(|| exe.parent().map(Path::to_path_buf)) {
         command.current_dir(dir);
     }
+    // (a console program dropped on from the desktop showed nothing: issue 5824)
+    #[cfg(windows)]
+    rf_win::stdhandles::drop_null_std_handles();
     command.spawn()?;
     Ok(None)
 }
