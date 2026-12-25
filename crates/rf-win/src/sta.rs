@@ -216,7 +216,7 @@ pub fn run_clipboard(f: impl FnOnce(HWND) + Send + 'static) {
 }
 
 pub(crate) fn is_clipboard_owner(owner: HWND) -> bool {
-    CLIPBOARD_THREAD.get().is_some_and(|thread| thread.hwnd == owner.0 as isize)
+    CLIPBOARD_THREAD.get().is_some_and(|thread| thread.hwnd.load(std::sync::atomic::Ordering::SeqCst) == owner.0 as isize)
 }
 
 pub(crate) fn run_clipboard_if_started(f: impl FnOnce(HWND) + Send + 'static) {
