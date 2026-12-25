@@ -60,6 +60,7 @@ mod convert;
 mod edit;
 mod iso;
 mod links;
+pub use links::recheck_links;
 mod own;
 pub mod tr;
 
@@ -1444,7 +1445,7 @@ fn extract_aside(
         }
     };
     let res = extract_with(archive, &work, opts, progress, cancelled).and_then(|mut stats| {
-        let result = place_work(&work, archive, into, place, ask, &mut stats.renamed)?;
+        let result = place_work(&work, archive, into, place, ask, &mut stats)?;
         Ok((stats, result))
     });
     // stopped: where the result belongs is known only at the end, so what was written goes to the archive's own folder
@@ -1456,7 +1457,7 @@ fn extract_aside(
 
 /// Moves what `work` holds to where `place` puts it, after the question about names that are taken; returns the folder that holds the
 /// result.
-fn place_work(work: &Path, archive: &Path, into: &Path, place: Place, ask: Ask, renamed: &mut u64) -> Result<PathBuf> {
+fn place_work(work: &Path, archive: &Path, into: &Path, place: Place, ask: Ask, stats: &mut ExtractStats) -> Result<PathBuf> {
     let top = children(work)?;
     let one_folder = top.len() == 1 && top[0].1;
     let one_file = top.iter().filter(|(_, dir)| !dir).count() == 1 && top.iter().all(|(p, dir)| !dir || children(p).is_ok_and(|c| c.is_empty()));
@@ -1475,9 +1476,15 @@ fn place_work(work: &Path, archive: &Path, into: &Path, place: Place, ask: Ask, 
         }
     };
     if named && taken.is_empty() {
-        return place_dir(work, &dest, renamed);
+        return place_dir(work, &dest, &mut stats.renamed);
     }
-    let placed = move_into(work, &dest, &taken, renamed)?;
+    let mut landed = Vec::new();
+    let placed = move_into(work, &dest, &taken, &mut stats.renamed, &mut landed);
+    // (also when it stopped half way: what is there stays)
+    let out = recheck_links(&dest, &landed);
+    stats.files -= out.min(stats.files);
+    stats.skipped += out;
+    let placed = placed?;
     let _ = fs::remove_dir(work);
     Ok(match placed.as_slice() {
         [folder] if place == Place::Smart && one_folder => folder.clone(),
@@ -1492,8 +1499,8 @@ fn children(dir: &Path) -> Result<Vec<(PathBuf, bool)>> {
 }
 
 /// Moves everything in `from` into `to` as an extraction does: folders merge, a taken name gets a free one unless `taken` (by the
-/// path in `to`) says otherwise, no link is followed.
-fn move_into(from: &Path, to: &Path, taken: &HashMap<PathBuf, Taken>, renamed: &mut u64) -> Result<Vec<PathBuf>> {
+/// path in `to`) says otherwise, no link is followed. `landed` gets every item it put somewhere, without the folders that were there.
+fn move_into(from: &Path, to: &Path, taken: &HashMap<PathBuf, Taken>, renamed: &mut u64, landed: &mut Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     let mut placed = Vec::new();
     for (src, is_dir) in children(from)? {
         let dst = to.join(src.file_name().unwrap_or_default());
@@ -1510,13 +1517,15 @@ fn move_into(from: &Path, to: &Path, taken: &HashMap<PathBuf, Taken>, renamed: &
             *renamed += u64::from(at != dst);
             at
         } else if fs::symlink_metadata(&dst).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
-            move_into(&src, &dst, taken, renamed)?;
+            move_into(&src, &dst, taken, renamed, landed)?;
             let _ = fs::remove_dir(&src);
-            dst
+            placed.push(dst);
+            continue;
         } else {
             // (a file or a link holds the name: a free one)
             place_dir(&src, &dst, renamed)?
         };
+        landed.push(at.clone());
         placed.push(at);
     }
     Ok(placed)
@@ -1529,7 +1538,7 @@ fn place_dir(from: &Path, to: &Path, renamed: &mut u64) -> Result<PathBuf> {
     }
     let at = unique_path(to, false);
     fs::create_dir(&at).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &at.display().to_string()))?;
-    move_into(from, &at, &HashMap::new(), renamed)?;
+    move_into(from, &at, &HashMap::new(), renamed, &mut Vec::new())?;
     let _ = fs::remove_dir(from);
     Ok(at)
 }

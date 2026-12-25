@@ -31,6 +31,27 @@ impl ArchiveError {
     }
 }
 
+/// Told how many links an extraction left out, which nothing else shows. Implemented in Swift, called from the thread that extracts.
+#[uniffi::export(with_foreign)]
+pub trait LeftOutListener: Send + Sync {
+    /// `place`: the name of the archive, or of the folder its files were brought to.
+    fn links_left_out(&self, place: String, count: u64);
+}
+
+static LEFT_OUT: std::sync::RwLock<Option<Arc<dyn LeftOutListener>>> = std::sync::RwLock::new(None);
+
+#[uniffi::export]
+pub fn set_left_out_listener(listener: Arc<dyn LeftOutListener>) {
+    *LEFT_OUT.write().unwrap() = Some(listener);
+}
+
+fn left_out(place: &Path, count: u64) {
+    let listener = LEFT_OUT.read().unwrap().clone();
+    if let Some(l) = listener.filter(|_| count > 0) {
+        l.links_left_out(place.file_name().unwrap_or_default().to_string_lossy().into_owned(), count);
+    }
+}
+
 /// Whether rustyfiles can open `path` as a folder (by its name).
 #[uniffi::export]
 pub fn is_archive(path: String) -> bool {
@@ -174,6 +195,10 @@ impl Archive {
         if !opts.only.is_empty() && stats.files + stats.dirs == 0 {
             return Err(ArchiveError::Failed { message: rf_archive::tr::tr("Öğe bulunamadı").into() });
         }
+        // (not for a copy nobody asked for: see `extract_for_preview`)
+        if max_bytes.is_none() {
+            left_out(&self.path, stats.skipped);
+        }
         Ok(stats.files)
     }
 
@@ -193,10 +218,63 @@ pub fn smart_extract_target(archive: String, into: String) -> Vec<String> {
     vec![dest.display().to_string(), shown.display().to_string()]
 }
 
+/// Looks again at the links among `items`, which were extracted elsewhere and are now in the folder `dest`: a link that was in `dest`
+/// before can be on the way of one of them, and lead it outside. Those are deleted, nothing else. Returns how many.
+#[uniffi::export]
+pub fn recheck_links(dest: String, items: Vec<String>) -> u64 {
+    let items: Vec<PathBuf> = items.into_iter().map(PathBuf::from).collect();
+    let gone = rf_archive::recheck_links(Path::new(&dest), &items);
+    left_out(Path::new(&dest), gone);
+    gone
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn links_that_are_left_out_are_told_but_not_for_a_preview() {
+        struct Told(std::sync::Mutex<Vec<(String, u64)>>);
+        impl LeftOutListener for Told {
+            fn links_left_out(&self, place: String, count: u64) {
+                self.0.lock().unwrap().push((place, count));
+            }
+        }
+        let d = std::env::temp_dir().join(format!("rf-mac-left-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("there")).unwrap();
+        let path = d.join("left-out.zip");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("p/a.txt", o).unwrap();
+        z.write_all(b"a").unwrap();
+        for (name, to) in [("p/in", "a.txt"), ("p/out", "/etc/hosts"), ("p/up", "../../x"), ("p/via", "../own/x")] {
+            z.add_symlink(name, to, o).unwrap();
+        }
+        z.finish().unwrap();
+        let told = Arc::new(Told(Default::default()));
+        set_left_out_listener(told.clone());
+        // (the other tests extract at the same time: only what is about these files counts)
+        let take = || -> Vec<(String, u64)> {
+            told.0.lock().unwrap().extract_if(.., |t| ["left-out.zip", "there"].contains(&t.0.as_str())).collect()
+        };
+        let a = Archive::open(path.display().to_string(), None).unwrap();
+        let to = |name: &str| d.join(name).display().to_string();
+        a.extract_all(to("all")).unwrap();
+        assert_eq!(take(), [("left-out.zip".to_string(), 2)]);
+        a.extract(vec!["p/a.txt".into()], to("one")).unwrap();
+        a.extract_for_preview(vec!["p".into()], to("preview")).unwrap();
+        assert_eq!(take(), []);
+        // brought to a folder with a link of its own
+        std::os::unix::fs::symlink("/etc", d.join("there/own")).unwrap();
+        std::fs::rename(d.join("all/p"), d.join("there/p")).unwrap();
+        assert_eq!(recheck_links(to("there"), vec![to("there/p")]), 1);
+        assert_eq!(take(), [("there".to_string(), 1)]);
+        assert_eq!(recheck_links(to("there"), vec![to("there/p")]), 0);
+        assert_eq!(take(), []);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn files_are_added_renamed_and_deleted_inside_a_zip() {
