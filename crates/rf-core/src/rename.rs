@@ -489,6 +489,32 @@ pub fn apply_edit(name: &str, edit: &Edit) -> String {
     out
 }
 
+/// The length of the extension `text` shows (its dot counted), for a name that had `original` (with its dot; empty for a folder, a name
+/// without one, or where the list hides it). While `original` is still at the end it is that, so a name whose stem was deleted
+/// (".png") keeps it; once the extension itself was edited it is what follows the last dot. Pure.
+fn shown_ext_len(text: &str, original: &str) -> usize {
+    if original.is_empty() {
+        0
+    } else if text.ends_with(original) {
+        original.len()
+    } else {
+        text.rfind('.').filter(|dot| *dot > 0).map_or(0, |dot| text.len() - dot)
+    }
+}
+
+/// The edit that turned the leading name `before` into `after`, done to `name`. An edit in front of the leading name's extension is made
+/// in front of this name's own one and never reaches into it: counted over the whole name, deleting a long .mp4's name took the
+/// extension off a shorter .png beside it (Discord, 2026-12-25). An edit of the extension itself is made as [`apply_edit`] places it.
+/// `name_ext`, `lead_ext`: the extensions the two names had at the start ([`shown_ext_len`]). Pure.
+pub fn carry_edit(name: &str, name_ext: &str, before: &str, after: &str, lead_ext: &str) -> String {
+    let (stem, ext) = before.split_at(before.len() - shown_ext_len(before, lead_ext));
+    let Some(after_stem) = after.strip_suffix(ext) else {
+        return apply_edit(name, &edit_between(before, after));
+    };
+    let (own, keep) = name.split_at(name.len() - shown_ext_len(name, name_ext));
+    apply_edit(own, &edit_between(stem, after_stem)) + keep
+}
+
 /// The tokens the in-place rename can insert ({n:02}, {today}, {created}, {date}), filled in for one item: `n` is its place in the
 /// view (from 1), the dates are the item's own. Other braces stay as they are.
 pub fn fill_tokens(text: &str, n: i64, modified_ms: i64, created_ms: i64) -> String {
@@ -565,6 +591,38 @@ mod tests {
         assert_eq!(all(&["abcdef", "ab"], "abcdef", "abf"), ["abf", "ab"]);
         // characters, not bytes
         assert_eq!(all(&["Özet", "Çiçek"], "Özet", "zet"), ["zet", "içek"]);
+    }
+
+    /// Discord, 2026-12-25: a video and a screenshot renamed together, and the screenshot lost its ".png".
+    #[test]
+    fn an_edit_of_the_name_leaves_every_extension() {
+        // each keystroke is an edit of its own, as the box reports them
+        fn typed(lead: &str, lead_ext: &str, others: &[(&str, &str)], steps: &[&str]) -> Vec<String> {
+            let mut before = lead.to_string();
+            let mut names: Vec<String> = others.iter().map(|(n, _)| n.to_string()).collect();
+            for now in steps {
+                for (n, (_, ext)) in names.iter_mut().zip(others) {
+                    *n = carry_edit(n, ext, &before, now, lead_ext);
+                }
+                before = now.to_string();
+            }
+            names
+        }
+        let others = [("Shot.png", ".png"), ("A much longer name.jpeg", ".jpeg")];
+        // the name deleted at once, then a new one typed, a dot in it
+        assert_eq!(typed("Recording.mp4", ".mp4", &others, &[".mp4"]), [".png", ".jpeg"]);
+        assert_eq!(typed("Recording.mp4", ".mp4", &others, &[".mp4", "4.mp4", "4..mp4", "4. .mp4", "4. M.mp4"]), ["4. M.png", "4. M.jpeg"]);
+        // deleted one Backspace after another
+        let back: Vec<String> = (0..9).rev().map(|n| format!("{}.mp4", &"Recording"[..n])).collect();
+        assert_eq!(typed("Recording.mp4", ".mp4", &others, &back.iter().map(String::as_str).collect::<Vec<_>>()), [".png", ".jpeg"]);
+        // typed at the end, a dot too: in front of every extension
+        assert_eq!(typed("a.mp4", ".mp4", &others, &["a..mp4", "a.2.mp4"]), ["Shot.2.png", "A much longer name.2.jpeg"]);
+        // the leading item is a folder (or its extension is hidden): the files keep theirs
+        assert_eq!(typed("Trip", "", &others, &["P", "Pa"]), ["Pa.png", "Pa.jpeg"]);
+        // a dot in a folder's name, and in a name whose extension the list hides, is no extension
+        assert_eq!(typed("a.mp4", ".mp4", &[("v1.2", "")], &["a_x.mp4"]), ["v1.2_x"]);
+        // the extension itself edited in the leading name: placed as before
+        assert_eq!(typed("a.txt", ".txt", &[("bb.txt", ".txt")], &["a.tx", "a.t", "a.", "a.m", "a.md"]), ["bb.md"]);
     }
 
     #[test]
