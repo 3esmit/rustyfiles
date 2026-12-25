@@ -10482,7 +10482,12 @@ impl FolderView {
 
     /// The Name column's width now, after its saved and live widths are considered.
     fn name_now(&self, cx: &App) -> f32 {
-        self.name_fixed(cx).unwrap_or_else(|| 180. + self.spare_width(cx))
+        self.name_fixed(cx).unwrap_or_else(|| {
+            // `spare_width` leaves 4 px more at the sides than the header does (10 px each): without them the columns jumped to the
+            // left by that much as a drag began
+            let spare = self.spare_width(cx);
+            if spare > 0. { 184. + spare } else { 180. }
+        })
     }
 
     /// Which Details columns show: the ones turned on that make sense here (git inside a
@@ -10778,7 +10783,8 @@ impl FolderView {
                         } else {
                             this.col_widths(cx)[ix]
                         };
-                        this.drag_room = (name, this.spare_width(cx));
+                        // (not rounded: a held Name column stands exactly where it was)
+                        this.drag_room = (this.name_now(cx), this.spare_width(cx));
                         this.col_drag = Some((ix, f32::from(ev.position.x), cur));
                     }),
                 )
