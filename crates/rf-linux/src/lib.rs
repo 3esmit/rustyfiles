@@ -10,6 +10,7 @@ mod ops;
 pub mod collate;
 pub mod convert_documents;
 mod devices;
+pub mod ffmpeg_video;
 mod inotify;
 pub mod indexer;
 pub mod lockers;
