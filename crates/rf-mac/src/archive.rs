@@ -170,6 +170,10 @@ impl Archive {
         let opts = rf_archive::Options { password: self.password.clone(), only, max_bytes, taken: Default::default() };
         let stats = rf_archive::extract_with(&self.path, Path::new(&dest), &opts, &mut |_| {}, &|| false)
             .map_err(ArchiveError::from_anyhow)?;
+        // (without an error, opening or copying the selection would do nothing and not say so)
+        if !opts.only.is_empty() && stats.files + stats.dirs == 0 {
+            return Err(ArchiveError::Failed { message: rf_archive::tr::tr("Öğe bulunamadı").into() });
+        }
         Ok(stats.files)
     }
 
@@ -224,6 +228,23 @@ mod tests {
         let a = Archive::open(zip_path.display().to_string(), None).unwrap();
         assert_eq!(names(&a, ""), ["docs"]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_selection_that_writes_nothing_is_an_error() {
+        let d = std::env::temp_dir().join(format!("rf-mac-zip-nothing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let zip_path = d.join("e.zip");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        z.add_directory("empty", zip::write::SimpleFileOptions::default()).unwrap();
+        z.finish().unwrap();
+        let a = Archive::open(zip_path.display().to_string(), None).unwrap();
+        let out = d.join("out").display().to_string();
+        assert!(matches!(a.extract(vec!["gone.txt".into()], out.clone()), Err(ArchiveError::Failed { .. })));
+        // (an empty folder is written, though it holds no file)
+        assert_eq!(a.extract(vec!["empty".into()], out).unwrap(), 0);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
