@@ -48,6 +48,8 @@ mod swipe;
 pub(crate) use sel_duration::SelectionDuration;
 /// Sorting by tag, by path and by sync state.
 pub(crate) mod sort_ext;
+/// The sync status of a cloud folder's items.
+mod sync_ext;
 /// The marks of a compared split tab ("Panelleri karşılaştır").
 pub(crate) mod compare;
 // (a phone's folder read again by a merge, not from nothing)
@@ -2139,6 +2141,7 @@ pub struct FolderView {
     sel_dur: sel_duration::SelDurationState,
     /// Ranks for a sort by tag or path (see `sort_ext`); empty and idle for every other key.
     sortx: sort_ext::SortxState,
+    sync_ext: sync_ext::SyncExt,
     cursor: Option<usize>,
     anchor: Option<usize>,
     /// The cursor was moved with Ctrl+arrows and no selection change has happened since: the focus outline may rest on an
@@ -2764,6 +2767,7 @@ impl FolderView {
             props: prop_cols::PropState::default(),
             sel_dur: sel_duration::SelDurationState::default(),
             sortx: Default::default(),
+            sync_ext: Default::default(),
             cursor: None,
             anchor: None,
             focus_walk: false,
@@ -3865,6 +3869,7 @@ impl FolderView {
             }
             self.refresh_git(cx);
             self.refresh_overlays(cx);
+            self.sync_refresh(cx);
             self.load_inner(true, cx);
         } else {
             self.load(cx);
@@ -4129,6 +4134,7 @@ impl FolderView {
         self.overlay_asked.clear();
         self.overlay_want.clear();
         self.overlay_soon = None;
+        self.sync_forget();
         self.renaming = None;
         self.tag_paths.clear();
         self._rename_sub = None;
@@ -5233,6 +5239,8 @@ impl FolderView {
         if done {
             self.resort_for_sizes(cx);
             self.refresh_overlays(cx);
+            // (a change on the disk while the folder was still being listed is not heard: the rows drawn since then ask anew)
+            self.sync_refresh(cx);
             self.apply_reselect(cx);
             // a sort by tag or path makes its ranks now that the listing is complete
             self.sortx_ensure(cx);
@@ -5501,6 +5509,7 @@ impl FolderView {
             self.forget_column(&dir);
         }
         self.refresh_overlays_soon(cx);
+        self.sync_refresh_soon(cx);
         if let Some(s) = sorted {
             self.sorted_cache = Some((self.sort, self.entries_gen, Arc::new(s)));
         }
@@ -8330,6 +8339,7 @@ impl FolderView {
     fn item_hover(&mut self, vi: usize, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.menu_prefetch_hover(vi, on, cx);
         if !on {
+            self.sync_row_left(vi);
             // by this item's key: when the pointer moved to the next item first, this late leave must not cancel the next one's wait
             match self.visible.get(vi).map(|&ei| (self.path_of(ei), self.entries[ei as usize].name.to_string())) {
                 Some((path, name)) => {
@@ -8351,7 +8361,7 @@ impl FolderView {
         let Some(&ei) = self.visible.get(vi) else { return };
         let path = self.path_of(ei);
         let s = cx.global::<crate::settings::Settings>();
-        if s.item_hover_details && !crate::fluent_menu::is_open(cx) && !self.native_menu && !self.pointer_away && self.renaming.is_none() {
+        if s.item_hover_details && !crate::fluent_menu::is_open(cx) && !self.native_menu && !self.pointer_away && self.renaming.is_none() && !self.sync_icon_pointed(vi) {
             let entry = self.entries[ei as usize].clone();
             let folder_size = path.as_ref().filter(|_| entry.is_dir()).and_then(|p| self.hover_size_text(p, cx));
             let media: HoverMedia = path
@@ -11498,6 +11508,7 @@ impl FolderView {
             let name: SharedString = crate::rtl::display_text(&self.row_label(e, ext, renamed.as_ref())).into();
             let picture = self.row_picture(&row_icons, ei, Some(ei as usize), cx);
             let overlay = self.overlay_of(ei, row_icons.side, cx);
+            let mut sync_icons = self.sync_icons(ei, vi, col_sync, &p, cx);
             let e = &self.entries[ei as usize];
             let git_state = self.git.as_ref().and_then(|g| rf_win::git::state_for_child(g, self.parent_of(ei)?, &e.name));
             let git_cell = col_git.then(|| {
@@ -11582,51 +11593,12 @@ impl FolderView {
                     row
                 })
             });
-            // OneDrive & co. (Files' sync status): online-only = cloud, always kept here = check.
-            // A plain local item beside a sync folder has no sync state and the cell stays blank
-            // (issue 2613). Only an item the listing marked with the Cloud Files tag counts as
-            // available here (issue 1719).
+            // OneDrive & co.: icons only, as in Explorer's Status column, their text in the tooltip. A plain local item beside a sync
+            // folder has no sync state and the cell stays blank (issue 2613).
             let sync_cell = col_sync.then(|| {
-                // (the same states as the sort by this column: the pinned attribute counts only on an item with the Cloud Files tag,
-                // issue 3437)
-                use rf_core::sortkeys::{SYNC_ALWAYS_HERE, SYNC_AVAILABLE, SYNC_ONLINE_ONLY, sync_rank};
-                let state = match sync_rank(e) {
-                    SYNC_ONLINE_ONLY => Some((L::Cloud, p.accent, t!("Yalnızca çevrimiçi"))),
-                    SYNC_ALWAYS_HERE => Some((L::CircleCheck, gpui::rgb(0x2EA043).into(), t!("Her zaman bu cihazda"))),
-                    SYNC_AVAILABLE => Some((L::CircleCheck, p.text_tertiary, t!("Bu cihazda kullanılabilir"))),
-                    _ => None,
-                };
-                h_flex()
-                    .w(px(cw[6]))
-                    .flex_shrink_0()
-                    .px_2()
-                    .gap_1()
-                    .items_center()
-                    .overflow_hidden()
-                    .text_color(p.text_secondary)
-                    .children(state.map(|(ic, color, _)| Icon::new(ic).size(icon::SM).text_color(color)))
-                    .children(state.map(|(_, _, label)| Self::held_text(label, cx)))
+                h_flex().w(px(cw[6])).flex_shrink_0().px_2().gap_1p5().items_center().overflow_hidden().children(std::mem::take(&mut sync_icons))
             });
-            let cloud_badge = if col_sync { None } else {
-                use rf_core::sortkeys::{SYNC_ALWAYS_HERE, SYNC_ONLINE_ONLY, sync_rank};
-                let rank = sync_rank(e);
-                let (icon, color) = match rank {
-                    SYNC_ONLINE_ONLY => (Some(L::Cloud), p.accent),
-                    SYNC_ALWAYS_HERE => (Some(L::CircleCheck), gpui::rgb(0x2EA043).into()),
-                    _ => (None, p.text),
-                };
-                icon.map(|ic| {
-                    div()
-                        .id(("cloud", vi))
-                        .flex_shrink_0()
-                        .px_1()
-                        .child(Icon::new(ic).size(icon::SM).text_color(color))
-                        .tooltip(move |_, cx| {
-                            let tip = if rank == SYNC_ONLINE_ONLY { t!("Yalnızca çevrimiçi") } else { t!("Her zaman bu cihazda") };
-                            rf_ui::tooltip::label(tip, cx)
-                        })
-                })
-            };
+            let cloud_badge = (!sync_icons.is_empty()).then(|| h_flex().flex_shrink_0().px_1().children(sync_icons));
             let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
             let renaming_row = rename_input.is_some();
             // the box grows over the columns after Name, which stay where they are, when the name being typed is wider than its column
