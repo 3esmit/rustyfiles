@@ -8831,9 +8831,11 @@ impl Workspace {
         let ferry_sel = has_sel && in_folder && !in_shell && !tab.location().path().is_some_and(crate::archive_view::is_browsable_path_by_name);
         // the two turning buttons, as Explorer has them beside Share: for a selection whose every item turns in place (the right-click
         // menu's own rule, and only for a selection a glance can take in)
+        // (looked at only while one of the buttons is on the bar, and by the names alone: this runs on every frame)
         let rotatable_sel = has_sel
             && sel <= 200
-            && tab.selection_paths().iter().all(|p| rf_win::rotate::can_rotate(p) && crate::archive_view::split(p).is_none());
+            && cx.global::<crate::settings::Settings>().toolbar_extra.iter().any(|k| k == "rotateleft" || k == "rotateright")
+            && tab.selection_paths().iter().all(|p| rf_win::rotate::can_rotate(p) && !crate::archive_view::is_browsable_path_by_name(p));
         let preview_open = self.preview_open && !self.preview_no_room;
         let windows_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let command_width = if windows_theme && self.viewport_w >= 1200. { toolbar::WIDE_COMMAND_WIDTH } else { toolbar::COMMAND_WIDTH };
