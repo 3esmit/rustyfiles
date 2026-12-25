@@ -831,11 +831,22 @@ struct Tab {
     /// Recycle Bin open in a new tab"): closing this one brings that one back to the front (design 4.15, D1532, I1286: the folder tab
     /// was kept, but the close put whatever tab was next in front).
     back_to: Option<EntityId>,
+    /// When it was last used, for "Next / Previous tab in recently used order".
+    used: TabUse,
+}
+
+/// When a tab was last used (issue 5967). Kept in the tab, so that moving, closing or splitting tabs cannot mix the order up.
+#[derive(Clone, Copy, Default)]
+struct TabUse {
+    /// The higher, the later. 0: the tab has not been stayed on since it was opened.
+    at: u64,
+    /// "Next / Previous tab in recently used order" has reached this tab and its keys are still held, see [`walk_tabs`].
+    reached: bool,
 }
 
 impl Tab {
     fn new(left: Entity<FolderView>) -> Self {
-        Self { left, right: None, right_active: false, pinned: false, name: None, opener: None, back_to: None }
+        Self { left, right: None, right_active: false, pinned: false, name: None, opener: None, back_to: None, used: TabUse::default() }
     }
 
     /// The pane that has focus (toolbar, sidebar and status bar act on it).
@@ -1726,6 +1737,47 @@ fn drag_destination(pinned: &[bool], from: usize, to: usize) -> usize {
 fn beside_slot<K: PartialEq>(pinned: &[bool], openers: &[Option<K>], from: usize, me: &K) -> usize {
     let start = (from + 1).max(pinned.iter().filter(|p| **p).count());
     start + openers.iter().skip(start).take_while(|o| o.as_ref() == Some(me)).count()
+}
+
+/// Tab `ix` is the one used last from now on. (The keys of [`walk_tabs`] may still be held: its walk ends on the tab it had reached.)
+fn use_tab(tabs: &mut [&mut TabUse], ix: usize) {
+    end_tab_walk(tabs);
+    let last = tabs.iter().map(|t| t.at).max().unwrap_or(0);
+    if let Some(t) = tabs.get_mut(ix) {
+        t.at = last + 1;
+    }
+}
+
+/// The tab one step from tab `active` in last-used order, `forward` towards the ones used longer ago; past the last one comes the first
+/// again. `held`: a Ctrl, Alt, Shift or Windows key of the shortcut is down.
+///
+/// WHY the order stays as it is while the keys are held, until [`end_tab_walk`]: were the tab of each step the last used one at once,
+/// the next step would go straight back to the tab before it, and a third tab could never be reached. With no such key (a shortcut
+/// such as F8, or the command palette) there is nothing to wait for, and each step is a walk of its own.
+fn walk_tabs(tabs: &mut [&mut TabUse], active: usize, forward: bool, held: bool) -> usize {
+    let mut order: Vec<usize> = (0..tabs.len()).collect();
+    // (the sort keeps equals as they are: the tabs nobody has looked at yet, all 0, come last and in the order of the strip)
+    order.sort_by_key(|i| std::cmp::Reverse(tabs[*i].at));
+    let n = order.len();
+    let Some(place) = order.iter().position(|i| *i == active) else { return active };
+    let step = if forward { 1 } else { n - 1 };
+    let ix = order[(place + step) % n];
+    for (i, t) in tabs.iter_mut().enumerate() {
+        t.reached = i == ix;
+    }
+    if !held {
+        end_tab_walk(tabs);
+    }
+    ix
+}
+
+/// The keys of [`walk_tabs`] were let go (or their release will not come to this window): the tab it reached is the one used last. When
+/// that tab was closed meanwhile, the order stays as it was.
+fn end_tab_walk(tabs: &mut [&mut TabUse]) {
+    if let Some(ix) = tabs.iter().position(|t| t.reached) {
+        tabs[ix].reached = false;
+        use_tab(tabs, ix);
+    }
 }
 
 /// The tab in front after tab `ix` was closed, with `active` in front before and `left` tabs left: `back`, the tab a page tab of its
@@ -3258,6 +3310,7 @@ impl Workspace {
             if !window.is_window_active() {
                 // Key-up may be delivered to a different application after switching away.
                 this.parent_backspace.reset();
+                end_tab_walk(&mut this.tab_uses());
             }
             // (a drag picture left on the screen after a drag goes when rustyfiles comes to the front: issue 80)
             if window.is_window_active() {
@@ -3538,6 +3591,11 @@ impl Workspace {
         // tab and sliding the "+" in (seen frame by frame, 2026-11-16: the folder is listed in the first picture, the tab strip moves
         // for 280 ms more), and the speed test, which waits for the picture to stand still, counted that as "not open yet".
         this.tab_anim = None;
+        // (nor has anyone looked at them, but for the one in front: the startup pages were each in front for a moment as they opened)
+        let front = this.active;
+        for (_, t) in this.tabs.iter_mut().enumerate().filter(|(i, _)| *i != front) {
+            t.used = TabUse::default();
+        }
         this
     }
 
@@ -4268,6 +4326,8 @@ impl Workspace {
             self.activate(from, window, cx);
             if let Some(t) = self.tabs.get_mut(opened).filter(|_| opened != from) {
                 t.opener = beside;
+                // (it was in front only while it was opened)
+                t.used = TabUse::default();
             }
         }
     }
@@ -4509,7 +4569,27 @@ impl Workspace {
         }
     }
 
+    /// Brings tab `ix` to the front, which makes it the one used last.
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        use_tab(&mut self.tab_uses(), ix);
+        self.show_tab(ix, window, cx);
+    }
+
+    /// "Next / Previous tab in recently used order" (issue 5967): one step through the tabs in the order they were last used, the way
+    /// Firefox's Ctrl+Tab and Windows' Alt+Tab go.
+    fn step_recent_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active;
+        let ix = walk_tabs(&mut self.tab_uses(), active, forward, window.modifiers().modified());
+        self.show_tab(ix, window, cx);
+    }
+
+    /// Each tab's [`TabUse`], in the order of the strip.
+    fn tab_uses(&mut self) -> Vec<&mut TabUse> {
+        self.tabs.iter_mut().map(|t| &mut t.used).collect()
+    }
+
+    /// Puts tab `ix` in front without a word about when it was used: see `activate` and `step_recent_tab`.
+    fn show_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
         }
@@ -13957,6 +14037,11 @@ impl Render for Workspace {
             // Release at the workspace level so navigation, redraws and focus changes
             // between the filter and list do not lose the press state.
             .capture_key_up(cx.listener(|this, ev: &KeyUpEvent, _, _| this.parent_backspace.release(&ev.keystroke)))
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, _| {
+                if !ev.modifiers.modified() {
+                    end_tab_walk(&mut this.tab_uses());
+                }
+            }))
             // (and on any click in the window: issue 80)
             .capture_any_mouse_down(|_, _, _| rf_win::dnd::sweep_drag_images())
             // The mouse side buttons step through the history from anywhere in the window. They were heard only on the file
@@ -14040,6 +14125,8 @@ impl Render for Workspace {
                 let n = this.tabs.len();
                 this.activate((this.active + n - 1) % n, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &NextRecentTab, window, cx| this.step_recent_tab(true, window, cx)))
+            .on_action(cx.listener(|this, _: &PrevRecentTab, window, cx| this.step_recent_tab(false, window, cx)))
             .on_action(cx.listener(|this, _: &SelectTab1, window, cx| this.select_tab_number(1, window, cx)))
             .on_action(cx.listener(|this, _: &SelectTab2, window, cx| this.select_tab_number(2, window, cx)))
             .on_action(cx.listener(|this, _: &SelectTab3, window, cx| this.select_tab_number(3, window, cx)))
@@ -15472,6 +15559,115 @@ fn drive_space_text(total: u64, free: u64, free_of_total: bool) -> String {
 /// The cloud and WSL places that are not hidden one by one (`Settings::hidden_places`, paths compared without regard to case).
 pub(crate) fn visible_places(places: Vec<crate::places::Pinned>, hidden: &[String]) -> Vec<crate::places::Pinned> {
     places.into_iter().filter(|c| !hidden.iter().any(|h| c.path.as_os_str().eq_ignore_ascii_case(std::ffi::OsStr::new(h)))).collect()
+}
+
+#[cfg(test)]
+mod recent_tab_tests {
+    use super::{TabUse, end_tab_walk, use_tab, walk_tabs};
+
+    /// A window's tabs as far as their order goes, driven with what the window itself calls.
+    struct Tabs {
+        used: Vec<TabUse>,
+        active: usize,
+    }
+
+    impl Tabs {
+        /// `n` tabs, brought to the front one after another as `order` says.
+        fn used_in(n: usize, order: &[usize]) -> Self {
+            let mut t = Tabs { used: vec![TabUse::default(); n], active: 0 };
+            for ix in order {
+                t.click(*ix);
+            }
+            t
+        }
+
+        fn uses(&mut self) -> Vec<&mut TabUse> {
+            self.used.iter_mut().collect()
+        }
+
+        fn click(&mut self, ix: usize) {
+            use_tab(&mut self.uses(), ix);
+            self.active = ix;
+        }
+
+        fn step(&mut self, forward: bool, held: bool) -> usize {
+            let active = self.active;
+            self.active = walk_tabs(&mut self.uses(), active, forward, held);
+            self.active
+        }
+
+        /// One press with a key such as Ctrl held down.
+        fn next(&mut self) -> usize {
+            self.step(true, true)
+        }
+
+        fn previous(&mut self) -> usize {
+            self.step(false, true)
+        }
+
+        fn let_go(&mut self) {
+            end_tab_walk(&mut self.uses());
+        }
+    }
+
+    #[test]
+    fn a_press_let_go_each_time_goes_back_and_forth_between_the_last_two_tabs() {
+        let mut t = Tabs::used_in(5, &[2, 0, 4]);
+        for want in [0, 4, 0, 4] {
+            assert_eq!(t.next(), want);
+            t.let_go();
+        }
+    }
+
+    #[test]
+    fn a_shortcut_with_no_key_to_hold_does_too() {
+        let mut t = Tabs::used_in(5, &[2, 0, 4]);
+        for want in [0, 4, 0, 4] {
+            assert_eq!(t.step(true, false), want);
+        }
+    }
+
+    #[test]
+    fn holding_the_keys_reaches_the_tabs_used_longer_ago() {
+        let mut t = Tabs::used_in(4, &[3, 1, 0, 2]);
+        assert_eq!([t.next(), t.next(), t.next()], [0, 1, 3]);
+        assert_eq!(t.next(), 2, "past the last one, the first again");
+        assert_eq!(t.previous(), 3, "and the other command goes the other way");
+        assert_eq!(t.previous(), 1);
+        t.let_go();
+        assert_eq!([t.next(), t.next(), t.next()], [2, 0, 3], "only the tab it stopped on has moved to the top");
+    }
+
+    #[test]
+    fn tabs_nobody_has_looked_at_come_last_in_the_order_of_the_strip() {
+        let mut t = Tabs::used_in(5, &[4, 2]);
+        assert_eq!([t.next(), t.next(), t.next(), t.next()], [4, 0, 1, 3]);
+    }
+
+    #[test]
+    fn a_tab_brought_forward_with_the_keys_still_held_comes_after_the_one_reached() {
+        let mut t = Tabs::used_in(4, &[3, 1, 0, 2]);
+        t.next();
+        assert_eq!(t.next(), 1);
+        t.click(3);
+        assert_eq!([t.next(), t.next(), t.next()], [1, 2, 0]);
+    }
+
+    #[test]
+    fn closing_the_tab_reached_with_the_keys_still_held_leaves_the_order_of_the_others() {
+        let mut t = Tabs::used_in(4, &[3, 1, 0, 2]);
+        assert_eq!(t.next(), 0);
+        t.used.remove(0);
+        // (as `close_tab` does: the tab that took its place comes to the front; the four were 3, 1, 0, 2 and are now 2, 0, -, 1)
+        t.click(0);
+        assert_eq!([t.next(), t.next()], [1, 2]);
+    }
+
+    #[test]
+    fn a_window_with_one_tab_stays_on_it() {
+        let mut t = Tabs::used_in(1, &[0]);
+        assert_eq!([t.next(), t.previous()], [0, 0]);
+    }
 }
 
 #[cfg(test)]

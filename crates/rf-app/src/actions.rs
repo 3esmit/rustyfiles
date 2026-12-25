@@ -33,6 +33,9 @@ gpui::actions!(
         CloseTab,
         NextTab,
         PrevTab,
+        /// The tabs in the order they were last used (issue 5967). No keys of their own: Ctrl+Tab keeps the order of the strip.
+        NextRecentTab,
+        PrevRecentTab,
         ReopenClosedTab,
         SelectTab1,
         SelectTab2,
