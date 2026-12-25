@@ -5085,6 +5085,14 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Dosya adı, tema klasörünün theme.toml dosyasında uzantısına verdiği rengi alır ([[file_colors]], GitHub'da docs/themes.md). Klasörler olağan renginde kalır.")),
         sw("file-type-colors", p, s.file_type_colors, |s, v| s.file_type_colors = v),
     )));
+    // separate theme icon for empty local folders (`icons\folder-empty`, issue 3583)
+    v.push((ag(AppearanceGroup::Theme), card(
+        p,
+        L::Folder,
+        t!("Boş klasörler için ayrı tema simgesi kullan"),
+        Some(t!("Açıkken, seçili tema klasöründeki icons\\folder-empty simgesi boş yerel klasörlerde kullanılır.")),
+        sw("theme-empty-folder-icon", p, s.theme_empty_folder_icon, |s, v| s.theme_empty_folder_icon = v),
+    )));
     v.push((ag(AppearanceGroup::Theme), link_row(p, "open-themes", L::FolderOpen, t!("Tema klasörlerini aç"), None, |_, _| {
         if let Some(d) = crate::themes::dir() {
             let _ = std::fs::create_dir_all(&d);
