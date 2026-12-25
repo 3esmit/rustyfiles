@@ -2219,18 +2219,60 @@ pub(crate) fn can_restore_win_e_session(prefs: &crate::settings::Settings) -> bo
     prefs.run_in_background && prefs.startup == crate::settings::StartupPref::Continue && !prefs.session_tabs.is_empty()
 }
 
-/// Only Win+E should inherit the explicit new-tab folder. Keep Explorer's
-/// Home/This PC choice as the fallback, and leave explicit shell paths alone.
-pub(crate) fn win_e_folder(msg: &str, prefs: &crate::settings::Settings) -> Option<Location> {
-    if msg.trim() != WIN_E_ARG { return None; }
-    startup_folder(prefs).map(Location::Path)
+/// Bounded cache of verified configured startup/new-tab folder paths so Win+E, startup, and
+/// Ctrl+T avoid blocking the UI thread on `is_dir()` or `is_network_path()`.
+#[derive(Debug, Default)]
+struct FolderCheckCache {
+    entries: std::collections::HashMap<PathBuf, bool>,
+    last_observed: Option<PathBuf>,
 }
 
-fn forwarded_launch(msg: &str, prefs: &crate::settings::Settings) -> (Location, Option<String>) {
-    win_e_folder(msg, prefs).map_or_else(|| parse_launch(msg), |folder| (folder, None))
+impl FolderCheckCache {
+    /// Returns the cached validity for `path`, if already probed off the UI thread.
+    fn get(&self, path: &Path) -> Option<bool> {
+        self.entries.get(path).copied()
+    }
+
+    /// Stores a background-probed validity result for `path`, keeping the cache bounded.
+    fn set(&mut self, path: PathBuf, valid: bool) {
+        if self.entries.len() >= 16 && !self.entries.contains_key(&path) {
+            self.entries.clear();
+        }
+        self.entries.insert(path, valid);
+    }
+
+    /// Returns `true` only when the configured startup folder changed to a new `Some` path,
+    /// preventing unrelated settings changes across open windows from re-probing sleeping drives.
+    fn claim_settings_probe(&mut self, candidate: Option<&Path>) -> bool {
+        if self.last_observed.as_deref() == candidate {
+            return false;
+        }
+        self.last_observed = candidate.map(Path::to_path_buf);
+        candidate.is_some()
+    }
 }
 
-pub(crate) fn startup_folder(prefs: &crate::settings::Settings) -> Option<PathBuf> {
+static STARTUP_FOLDER_CACHE: std::sync::OnceLock<std::sync::Mutex<FolderCheckCache>> = std::sync::OnceLock::new();
+
+fn cached_startup_folder(candidate: &Path) -> Option<bool> {
+    STARTUP_FOLDER_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).get(candidate)
+}
+
+fn store_startup_folder_check(candidate: PathBuf, valid: bool) {
+    STARTUP_FOLDER_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).set(candidate, valid);
+}
+
+fn claim_startup_folder_settings_probe(candidate: Option<&Path>) -> bool {
+    STARTUP_FOLDER_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).claim_settings_probe(candidate)
+}
+
+/// Returns whether a raw path string uses UNC prefix syntax (`\\...` or `//...`).
+fn is_unc_syntax(raw: &str) -> bool {
+    raw.starts_with(r"\\") || raw.starts_with("//")
+}
+
+/// Extracts the configured startup/Win+E local folder candidate without touching the filesystem.
+fn startup_folder_candidate(prefs: &crate::settings::Settings) -> Option<PathBuf> {
     use crate::settings::{NewTabOpens, StartupPref};
     let raw = match prefs.startup {
         StartupPref::NewTab if prefs.new_tab_opens == NewTabOpens::Folder => prefs.new_tab_folder.as_str(),
@@ -2240,17 +2282,64 @@ pub(crate) fn startup_folder(prefs: &crate::settings::Settings) -> Option<PathBu
         StartupPref::Pages if prefs.startup_pages.len() == 1 => prefs.startup_pages[0].as_str(),
         _ => return None,
     };
-    if raw.is_empty() || raw.starts_with(r"\\") || raw.starts_with("//") {
+    if raw.is_empty() || is_unc_syntax(raw) {
         return None;
     }
-    let p = PathBuf::from(raw);
-    if rf_win::drives::is_network_path(&p) || !p.is_dir() {
-        return None;
-    }
-    Some(p)
+    Some(PathBuf::from(raw))
 }
 
-fn launch_window_start(msg: &str, has_browser_window: bool, loc: Location, prefs: &crate::settings::Settings) -> WindowStart {
+/// Verifies off the UI thread that `p` is a local (non-network) existing directory.
+fn verify_local_folder(p: &Path) -> bool {
+    !rf_win::drives::is_network_path(p) && p.is_dir()
+}
+
+/// Returns whether an incoming launch message depends on the configured startup folder.
+fn needs_startup_folder_check(msg: &str) -> bool {
+    let trimmed = msg.trim();
+    if trimmed.is_empty() || trimmed == WIN_E_ARG {
+        return true;
+    }
+    if trimmed == WIN_E_PLACE {
+        return false;
+    }
+    parse_launch(msg).0 == Location::Home
+}
+
+/// Resolves an IPC launch message using an already-verified startup folder without filesystem I/O.
+fn forwarded_launch_with(msg: &str, startup_dir: Option<&Path>) -> (Location, Option<String>) {
+    if msg.trim() == WIN_E_ARG
+        && let Some(dir) = startup_dir
+    {
+        return (Location::Path(dir.to_path_buf()), None);
+    }
+    parse_launch(msg)
+}
+
+/// Only Win+E should inherit the explicit new-tab folder. Keep Explorer's
+/// Home/This PC choice as the fallback, and leave explicit shell paths alone.
+pub(crate) fn win_e_folder(msg: &str, prefs: &crate::settings::Settings) -> Option<Location> {
+    if msg.trim() != WIN_E_ARG { return None; }
+    startup_folder(prefs).map(Location::Path)
+}
+
+#[cfg(test)]
+fn forwarded_launch(msg: &str, prefs: &crate::settings::Settings) -> (Location, Option<String>) {
+    win_e_folder(msg, prefs).map_or_else(|| parse_launch(msg), |folder| (folder, None))
+}
+
+pub(crate) fn startup_folder(prefs: &crate::settings::Settings) -> Option<PathBuf> {
+    let p = startup_folder_candidate(prefs)?;
+    verify_local_folder(&p).then_some(p)
+}
+
+/// Chooses how a new window opens using an already-checked startup folder flag (no filesystem I/O).
+fn launch_window_start_with(
+    msg: &str,
+    has_browser_window: bool,
+    loc: Location,
+    prefs: &crate::settings::Settings,
+    has_startup_folder: bool,
+) -> WindowStart {
     if !has_browser_window {
         if msg.trim().is_empty() {
             return WindowStart::Default;
@@ -2263,10 +2352,15 @@ fn launch_window_start(msg: &str, has_browser_window: bool, loc: Location, prefs
         }
     }
     let trimmed = msg.trim();
-    if loc == Location::Home && trimmed != WIN_E_ARG && trimmed != WIN_E_PLACE && startup_folder(prefs).is_some() {
+    if loc == Location::Home && trimmed != WIN_E_ARG && trimmed != WIN_E_PLACE && has_startup_folder {
         return WindowStart::Default;
     }
     WindowStart::At(loc)
+}
+
+#[cfg(test)]
+fn launch_window_start(msg: &str, has_browser_window: bool, loc: Location, prefs: &crate::settings::Settings) -> WindowStart {
+    launch_window_start_with(msg, has_browser_window, loc, prefs, startup_folder(prefs).is_some())
 }
 
 /// A request that names no folder: a plain start (empty), Win+E and an explicit Home. With `reuse_window_on_launch` such a request
@@ -2288,80 +2382,142 @@ pub fn route_ipc(msg: String, cx: &mut App) {
     route_ipc_shown(msg, cx);
 }
 
+/// Time limit for probing a configured startup/Win+E folder before falling back to Home (matches `lib.rs`'s `is_dir_bounded` 2 s cap).
+const STARTUP_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Intermediate outcome of [`route_ipc_step`]: either handled immediately or awaiting a background folder probe.
+enum RouteStep {
+    Done(bool),
+    NeedsProbe { msg: String, ours: bool, candidate: PathBuf },
+}
+
+/// Runs [`verify_local_folder`] off the UI thread with a [`STARTUP_PROBE_LIMIT`] cap so a sleeping drive cannot stall a launch.
+/// On timeout, returns `false` (falling back to Home) while letting the detached probe populate the cache once the drive answers.
+async fn probe_startup_folder_bounded(candidate: PathBuf, cx: &mut AsyncApp) -> bool {
+    let probe = candidate.clone();
+    let probe_task = cx.background_spawn(async move {
+        let ok = verify_local_folder(&probe);
+        store_startup_folder_check(probe, ok);
+        ok
+    });
+    let timeout = cx.background_executor().timer(STARTUP_PROBE_LIMIT);
+    match futures::future::select(probe_task, timeout).await {
+        futures::future::Either::Left((ok, _)) => ok,
+        futures::future::Either::Right((_, pending)) => {
+            pending.detach();
+            false
+        }
+    }
+}
+
 /// [`route_ipc`], saying whether the request is taken care of: false only when it needed a window and none could be made. The
 /// launch of a second process waits for this answer (see `rf_win::handover`) and shows the folder itself on false.
 pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
+    match route_ipc_step(msg, cx) {
+        RouteStep::Done(shown) => shown,
+        RouteStep::NeedsProbe { msg, ours, candidate } => {
+            cx.spawn(async move |cx| {
+                let valid = probe_startup_folder_bounded(candidate.clone(), cx).await;
+                cx.update(|cx| {
+                    route_ipc_with_startup_folder(msg, ours, valid.then_some(candidate), cx);
+                });
+            })
+            .detach();
+            true
+        }
+    }
+}
+
+/// Routes a handover launch request, invoking `done(shown, cx)` once the tab or window actually exists without blocking later
+/// launch messages in `launch_rx` behind a cold startup-folder probe.
+pub fn route_ipc_with_ack(msg: String, cx: &mut App, done: impl FnOnce(bool, &mut App) + 'static) {
+    match route_ipc_step(msg, cx) {
+        RouteStep::Done(shown) => done(shown, cx),
+        RouteStep::NeedsProbe { msg, ours, candidate } => {
+            cx.spawn(async move |cx| {
+                let valid = probe_startup_folder_bounded(candidate.clone(), cx).await;
+                cx.update(|cx| {
+                    let shown = route_ipc_with_startup_folder(msg, ours, valid.then_some(candidate), cx);
+                    done(shown, cx);
+                });
+            })
+            .detach();
+        }
+    }
+}
+
+fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
     // the dock's "Çıkış" (issue 410)
     if msg.trim() == crate::search_pipe::QUIT_MSG {
         cx.defer(crate::background::quit_all);
-        return true;
+        return RouteStep::Done(true);
     }
     // the dock's file search asks this app over the pipe (the dock does not hold the name index), and a window-less start greets it
     if crate::search_pipe::handle_private(&msg, cx.global::<crate::settings::Settings>().name_index) {
-        return true;
+        return RouteStep::Done(true);
     }
     // a setting changed from the dock's right-click menu: the open Settings window shows it (issue 2717)
     if let Some(m) = crate::dock::control::MenuSettings::decode(&msg) {
         if crate::dock::control::MenuSettings::of(cx.global::<crate::settings::Settings>()) != m {
             crate::settings::update(cx, move |s| m.apply(s));
         }
-        return true;
+        return RouteStep::Done(true);
     }
     if let Some(pipe) = msg.strip_prefix(crate::picker::PICK_PREFIX) {
         crate::picker::begin(pipe.to_string(), cx);
-        return true;
+        return RouteStep::Done(true);
     }
     match crate::look::ipc::ToApp::decode(&msg) {
         Some(crate::look::ipc::ToApp::LookClosed) => {
             crate::folder_view::QUICK_LOOK_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
             *LOOK_FOLLOWED.lock().unwrap() = None;
             crate::quick_search::preview_closed(cx);
-            return true;
+            return RouteStep::Done(true);
         }
         Some(crate::look::ipc::ToApp::Step(forward)) => {
             step_quick_look(forward, cx);
-            return true;
+            return RouteStep::Done(true);
         }
         Some(crate::look::ipc::ToApp::Delete(shown, permanently)) => {
             delete_from_quick_look(shown, permanently, cx);
-            return true;
+            return RouteStep::Done(true);
         }
         Some(crate::look::ipc::ToApp::OpenSettings) => {
             crate::settings_view::open_page(crate::settings_view::Page::Look, cx);
-            return show_settings(cx);
+            return RouteStep::Done(show_settings(cx));
         }
         None => {}
     }
     // `rustyfiles --settings=<page>` while rustyfiles runs (the Dock's "Dock settings", its control centre)
     if let Some(page) = msg.strip_prefix(crate::settings_view::OPEN_PAGE_PREFIX) {
         crate::settings_view::open_link(page.trim(), cx);
-        return show_settings(cx);
+        return RouteStep::Done(show_settings(cx));
     }
     if let Some(file) = msg.strip_prefix(SELECT_HERE_PREFIX) {
         if !select_in_open_folder(std::path::Path::new(file), cx) {
-            return route_ipc_shown(format!("{SELECT_PREFIX}{file}"), cx);
+            return route_ipc_step(format!("{SELECT_PREFIX}{file}"), cx);
         }
-        return true;
+        return RouteStep::Done(true);
     }
     if msg.trim() == rf_win::jumplist::NEW_WINDOW_ARG {
         let start = untargeted_launch_tab(cx.global::<crate::settings::Settings>());
-        return crate::open_main_window_made(Some(start), None, None, cx);
+        return RouteStep::Done(crate::open_main_window_made(Some(start), None, None, cx));
     }
     if msg.trim() == crate::downloads_view::LAUNCH_ARG {
         if !cx.global::<crate::settings::Settings>().hd_downloads_in_tab && crate::hyperdownload::open_window(Vec::new(), cx) {
-            return true;
+            return RouteStep::Done(true);
         }
         crate::downloads_view::open_window(cx);
-        return true;
+        return RouteStep::Done(true);
     }
     if msg.trim() == crate::quick_search::LAUNCH_ARG {
         crate::quick_search::toggle(cx);
-        return true;
+        return RouteStep::Done(true);
     }
     // a download the browser handed to HyperDownload: a card of the Status Center
     if let Some(gid) = msg.trim().strip_prefix(crate::hyperdownload::FOLLOW_PREFIX) {
         crate::hyperdownload::follow(gid.to_string(), cx);
-        return true;
+        return RouteStep::Done(true);
     }
     crate::shell::desktop::open::mark("main: the line to open a place arrived");
     let (msg, ours) = match msg.strip_prefix(SELECT_TAB_PREFIX) {
@@ -2371,12 +2527,31 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
     // Settings → `reuse_window_on_launch`: a start with no folder only brings the open window forward, no new tab
     if names_no_folder_for(&msg, cx.global::<crate::settings::Settings>().this_pc_opens_home) && !ours && cx.global::<crate::settings::Settings>().reuse_window_on_launch && bring_forward_open_window(cx) {
         crate::shell::desktop::open::mark("main: the open window was brought forward, no tab");
-        return true;
+        return RouteStep::Done(true);
     }
+    if needs_startup_folder_check(&msg)
+        && let Some(candidate) = startup_folder_candidate(cx.global::<crate::settings::Settings>())
+    {
+        if let Some(valid) = cached_startup_folder(&candidate) {
+            let refresh = candidate.clone();
+            cx.background_spawn(async move {
+                let ok = verify_local_folder(&refresh);
+                store_startup_folder_check(refresh, ok);
+            })
+            .detach();
+            return RouteStep::Done(route_ipc_with_startup_folder(msg, ours, valid.then_some(candidate), cx));
+        }
+        return RouteStep::NeedsProbe { msg, ours, candidate };
+    }
+    RouteStep::Done(route_ipc_with_startup_folder(msg, ours, None, cx))
+}
+
+/// Finishes IPC launch routing using an already-resolved startup folder (zero UI-thread filesystem I/O).
+fn route_ipc_with_startup_folder(msg: String, ours: bool, startup_dir: Option<PathBuf>, cx: &mut App) -> bool {
     let (loc, select) = if msg.trim().is_empty() {
         (untargeted_launch_tab(cx.global::<crate::settings::Settings>()), None)
     } else {
-        forwarded_launch(&msg, cx.global::<crate::settings::Settings>())
+        forwarded_launch_with(&msg, startup_dir.as_deref())
     };
     // the folder is read while its window or tab is made: the view takes the reading over (launch_prefetch)
     if let Location::Path(p) = &loc {
@@ -2425,7 +2600,7 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
         }
     }
     *START_SELECT.lock().unwrap() = select;
-    let start = launch_window_start(&msg, has_browser_window(cx), loc, cx.global::<crate::settings::Settings>());
+    let start = launch_window_start_with(&msg, has_browser_window(cx), loc, cx.global::<crate::settings::Settings>(), startup_dir.is_some());
     // (a new window comes to the front the same way: issue 379)
     let made = crate::open_main_window_in_front_with_start(start, None, cx).is_some();
     crate::shell::desktop::open::mark("main: a new window was made for the place");
@@ -2798,9 +2973,26 @@ impl Workspace {
             cx.spawn_in(window, async move |this, cx| {
                 use futures::StreamExt;
                 while let Some(msg) = rx.next().await {
+                    let candidate = cx
+                        .update(|_, cx| {
+                            (msg.trim() == WIN_E_ARG)
+                                .then(|| startup_folder_candidate(cx.global::<crate::settings::Settings>()))
+                                .flatten()
+                        })
+                        .ok()
+                        .flatten();
+                    let startup_dir = match candidate {
+                        Some(path) => {
+                            let probe = path.clone();
+                            let valid = cx.background_spawn(async move { verify_local_folder(&probe) }).await;
+                            store_startup_folder_check(path.clone(), valid);
+                            valid.then_some(path)
+                        }
+                        None => None,
+                    };
                     let ok = this
                         .update_in(cx, |ws, window, cx| {
-                            let (loc, select) = forwarded_launch(&msg, cx.global::<crate::settings::Settings>());
+                            let (loc, select) = forwarded_launch_with(&msg, startup_dir.as_deref());
                             ws.open_tab_selecting(loc, select, window, cx);
                             window.activate_window();
                         })
@@ -3031,6 +3223,16 @@ impl Workspace {
                 }
             }
             this.sidebar_open = s.sidebar_open;
+            let candidate = startup_folder_candidate(s);
+            if claim_startup_folder_settings_probe(candidate.as_deref())
+                && let Some(candidate) = candidate
+            {
+                cx.background_spawn(async move {
+                    let valid = verify_local_folder(&candidate);
+                    store_startup_folder_check(candidate, valid);
+                })
+                .detach();
+            }
             cx.notify();
         })
         .detach();
@@ -3276,7 +3478,51 @@ impl Workspace {
                 }
                 this.activate(0, window, cx);
             }
-            (None, None) => this.open_tab(startup_folder(&prefs).map(Location::Path).unwrap_or(Location::Home), window, cx),
+            (None, None) => match startup_folder_candidate(&prefs) {
+                Some(candidate) => {
+                    claim_startup_folder_settings_probe(Some(&candidate));
+                    match cached_startup_folder(&candidate) {
+                        Some(valid) => {
+                            let loc = if valid { Location::Path(candidate.clone()) } else { Location::Home };
+                            this.open_tab(loc, window, cx);
+                            cx.background_spawn(async move {
+                                let ok = verify_local_folder(&candidate);
+                                store_startup_folder_check(candidate, ok);
+                            })
+                            .detach();
+                        }
+                        None => {
+                            this.open_tab(Location::Home, window, cx);
+                            let initial = this.tabs.first().map(|t| t.left.clone());
+                            cx.spawn_in(window, async move |ws, cx| {
+                                let probe = candidate.clone();
+                                let valid = cx.background_spawn(async move { verify_local_folder(&probe) }).await;
+                                store_startup_folder_check(candidate.clone(), valid);
+                                if !valid {
+                                    return;
+                                }
+                                let _ = ws.update_in(cx, |ws, _window, cx| {
+                                    let Some(initial) = initial else { return };
+                                    if ws.tabs.len() == 1
+                                        && ws.tabs[0].left == initial
+                                        && ws.tabs[0].right.is_none()
+                                        && *initial.read(cx).location() == Location::Home
+                                        && !initial.read(cx).history.can_back()
+                                        && !initial.read(cx).history.can_forward()
+                                    {
+                                        initial.update(cx, |v, cx| {
+                                            v.open_place(Location::Path(candidate), cx);
+                                            v.history = rf_core::History::new(v.location().clone());
+                                        });
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                    }
+                }
+                None => this.open_tab(Location::Home, window, cx),
+            },
         }
         if let Some(loc) = extra_tab {
             // The place Win+E asks for may be one of the restored tabs already (the session saved when the window last closed has the
@@ -4418,12 +4664,27 @@ impl Workspace {
     fn open_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = cx.global::<crate::settings::Settings>();
         let current = s.new_tab_opens == crate::settings::NewTabOpens::Current;
-        // a folder of the user's own (while it is there; else Home)
-        let own = (s.new_tab_opens == crate::settings::NewTabOpens::Folder && !s.new_tab_folder.is_empty())
-            .then(|| PathBuf::from(&s.new_tab_folder))
-            .filter(|p| p.is_dir());
         let front = self.tabs.get(self.active).map(|t| t.view().read(cx).location().clone());
-        let start = own.map(Location::Path).unwrap_or_else(|| new_tab_start(current, front));
+        let raw = (s.new_tab_opens == crate::settings::NewTabOpens::Folder && !s.new_tab_folder.is_empty()).then(|| s.new_tab_folder.clone());
+        let Some(raw) = raw else {
+            self.finish_open_new_tab(new_tab_start(current, front), current, window, cx);
+            return;
+        };
+        // Probe the configured folder off the UI thread with `is_dir()` so network shares and mapped drives keep working.
+        let candidate = PathBuf::from(raw);
+        cx.spawn_in(window, async move |this, cx| {
+            let probe = candidate.clone();
+            let valid = cx.background_spawn(async move { probe.is_dir() }).await;
+            let start = if valid { Location::Path(candidate) } else { new_tab_start(false, front) };
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.finish_open_new_tab(start, false, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Opens (or reuses) a new tab at `start` after any configured folder probe has completed.
+    fn finish_open_new_tab(&mut self, start: Location, current: bool, window: &mut Window, cx: &mut Context<Self>) {
         let there = {
             let s = cx.global::<crate::settings::Settings>();
             // (not with "the current folder": the tab in front shows it, and no tab would ever open)
@@ -14696,6 +14957,55 @@ mod launch_tests {
         assert_eq!(startup_folder(&prefs), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_folder_helpers_reject_unc_and_cache_verified_results() {
+        use super::{
+            FolderCheckCache, WIN_E_ARG, WIN_E_PLACE, WindowStart, forwarded_launch_with, is_unc_syntax, launch_window_start_with,
+            needs_startup_folder_check, startup_folder_candidate,
+        };
+        use crate::settings::{NewTabOpens, Settings, StartupPref};
+
+        assert!(is_unc_syntax(r"\\server\share"));
+        assert!(is_unc_syntax("//server/share"));
+        assert!(!is_unc_syntax(r"C:\Users"));
+
+        let mut prefs = Settings::default();
+        prefs.startup = StartupPref::NewTab;
+        prefs.new_tab_opens = NewTabOpens::Folder;
+        prefs.new_tab_folder = r"\\offline-host\share".into();
+        assert_eq!(startup_folder_candidate(&prefs), None);
+
+        prefs.new_tab_folder = r"C:\LocalFolder".into();
+        assert_eq!(startup_folder_candidate(&prefs), Some(PathBuf::from(r"C:\LocalFolder")));
+
+        assert!(needs_startup_folder_check(""));
+        assert!(needs_startup_folder_check(WIN_E_ARG));
+        assert!(needs_startup_folder_check(rf_core::history::HOME_SHELL_PARSING));
+        assert!(!needs_startup_folder_check(WIN_E_PLACE));
+        assert!(!needs_startup_folder_check(r"C:\Docs"));
+
+        let resolved = PathBuf::from(r"C:\LocalFolder");
+        assert_eq!(forwarded_launch_with(WIN_E_ARG, Some(&resolved)), (Location::Path(resolved.clone()), None));
+        assert_eq!(launch_window_start_with("", true, Location::Home, &prefs, true), WindowStart::Default);
+        assert_eq!(launch_window_start_with("", true, Location::Home, &prefs, false), WindowStart::At(Location::Home));
+
+        let mut cache = FolderCheckCache::default();
+        assert_eq!(cache.get(&resolved), None);
+        cache.set(resolved.clone(), true);
+        assert_eq!(cache.get(&resolved), Some(true));
+        cache.set(resolved.clone(), false);
+        assert_eq!(cache.get(&resolved), Some(false));
+
+        // Settings-triggered probes fire only when the configured startup folder changes.
+        assert!(cache.claim_settings_probe(Some(&resolved)));
+        assert!(!cache.claim_settings_probe(Some(&resolved)));
+        let other = PathBuf::from(r"C:\OtherFolder");
+        assert!(cache.claim_settings_probe(Some(&other)));
+        assert!(!cache.claim_settings_probe(Some(&other)));
+        assert!(!cache.claim_settings_probe(None));
+        assert!(cache.claim_settings_probe(Some(&other)));
     }
 }
 
