@@ -1742,6 +1742,9 @@ pub struct Settings {
     pub seasonal_reset_done: bool,
     pub show_toolbar: bool,
     pub show_statusbar: bool,
+    /// Leave the " - rustyfiles" ending off the window title, so the taskbar and Alt+Tab show only the
+    /// folder (or custom tab) name, the way File Explorer does (issue 5661). Off by default.
+    pub hide_app_name_in_title: bool,
     /// Show the combined duration of selected video/audio files in the status bar. Off by default.
     pub statusbar_media_duration: bool,
 
@@ -2840,6 +2843,7 @@ impl Default for Settings {
             seasonal_reset_done: false,
             show_toolbar: true,
             show_statusbar: true,
+            hide_app_name_in_title: false,
             statusbar_media_duration: false,
             sync_layout: false,
             default_sort: rf_core::SortKey::Name,

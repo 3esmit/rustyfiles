@@ -12665,7 +12665,7 @@ impl Render for Workspace {
         // as Windows' own titles have ("Downloads - File Explorer"); the em dash was the odd one out on the taskbar
         // and in Alt+Tab (discussion 861, issue #4851).
         let folder_title = self.active_tab().read(cx).title(cx);
-        let title = window_title_for(self.tabs[self.active].name.as_deref(), &folder_title);
+        let title = window_title_for(self.tabs[self.active].name.as_deref(), &folder_title, cx.global::<crate::settings::Settings>().hide_app_name_in_title);
         if title != self.last_title {
             window.set_window_title(&title);
             self.last_title = title;
@@ -14558,9 +14558,11 @@ mod pinned_tab_tests {
 
 /// Formats the OS window / taskbar title for the active tab, keeping a user-assigned custom tab name
 /// stable across dual-pane switches instead of reverting to the focused pane's folder title (issue #4851).
-fn window_title_for(custom_name: Option<&str>, active_folder_title: &str) -> String {
+fn window_title_for(custom_name: Option<&str>, active_folder_title: &str, hide_app_name: bool) -> String {
     let label = custom_name.map(str::trim).filter(|n| !n.is_empty()).unwrap_or(active_folder_title);
-    format!("{label} - rustyfiles")
+    // The ending takes taskbar and Alt+Tab space and the icon already says which program it is, so it
+    // can be left off entirely (issue 5661).
+    if hide_app_name { label.to_string() } else { format!("{label} - rustyfiles") }
 }
 
 #[cfg(test)]
@@ -14582,11 +14584,15 @@ mod named_session_tests {
 
     #[test]
     fn window_title_keeps_custom_tab_name_across_dual_pane_switches() {
-        assert_eq!(window_title_for(Some("test1"), "Downloads"), "test1 - rustyfiles");
-        assert_eq!(window_title_for(Some("test1"), "Documents"), "test1 - rustyfiles");
-        assert_eq!(window_title_for(Some("  test1  "), "Documents"), "test1 - rustyfiles");
-        assert_eq!(window_title_for(None, "Downloads"), "Downloads - rustyfiles");
-        assert_eq!(window_title_for(Some("   "), "Downloads"), "Downloads - rustyfiles");
+        assert_eq!(window_title_for(Some("test1"), "Downloads", false), "test1 - rustyfiles");
+        assert_eq!(window_title_for(Some("test1"), "Documents", false), "test1 - rustyfiles");
+        assert_eq!(window_title_for(Some("  test1  "), "Documents", false), "test1 - rustyfiles");
+        assert_eq!(window_title_for(None, "Downloads", false), "Downloads - rustyfiles");
+        assert_eq!(window_title_for(Some("   "), "Downloads", false), "Downloads - rustyfiles");
+        // With the ending hidden (issue 5661) only the label is left, custom name or folder alike.
+        assert_eq!(window_title_for(Some("test1"), "Downloads", true), "test1");
+        assert_eq!(window_title_for(None, "Downloads", true), "Downloads");
+        assert_eq!(window_title_for(Some("   "), "Downloads", true), "Downloads");
     }
 
     #[test]

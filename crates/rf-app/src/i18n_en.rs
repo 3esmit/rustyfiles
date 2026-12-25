@@ -1425,6 +1425,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Inal Sans (önerilen)", "Inal Sans (recommended)"),
     ("Araç çubuğunu göster (Ctrl+Shift+B)", "Show the toolbar (Ctrl+Shift+B)"),
     ("Durum çubuğunu göster", "Show status bar"),
+    ("Pencere başlığında \" - rustyfiles\" gizle", "Hide \" - rustyfiles\" in window titles"),
+    ("Görev çubuğu ve Alt+Tab'da yalnızca klasör adı görünür", "The taskbar and Alt+Tab show only the folder name"),
     ("Durum çubuğunda toplam medya süresi", "Total media duration in the status bar"),
     ("Video veya ses dosyaları seçildiğinde durum çubuğunda toplam süreyi gösterir", "Shows the combined duration in the status bar when video or audio files are selected"),
     ("Kenar çubuğu bölümleri", "Sidebar sections"),
