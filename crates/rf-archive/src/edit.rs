@@ -70,7 +70,7 @@ fn join(dir: &str, name: &str) -> String {
 /// Adds files / folders from disk under `inner_dir` (`/` separated path inside the archive,
 /// `""` = root). A top-level name that already exists inside `inner_dir` becomes `name (2).ext`
 /// (folders: `name (2)`); the archive itself is never added to itself. Symlinks / junctions are
-/// skipped like in [`crate::compress`]. See the module docs for the per-format behaviour.
+/// treated like in [`crate::compress`]. See the module docs for the per-format behaviour.
 pub fn add(
     archive: &Path,
     sources: &[PathBuf],
@@ -349,7 +349,7 @@ pub fn create_dir(
     ));
     fs::create_dir_all(&scratch)?;
     let mtime = fs::metadata(&scratch).and_then(|m| m.modified()).ok();
-    let item = Item { path: scratch.clone(), name: full, is_dir: true, size: 0, mtime };
+    let item = Item { path: scratch.clone(), name: full, is_dir: true, size: 0, mtime, mode: 0 };
     let res = rewrite(archive, opts, &|_| false, &|_| None, vec![item], progress, cancelled);
     let _ = fs::remove_dir(&scratch);
     let info = res?;
