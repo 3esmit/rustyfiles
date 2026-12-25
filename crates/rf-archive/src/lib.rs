@@ -64,6 +64,7 @@ pub use zip::ZipArchive;
 pub use zip::{ZipWriter, write::SimpleFileOptions};
 mod pardeflate;
 mod parwrite;
+mod zone;
 mod rar;
 mod volume;
 mod winrar;
@@ -176,6 +177,8 @@ pub enum Place {
 thread_local! {
     /// [`Options::max_bytes`] of the extraction running on this thread (the writers read it where the options do not reach).
     static MAX_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+    /// The downloaded mark of the archive being extracted, for this extraction's writers (see [`zone`]).
+    static MARK: std::cell::RefCell<zone::Mark> = const { std::cell::RefCell::new(None) };
 }
 
 /// The error an extraction stops with when it writes more than [`Options::max_bytes`].
@@ -989,6 +992,7 @@ struct Extractor<'a> {
     /// [`Options::max_bytes`], and what the finished members wrote.
     max: u64,
     written_all: u64,
+    mark: zone::Mark,
     /// A folder of the archive whose name was taken in the destination by a link, and the free name it is made under instead (both
     /// relative to `dest`): see [`Extractor::unlinked`].
     relinked: std::collections::HashMap<PathBuf, PathBuf>,
@@ -1015,6 +1019,7 @@ impl<'a> Extractor<'a> {
             read_failed: false,
             only: Only::default(),
             max: MAX_BYTES.with(|m| m.get()),
+            mark: MARK.with(|m| m.borrow().clone()),
             written_all: 0,
             relinked: std::collections::HashMap::new(),
         }
@@ -1121,6 +1126,7 @@ impl<'a> Extractor<'a> {
             }
             w.flush()?;
             drop(w);
+            zone::put(&self.mark, &target);
             if let Some(t) = mtime {
                 timeconv::set_created(&file, t);
                 let _ = file.set_modified(t);
@@ -1169,13 +1175,14 @@ pub fn extract_with(
     let kind = kind_of(archive).with_context(|| crate::tr::tr("Desteklenmeyen arşiv türü: {path}").replace("{path}", &archive.display().to_string()))?;
     fs::create_dir_all(dest_dir).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &dest_dir.display().to_string()))?;
     // the limit for this extraction's writers, put back however it ends
-    struct Limit(u64);
+    struct Limit(u64, zone::Mark);
     impl Drop for Limit {
         fn drop(&mut self) {
             MAX_BYTES.with(|m| m.set(self.0));
+            MARK.with(|m| m.replace(self.1.take()));
         }
     }
-    let _limit = Limit(MAX_BYTES.with(|m| m.replace(opts.max_bytes.unwrap_or(u64::MAX))));
+    let _limit = Limit(MAX_BYTES.with(|m| m.replace(opts.max_bytes.unwrap_or(u64::MAX))), MARK.with(|m| m.replace(zone::of(archive, dest_dir))));
     match kind {
         Kind::Zip => extract_zip(archive, dest_dir, opts, progress, cancelled),
         Kind::SevenZ => extract_7z(archive, dest_dir, opts, progress, cancelled),
