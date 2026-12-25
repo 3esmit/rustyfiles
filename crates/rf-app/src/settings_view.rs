@@ -4887,6 +4887,24 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         )),
         (ag(AppearanceGroup::Files), card(
             p,
+            L::Rows3,
+            t!("Kılavuz çizgileri"),
+            Some(t!("Ayrıntılar görünümünde satırların ve sütunların arasına ince çizgiler çizer. Her klasörde geçerlidir.")),
+            dropdown(
+                "grid-lines",
+                p,
+                s.grid_lines,
+                vec![
+                    (crate::settings::GridLines::Off, t!("Yok").into()),
+                    (crate::settings::GridLines::Horizontal, t!("Yatay").into()),
+                    (crate::settings::GridLines::Vertical, t!("Dikey").into()),
+                    (crate::settings::GridLines::Both, t!("İkisi de").into()),
+                ],
+                |s, v| s.grid_lines = v,
+            ),
+        )),
+        (ag(AppearanceGroup::Files), card(
+            p,
             L::HardDrive,
             t!("Boyut sütununun birimi"),
             Some(t!("Ayrıntılar görünümünde bütün boyutlar aynı birimle yazılır, böylece kolayca karşılaştırılır. Otomatikte her boyut kendine uygun birimle yazılır.")),

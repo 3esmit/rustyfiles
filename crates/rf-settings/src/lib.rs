@@ -1710,6 +1710,9 @@ pub struct Settings {
     /// rows next to each other are told apart.
     #[serde(default)]
     pub alternating_rows: bool,
+    /// Thin lines between the rows and columns of Details, in every folder (issue 3063). None by default.
+    #[serde(default)]
+    pub grid_lines: GridLines,
     /// The unit of the Size column in Details (issue 5810: files side by side in KB, MB and GB are hard to compare). Automatic: each
     /// size has the unit that suits it, as everywhere else.
     #[serde(default)]
@@ -2749,6 +2752,29 @@ pub enum LastTabClose {
     Home,
 }
 
+/// Settings -> Files: the grid lines of Details (issue 3063).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GridLines {
+    #[default]
+    Off,
+    Horizontal,
+    Vertical,
+    Both,
+}
+
+impl GridLines {
+    /// A line under each row.
+    pub fn rows(self) -> bool {
+        matches!(self, Self::Horizontal | Self::Both)
+    }
+
+    /// A line after each column.
+    pub fn columns(self) -> bool {
+        matches!(self, Self::Vertical | Self::Both)
+    }
+}
+
 /// Settings -> Files: the unit of the Size column in Details (issue 5810).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -2999,6 +3025,7 @@ impl Default for Settings {
             command_bar_height: 0,
             compact_items: false,
             alternating_rows: false,
+            grid_lines: GridLines::Off,
             size_column_unit: SizeUnit::Auto,
             selection_accent: 0,
             scroll_past_end: false,
