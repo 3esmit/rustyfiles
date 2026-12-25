@@ -86,12 +86,16 @@ pub fn parse(text: &str) -> Vec<Event> {
     let mut events = Vec::new();
     let mut moved: Vec<(String, When)> = Vec::new();
     let mut cur: Option<Draft> = None;
+    // the part of an event being passed over, by name: a reminder (VALARM) has a SUMMARY, a UID and a DURATION of its own, which
+    // took the event's place (a reminder by mail named its event "Alarm notification")
+    let mut inner: Option<String> = None;
     for line in unfold(text) {
         let Some((name, params, value)) = split_property(&line) else { continue };
         match (name.as_str(), &mut cur) {
             ("BEGIN", None) if value.eq_ignore_ascii_case("VEVENT") => cur = Some(Draft::default()),
             ("END", Some(_)) if value.eq_ignore_ascii_case("VEVENT") => {
                 let d = cur.take().unwrap_or_default();
+                inner = None;
                 if d.cancelled {
                     // a cancelled occurrence of a series: that day goes
                     if let Some(day) = d.recurrence_id {
@@ -115,6 +119,9 @@ pub fn parse(text: &str) -> Vec<Event> {
                     });
                 }
             }
+            ("END", Some(_)) if inner.as_ref().is_some_and(|part| value.eq_ignore_ascii_case(part)) => inner = None,
+            (_, Some(_)) if inner.is_some() => {}
+            ("BEGIN", Some(_)) if !value.eq_ignore_ascii_case("VEVENT") => inner = Some(value),
             (_, Some(d)) => d.take(&name, &params, &value),
             _ => {}
         }
@@ -473,6 +480,21 @@ BEGIN:VEVENT\nUID:w\nSUMMARY:Choir (moved)\nRECURRENCE-ID:20261204T020000Z\nDTST
         // the 2nd left out, the 3rd moved to the 10th, and the 5th the last (UNTIL is 23:59:59 that evening)
         assert_eq!(of("Choir"), [d(2026, 12, 1), d(2026, 12, 4), d(2026, 12, 5)]);
         assert_eq!(of("Choir (moved)"), [d(2026, 12, 10)]);
+    }
+
+    #[test]
+    fn a_reminder_in_an_event_leaves_the_events_own_texts() {
+        // a reminder by mail has to have a SUMMARY (RFC 5545, 3.6.6); others carry a UID, and a DURATION for how long they repeat
+        let text = "BEGIN:VEVENT\nUID:g\nSUMMARY:Dentist\nDTSTART;VALUE=DATE:20261201\nRRULE:FREQ=WEEKLY;COUNT=3\n\
+BEGIN:VALARM\nACTION:EMAIL\nUID:reminder-1\nSUMMARY:Alarm notification\nDESCRIPTION:This is an event reminder\nTRIGGER:-P1D\nREPEAT:2\nDURATION:P2D\nEND:VALARM\n\
+LOCATION:Erzincan\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:g\nSUMMARY:Dentist (moved)\nRECURRENCE-ID;VALUE=DATE:20261208\nDTSTART;VALUE=DATE:20261209\nEND:VEVENT\n";
+        let dec = occurrences(&parse(text), d(2026, 12, 1), d(2026, 12, 31), 0);
+        let got: Vec<(NaiveDate, &str, &str)> = dec.iter().map(|o| (o.day, o.summary.as_str(), o.location.as_str())).collect();
+        assert_eq!(got, [(d(2026, 12, 1), "Dentist", "Erzincan"), (d(2026, 12, 9), "Dentist (moved)", ""), (d(2026, 12, 15), "Dentist", "Erzincan")]);
+        // a reminder that is never closed ends with its event
+        let two = parse("BEGIN:VEVENT\nSUMMARY:a\nDTSTART:20261201T090000\nBEGIN:VALARM\nSUMMARY:x\nEND:VEVENT\nBEGIN:VEVENT\nSUMMARY:b\nDTSTART:20261202T090000\nEND:VEVENT\n");
+        assert_eq!(two.iter().map(|e| e.summary.as_str()).collect::<Vec<_>>(), ["a", "b"]);
     }
 
     /// A real calendar file named by RF_ICS_FILE (a published calendar saved to disk): every event read, the days of its first year
