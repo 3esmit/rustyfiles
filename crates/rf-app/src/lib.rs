@@ -2179,12 +2179,15 @@ pub fn main() {
             use futures::StreamExt;
             while let Some((msg, ack)) = launch_rx.next().await {
                 rf_win::handover::trace("first: acting on a request");
-                let shown = cx.update(|cx| workspace::route_ipc_shown(msg, cx));
-                // (no window could be made: the second launch is told, and shows the folder itself)
-                let quit_held_back = if shown { ack.done() } else { ack.refuse() };
-                if quit_held_back {
-                    cx.update(|cx| last_window::settle(cx, switcher_preview));
-                }
+                cx.update(|cx| {
+                    workspace::route_ipc_with_ack(msg, cx, move |shown, cx| {
+                        // (no window could be made: the second launch is told, and shows the folder itself)
+                        let quit_held_back = if shown { ack.done() } else { ack.refuse() };
+                        if quit_held_back {
+                            last_window::settle(cx, switcher_preview);
+                        }
+                    });
+                });
             }
         })
         .detach();
