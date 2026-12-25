@@ -4,10 +4,13 @@
 //! WHY ITS OWN PROCESS. The release profile aborts on a panic, and a graphics driver can crash outright: whichever of them happens
 //! while a file is decoded ends only this process, and the file manager shows the shell's thumbnail for that file.
 //!
-//! WHAT IT CAN DO. Only what its parent asks on stdin, one request after another: read the named video (read only), answer on stdout.
+//! It also asks the shell for the picture of a folder or a PDF, so that another program's thumbnail provider is loaded here and not into
+//! the file manager (issue 5483).
+//!
+//! WHAT IT CAN DO. Only what its parent asks on stdin, one request after another: read the named file (read only), answer on stdout.
 //! It writes no file, opens no window, makes no connection, and logs nothing (stdout is the protocol). Nobody else can talk to it: its
 //! stdin and stdout are the anonymous pipes of the process that started it. It still looks at what it is asked: an absolute path of a
-//! file (not a device or a pipe) with the extension of a container it reads, and a size within limits.
+//! file (not a device or a pipe) with the extension of a container it reads, of a PDF or of a folder, and a size within limits.
 //!
 //! LIFETIME. It keeps its GPU device and compiled shaders between requests (the point of a helper over a process per file). It ends
 //! when stdin closes or holds a request it cannot read (the reading thread ends the process even while a decode hangs), and after
@@ -82,6 +85,7 @@ pub fn run() -> i32 {
         let size = size.clamp(16, 1024);
         let work = || match place {
             Some(place) => frame(&mut converters, &mut held, &path, size, place),
+            None if crate::video_thumb::is_for_shell(&path) => rf_win::thumbs::shell_picture_here(&path, size),
             None => make(&mut converters, &path, size),
         };
         let pic = if allowed(&path) { std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or(None) } else { None };
@@ -91,13 +95,15 @@ pub fn run() -> i32 {
     }
 }
 
-/// What the helper agrees to open: a file (not a device name or a pipe) given by a full path, of a container it reads.
+/// What the helper agrees to open: a file (not a device name or a pipe) given by a full path, of a container it reads, or what it asks
+/// the shell about.
 fn allowed(path: &Path) -> bool {
+    let for_shell = crate::video_thumb::is_for_shell(path);
     path.is_absolute()
-        && crate::video_thumb::is_video_file(path)
+        && (for_shell || crate::video_thumb::is_video_file(path))
         && !path.to_string_lossy().starts_with(r"\\.\")
         && !path.to_string_lossy().starts_with(r"\\?\GLOBALROOT")
-        && std::fs::metadata(path).is_ok_and(|m| m.is_file())
+        && std::fs::metadata(path).is_ok_and(|m| m.is_file() || for_shell)
 }
 
 /// Opens the file, decodes its first picture and makes the thumbnail on the GPU.
@@ -270,7 +276,7 @@ mod tests {
         assert!(!is_empty_green(&[]), "nothing to look at is not green");
     }
 
-    /// The helper opens full paths of real video files only.
+    /// The helper opens full paths of real video files, and asks the shell about folders and PDFs, only.
     #[test]
     fn the_helper_refuses_what_is_not_a_file_of_a_container_it_reads() {
         let dir = std::env::temp_dir().join(format!("rf-video-helper-{}", std::process::id()));
@@ -279,7 +285,9 @@ mod tests {
         std::fs::write(&ok, b"x").unwrap();
         std::fs::create_dir_all(dir.join("folder.mp4")).unwrap();
         assert!(allowed(&ok));
-        assert!(!allowed(&dir.join("folder.mp4")), "a folder");
+        // (a folder is the shell's to draw, whatever its name; never opened as a video. Issue 5483)
+        assert!(allowed(&dir.join("folder.mp4")) && crate::video_thumb::is_for_shell(&dir.join("folder.mp4")));
+        assert!(!allowed(&dir.join("missing.pdf")) && !allowed(Path::new(r"\\.\pipe\x.pdf")) && !allowed(Path::new("a.pdf")));
         assert!(!allowed(&dir.join("missing.mp4")));
         assert!(!allowed(Path::new("a.mp4")), "not a full path");
         assert!(!allowed(Path::new(r"\\.\pipe\x.mp4")));
