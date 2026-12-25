@@ -88,7 +88,8 @@ pub fn show_shared(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, windo
         }
         let restore = window.focused(cx);
         let n = list.len();
-        let hl = usize::from(list.iter().any(cloud_folder));
+        let chosen = cx.global::<crate::settings::Settings>().conflict_in_dialog.then(|| crate::transfer_view::primary_answer(cx));
+        let hl = first_highlight(chosen, list.iter().any(cloud_folder));
         let view = cx.new(|cx| ConflictView { list, choice: vec![Resolve::KeepBoth; n], each: false, hl, reply: r2, focus: cx.focus_handle(), windowed: false });
         window.focus(&view.read(cx).focus.clone(), cx);
         let hwnd = crate::look::window::hwnd_of(window);
@@ -173,6 +174,27 @@ pub fn dismiss_if(reply: &Rc<RefCell<Option<Reply>>>, cx: &mut App) {
     }
 }
 
+/// Whether a question's dialog is open in a window that is still there.
+pub fn is_open(cx: &App) -> bool {
+    let Some(Some((owner, _, _, _))) = cx.try_global::<Host>().map(|h| &h.0) else { return false };
+    cx.windows().iter().any(|w| w.window_id() == owner.window_id())
+}
+
+/// Brings the open dialog's window forward. `false`: no dialog is open.
+pub fn bring_forward(cx: &mut App) -> bool {
+    if !is_open(cx) {
+        return false;
+    }
+    let Some((owner, view, _, popup)) = cx.global::<Host>().0.clone() else { return false };
+    popup
+        .unwrap_or(owner)
+        .update(cx, |_, window, cx| {
+            window.activate_window();
+            window.focus(&view.read(cx).focus.clone(), cx);
+        })
+        .is_ok()
+}
+
 /// What `window` paints over itself for the dialog on show: the dialog, or a veil when the dialog is a window of its own.
 pub fn current(window: &Window, cx: &App) -> Option<AnyElement> {
     let (handle, view, _, popup) = cx.try_global::<Host>()?.0.as_ref()?;
@@ -207,6 +229,8 @@ fn close(window: &mut Window, cx: &mut App) {
             give_back(w, cx)
         });
     }
+    // (not now: this window is being updated, and the next question may open in it)
+    cx.defer(crate::status_center::ask_waiting);
 }
 
 fn ms(t: Option<SystemTime>) -> Option<i64> {
@@ -220,6 +244,15 @@ const BIG: [(Option<Resolve>, L); 4] = [
     (Some(Resolve::KeepBoth), L::CopyPlus),
     (None, L::ListChecks),
 ];
+
+/// The big answer highlighted when the dialog opens, the one Enter gives. With every question asked here (`conflict_in_dialog`) it is
+/// the answer `chosen` in Settings, as on the strip and the card; else (`None`) the first one there is, as it always was.
+fn first_highlight(chosen: Option<crate::settings::ConflictPrimary>, folder_conflict: bool) -> usize {
+    let first = usize::from(folder_conflict);
+    let Some(chosen) = chosen else { return first };
+    let chosen = crate::transfer_view::offered_primary(chosen, folder_conflict);
+    BIG.iter().position(|(r, _)| r.as_ref().is_some_and(|r| crate::transfer_view::is_primary(r, chosen))).unwrap_or(first)
+}
 
 impl ConflictView {
     /// The widest this dialog gets, and the width of its own window: only several items have the list.
@@ -597,5 +630,22 @@ impl Render for ConflictView {
                         if windowed { el.opacity(t) } else { el.opacity(t).mt(px(10. * (1. - t))) }
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BIG, first_highlight};
+    use crate::settings::ConflictPrimary as C;
+    use rf_win::fastcopy::Resolve as R;
+
+    #[test]
+    fn enter_gives_the_answer_chosen_in_settings_when_every_question_is_asked_here() {
+        let lit = |chosen, folders| BIG[first_highlight(chosen, folders)].0.clone();
+        assert_eq!([C::KeepBoth, C::Replace, C::Skip].map(|c| lit(Some(c), false)), [Some(R::KeepBoth), Some(R::Replace), Some(R::Skip)]);
+        // cloud folders offer no Replace
+        assert_eq!([C::KeepBoth, C::Replace, C::Skip].map(|c| lit(Some(c), true)), [Some(R::KeepBoth), Some(R::KeepBoth), Some(R::Skip)]);
+        // the setting is off: the first answer, as before
+        assert_eq!([lit(None, false), lit(None, true)], [Some(R::Replace), Some(R::Skip)]);
     }
 }

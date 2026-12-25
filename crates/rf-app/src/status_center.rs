@@ -472,6 +472,11 @@ impl Ops {
         (q.count == 1).then(|| q.list.first().map(|c| c.dst.clone())).flatten()
     }
 
+    /// The oldest question nobody has answered, and the window its paste began in.
+    fn waiting_question(&self) -> Option<(Question, Option<AnyWindowHandle>)> {
+        self.ops.iter().find_map(|o| o.question.clone().filter(Question::pending).map(|q| (q, o.paste_window)))
+    }
+
     pub(crate) fn toggle_pause(&mut self, id: u64, cx: &mut Context<Self>) {
         self.pause_toggled(id);
         cx.notify();
@@ -509,7 +514,14 @@ impl Ops {
     pub(crate) fn choose_each(&mut self, id: u64, window: AnyWindowHandle, cx: &mut Context<Self>) {
         let Some(q) = self.ops.iter().find(|o| o.id == id).and_then(|o| o.question.clone()).filter(Question::pending) else { return };
         // (not now: the click is inside that window's update)
-        cx.defer(move |cx| crate::conflict_dialog::show_shared(q.list, q.reply, Some(window), cx));
+        cx.defer(move |cx| {
+            // with every question in the dialog one is often open already, in another window: opening it here would answer that
+            // one "cancel"
+            if cx.global::<crate::settings::Settings>().conflict_in_dialog && crate::conflict_dialog::bring_forward(cx) {
+                return;
+            }
+            crate::conflict_dialog::show_shared(q.list, q.reply, Some(window), cx)
+        });
     }
 
     /// Opens the Status Center from a strip or card in `owner`.
@@ -923,7 +935,8 @@ fn start_tracked(
             }
             for (list, reply) in asks {
                 cx.update(|cx| {
-                    let mode = cx.global::<crate::settings::Settings>().transfer_progress;
+                    let s = cx.global::<crate::settings::Settings>();
+                    let (mode, always_dialog) = (s.transfer_progress, s.conflict_in_dialog);
                     // Only a browser window draws the strip or the card. Work started on the
                     // desktop would wait for an answer on a surface that is not there. It
                     // asks in the dialog instead. The dialog goes to a browser window when
@@ -933,7 +946,10 @@ fn start_tracked(
                     let asking = origin
                         .filter(|o| browsers.iter().any(|b| b.window_id() == o.window_id()))
                         .or_else(|| origin.is_none().then(|| browsers.first().copied()).flatten());
-                    if crate::transfer_view::question_in_dialog(mode, asking.is_some()) {
+                    if always_dialog && crate::conflict_dialog::is_open(cx) {
+                        // one dialog at a time, and a second one would answer the first "cancel": this question waits on its
+                        // strip or card until that one is answered (`ask_waiting`)
+                    } else if crate::transfer_view::question_in_dialog(mode, always_dialog, asking.is_some()) {
                         crate::conflict_dialog::show_shared(list, reply, asking.or_else(|| browsers.first().copied()).or(origin), cx);
                     } else if let Some(w) = asking {
                         // the question is on the strip or the card of that window: it comes forward as the dialog would have brought it
@@ -1035,6 +1051,17 @@ pub(crate) fn transfer_paste(
     after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static,
 ) {
     transfer_inner(cx, kind, sources, dest, None, Some(Box::new(after)), Some(window));
+}
+
+/// Opens the dialog for a question that came while another one had it (only with the setting that asks every question there).
+pub(crate) fn ask_waiting(cx: &mut App) {
+    if !cx.global::<crate::settings::Settings>().conflict_in_dialog || crate::conflict_dialog::is_open(cx) {
+        return;
+    }
+    let Some(ops) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    let Some((q, owner)) = ops.read(cx).waiting_question() else { return };
+    let window = owner.and_then(|w| paste_prompt_window(w, cx));
+    crate::conflict_dialog::show_shared(q.list, q.reply, window, cx);
 }
 
 /// The window a paste's questions go to: the one it was started from while that is open, else a browser window that is left
@@ -3246,6 +3273,22 @@ mod tests {
         assert!(rx_a.try_recv().is_err());
         // an operation that is not there
         assert!(o.answered(99, Resolve::Skip).is_none());
+    }
+
+    #[test]
+    fn the_oldest_question_nobody_answered_is_the_next_one_in_the_dialog() {
+        let mut o = Ops::blank();
+        assert!(o.waiting_question().is_none());
+        let ((a, _rx_a), (b, _rx_b), (c, _rx_c)) = (asking(1, 1), asking(2, 2), asking(3, 3));
+        o.ops = vec![op(9, "plain", OpPhase::Running, 1, 4), a, b, c];
+        assert_eq!(o.waiting_question().unwrap().0.count, 1);
+        // answered in the dialog (it takes the reply), then one on its strip
+        o.ops[1].question.as_ref().unwrap().reply.borrow_mut().take();
+        assert_eq!(o.waiting_question().unwrap().0.count, 2);
+        assert!(o.answered(2, Resolve::Skip).is_some());
+        assert_eq!(o.waiting_question().unwrap().0.count, 3);
+        assert!(o.cancelled(3).is_some());
+        assert!(o.waiting_question().is_none());
     }
 
     #[test]
