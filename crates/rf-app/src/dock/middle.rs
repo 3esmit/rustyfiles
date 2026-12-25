@@ -228,6 +228,11 @@ pub struct MiddleIsland {
     /// Inward coordinate of the window edge the dock stands at (the item hit regions end here).
     last_edge: f32,
     edge_pressed_ix: Option<usize>,
+    /// The left button went down in the gap between two icons, where a second click shows the desktop.
+    gap_pressed: bool,
+    /// A click in the gap waits here for the second half of a double click before it is the icon's: that one must not start or
+    /// minimize the app on its way to the desktop.
+    gap_click: Option<gpui::Task<()>>,
     /// What the icons do after a click: the bounce of a start with its pulsing mark, the pulse of a window brought forward, the dip of a
     /// minimise, the shake of a failed start (`feedback.rs`).
     feedback: feedback::Feedback,
@@ -251,6 +256,9 @@ pub struct MiddleIsland {
     settle: Option<(Vec<reorder::Slide>, u64, u32)>,
     /// The mouse-up that ends a drag also ends a "click" on the icon it was let go over: that click is not one.
     swallow_click: bool,
+    /// The button that just came up (right, middle) was an icon's: the row's handler, which comes next, leaves it alone. The icon is
+    /// drawn on whole pixels and `last_icons` is not, so at its very edge both could take the same click.
+    icon_took: bool,
     /// The right button that cancelled a drag is not a request for a menu (see `reorder::RightGuard`).
     right: reorder::RightGuard,
     /// Every slot as it was drawn last (x, width; the window's units): what a drag measures the pointer against.
@@ -344,6 +352,8 @@ impl MiddleIsland {
             last_icons: Vec::new(),
             last_edge: 0.0,
             edge_pressed_ix: None,
+            gap_pressed: false,
+            gap_click: None,
             feedback: feedback::Feedback::default(),
             feel_keys: Vec::new(),
             last_groups: Vec::new(),
@@ -354,6 +364,7 @@ impl MiddleIsland {
             drag: None,
             settle: None,
             swallow_click: false,
+            icon_took: false,
             right: reorder::RightGuard::default(),
             last_slots: Vec::new(),
             drag_watch: None,
@@ -753,14 +764,19 @@ impl MiddleIsland {
         self.frozen = self.bell_x.or(self.pointer_x).map(|x| (x, self.presence.value(now)));
     }
 
-    /// A left button went down at `at` (the window's logical px), either on the empty glass or on an item-aligned strip at the screen edge.
-    /// The second click on the empty glass shows the desktop; an edge strip is routed to its item. The icons stand still either way.
+    /// A left button went down at `at` (the window's logical px), either on the empty glass or in the room round an item.
+    /// The second click on the empty glass, the gaps between icons included, shows the desktop; the room is routed to its item. The icons
+    /// stand still either way.
     fn pressed_at(&mut self, at: Point<Pixels>, clicks: usize, cx: &mut Context<Self>) {
         let raw_at = at;
         let at = if host::vertical(cx) { point(at.y, at.x) } else { at };
         let k = host::size_on(self.mon, cx);
         let point = (f32::from(at.x) / k, f32::from(at.y) / k);
-        let edge_ix = super::empty::edge_owner(&self.last_icons, point, self.last_edge);
+        // (a press the icon itself has taken, just before this, is not the room's as well)
+        self.gap_click = None;
+        self.gap_pressed = self.press_at.is_none() && super::empty::in_gap(self.last_glass, &self.last_icons, point);
+        let rooms = self.press_at.is_none() && !(self.gap_pressed && clicks > 1);
+        let edge_ix = if rooms { super::empty::cell_owner(&self.last_icons, point, self.last_glass[1], self.last_edge) } else { None };
         self.edge_pressed_ix = edge_ix;
         if let Some(ix) = edge_ix {
             self.item_pressed(ix, raw_at, cx);
@@ -784,19 +800,40 @@ impl MiddleIsland {
         let at = if host::vertical(cx) { point(at.y, at.x) } else { at };
         let k = host::size_on(self.mon, cx);
         let point = (f32::from(at.x) / k, f32::from(at.y) / k);
-        let edge_release = super::empty::edge_owner(&self.last_icons, point, self.last_edge);
+        let edge_release = super::empty::cell_owner(&self.last_icons, point, self.last_glass[1], self.last_edge);
         let edge_down = self.edge_pressed_ix.take().or_else(|| {
             edge_release.filter(|ix| self.press_at.is_some_and(|(pressed_ix, _, _)| pressed_ix == *ix))
         });
-        let edge_click = edge_down.filter(|ix| super::empty::item_at_edge(&self.last_icons, point, self.last_edge) == Some(*ix));
+        let edge_click = edge_down.filter(|ix| super::empty::item_at(&self.last_icons, point, self.last_glass[1], self.last_edge) == Some(*ix));
         let now = self.now_ms();
         if let Some(d) = self.drag.as_mut() {
             d.moved(f32::from(at.x) / k, f32::from(at.y) / k, self.last_glass, &self.last_slots, now);
         }
         self.released(cx);
         if let Some(ix) = edge_click {
-            self.click(ix, cx);
+            // (a press that became a drag is not a click: `click` answers that at once)
+            if self.gap_pressed && !self.swallow_click {
+                self.click_after_double(ix, cx);
+            } else {
+                self.click(ix, cx);
+            }
         }
+    }
+
+    /// A click in the gap beside the icon `ix`: the icon's once no second click can follow. The items can change in the meantime, so
+    /// it is found again by what it is.
+    fn click_after_double(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(item) = self.items.get(ix).cloned() else { return };
+        // SAFETY: it reads a system setting and takes nothing.
+        let wait = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+        self.gap_click = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(u64::from(wait))).await;
+            let _ = this.update(cx, |me, cx| {
+                if let Some(ix) = me.items.iter().position(|i| same_item(i, &item)) {
+                    me.click(ix, cx);
+                }
+            });
+        }));
     }
 
     fn released(&mut self, cx: &mut Context<Self>) {
@@ -1132,10 +1169,11 @@ impl MiddleIsland {
 
     /// A right click anywhere in the dock's window at `at` (logical px of the window): on the empty glass - or anywhere on the island
     /// with Shift held - opens the dock's menu (`island_menu`: Task Manager, the dock's quick switches). Without Shift, a click on an
-    /// icon (or its running mark) opens that app's menu.
+    /// icon or above or below it opens that app's menu; the gap between two icons is the glass's.
     fn row_right_click(&mut self, at: Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
         let at = if host::vertical(cx) { point(at.y, at.x) } else { at };
-        if self.right.row_up() || self.drag.is_some() {
+        let taken = std::mem::take(&mut self.icon_took);
+        if self.right.row_up() || self.drag.is_some() || taken {
             return;
         }
         let open_glass = |me: &Self, cx: &mut App| {
@@ -1161,9 +1199,11 @@ impl MiddleIsland {
         }
         let k = host::size_on(self.mon, cx);
         let point = (f32::from(at.x) / k, f32::from(at.y) / k);
-        // the running mark under an icon is outside the icon's element (so the icon's own handler did not hear this click) but it is
+        // the room above and below an icon is outside the icon's element (so the icon's own handler did not hear this click) but it is
         // the icon's: its menu
-        if let Some(ix) = super::empty::mark_owner(&self.last_icons, point) {
+        if super::empty::in_gap(self.last_glass, &self.last_icons, point) {
+            open_glass(self, cx);
+        } else if let Some(ix) = super::empty::cell_owner(&self.last_icons, point, self.last_glass[1], self.last_edge) {
             self.right_click(ix, cx);
         } else if super::empty::middle_is_empty(self.last_glass, &self.last_icons, point) {
             open_glass(self, cx);
@@ -1523,6 +1563,19 @@ impl MiddleIsland {
         }
     }
 
+    /// The middle button came up at `at` (the window's logical px): in the room round an icon it is that icon's click.
+    fn row_middle_click(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.icon_took) {
+            return;
+        }
+        let at = if host::vertical(cx) { point(at.y, at.x) } else { at };
+        let k = host::size_on(self.mon, cx);
+        let point = (f32::from(at.x) / k, f32::from(at.y) / k);
+        if let Some(ix) = super::empty::cell_owner(&self.last_icons, point, self.last_glass[1], self.last_edge) {
+            self.middle_click(ix, cx);
+        }
+    }
+
     /// A middle click on item `ix`: another instance, or with `dock_middle_click_end_task` on, the end of a running app's task
     /// (issue 4209); otherwise with `dock_middle_click_close` on, the close of its last-used window, as main's middle click does.
     fn middle_click(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -1630,6 +1683,15 @@ fn icon_shape(srcs: &[IconSource]) -> (Option<&IconSource>, usize, isize) {
 /// The identity every item's feedback is kept under (empty for the separator and the places), in the items' order.
 fn feel_keys(items: &[DockItem]) -> Vec<String> {
     items.iter().map(|i| if let DockItem::App(a) = i { feedback::key_of(a) } else { String::new() }).collect()
+}
+
+/// Whether two items are the same app or the same place, whatever has changed about it since (its windows, their titles).
+fn same_item(a: &DockItem, b: &DockItem) -> bool {
+    match (a, b) {
+        (DockItem::App(a), DockItem::App(b)) => feedback::key_of(a) == feedback::key_of(b),
+        (DockItem::Place(a), DockItem::Place(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// The name a placeholder takes its letter from.
@@ -2075,7 +2137,11 @@ impl Render for MiddleIsland {
                             d.child(div().absolute().bottom(u(2.0)).left(u(left)).w(u(dw)).h(u(dh)).rounded_full().bg(color))
                         })
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, ev: &MouseDownEvent, _, cx| me.item_pressed(ix, ev.position, cx)))
-                        .on_click(cx.listener(move |me, _, _, cx| me.click(ix, cx)))
+                        .on_click(cx.listener(move |me, _, _, cx| {
+                            // (the click is the icon's: `released_at`, which comes next, does not make another of the same press)
+                            me.press_at = None;
+                            me.click(ix, cx)
+                        }))
                         .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill))
                         .on_drag_move::<ExternalPaths>(cx.listener(move |me, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
                             me.drag_over_icon(ix, ev.bounds.contains(&ev.event.position), cx)
@@ -2086,9 +2152,13 @@ impl Render for MiddleIsland {
                             if ev.modifiers.shift {
                                 return;
                             }
+                            me.icon_took = true;
                             me.right_click(ix, cx);
                         }))
-                        .on_mouse_up(MouseButton::Middle, cx.listener(move |me, _, _, cx| me.middle_click(ix, cx)))
+                        .on_mouse_up(MouseButton::Middle, cx.listener(move |me, _, _, cx| {
+                            me.icon_took = true;
+                            me.middle_click(ix, cx)
+                        }))
                         .on_scroll(cx.listener(move |me, ev: &ScrollEvent, _, cx| me.item_scrolled(ix, ev, cx)))
                         .into_any_element()
                 }
@@ -2250,7 +2320,11 @@ impl Render for MiddleIsland {
                             d.child(div().absolute().when(!vertical, |d| d.bottom(u(-DOT_DROP - if labels { LABEL_H } else { 0.0 })).left(u((w - dw) / 2.0)).w(u(dw)).h(u(dh))).when(vertical, |d| d.right(u(-DOT_DROP - if labels { LABEL_H } else { 0.0 })).top(u((w - dw) / 2.0)).w(u(dh)).h(u(dw))).rounded_full().bg(color))
                         })
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, ev: &MouseDownEvent, _, cx| me.item_pressed(ix, ev.position, cx)))
-                        .on_click(cx.listener(move |me, _, _, cx| me.click(ix, cx)))
+                        .on_click(cx.listener(move |me, _, _, cx| {
+                            // (the click is the icon's: `released_at`, which comes next, does not make another of the same press)
+                            me.press_at = None;
+                            me.click(ix, cx)
+                        }))
                         // files dragged from anywhere and let go on an app: the app opens them (issue 41); the icon takes the dock's
                         // quiet highlight while they are over it
                         .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill))
@@ -2265,9 +2339,13 @@ impl Render for MiddleIsland {
                             if ev.modifiers.shift {
                                 return;
                             }
+                            me.icon_took = true;
                             me.right_click(ix, cx);
                         }))
-                        .on_mouse_up(MouseButton::Middle, cx.listener(move |me, _, _, cx| me.middle_click(ix, cx)))
+                        .on_mouse_up(MouseButton::Middle, cx.listener(move |me, _, _, cx| {
+                            me.icon_took = true;
+                            me.middle_click(ix, cx)
+                        }))
                         .on_scroll(cx.listener(move |me, ev: &ScrollEvent, _, cx| me.item_scrolled(ix, ev, cx)))
                         .into_any_element()
                 }
@@ -2325,6 +2403,7 @@ impl Render for MiddleIsland {
                     }))
                     .on_mouse_down(MouseButton::Right, cx.listener(|me, _, _, cx| me.right_down(cx)))
                     .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_right_click(ev.position, ev.modifiers.shift, cx)))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_middle_click(ev.position, cx)))
                     .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.pressed_at(ev.position, ev.click_count, cx)))
                     .on_mouse_up(MouseButton::Left, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.released_at(ev.position, cx)))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.released_at(ev.position, cx)))
@@ -2561,6 +2640,18 @@ mod tests {
         // and off the glass there is nothing to press: the rounded corner and beyond the edge are not the island
         assert!(!shows_desktop(2, glass, &icons, (1.0, 1.0)));
         assert!(!shows_desktop(2, glass, &icons, (205.0, 36.0)));
+    }
+
+    #[test]
+    fn a_click_that_waited_finds_its_own_item_again() {
+        use super::same_item;
+        use rf_win::dock::IconSource;
+        let app = |key: &str, name: &str| DockItem::App(rf_win::dock::DockApp { key: key.into(), name: name.into(), pinned: false, launch: None, icon: IconSource::Packaged(key.into()), windows: Vec::new(), active: false });
+        assert!(same_item(&app("a", "A"), &app("a", "A - changed")));
+        assert!(!same_item(&app("a", "A"), &app("b", "A")));
+        let (bin, downloads) = (DockItem::Place(Place::RecycleBin), DockItem::Place(Place::Downloads));
+        assert!(same_item(&bin, &bin) && !same_item(&bin, &downloads), "the places have no key of their own, but are told apart");
+        assert!(!same_item(&bin, &DockItem::Separator));
     }
 
     #[test]
