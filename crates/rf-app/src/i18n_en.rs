@@ -934,6 +934,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Karın ne kadar hızlı yağdığı, olağan karın yüzdesi olarak.", "How fast the snow falls, as a percent of the usual snow."),
     ("Yana salınım", "Sideways sway"),
     ("Kar tanelerinin düşerken ne kadar yana savrulduğu. Sıfırda dümdüz düşerler.", "How far flakes drift from side to side as they fall. At zero they fall straight."),
+    ("Akıcı kar", "Smooth snow"),
+    ("Kar, ekranın yenileme hızında çizilir. Kapalıyken saniyede yaklaşık 30 kez çizilir ve daha az güç harcar.", "The snow is drawn at the screen's refresh rate. When this is off it is drawn about 30 times a second, which uses less power."),
     ("Süsleri kapat", "Turn off"),
     ("Arka planı kapat", "Turn off"),
     ("Desteği kapat", "Turn it off"),

@@ -3596,6 +3596,9 @@ fn seasonal_snow_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
             .into_any_element();
         rows.push(sub(p, knob.title(), Some(knob.desc()), control));
     }
+    let smooth = sw("seasonal-snow-smooth", p, s.seasonal_snow_smooth, |s, v| s.seasonal_snow_smooth = v);
+    let smooth_desc = t!("Kar, ekranın yenileme hızında çizilir. Kapalıyken saniyede yaklaşık 30 kez çizilir ve daha az güç harcar.");
+    rows.push(sub(p, t!("Akıcı kar"), Some(smooth_desc), smooth));
     shell(p)
         .child(card_body(
             p,
