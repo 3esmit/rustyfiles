@@ -1197,7 +1197,7 @@ impl FolderView {
     }
 }
 
-/// The "Open in terminal" row with "as administrator" as its side button, not a row of its own. Linux has no administrator
+/// The "Open in Terminal" row with "as administrator" as its side button, not a row of its own. Linux has no administrator
 /// terminal to open (`rf_linux::shell::open_terminal_admin` fails), so there the row stands alone.
 fn with_admin_terminal(row: Item, dir: &std::path::Path) -> Item {
     if cfg!(target_os = "linux") {
