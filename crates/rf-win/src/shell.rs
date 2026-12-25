@@ -88,8 +88,26 @@ fn off_ui<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     std::thread::scope(|s| s.spawn(f).join()).unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
+/// Whether a plain open of `path` can bring up a window of the shell's own that the user must see: SmartScreen asking
+/// about a program, a script, a shortcut or a downloaded file (issue 5595). For anything else the shell's error box
+/// would only double ours: a file whose program was removed gets that box and then our Open with window (issue 1520).
+fn shell_may_ask(path: &Path, downloaded: bool) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    downloaded
+        || rf_core::openrules::runs_by_itself(&ext)
+        || matches!(ext.as_str(), "js" | "jse" | "wsf" | "wsh" | "msc" | "cpl" | "reg")
+}
+
 fn exec(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
-    off_ui(|| exec_here(path, verb, args, SEE_MASK_FLAG_NO_UI))
+    // A plain open of something SmartScreen can ask about lets the shell show its prompt: with SEE_MASK_FLAG_NO_UI a
+    // downloaded program never got it and the launch failed silently as "cancelled" (issue 5595). Every other open
+    // and the other verbs (properties, openas) keep the flag: their errors are ours to say.
+    let no_ui = if verb.is_none() && shell_may_ask(path, crate::fileinfo::zone_blocked(path)) {
+        0
+    } else {
+        SEE_MASK_FLAG_NO_UI
+    };
+    off_ui(|| exec_here(path, verb, args, no_ui))
 }
 
 /// `no_ui`: `SEE_MASK_FLAG_NO_UI` for no window of the shell's own when it fails, 0 to let it show one.
@@ -245,37 +263,8 @@ pub fn open(path: &Path) -> anyhow::Result<()> {
             }
             open_with(path)
         }
-        // A shortcut whose target is gone: Explorer shows Windows' "Missing Shortcut" window, which offers to delete it. Without a
-        // window of its own the shell answers "cancelled" instead, and a double click did nothing at all (issue 3737). The window is
-        // modal and the target may be on a server that does not answer, so both are on a thread of their own.
-        Err(e) if cancelled(&e) && is_shortcut(path) => {
-            let p = path.to_path_buf();
-            std::thread::spawn(move || {
-                if target_is_gone(&p) {
-                    let _ = exec_here(&p, None, None, 0);
-                }
-            });
-            Err(e)
-        }
         r => r,
     }
-}
-
-/// Whether the shell answered "cancelled" (`ERROR_CANCELLED`): the user said no at the consent prompt, or it had a question and was
-/// told to show no window.
-fn cancelled(e: &anyhow::Error) -> bool {
-    use windows::Win32::Foundation::ERROR_CANCELLED;
-    e.chain().filter_map(|c| c.downcast_ref::<windows::core::Error>()).any(|w| w.code() == ERROR_CANCELLED.to_hresult())
-}
-
-fn is_shortcut(path: &Path) -> bool {
-    path.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
-}
-
-/// Whether the shortcut names a file or folder that is not there. One to something without a path (a packaged app, a Control Panel
-/// page) is not told to be gone.
-fn target_is_gone(link: &Path) -> bool {
-    crate::shortcut::resolve(link).is_ok_and(|s| !s.target.as_os_str().is_empty() && !s.target.exists())
 }
 
 /// Whether an open failed because the program the file's type names cannot be found or the type has no program: `CO_E_APPNOTFOUND`
@@ -1213,25 +1202,17 @@ mod tests {
         }
     }
 
-    /// Issue 3737: only a shortcut whose target is gone brings up Windows' own question, not one whose program was refused at the
-    /// consent prompt (the same answer of the shell's).
+    /// Issue 5595: only what SmartScreen can ask about lets the shell show its own window on a plain open; a plain
+    /// document keeps SEE_MASK_FLAG_NO_UI, so a missing program is not said twice (issue 1520).
     #[test]
-    fn a_shortcut_without_its_target_is_told_from_a_refused_one() {
-        use windows::core::{Error, HRESULT};
-        let answer = |hr: u32| anyhow::Error::new(Error::from_hresult(HRESULT(hr as i32))).context("open");
-        assert!(super::cancelled(&answer(0x8007_04C7)));
-        assert!(!super::cancelled(&answer(0x8007_0002)));
-        assert!(super::is_shortcut(Path::new(r"C:\a\App.LNK")) && !super::is_shortcut(Path::new(r"C:\a\lnk")));
-        let dir = std::env::temp_dir().join(format!("rf-missing-shortcut-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (target, link) = (dir.join("target.txt"), dir.join("a.lnk"));
-        std::fs::write(&target, "x").unwrap();
-        crate::shortcut::create(&link, &target).unwrap();
-        assert!(!super::target_is_gone(&link), "the target is there");
-        std::fs::remove_file(&target).unwrap();
-        assert!(super::target_is_gone(&link), "the target was deleted");
-        assert!(!super::target_is_gone(&dir.join("none.lnk")), "a shortcut that cannot be read says nothing");
-        let _ = std::fs::remove_dir_all(&dir);
+    fn only_what_smartscreen_asks_about_lets_the_shell_show_a_window() {
+        for p in [r"C:\x\setup.exe", r"C:\x\run.BAT", r"C:\x\tool.msi", r"C:\x\link.lnk", r"C:\x\a.ps1", r"C:\x\a.js"] {
+            assert!(super::shell_may_ask(Path::new(p), false), "{p}");
+        }
+        assert!(super::shell_may_ask(Path::new(r"C:\x\photo.jpg"), true), "a downloaded file");
+        for p in [r"C:\x\photo.jpg", r"C:\x\notes.txt", r"C:\x\archive.zip", r"C:\x\noext"] {
+            assert!(!super::shell_may_ask(Path::new(p), false), "{p}");
+        }
     }
 
     /// Issue 1520: "no application" from a type whose program is gone leads to the chooser; other failures stay errors.

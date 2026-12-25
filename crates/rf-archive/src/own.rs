@@ -2,7 +2,6 @@
 //! low priority and are written straight to their final files; the calling thread only
 //! reports progress and relays cancellation.
 
-use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -59,12 +58,6 @@ fn unsupported(what: &str) -> String {
     crate::tr::tr("Bu arşiv henüz desteklenmeyen bir özellik kullanıyor: {feature}.").replace("{feature}", feature)
 }
 
-/// The member's name: for ZIP names without the UTF-8 flag, decoded with the user's legacy
-/// OEM code page (what Explorer does) instead of rarchive's code page 437.
-pub(crate) fn display_name(e: &rarchive::Entry) -> String {
-    names::entry_name(&e.raw_name, Cow::Borrowed(&e.name)).into_owned()
-}
-
 /// Modification time: the absolute one when stored, else the DOS local time.
 pub(crate) fn mtime(e: &rarchive::Entry) -> Option<std::time::SystemTime> {
     e.mtime.or_else(|| {
@@ -78,6 +71,7 @@ pub(crate) fn mtime(e: &rarchive::Entry) -> Option<std::time::SystemTime> {
 /// State the writer threads share with the calling thread.
 struct Shared<'a> {
     dest: &'a Path,
+    names: &'a names::Names,
     only: &'a crate::Only,
     /// `Options::max_bytes`: the most all the writers may write.
     max: u64,
@@ -222,7 +216,7 @@ impl rarchive::Sink for DiskSink<'_> {
     fn begin(&mut self, e: &rarchive::Entry) -> io::Result<bool> {
         self.check_cancel()?;
         let _io = IoPriority::raise();
-        let name = display_name(e);
+        let name = self.sh.names.of_entry(e);
         let rel = match sanitize(&name) {
             Ok(Some(r)) => r,
             Ok(None) => return Ok(false),
@@ -376,6 +370,7 @@ mod hold_tests {
     fn shared<'a>(dest: &'a std::path::Path, only: &'a crate::Only) -> Shared<'a> {
         Shared {
             dest,
+            names: Box::leak(Box::default()),
             only,
             max: u64::MAX,
             done: Default::default(),
@@ -443,10 +438,11 @@ pub(crate) fn extract(
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
+    let names = names::Names::of(&a);
     // Validate every name before writing anything.
     let (mut total, mut small) = (0u64, 0usize);
     for e in a.entries() {
-        let rel = sanitize(&display_name(e))?;
+        let rel = sanitize(&names.of_entry(e))?;
         if !e.is_dir && rel.as_deref().is_some_and(|r| only.wants(r)) {
             total += e.size;
             small += (e.size <= parwrite::SMALL) as usize;
@@ -461,7 +457,7 @@ pub(crate) fn extract(
         // an ordinary extraction asks the disk nothing more.
         let mut taken = 0u64;
         for e in a.entries() {
-            if let Ok(Some(rel)) = sanitize(&display_name(e))
+            if let Ok(Some(rel)) = sanitize(&names.of_entry(e))
                 && !e.is_dir
                 && only.wants(&rel)
                 && let Ok(m) = std::fs::metadata(dest.join(&rel))
@@ -473,6 +469,7 @@ pub(crate) fn extract(
     }
     let sh = Shared {
         dest,
+        names: &names,
         only,
         max: crate::MAX_BYTES.with(|m| m.get()),
         done: AtomicU64::new(0),

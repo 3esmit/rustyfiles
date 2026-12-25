@@ -291,6 +291,9 @@ pub(crate) fn plan_restore(hwnd: isize, class: &str, owner: Option<(isize, &str,
     if let Some((owner_hwnd, owner_class, owner_minimized)) = owner
         && owner_hwnd != 0
         && is_delphi_app_class(owner_class)
+        // Issue 5987 (MobaXterm): the form alone is minimized and its owner is not. Such a program ignores SC_RESTORE on the
+        // owner; restoring the form itself works.
+        && (owner_minimized || !hwnd_minimized)
     {
         return (RestorePlan::SysCommand(owner_hwnd), owner_minimized || hwnd_minimized);
     }
@@ -576,7 +579,10 @@ mod tests {
         assert_eq!(plan_restore(10, "tapplication", None, false), (RestorePlan::SysCommand(10), false));
         // Main form owned by a minimized TApplication: restore the TApplication owner via SC_RESTORE.
         assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", true)), false), (RestorePlan::SysCommand(10), true));
-        assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", false)), true), (RestorePlan::SysCommand(10), true));
+        // Issue 5987: the form is minimized and the owner is not: the form is restored.
+        assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", false)), true), (RestorePlan::ShowWindow(20), true));
+        assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", true)), true), (RestorePlan::SysCommand(10), true));
+        assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", false)), false), (RestorePlan::SysCommand(10), false));
         // Ordinary Win32 windows keep ShowWindowAsync on themselves.
         assert_eq!(plan_restore(30, "Notepad", None, true), (RestorePlan::ShowWindow(30), true));
         assert_eq!(plan_restore(40, "Dialog", Some((30, "Notepad", true)), false), (RestorePlan::ShowWindow(40), false));

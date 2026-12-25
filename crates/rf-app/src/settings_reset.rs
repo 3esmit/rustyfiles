@@ -70,7 +70,7 @@ pub(crate) const KEEP_ALWAYS: &[&str] = &[
 pub(crate) const KEEP_PRIVATE: &[&str] = &[
 
     "dialog_folders", "dialog_last_folders", "dock_weather_city", "ferry_inbox", "ferry_name", 
-    "picker_preview_open", "picker_search_everywhere", "picker_size", "props_size", 
+    "picker_place", "picker_preview_open", "picker_search_everywhere", "picker_size", "props_size", 
     "recent_cleared_ms", "saved_sessions", "search_history", "session_active", "session_panes", 
     "session_tab_marks", "session_tab_used", "session_tabs", "sidebar_folded", "window", "window_display", 
     "recent_hidden", "recent_removed", "sidebar_groups",

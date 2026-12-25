@@ -142,6 +142,7 @@ mod ftp_ask;
 mod sftp_ask;
 #[cfg(windows)]
 mod shell_view;
+mod shell_address;
 mod select_box;
 mod seasonal;
 mod settings_nav;
@@ -1754,8 +1755,8 @@ pub fn main() {
             }
         }
         // Open/Save dialogs: a registration of another build is pointed at this one's copy, one whose DLL is gone is removed
-        // (not from tests)
-        if registers {
+        // (not from tests; Windows only: on Linux it warned "no LOCALAPPDATA" at every start, issue 5838's log)
+        if registers && cfg!(windows) {
             match dialog_registration(DialogReg::Follow) {
                 Ok(true) => log::warn!("file dialogs: registration updated"),
                 Ok(false) => {}
@@ -2181,12 +2182,15 @@ pub fn main() {
             use futures::StreamExt;
             while let Some((msg, ack)) = launch_rx.next().await {
                 rf_win::handover::trace("first: acting on a request");
-                let shown = cx.update(|cx| workspace::route_ipc_shown(msg, cx));
-                // (no window could be made: the second launch is told, and shows the folder itself)
-                let quit_held_back = if shown { ack.done() } else { ack.refuse() };
-                if quit_held_back {
-                    cx.update(|cx| last_window::settle(cx, switcher_preview));
-                }
+                cx.update(|cx| {
+                    workspace::route_ipc_with_ack(msg, cx, move |shown, cx| {
+                        // (no window could be made: the second launch is told, and shows the folder itself)
+                        let quit_held_back = if shown { ack.done() } else { ack.refuse() };
+                        if quit_held_back {
+                            last_window::settle(cx, switcher_preview);
+                        }
+                    });
+                });
             }
         })
         .detach();

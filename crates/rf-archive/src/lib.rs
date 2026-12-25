@@ -70,6 +70,7 @@ mod winrar;
 mod zipwrite;
 
 pub use edit::{EditStats, add, add_clashes, add_with, create_dir, delete, is_editable, rename};
+pub use names::set_name_guess;
 pub use volume::volume_set;
 pub use winrar::{compress_rar, rar_exe};
 use volume::{open_source, source_len};
@@ -792,26 +793,16 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
     match kind {
         Kind::Zip if opened.is_some() => {
             // our own reader lists anything with a readable directory (split sets too)
-            let a = opened.unwrap();
-            Ok(a.entries()
-                .iter()
-                .map(|e| ArchiveEntry {
-                    path: own::display_name(e),
-                    size: e.size,
-                    packed: e.packed_size,
-                    is_dir: e.is_dir,
-                    modified_ms: own::mtime(e).map_or(0, mtime_ms),
-                    encrypted: e.encrypted,
-                })
-                .collect())
+            Ok(own_entries(&opened.unwrap()))
         }
         Kind::Zip => {
             let mut za = zip::ZipArchive::new(BufReader::new(open_source(path)?)).context(crate::tr::tr("Zip dosyası okunamadı"))?;
+            let names = names::Names::of_zip(&mut za);
             let mut out = Vec::with_capacity(za.len());
             for i in 0..za.len() {
                 let f = za.by_index_raw(i).context(crate::tr::tr("Zip girdisi okunamadı"))?;
                 out.push(ArchiveEntry {
-                    path: f.name().map(|n| names::entry_name(f.name_raw(), n).into_owned()).unwrap_or_default(),
+                    path: f.name().map(|n| names.name(f.name_raw(), n).into_owned()).unwrap_or_default(),
                     size: f.size(),
                     packed: f.compressed_size(),
                     is_dir: f.is_dir(),
@@ -1548,12 +1539,13 @@ fn extract_zip(
         return own::extract(a, dest, &Only::new(opts), progress, cancelled);
     }
     let mut za = zip::ZipArchive::new(BufReader::new(open_source(archive)?)).context(crate::tr::tr("Zip dosyası okunamadı"))?;
+    let names = names::Names::of_zip(&mut za);
     // Validate every name first so a hostile archive writes nothing at all.
     let mut total = 0u64;
     let mut first_encrypted = None;
     for i in 0..za.len() {
         let f = za.by_index_raw(i).context(crate::tr::tr("Zip girdisi okunamadı"))?;
-        sanitize(&names::entry_name(f.name_raw(), f.name().context(crate::tr::tr("Zip girdi adı çözülemedi"))?))?;
+        sanitize(&names.name(f.name_raw(), f.name().context(crate::tr::tr("Zip girdi adı çözülemedi"))?))?;
         if f.encrypted() && !f.is_dir() && first_encrypted.is_none() {
             first_encrypted = Some(i);
         }
@@ -1568,7 +1560,7 @@ fn extract_zip(
     let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(Only::new(opts));
     for i in 0..za.len() {
         let mut f = zip_open(&mut za, i, pw)?;
-        let name = names::entry_name(f.name_raw(), f.name().context(crate::tr::tr("Zip girdi adı çözülemedi"))?).into_owned();
+        let name = names.name(f.name_raw(), f.name().context(crate::tr::tr("Zip girdi adı çözülemedi"))?).into_owned();
         let Some(rel) = sanitize(&name)? else { continue };
         let encrypted = f.encrypted();
         let r = if f.is_symlink() {
@@ -1601,10 +1593,11 @@ fn own_archive(path: &Path, opts: &Options) -> Result<Option<rarchive::Archive>>
 
 /// An archive's members as listed by our own reader.
 fn own_entries(a: &rarchive::Archive) -> Vec<ArchiveEntry> {
+    let names = names::Names::of(a);
     a.entries()
         .iter()
         .map(|e| ArchiveEntry {
-            path: own::display_name(e),
+            path: names.of_entry(e),
             size: e.size,
             packed: e.packed_size,
             is_dir: e.is_dir,

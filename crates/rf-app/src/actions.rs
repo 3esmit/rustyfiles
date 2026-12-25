@@ -33,6 +33,9 @@ gpui::actions!(
         CloseTab,
         NextTab,
         PrevTab,
+        /// The tabs in the order they were last used (issue 5967). No keys of their own: Ctrl+Tab keeps the order of the strip.
+        NextRecentTab,
+        PrevRecentTab,
         ReopenClosedTab,
         SelectTab1,
         SelectTab2,
@@ -115,6 +118,7 @@ gpui::actions!(
         InvertSelection,
         ToggleSelection,
         ToggleShelf,
+        ToggleBookmarksBar,
         ToggleFullscreen,
         ToggleAlwaysOnTop,
         ToggleCompactOverlay,
@@ -136,6 +140,8 @@ gpui::actions!(
         SplitPaneSideBySide,
         SplitPaneStacked,
         CloseActivePane,
+        /// The folder of the pane in use in the other pane too (issue 2881).
+        ShowInOtherPane,
         OpenInNewWindow,
         /// The selected folder (or browsable archive) in a new tab, as the context menu's row does (issue 5113).
         OpenSelectedInNewTab,

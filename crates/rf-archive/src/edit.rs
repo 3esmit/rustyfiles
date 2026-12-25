@@ -494,12 +494,13 @@ fn rewrite_zip(
     ctx: &mut CompressCtx,
 ) -> Result<u64> {
     let mut za = zip::ZipArchive::new(BufReader::new(open_source(archive)?)).context(crate::tr::tr("Zip dosyası okunamadı"))?;
+    let names = names::Names::of_zip(&mut za);
     let mut encrypted = false;
     let mut keep_bytes = 0u64;
     for i in 0..za.len() {
         let f = za.by_index_raw(i).context(crate::tr::tr("Zip girdisi okunamadı"))?;
         encrypted |= f.encrypted();
-        let name = names::entry_name(f.name_raw(), f.name().context(crate::tr::tr("Zip girdi adı çözülemedi"))?).into_owned();
+        let name = names.name(f.name_raw(), f.name().context(crate::tr::tr("Zip girdi adı çözülemedi"))?).into_owned();
         if !removed(&name) {
             keep_bytes += f.compressed_size();
         }
@@ -511,7 +512,7 @@ fn rewrite_zip(
     for i in 0..za.len() {
         check(ctx)?;
         let f = za.by_index_raw(i).context(crate::tr::tr("Zip girdisi okunamadı"))?;
-        let name = names::entry_name(f.name_raw(), f.name().context(crate::tr::tr("Zip girdi adı çözülemedi"))?).into_owned();
+        let name = names.name(f.name_raw(), f.name().context(crate::tr::tr("Zip girdi adı çözülemedi"))?).into_owned();
         if removed(&name) {
             n_removed += 1;
             continue;
@@ -519,6 +520,10 @@ fn rewrite_zip(
         let csize = f.compressed_size();
         match map(&name) {
             Some(new) => zw.raw_copy_file_rename(f, new.as_str()).context(crate::tr::tr("Zip girdisi kopyalanamadı"))?,
+            // names whose code page was guessed are stored as UTF-8: the names left after the edit may be too few to guess from again
+            None if names.guessed(f.name_raw(), &f.name().unwrap_or_default()) => {
+                zw.raw_copy_file_rename(f, name.as_str()).context(crate::tr::tr("Zip girdisi kopyalanamadı"))?
+            }
             None => zw.raw_copy_file(f).context(crate::tr::tr("Zip girdisi kopyalanamadı"))?,
         }
         ctx.current = name;

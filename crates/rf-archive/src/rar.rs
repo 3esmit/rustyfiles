@@ -21,7 +21,7 @@ fn open(path: &Path, opts: &Options) -> Result<rarchive::Archive> {
 fn extractable(path: &Path, opts: &Options) -> Result<rarchive::Archive> {
     let a = open(path, opts)?;
     if let Some((e, why)) = a.unsupported() {
-        return Err(anyhow!("{} (\"{}\")", crate::own::describe(&why), crate::own::display_name(e)));
+        return Err(anyhow!("{} (\"{}\")", crate::own::describe(&why), crate::names::Names::of(&a).of_entry(e)));
     }
     Ok(a)
 }

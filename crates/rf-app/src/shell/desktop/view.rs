@@ -416,7 +416,7 @@ impl DesktopView {
         // everything that can block (listing the folders, asking the shell where the Desktop is, reading the wallpaper, asking for the
         // localised names) happens on this thread; the shell's own questions go through `sta::call`
         let settings = cx.global::<crate::settings::Settings>();
-        let visibility = Visibility { show_hidden: settings.show_hidden, show_system: settings.show_system_files, dot_hidden: false };
+        let visibility = Visibility { show_hidden: settings.show_hidden, show_system: settings.show_system_files, dot_hidden: false, hide_names: crate::settings::hide_names(settings) };
         // the choices for the system icons (Settings -> Masaüstü) are in place before the first read of the items
         super::choices::update_from_settings(settings);
         // (the preview lives in the main app, whose settings can change while it is open; a cover window's host does this itself)
@@ -803,7 +803,7 @@ impl DesktopView {
     /// What changed reaches the view through the item source's own callback.
     pub(super) fn reread_system_icons(&self) {
         if let Some(b) = self.backend.clone() {
-            let spawned = std::thread::Builder::new().name("rf-desktop-icons".into()).spawn(move || b.items.refresh_virtuals());
+            let spawned = std::thread::Builder::new().name("rf-desktop-icons".into()).spawn(move || b.items.reread());
             if let Err(e) = spawned {
                 log::warn!("desktop: could not start the system icons' refresh: {e}");
             }
