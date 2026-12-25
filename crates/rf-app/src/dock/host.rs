@@ -838,6 +838,12 @@ pub(super) fn middle_island_on(mon: MonId, cx: &App) -> Option<Entity<MiddleIsla
     cx.try_global::<Host>()?.dock(mon)?.middle.clone()
 }
 
+/// The device name of the monitor this dock is on (`\\.\DISPLAY2`); `None` for the home dock, which follows the primary monitor
+/// whatever it is called, and for a dock that is not there.
+pub(super) fn monitor_name_on(mon: MonId, cx: &App) -> Option<String> {
+    cx.try_global::<Host>()?.dock(mon)?.name.clone()
+}
+
 /// Every dock's middle island (the thin dock, a new size and the settings tell them all).
 pub(super) fn middle_islands(cx: &App) -> Vec<(MonId, Entity<MiddleIsland>)> {
     cx.try_global::<Host>().map(|h| h.docks.iter().filter_map(|d| d.middle.clone().map(|m| (d.id, m))).collect()).unwrap_or_default()
@@ -1937,6 +1943,11 @@ fn sync_docks_inner(cx: &mut App, force_refresh: bool) -> Vec<MonId> {
     apply_secondary_bands(cx);
     // the middle islands show the apps their monitor's rule asks for: the set of docks changed
     refresh_apps(cx);
+    // (and a pin given to one screen stands on the main dock while that screen has no dock of its own: which dock holds it is
+    // worked out again for the docks there are now)
+    if let Some(home) = middle_island_on(MonId::HOME, cx) {
+        home.update(cx, |m, cx| m.docks_changed(cx));
+    }
     super::corners::refresh(cx);
     super::gaps::refresh(cx);
     super::band_backdrop::refresh(cx);
