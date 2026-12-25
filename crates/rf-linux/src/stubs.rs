@@ -894,6 +894,13 @@ pub mod overlays {
     pub fn picture(_index: i32, _size: u32) -> Option<crate::thumbs::Bgra> { None }
 }
 
+pub mod syncstatus {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    pub fn read(_dir: &Path, _names: Vec<String>, _cancel: Arc<AtomicBool>) -> Vec<(String, rf_core::syncstate::SyncStatus)> { Vec::new() }
+}
+
 pub mod pkgverbs {
     use std::path::PathBuf;
     #[derive(Debug, Clone)]

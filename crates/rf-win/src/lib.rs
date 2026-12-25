@@ -61,6 +61,7 @@ pub mod sysparams;
 pub mod overlays;
 pub mod press_activate;
 pub mod syncroots;
+pub mod syncstatus;
 pub mod git;
 pub mod grant_access;
 pub mod git_program;
