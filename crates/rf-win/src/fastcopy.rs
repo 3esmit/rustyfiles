@@ -1113,6 +1113,7 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
             None => dirs_by_parent.push((f.parent.clone(), vec![f])),
         }
     }
+    let mut files = out.failed.clone();
     for (parent, group) in dirs_by_parent {
         let t = leftover_tracker(tracker);
         let mut srcs = Vec::with_capacity(group.len());
@@ -1120,6 +1121,16 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
             srcs.push(f.src.clone());
             leftover_name(&t, &f.src, &f.dst);
         }
+        // the files refused beside them go in the same call: a folder and a file pasted together into Program Files asked for
+        // administrator rights twice (issue 5899)
+        files.retain(|(f, to)| {
+            let beside = to.parent() == Some(parent.as_path());
+            if beside {
+                srcs.push(f.clone());
+                leftover_name(&t, f, to);
+            }
+            !beside
+        });
         ok &= absorb_no_shell(crate::fileops::transfer_tracked(kind, &srcs, &parent, t.clone()), srcs.len(), &mut left)?;
         // a new folder's own undo covers what lands inside it. Asked of the planned parent, not of the paths the shell reports: those
         // are long names, and a destination given in its short form would never match
@@ -1127,9 +1138,9 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
             tracker.results.lock().unwrap().append(&mut t.results.lock().unwrap());
         }
     }
-    // failed single files: one shell call per destination folder
+    // the other failed files: one shell call per destination folder
     let mut by_dir: Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)> = Vec::new();
-    for (f, to) in &out.failed {
+    for (f, to) in &files {
         let Some(d) = to.parent() else { continue };
         match by_dir.iter_mut().find(|(x, _)| x == d) {
             Some((_, v)) => v.push((f.clone(), to.clone())),
@@ -2679,6 +2690,35 @@ mod tests {
         assert!(ok);
         assert_eq!(std::fs::read(renamed_dst.join("cfg.ini")).unwrap(), b"v=1");
         assert!(t.results.lock().unwrap().iter().any(|(s, d)| s == &folder && d == &renamed_dst));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue 5899: a folder and a file refused by one destination go to the shell in one call (one question for administrator rights),
+    /// and Undo knows both; the file keeps the free name "Keep both" picked; a file refused in another folder still arrives there.
+    #[test]
+    fn a_file_refused_beside_a_folder_goes_to_the_shell_with_it() {
+        let base = base("mkdir-beside-5899");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let (folder, file, other) = (src.join("Pack"), src.join("loose.txt"), src.join("other.txt"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(dst.join("sub")).unwrap();
+        std::fs::write(folder.join("item.txt"), b"in").unwrap();
+        std::fs::write(&file, b"loose").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        std::fs::write(dst.join("loose.txt"), b"old").unwrap();
+        let out = Outcome {
+            failed: vec![(file.clone(), dst.join("loose (2).txt")), (other.clone(), dst.join("sub/other.txt"))],
+            failed_dirs: vec![DirFallback { src: folder.clone(), parent: dst.clone(), dst: dst.join("Pack") }],
+            ..Default::default()
+        };
+        let t = Arc::new(tracker());
+        assert!(finish(Transfer::Copy, &[folder.clone(), file.clone(), other], &dst, &t, out).unwrap());
+        assert_eq!(std::fs::read(dst.join("Pack/item.txt")).unwrap(), b"in");
+        assert_eq!(std::fs::read(dst.join("loose.txt")).unwrap(), b"old");
+        assert_eq!(std::fs::read(dst.join("loose (2).txt")).unwrap(), b"loose");
+        assert_eq!(std::fs::read(dst.join("sub/other.txt")).unwrap(), b"other");
+        let made = t.results.lock().unwrap().clone();
+        assert!(made.contains(&(folder, dst.join("Pack"))) && made.contains(&(file, dst.join("loose (2).txt"))), "one call has both: {made:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
