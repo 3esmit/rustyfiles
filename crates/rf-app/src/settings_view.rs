@@ -5233,6 +5233,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     )));
     v.push((ag(AppearanceGroup::Preview), card(
         p,
+        L::FolderOpen,
+        t!("Önizlemede klasör içeriği"),
+        Some(t!("Seçilen klasörün içindeki dosya ve klasörleri önizleme panelinde listeler")),
+        sw("preview-folder-contents", p, s.preview_folder_contents, |s, v| s.preview_folder_contents = v),
+    )));
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
         L::Play,
         t!("Videolar kendiliğinden oynasın"),
         Some(t!("Önizleme panelinde seçilen video dosyaları kendiliğinden oynamaya başlar")),
