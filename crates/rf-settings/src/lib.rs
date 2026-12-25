@@ -1978,6 +1978,9 @@ pub struct Settings {
     /// "Colour file names by type": a file's name takes the colour its extension has in the theme folder's `[[file_colors]]`
     /// (issue 2324). Off by default; with no theme folder, or one without file colours, it changes nothing.
     pub file_type_colors: bool,
+    /// Use the active theme folder's `icons\folder-empty` picture for empty local folders (issue 3583).
+    /// Off by default so listing folders does no extra emptiness checks unless opted in.
+    pub theme_empty_folder_icon: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub before_bundle: Option<crate::appearance::Appearance>,
     /// The terminal button on each folder's tab. Issue 119: it was in the way of clicks on narrow tabs.
@@ -3137,6 +3140,7 @@ impl Default for Settings {
             catch_explorer_windows: false,
             theme_folder: String::new(),
             file_type_colors: false,
+            theme_empty_folder_icon: false,
             before_bundle: None,
             tab_terminal_button: true,
             preview_details: true,
@@ -4321,5 +4325,19 @@ mod dialog_auto_jump_tests {
         let s = Settings { dialog_auto_jump: true, ..Default::default() };
         let saved = toml::to_string_pretty(&s).unwrap();
         assert!(Settings::parse_lenient(&saved).unwrap().dialog_auto_jump);
+    }
+}
+
+#[cfg(test)]
+mod theme_empty_folder_icon_tests {
+    use super::Settings;
+
+    #[test]
+    fn theme_empty_folder_icon_defaults_off_and_round_trips() {
+        assert!(!Settings::default().theme_empty_folder_icon);
+        assert!(!Settings::parse_lenient("").unwrap().theme_empty_folder_icon);
+        let s = Settings { theme_empty_folder_icon: true, ..Default::default() };
+        let saved = toml::to_string_pretty(&s).unwrap();
+        assert!(Settings::parse_lenient(&saved).unwrap().theme_empty_folder_icon);
     }
 }
