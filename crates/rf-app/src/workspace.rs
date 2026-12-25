@@ -9789,8 +9789,6 @@ impl Workspace {
         let drop_border = p.accent;
         // on the rail only the icon; hovering the rail opens the full sidebar over the content
         let rail = self.sidebar_rail;
-        // The hover peek must keep shared rows under their rail icons (issue #5330).
-        let rail_peek = !rail && (self.rail_peek_open || self.rail_peek_closing);
         // a pinned place takes dragged folders at its top or bottom edge as new pins there (a line shows where)
         let pin_row = pin_indicator && !rail;
         let insert_here = drop_dir.as_ref().filter(|_| pin_row).and_then(|dir| {
@@ -9855,7 +9853,10 @@ impl Workspace {
         // the sidebar's own text size as a scale (1 when it follows the window's), for the text and the pin button beside it
         let text_scale = if text_percent == 0 { 1. } else { f32::from(text_percent.clamp(75, 125)) / 100. };
         // (Explorer's measures: its navigation pane's rows 32 px apart; 8 px less in a compact sidebar)
-        let row_h = sidebar_row_height(sidebar_row_base_height(metrics, windows_theme, rail, rail_peek), compact, medium, extra_compact);
+        let row_h = sidebar_row_height(sidebar_row_base_height(metrics, windows_theme, rail, from_rail), compact, medium, extra_compact);
+        let gap = if windows_theme { 4. } else { 8. };
+        // the text's width in the sidebar that comes out of the rail: what stands beside it there is the icon, the gap and the insets
+        let peek_text_w = (self.sidebar_w - (RAIL_W + icon_px) / 2. - gap - if windows_theme { 8. + crate::settings::text_rem() / 2. } else { crate::settings::text_rem() }).max(0.);
         let pin_target = if pin_indicator && !rail && windows_theme && (target.path().is_some() || matches!(target, Location::RecycleBin)) {
             Some(target.clone())
         } else {
@@ -9941,7 +9942,7 @@ impl Workspace {
             .when(from_rail, |d| d.pl(px(rail_peek_icon_pad(windows_theme, icon_px, crate::settings::text_rem()))))
             .when(!compact && !medium, |d| d.py_1())
             .when(medium, |d| d.py(px(2.)))
-            .gap(if windows_theme { px(4.) } else { px(8.) })
+            .when(!rail, |d| d.gap(px(gap)))
             .items_center()
             .when(rail, |d| d.justify_center())
             .rounded(if self.sidebar_lens { crate::glass::row_radius(32.) } else { theme::RADIUS_SM })
@@ -9999,15 +10000,15 @@ impl Workspace {
                         )
                     }),
             )
-            .when(!rail, |d| {
-                d.child(
-                    v_flex()
-                        .flex_1()
-                        .overflow_hidden()
-                        // (room for the eject button, which stands over the name's line so the drive's bar keeps its full width)
-                        .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis().when(eject_letter.is_some(), |d| d.pr(px(22.))).when(crate::i18n::active().is_rtl(), |d| d.flex()).child(label))
-                        .children(extra),
-                )
+            .child({
+                let text = v_flex()
+                    .overflow_hidden()
+                    // (room for the eject button, which stands over the name's line so the drive's bar keeps its full width)
+                    .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis().when(eject_letter.is_some(), |d| d.pr(px(22.))).when(crate::i18n::active().is_rtl(), |d| d.flex()).child(label))
+                    .children(extra);
+                // On the rail the text is laid out all the same, unseen and taking no width: a row is then as high there as in the
+                // sidebar that comes out of it, whatever the text size and a drive's lines, and nothing under it moves (issue 5330).
+                if rail { div().w(px(0.)).overflow_hidden().invisible().child(text.w(px(peek_text_w))) } else { text.flex_1() }
             })
             .when_some(pin_target, |d, location| {
                 let pin_title = pin_label.clone();
@@ -10333,7 +10334,8 @@ impl Workspace {
         // (the pins and drives are read off the UI thread and are there a moment after the window: see the tags below)
         let places_loaded = places.loaded;
         let rail = self.sidebar_rail;
-        let rail_peek = !rail && (self.rail_peek_open || self.rail_peek_closing);
+        // (the sidebar that comes out of the rail has the rail's heights all the way down: no icon moves under the pointer, issue 5330)
+        let rail_peek = self.in_rail_peek();
         let rail_layout = rail || rail_peek;
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         // the compact sidebar (Settings > Appearance) also closes up the room under a section's divider and above its heading: the
@@ -10365,33 +10367,16 @@ impl Workspace {
         let bar_room = if classic_bar { f32::from(scroll::CLASSIC_TRACK) } else { 0. };
         let header = |t: &'static str| {
             if rail {
-                let height = sidebar_section_separator_height(extra_compact);
-                let d = div().mx_2().my(px((height - 1.) / 2.)).h(px(1.));
-                return if explorer_look { d.flex_shrink_0().bg(section_divider) } else { d.bg(p.divider) };
+                return rail_section_line(extra_compact, if explorer_look { section_divider } else { p.divider });
             }
+            let d = div().px_2().font_weight(FontWeight::SEMIBOLD).text_color(p.text_tertiary).child(t);
             if rail_peek {
-                let height = sidebar_section_separator_height(extra_compact);
-                let text_size = if extra_compact { 8. } else { 12. };
-                let d = div()
-                    .h(px(height))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .text_size(px(text_size))
-                    .line_height(px(height))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_tertiary)
-                    .child(t);
-                return if explorer_look { d.flex_shrink_0() } else { d };
+                return rail_peek_heading(d, extra_compact);
             }
-            let d = div()
-                .px_2()
+            let d = d
                 .pt(px(if extra_compact { 4. } else if compact { 8. } else { 12. }))
                 .pb(px(if extra_compact { 2. } else { 4. }))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_tertiary)
-                .child(t);
+                .text_xs();
             if explorer_look { d.flex_shrink_0() } else { d }
         };
         // the "drop here to pin" row lives as long as a file drag does, and so does a drag's place among the pins
@@ -10632,7 +10617,7 @@ impl Workspace {
         let pins_apart = self.shows_tree(rail) && !explorer_look;
         // (not on the rail: there every section after the pins starts with a line of its own, its heading, and this one made two
         // lines between the pins and the drives; Discord thread 1583420830069690378, the Open / Save dialog's sidebar)
-        if explorer_look && !pins_apart && !rail {
+        if explorer_look && !pins_apart && !rail_layout {
             head = head.child(div().mx_2().mt(px(if extra_compact { 4. } else { 8. })).mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider));
         }
         let pins_top = if pins_apart {
@@ -11942,6 +11927,21 @@ fn sidebar_row_base_height(metrics: bool, explorer_look: bool, rail: bool, rail_
 
 fn sidebar_section_separator_height(extra_compact: bool) -> f32 {
     if extra_compact { 10. } else { 17. }
+}
+
+/// A section's line on the rail, in the middle of the room its heading has in the sidebar that comes out of it. It never shrinks: a
+/// list longer than the window squeezed the lines to nothing, and what is under them stood higher than in that sidebar (issue 5330).
+fn rail_section_line(extra_compact: bool, color: Hsla) -> Div {
+    let height = sidebar_section_separator_height(extra_compact);
+    div().mx_2().h(px(height)).flex_shrink_0().flex().items_center().child(div().w_full().h(px(1.)).bg(color))
+}
+
+/// A section's heading in the sidebar that comes out of the rail: as high as the rail's line there ([`rail_section_line`]). The
+/// thin extra compact one cuts off what is taller than itself: its buttons took the clicks at the edges of the rows beside it.
+fn rail_peek_heading<E: Styled>(heading: E, extra_compact: bool) -> E {
+    let height = px(sidebar_section_separator_height(extra_compact));
+    let heading = heading.h(height).flex_shrink_0().flex().items_center();
+    if extra_compact { heading.text_size(px(8.)).overflow_hidden() } else { heading.text_xs() }.line_height(height)
 }
 
 #[cfg(test)]
