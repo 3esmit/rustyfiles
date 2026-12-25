@@ -812,7 +812,10 @@ impl Places {
         cx.spawn(async move |this, cx| {
             let mut mask = rf_win::drives::drive_mask();
             loop {
-                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                // (every second while the user looks at a window of ours: at every three, a USB stick came and went up to 3 s late,
+                // Discord, 2026-12-26; the look itself is one cheap call)
+                let wait = if rf_win::window::app_in_front() { 1 } else { 3 };
+                cx.background_executor().timer(std::time::Duration::from_secs(wait)).await;
                 // (the window's sidebar is gone: stop. The loop looked only when the mask changed, so every closed window left a
                 // wake-up every 3 s behind for the rest of the run, found in Codex's audit of 2026-12-21)
                 if this.upgrade().is_none() {
