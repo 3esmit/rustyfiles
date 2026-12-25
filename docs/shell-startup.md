@@ -66,3 +66,12 @@ whether the program exists, whether a process with that image path runs now.
 number (`HKCU Run #3: exists, enabled, already running -> skip`); `-- --names` adds the names, for the user's own eyes. It opens the
 registry for reading, lists the Startup folders, reads shortcuts on the shell thread and takes a process snapshot. It creates no
 window and starts nothing.
+
+## Wallpaper Engine at sign-in
+
+With RustyFiles as the shell and its live wallpaper host running, enabled
+`wallpaper32.exe` and `wallpaper64.exe` startup entries join the early launch
+group. They avoid the ordinary two-second settle and half-second per-app gaps.
+This does not change CPU priority, create startup entries, or schedule Steam,
+services or scheduled tasks. For testing, enable live wallpapers and Wallpaper
+Engine's normal Windows startup, sign out/in and check `shell-startup.log`.

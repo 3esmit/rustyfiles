@@ -1,7 +1,38 @@
 //! What happens when the last main window is gone: the app ends, or stays in the notification area. Also looked at again when a
 //! second launch's request (see `rf_win::handover`) held back a quit and then left no window open (GitHub issue 15).
 
-use gpui_kit::App;
+use gpui::App;
+
+/// `RUSTYFILES_GPU_LOG=1`: a line every five seconds with this process's dedicated and shared GPU memory, so the tray
+/// process's figure (about 590 MB dedicated with no window open, measured 2026-12-19) can be watched across opening a folder
+/// of pictures and closing to the tray, and compared with a run where caches are cleared. Off unless asked: no thread, no
+/// DXGI factory, nothing in the log.
+pub(crate) fn start_gpu_log() {
+    if std::env::var_os("RUSTYFILES_GPU_LOG").is_none() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("gpu-log".into()).spawn(|| {
+        let started = std::time::Instant::now();
+        loop {
+            log_gpu(&format!("gpu: +{}s", started.elapsed().as_secs()));
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+    });
+}
+
+fn log_gpu(when: &str) {
+    if std::env::var_os("RUSTYFILES_GPU_LOG").is_none() {
+        return;
+    }
+    match rf_win::memory::gpu_memory() {
+        Some(g) => log::info!("{when}: dedicated {} MB, shared {} MB", mb(g.dedicated), mb(g.shared)),
+        None => log::info!("{when}: DXGI would not say"),
+    }
+}
+
+fn mb(bytes: u64) -> u64 {
+    bytes / (1024 * 1024)
+}
 
 /// What to do once no main window is open any more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,12 +59,18 @@ pub(crate) fn next(main_window_open: bool, desktop_preview_open: bool, run_in_ba
 /// Run when a window closes, and again when a request from a second launch has been acted on while a quit was held back. Windows
 /// left behind (menus, flyouts) go with the last main window, so the process cannot linger with nothing on the screen.
 pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
-    let main = crate::workspace::any_main_window(cx);
+    // HyperSearch can be the only window. Replacing or dismissing its menu
+    // closes a popup, not the last window of the app.
+    let main = crate::workspace::any_main_window(cx) || (!crate::background::quitting() && crate::quick_search::window_open(cx));
     let desktop = crate::shell::desktop::window_open(cx);
     let background = cx.global::<crate::settings::Settings>().run_in_background;
     let what = next(main, desktop, background, crate::background::quitting(), switcher_preview || crate::background::one_shot());
     if what == Next::Nothing {
         return;
+    }
+    // (issue 3699: a window that was slow to go leaves a line that says how slow, with the steps' own lines before it)
+    if let Some(took) = crate::workspace::close_took().filter(|t| t.as_millis() >= 300) {
+        log::warn!("close: the last window was gone {} ms after it was asked to close", took.as_millis());
     }
     crate::hover_tip::shutdown(cx);
     // menus / flyouts left behind go too
@@ -42,6 +79,7 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
     }
     match what {
         Next::StayInBackground => {
+            log_gpu("gpu: last window closed, staying in the tray");
             crate::activate_main_services(cx);
             let s = cx.global::<crate::settings::Settings>().clone();
             std::thread::spawn(move || s.save());
@@ -52,7 +90,9 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
                 cx.background_executor().timer(std::time::Duration::from_secs(20)).await;
                 let still_idle = cx.update(|cx| !crate::workspace::any_main_window(cx) && !crate::shell::desktop::window_open(cx));
                 if still_idle {
+                    log_gpu("gpu: 20 s in the tray, before the working set trim");
                     cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;
+                    log_gpu("gpu: 20 s in the tray, after the working set trim");
                 }
             })
             .detach();
@@ -64,6 +104,12 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_bytes_read_as_whole_megabytes() {
+        assert_eq!(mb(0), 0);
+        assert_eq!(mb(590 * 1024 * 1024 + 999), 590);
+    }
 
     #[test]
     fn an_open_window_keeps_the_app_whatever_else_is_set() {

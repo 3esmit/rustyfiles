@@ -75,7 +75,8 @@ impl TrayHost {
     /// call twice.
     pub fn stop(&mut self) {
         let Some(thread) = self.thread.take() else { return };
-        win::request_close(self.handshake.hwnd());
+        // Cancels an in-progress Explorer startup wait (issue 4145) and closes the window if already published.
+        win::request_close(self.handshake.give_up());
         match self.done.recv_timeout(STOP_WAIT) {
             Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 let _ = thread.join();

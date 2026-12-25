@@ -56,22 +56,16 @@ if [ ! -f "$ICNS" ] || [ "$LOGO" -nt "$ICNS" ] || [ macos/tools/make_icon.swift 
 fi
 cp "$ICNS" "$APP/Contents/Resources/AppIcon.icns"
 
-# The Lucide icons the interface draws (the set the Windows app uses, from gpui-kit-assets).
-# That crate belongs to the Windows workspace, not rf-mac, so a Mac that never built the
-# workspace lacks it: cargo fetches it then (issue 760).
-lucide() { ls -d "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/gpui-kit-assets-0.9.0/assets/icons 2>/dev/null | head -1 || true; }
-LUCIDE="$(lucide)"
-if [ -z "$LUCIDE" ]; then
-    echo "fetching gpui-kit-assets (the icons) with cargo..."
-    cargo fetch --locked --manifest-path Cargo.toml --target "$(rustc -vV | sed -n 's/^host: //p')"
-    LUCIDE="$(lucide)"
-    [ -n "$LUCIDE" ] || { echo "gpui-kit-assets-0.9.0 is not in cargo's registry; run: cargo fetch" >&2; exit 1; }
-fi
+# Share Lucide SVGs with Windows without fetching its dependencies on a Mac (issue 760).
+LUCIDE=crates/rf-ui/assets/icons
 mkdir -p "$APP/Contents/Resources/icons"
-grep -v '^#' macos/icons.txt | while read -r name; do
-    [ -n "$name" ] && cp "$LUCIDE/$name.svg" "$APP/Contents/Resources/icons/"
-done
-cp "$LUCIDE/../../LICENSE-LUCIDE" "$APP/Contents/Resources/icons/"
+while IFS= read -r name; do
+    case "$name" in ''|'#'*) continue ;; esac
+    icon="$LUCIDE/$name.svg"
+    [ -f "$icon" ] || icon="macos/icons/$name.svg"
+    cp "$icon" "$APP/Contents/Resources/icons/"
+done < macos/icons.txt
+cp "$LUCIDE/LICENSE-LUCIDE" "$APP/Contents/Resources/icons/"
 
 # The interface in other languages (macos/Localization/<lang>.json)
 python3 macos/tools/l10n.py macos/Sources/RustyFiles macos/Localization "$APP/Contents/Resources"

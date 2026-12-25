@@ -2,7 +2,7 @@
 //! the CALLBACK of the one hook; it runs on the hook thread and obeys the hook's rules:
 //!
 //! * it never blocks, allocates, logs, takes a lock or touches COM: it reads and writes the atomics of [`Shared`], its own `Copy`
-//!   fields, and posts a `u32` to the queue; the one outward act is the mask key's `SendInput`, which does not wait for anybody;
+//!   fields, and posts to the queue. Panel presses carry the mask request to the dispatcher.
 //! * it decides from the event alone and from state it keeps itself, so it cannot be held up by the interface thread;
 //! * a test scans this file for allocation, locks and logging (`mod.rs`).
 //!
@@ -13,7 +13,7 @@
 //!    and it is consulted for every release, also while the layer stands down, and by the key's own identity: Ctrl pressed in between
 //!    does not change which key a release is).
 //! 3. Alt, the Windows keys and the modifiers themselves are never swallowed, neither pressed nor released. Win+anything passes.
-//! 4. Events a program sent (injected) are ignored: the layer never answers its own mask key nor the dock's Start button.
+//! 4. Injected events pass except for Win+E and Win+Space when rustyfiles owns the shortcut. The dock's Start tap and the mask key still pass.
 //! 5. When the switcher could not be opened the chord is given up at once: Alt+Tab goes to Windows until Alt is released.
 //! 6. LOG ONLY (`RUSTYFILES_KEYS_LOG_ONLY=1`): the layer decides and posts, so that the interface can log, but swallows nothing and
 //!    sends no mask key.
@@ -23,16 +23,35 @@
 //!    alone down before it (or of S, with Shift also down and nothing else), is swallowed and posted; its auto-repeats are swallowed; its release is swallowed because its press was (also after the
 //!    layer stood down); ONE mask key is sent for the hold, so that Windows' own Start does not open when the Windows key comes up
 //!    (the system never saw a key between the press and the release). The Windows key itself is still never swallowed.
+//!    Beside Explorer only the enabled panel shortcuts use this route. Win+V waits for the listener.
+//! 9. While the clipboard panel is open (`Shared::clip_open`, a lease the interface renews at each beat): Up, Down, Home, End, PageUp,
+//!    PageDown, Enter, Esc and Delete, pressed with no Ctrl, Shift, Alt or Windows key held, are swallowed and posted as `ClipKey`
+//!    (Enter, Esc and Delete once per press; the moves repeat). Every other key passes, so typing goes to the program in front;
+//!    a key typed there with no Ctrl, Alt or Windows key held also closes the panel (it is posted as `ClipKey::Esc`): the user has
+//!    moved on, and the next Enter must be a line break in what they write, not a paste.
+//!    A release of a taken key is swallowed because its press was, also after the panel closed or the layer stood down; injected
+//!    events and events told late pass.
+//!    The tabbed panel tags every key with its session and adds Left, Right and Tab. Only Clipboard takes Delete. Its visible
+//!    window renews the lease, so a heartbeat alone cannot revive a stalled or hidden grid.
+//!    Only Emoji takes printable keys and Backspace. Its worker translates the fixed snapshots.
+//! 10. Ctrl+Shift+Esc (`Shared::task_manager_on`, a setting; the interface only sets it while the HyperTask add-on is installed): the press
+//!    of Esc with Ctrl and Shift both down and no Alt or Windows key is swallowed and posted as `TaskManager`; its auto-repeats are
+//!    swallowed and not posted again; its release is swallowed because its press was (also after Ctrl or Shift came up, or the layer
+//!    stood down). Ctrl and Shift themselves pass (rule 3). Not while the layer stands down (rule 1); injected and late events pass.
 
 use std::sync::Arc;
 
 use super::machine::{VK_D, VK_E, VK_I, VK_LWIN, VK_X, VK_OEM_PERIOD, VK_R, VK_RWIN, VK_S, VK_SPACE, VK_V, WinMachine, WinOutcome};
 use super::mask::MaskSender;
-use super::queue::Posted;
+use super::shared::PanelMode;
+use super::queue::{ClipKey, EmojiKey, Posted};
 use super::service::KeyProbe;
 use super::shared::{Shared, Tracked};
 use crate::switcher::chord::{Chord, Effect, Key};
 use crate::switcher::hook::{LLKHF_ALTDOWN, RawKey, VK_LMENU, VK_MENU, VK_RMENU, translate};
+
+/// The Esc key.
+const VK_ESCAPE: u32 = 0x1B;
 
 /// Which tracked keys reached the system, one flag each.
 #[derive(Clone, Copy, Debug, Default)]
@@ -59,10 +78,21 @@ pub struct KeyLayer {
     /// The switcher could not be opened: Alt+Tab passes until Alt is released.
     given_up: bool,
     held: Held,
+    // Mouse Without Borders injects both keys. Keep these separate from physical presses and Start taps.
+    remote_win: [bool; 2],
+    /// None while up, otherwise whether we took the first press. Repeats and release follow it.
+    remote_keys: [Option<bool>; 3],
     /// The keys whose press was swallowed and whose release is still to come, indexed by `combo_slot`.
     combo_down: [bool; 23],
     /// The mask key was sent for the current Windows-key hold because a chord of ours took a key.
     combo_masked: bool,
+    /// The clipboard panel's keys whose press was swallowed and whose release is still to come, indexed by `ClipKey::index`.
+    clip_down: [Option<u16>; ClipKey::ALL.len()],
+    text_down: [u16; 256],
+    locks: [bool; 2],
+    lock_down: [bool; 2],
+    /// The Esc of Ctrl+Shift+Esc was swallowed and its release is still to come (rule 10).
+    task_manager_down: bool,
     /// The keyboard's own state, asked once at the press of E or D (see `on_event`); `None` in the layer's unit tests that do not need it.
     probe: Option<Arc<dyn KeyProbe>>,
 }
@@ -78,8 +108,15 @@ impl KeyLayer {
             seq: 0,
             given_up: false,
             held: Held { lwin: win_left, rwin: win_right, ..Held::default() },
+            remote_win: [false; 2],
+            remote_keys: [None; 3],
             combo_down: [false; 23],
             combo_masked: false,
+            clip_down: [None; ClipKey::ALL.len()],
+            text_down: [0; 256],
+            locks: [false; 2],
+            lock_down: [false; 2],
+            task_manager_down: false,
             probe: None,
         }
     }
@@ -99,8 +136,23 @@ impl KeyLayer {
         self
     }
 
+    pub(super) fn seed_locks(&mut self, caps: bool, num: bool) {
+        self.locks = [caps, num];
+    }
+
     /// One key event. True: the key is swallowed.
     pub fn on_event(&mut self, k: &RawKey) -> bool {
+        if matches!(k.vk, 0x14 | 0x90) {
+            let i = usize::from(k.vk == 0x90);
+            if k.down && !self.lock_down[i] {
+                self.locks[i] = !self.locks[i];
+            }
+            self.lock_down[i] = k.down;
+        }
+        if self.shared.take_forget_alt() {
+            self.held.lalt = false;
+            self.held.ralt = false;
+        }
         // the switcher closed by itself, or could not be opened: the chord of that opening is over
         if let Some(r) = self.shared.take_reset()
             && r.seq == self.seq
@@ -110,10 +162,65 @@ impl KeyLayer {
                 self.given_up = true;
             }
         }
-        // (the switcher stands down for a stale beat and for a full-screen program; the Windows key only for a stale beat)
+        // (the switcher stands down for a stale beat and for an exclusive full-screen program; the Windows key only for a stale beat)
         let stand_down = self.shared.standing_down();
         let stale = self.shared.stale();
         let log_only = self.shared.log_only();
+
+        // A remote keyboard is indistinguishable from other software input. Do not accept
+        // lower-integrity events or route injected keys through the general shortcut machine.
+        const LLKHF_LOWER_IL_INJECTED: u32 = 0x02;
+        if !k.injected() {
+            // A physical Win hold cannot confirm a remote hold whose release was lost.
+            match k.vk {
+                VK_LWIN => self.remote_win[0] = false,
+                VK_RWIN => self.remote_win[1] = false,
+                _ => {}
+            }
+        } else if k.flags & LLKHF_LOWER_IL_INJECTED == 0 {
+            match k.vk {
+                VK_LWIN => self.remote_win[0] = k.down,
+                VK_RWIN => self.remote_win[1] = k.down,
+                // (Win+Tab too: a mouse's button that sends it, as its software does, opened nothing in shell mode, issue 5946)
+                VK_E | VK_SPACE | super::machine::VK_TAB => {
+                    // An injected pulse still cancels a pending physical Win tap.
+                    self.win.feed(k.vk, k.down, true, false);
+                    let (slot, combo) = match k.vk {
+                        VK_E => (0, super::machine::Combo::Explorer),
+                        VK_SPACE => (1, super::machine::Combo::NextLayout),
+                        _ => (2, super::machine::Combo::TaskView),
+                    };
+                    if !k.down {
+                        return self.remote_keys[slot].take().unwrap_or(false);
+                    }
+                    if let Some(taken) = self.remote_keys[slot] {
+                        return taken;
+                    }
+                    self.remote_keys[slot] = Some(false);
+                    if stale || !self.remote_win.contains(&true)
+                        || k.mods.shift() || k.mods.ctrl() || k.flags & LLKHF_ALTDOWN != 0 {
+                        return false;
+                    }
+                    let owns_combo = (self.shared.win_on() && self.shared.combos_on())
+                        || (k.vk == VK_E && self.shared.win_e_on());
+                    if !owns_combo {
+                        return false;
+                    }
+                    // A lost remote Win release must not turn ordinary typing into shortcuts.
+                    if let Some(probe) = &self.probe {
+                        self.remote_win[0] = self.remote_win[0] && probe.down(VK_LWIN);
+                        self.remote_win[1] = self.remote_win[1] && probe.down(VK_RWIN);
+                    }
+                    if self.remote_win.contains(&true) {
+                        self.remote_keys[slot] = Some(!log_only);
+                        self.send_mask(log_only);
+                        self.shared.post(Posted::WinCombo(combo));
+                        return !log_only;
+                    }
+                }
+                _ => {}
+            }
+        }
 
         // ---- the keys of Win+E / Win+D that were taken: their repeats and their release follow their press, whatever state the layer is in
         if let Some(slot) = combo_slot(k.vk)
@@ -145,11 +252,26 @@ impl KeyLayer {
             if !self.win.any_down() {
                 self.combo_masked = false;
             }
-        } else if (win_key || self.shared.win_e_on()) && !stale {
+        } else if (win_key || self.shared.win_e_on() || self.shared.emoji_on() || self.shared.history_on()) && !stale && !self.shared.remote_in_front() {
             let shell_combos = win_key && self.shared.combos_on();
+            // A permission for one key must never enable the other, Win+Tab or Win+Space.
+            use crate::shellhost::input_panel::View;
+            let own_panel = match k.vk {
+                VK_OEM_PERIOD => self.shared.emoji_on() && (shell_combos || self.shared.panel_available(View::Emoji)),
+                VK_V => self.shared.history_on() && (shell_combos || self.shared.panel_available(View::Clipboard)),
+                _ => false,
+            };
+            let panel_key = if own_panel { !stand_down } else { shell_combos };
+            // A chord the user keeps for another program (issue 4296): it is still followed, so that the hold is no tap and its repeats
+            // are no second chord, but nothing is swallowed, masked or posted.
+            let left = |c: super::machine::Combo| match c {
+                super::machine::Combo::Snip => self.shared.snip_left(),
+                super::machine::Combo::InputPanel(View::Clipboard) => !own_panel && self.shared.win_v_left(),
+                _ => false,
+            };
             // About to decide on a chord with a Windows key believed down: ask the keyboard once.
             // If neither Windows key is down, the belief is stale, so let the typing pass.
-            if k.down && !k.injected() && combo_slot(k.vk).is_some() && (shell_combos || !matches!(k.vk, VK_OEM_PERIOD | VK_V | VK_SPACE | super::machine::VK_TAB)) &&
+            if k.down && !k.injected() && combo_slot(k.vk).is_some() && (panel_key || !matches!(k.vk, VK_OEM_PERIOD | VK_V | VK_SPACE | super::machine::VK_TAB)) &&
                 self.win.any_down() && let Some(p) = &self.probe && !p.down(VK_LWIN) && !p.down(VK_RWIN) {
                 self.win.forget_held();
                 self.held.lwin = false;
@@ -160,28 +282,40 @@ impl KeyLayer {
             let modifier_held = k.mods.shift() || k.mods.ctrl() || alt;
             // (Win+Shift+S needs to know that Shift is the ONLY modifier held)
             let shift_only = k.mods.shift() && !k.mods.ctrl() && !alt;
-            match self.win.feed_ex(k.vk, k.down, k.injected(), modifier_held, shift_only, shell_combos) {
+            match self.win.feed_ex(k.vk, k.down, k.injected(), modifier_held, shift_only, panel_key) {
                 WinOutcome::Tap if win_key => {
                     // the mask goes in BEFORE the release is let through; in log-only mode nothing is sent
                     self.send_mask(log_only);
                     self.shared.post(Posted::StartTap);
                 }
+                WinOutcome::Combo(c) if left(c) => {}
                 WinOutcome::Combo(c)
-                    if (shell_combos && !matches!(c, super::machine::Combo::Search | super::machine::Combo::ControlCentre | super::machine::Combo::Notifications))
+                    if own_panel
+                        || (shell_combos
+                            && !matches!(c, super::machine::Combo::Search | super::machine::Combo::ControlCentre | super::machine::Combo::Notifications)
+)
                         || (c == super::machine::Combo::Explorer && self.shared.win_e_on())
                         || (matches!(c, super::machine::Combo::App(_)) && win_key && self.shared.digits_on())
                         || (c == super::machine::Combo::Search && win_key && self.shared.search_on())
                         || (win_key && self.shared.panel_on(c)) =>
                 {
+                    // A failed post must leave both halves of the shortcut to Windows.
+                    let panel = matches!(c, super::machine::Combo::InputPanel(_));
+                    if panel && !self.shared.try_post_with_mask(Posted::WinCombo(c), !self.combo_masked) {
+                        self.shared.revoke_emoji(self.shared.emoji_session());
+                        return false;
+                    }
                     // one mask for the hold: the system will see the Windows key go down and up with nothing between
                     if !self.combo_masked {
                         self.combo_masked = true;
-                        self.send_mask(log_only);
+                        if !panel { self.send_mask(log_only); }
                     }
                     if let Some(slot) = combo_slot(k.vk) {
                         self.combo_down[slot] = true;
                     }
-                    self.shared.post(Posted::WinCombo(c));
+                    if !panel {
+                        self.shared.post(Posted::WinCombo(c));
+                    }
                     taken = true;
                 }
                 _ => {}
@@ -201,6 +335,24 @@ impl KeyLayer {
             return !log_only;
         }
 
+        // A shortcut left to Explorer must not leave our search field taking its typing.
+        if k.down && !k.late && !k.injected() && self.win.any_down() && matches!(k.vk, VK_OEM_PERIOD | VK_V) {
+            let session = self.shared.emoji_session();
+            if session != 0 {
+                self.shared.revoke_emoji(session);
+            }
+        }
+
+        // ---- the clipboard panel's keys
+        if let Some(taken) = self.clip_step(k, stale, log_only) {
+            return taken;
+        }
+
+        // ---- Ctrl+Shift+Esc
+        if let Some(taken) = self.task_manager_step(k, stand_down, log_only) {
+            return taken;
+        }
+
         // ---- Alt+Tab
         let swallow = self.chord_step(k, stand_down, log_only);
         let swallow = swallow && !log_only;
@@ -209,8 +361,127 @@ impl KeyLayer {
         swallow
     }
 
+    /// The clipboard panel's keys (rule 9). `Some(swallow)` when the event is one of its keys and was decided here, `None` otherwise.
+    fn clip_step(&mut self, k: &RawKey, stale: bool, log_only: bool) -> Option<bool> {
+        if k.injected() {
+            return None;
+        }
+        let key = ClipKey::from_vk(k.vk);
+        let (session, mode) = self.shared.panel_route();
+        if matches!(k.vk, 0x08 | 0x20 | 0x30..=0x39 | 0x41..=0x5a | 0x60..=0x6f | 0xba..=0xc2 | 0xdb..=0xdf | 0xe2) {
+            let slot = &mut self.text_down[k.vk as usize];
+            let held = *slot;
+            if held != 0 && !k.down {
+                *slot = 0;
+                return Some(!log_only);
+            }
+            let altgr = self.held.ralt && !self.held.lalt && k.mods.ctrl();
+            let plain = !k.mods.ctrl() && k.flags & LLKHF_ALTDOWN == 0 && !self.held.lalt && !self.held.ralt;
+            if session != 0 && mode == PanelMode::Search && !log_only && !k.late && k.down && !self.shared.standing_down()
+                && !self.win.any_down() && (plain || (altgr && k.vk != 0x08)) && (held == 0 || held == session) {
+                let key = if k.vk == 0x08 {
+                    EmojiKey::Backspace
+                } else {
+                    EmojiKey::Text { vk: k.vk as u8, scan: k.scan as u16, extended: k.flags & 1 != 0,
+                        shift: k.mods.shift(), altgr, caps: self.locks[0], num: self.locks[1] }
+                };
+                if self.shared.try_post(Posted::EmojiKey { key, session }) {
+                    *slot = session;
+                    return Some(true);
+                }
+                return Some(held != 0);
+            }
+            if held != 0 {
+                return Some(!log_only);
+            }
+        }
+        if session != 0 && k.down && !k.late && matches!(k.vk, 0x15..=0x1a | 0x1c..=0x1f | 0xe5) {
+            // Give IME mode changes and composition back to the document immediately.
+            self.shared.revoke_emoji(session);
+            return None;
+        }
+        let plain = !stale && !k.late && !k.mods.ctrl() && k.flags & LLKHF_ALTDOWN == 0 && !self.win.any_down();
+        if let Some(key) = key && let Some(held) = self.clip_down[key.index()] {
+            if !k.down {
+                self.clip_down[key.index()] = None;
+            } else if plain && held == session && key.repeats() {
+                if session != 0 && !self.shared.standing_down() {
+                    self.shared.post(Posted::EmojiKey { key: EmojiKey::Nav(key), session });
+                } else if session == 0 && self.shared.clip_open() {
+                    self.shared.post(Posted::ClipKey(key));
+                }
+            }
+            return Some(!log_only);
+        }
+        if !plain || !k.down {
+            return None;
+        }
+        let emoji = session != 0;
+        if (emoji && self.shared.standing_down()) || (!emoji && !self.shared.clip_open()) {
+            return None;
+        }
+        let post = |key| if emoji {
+            let key = if key == ClipKey::Tab && k.mods.shift() { EmojiKey::BackTab } else { EmojiKey::Nav(key) };
+            Posted::EmojiKey { key, session }
+        } else { Posted::ClipKey(key) };
+        let Some(key) = key.filter(|key| match key {
+            ClipKey::Left | ClipKey::Right | ClipKey::Tab => emoji,
+            ClipKey::Delete => !emoji || mode == PanelMode::Clipboard,
+            _ => true,
+        }) else {
+            if !matches!(k.vk, 0x10..=0x12 | 0x14 | 0x5B | 0x5C | 0x90 | 0x91 | 0xA0..=0xA5) {
+                if emoji {
+                    self.shared.revoke_emoji(session);
+                } else {
+                    self.shared.post(post(ClipKey::Esc));
+                }
+            }
+            return None;
+        };
+        if k.mods.shift() && key != ClipKey::Tab || !self.shared.try_post(post(key)) {
+            return None;
+        }
+        self.clip_down[key.index()] = Some(session);
+        Some(!log_only)
+    }
+
+    /// Ctrl+Shift+Esc (rule 10). `Some(swallow)` when the event is the Esc of that chord (or the follow-up of one taken) and was decided
+    /// here, `None` otherwise.
+    fn task_manager_step(&mut self, k: &RawKey, stand_down: bool, log_only: bool) -> Option<bool> {
+        if k.vk != VK_ESCAPE {
+            return None;
+        }
+        if !k.down {
+            // a release follows its press, whatever state the layer is in
+            if self.task_manager_down && !k.injected() {
+                self.task_manager_down = false;
+                return Some(!log_only);
+            }
+            return None;
+        }
+        if k.injected() || k.late {
+            return None;
+        }
+        if self.task_manager_down {
+            // an auto-repeat of the press we took: swallowed quietly, not posted again
+            return Some(!log_only);
+        }
+        let alt = k.flags & LLKHF_ALTDOWN != 0;
+        if stand_down || !self.shared.task_manager_on() || !k.mods.ctrl() || !k.mods.shift() || alt || self.win.any_down() {
+            return None;
+        }
+        self.task_manager_down = true;
+        self.shared.post(Posted::TaskManager);
+        Some(!log_only)
+    }
+
     fn chord_step(&mut self, k: &RawKey, stand_down: bool, log_only: bool) -> bool {
-        let input = translate(k.vk, k.scan, k.flags, k.down, k.mods);
+        let mut input = translate(k.vk, k.scan, k.flags, k.down, k.mods);
+        // Alt+` left to the program in front (a setting, issue 4712): its press opens nothing and is not swallowed. Only the press of a
+        // closed chord: a release still follows its press (rule 2), and an open switcher still steps with the key.
+        if k.down && input.key == Key::Grave && !self.chord.is_open() && self.shared.grave_left() {
+            input.key = Key::Other;
+        }
         if !k.down {
             // A release always goes through the chord, whatever the layer's state: it is swallowed exactly when its press was.
             let r = self.chord.feed(input);
@@ -225,6 +496,19 @@ impl KeyLayer {
             }
             return r.swallow;
         }
+        // If Alt is down (LLKHF_ALTDOWN) on a Tab press while no chord is open and the hook never saw Alt go down,
+        // Alt+Tab started in a window our hook could not see (such as an elevated app under UIPI), so Windows' own
+        // switcher is already open. Give the rest of this hold to Windows until Alt is released (issue 4128).
+        if !self.chord.is_open()
+            && !self.held.lalt
+            && !self.held.ralt
+            && input.key == Key::Tab
+            && k.flags & LLKHF_ALTDOWN != 0
+            && !input.injected
+        {
+            self.given_up = true;
+            return false;
+        }
         if self.shared.alt_on() && !stand_down && !self.given_up {
             let r = self.chord.feed(input);
             if let Some(e) = r.effect {
@@ -234,6 +518,14 @@ impl KeyLayer {
                 self.post_effect(e);
             }
             return r.swallow;
+        }
+        // A Tab that went to Windows because the switcher stood down (a full-screen program in front) gives the whole chord to
+        // Windows, until Alt is released. Without this the next Tab of the same hold was ours: by then Windows' own switcher is the
+        // window in front, the stand-down is over, and our switcher opened behind Windows' and took the keys from it (reported on
+        // Windows 10, 2026-12-18: "on the second press rustyfiles' Alt+Tab appears behind Windows'").
+        // (not for a stale beat: the interface was stuck for a moment, no other switcher opened, and ours comes back with the beat)
+        if stand_down && !self.shared.stale() && input.key == Key::Tab && k.flags & LLKHF_ALTDOWN != 0 && !input.injected {
+            self.given_up = true;
         }
         // A press while the chord is not ours to run: it passes. If a chord was open, it ends here.
         if self.chord.is_open() {
@@ -377,7 +669,7 @@ mod tests {
             self.key(VK_TAB, SCAN_TAB, false, true)
         }
         fn posted(&self) -> Vec<Posted> {
-            std::iter::from_fn(|| self.shared.pop()).collect()
+            std::iter::from_fn(|| self.shared.dispatch(self.mask.as_ref())).collect()
         }
     }
 
@@ -649,6 +941,7 @@ mod tests {
     fn the_layer_comes_back_when_the_heartbeat_does() {
         let mut r = rig();
         r.clock.set(10_000 + STALE_AFTER_MS + 1);
+        r.alt_down();
         assert!(!r.tab_down());
         r.tab_up();
         r.shared.beat(false);
@@ -677,6 +970,48 @@ mod tests {
         assert_eq!(r.posted(), vec![Posted::StartTap]);
         r.alt_down();
         assert!(r.tab_down(), "the switcher is back when the program leaves");
+    }
+
+    #[test]
+    fn a_remote_desktop_client_in_front_keeps_alt_tab_and_the_windows_key_for_the_remote_pc() {
+        // issue 4182: Chrome Remote Desktop / mstsc in front, the keys belong to the remote session
+        let mut r = rig();
+        r.shared.set_remote(true);
+        r.alt_down();
+        assert!(!r.tab_down(), "Alt+Tab passes to the remote client");
+        r.tab_up();
+        r.alt_up();
+        r.win_down(VK_LWIN);
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted(), vec![], "neither our switcher nor our Start was asked for");
+        assert_eq!(r.mask.sent(), 0, "the Windows key was not masked, the client gets a plain tap");
+        // the client leaves the front: both are ours again
+        r.shared.set_remote(false);
+        r.win_down(VK_LWIN);
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted(), vec![Posted::StartTap]);
+        r.alt_down();
+        assert!(r.tab_down());
+    }
+
+    #[test]
+    fn a_chord_that_began_while_the_switcher_stood_down_stays_windows_own_until_alt_is_released() {
+        let mut r = rig();
+        r.shared.beat(true);
+        r.alt_down();
+        assert!(!r.tab_down(), "a full-screen program in front: Windows' switcher answers");
+        r.tab_up();
+        // Windows' switcher is the window in front now, so the stand-down is over, with Alt still held
+        r.shared.beat(false);
+        assert!(!r.tab_down(), "the same hold: the second Tab is Windows' too");
+        r.tab_up();
+        assert!(!r.tab_down());
+        r.tab_up();
+        r.alt_up();
+        assert_eq!(r.posted(), vec![], "our switcher was never asked for");
+        // the next chord is ours again
+        r.alt_down();
+        assert!(r.tab_down());
     }
 
     #[test]
@@ -715,6 +1050,24 @@ mod tests {
         // after Alt is let go the next Alt+Tab is ours again
         r.alt_down();
         assert!(r.tab_down());
+    }
+
+    #[test]
+    fn alt_tab_started_behind_uipi_gives_the_hold_to_windows_until_alt_is_released() {
+        let mut r = rig();
+        // Alt down and the first Tab were hidden by UIPI (elevated foreground window); Windows' own Alt+Tab opened
+        // and took focus, so the hook sees the second Tab with LLKHF_ALTDOWN while neither Alt key is tracked as held.
+        assert!(!r.tab_down(), "second Tab passes to Windows' switcher");
+        assert!(!r.tab_up());
+        assert!(!r.tab_down(), "further Tabs in the same hold also pass");
+        assert!(!r.tab_up());
+        assert_eq!(r.posted(), vec![], "our switcher is never opened");
+        assert_eq!(r.mask.sent(), 0);
+        // once Alt is released, the next ordinary Alt+Tab is ours again
+        assert!(!r.alt_up());
+        r.alt_down();
+        assert!(r.tab_down());
+        assert!(matches!(r.posted().as_slice(), [Posted::Chord { effect: Effect::Open { .. }, .. }]));
     }
 
     #[test]
@@ -917,7 +1270,242 @@ mod tests {
     }
 
     #[test]
-    fn both_input_panel_shortcuts_are_taken_once_only_in_shell_mode() {
+    fn emoji_alone_never_claims_start_clipboard_or_layout() {
+        use crate::shellhost::input_panel::View;
+        use crate::winkey::Combo;
+
+        let mut r = rig_with(false, false, false);
+        r.shared.set_emoji(true);
+        for vk in [VK_V, VK_SPACE, VK_TAB, VK_E] {
+            r.win_down(VK_LWIN);
+            assert!(!r.key(vk, 0, true, false));
+            assert!(!r.key(vk, 0, false, false));
+            r.win_up(VK_LWIN);
+        }
+        r.win_down(VK_LWIN);
+        r.win_up(VK_LWIN);
+        assert!(r.posted().is_empty());
+        r.win_down(VK_RWIN);
+        assert!(r.key(VK_OEM_PERIOD, 0x34, true, false));
+        assert!(r.key(VK_OEM_PERIOD, 0x34, true, false));
+        r.shared.set_emoji(false);
+        assert!(r.key(VK_OEM_PERIOD, 0x34, false, false));
+        r.win_up(VK_RWIN);
+        assert_eq!(r.mask.sent(), 0, "the hook only posts");
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::InputPanel(View::Emoji))]);
+        assert_eq!(r.mask.sent(), 1);
+    }
+
+    #[test]
+    fn emoji_fails_open_for_remote_stale_and_injected_input() {
+        let mut r = rig_with(false, false, false);
+        r.shared.set_emoji(true);
+        for case in 0..5 {
+            r.shared.beat(case == 0);
+            r.shared.set_remote(case == 1);
+            if case == 2 {
+                r.clock.set(r.clock.now_ms() + STALE_AFTER_MS + 1);
+            }
+            if case == 4 {
+                r.shared.delivery_failed();
+            }
+            r.win_down(VK_LWIN);
+            let flags = if case == 3 { LLKHF_INJECTED } else { 0 };
+            assert!(!r.feed.push_raw(VK_OEM_PERIOD, 0x34, flags, true));
+            assert!(!r.feed.push_raw(VK_OEM_PERIOD, 0x34, flags, false));
+            r.win_up(VK_LWIN);
+        }
+        assert_eq!(r.mask.sent(), 0);
+        assert!(r.posted().is_empty());
+    }
+
+    #[test]
+    fn an_undeliverable_period_passes_without_masking() {
+        let mut r = rig_with(false, false, false);
+        r.shared.set_emoji(true);
+        for _ in 0..super::super::queue::CAPACITY {
+            assert!(r.shared.try_post(Posted::StartTap));
+        }
+        r.win_down(VK_LWIN);
+        assert!(!r.key(VK_OEM_PERIOD, 0x34, true, false));
+        assert!(!r.key(VK_OEM_PERIOD, 0x34, false, false));
+        assert_eq!(r.mask.sent(), 0);
+    }
+
+    #[test]
+    fn clipboard_only_can_search_after_selecting_emoji_without_claiming_win_period() {
+        use super::PanelMode;
+        let mut r = rig_with(false, false, false);
+        r.shared.set_panel_session(1, PanelMode::Clipboard);
+        assert!(!r.shared.emoji_on());
+        assert!(r.key(0x2e, 0, true, false));
+        assert!(r.shared.switch_panel(1, 2, PanelMode::Search));
+        assert!(r.key(0x2e, 0, false, false));
+        assert!(r.key(A, 0, true, false));
+        assert!(r.shared.switch_panel(2, 3, PanelMode::Browse));
+        assert!(r.shared.renew_emoji(3));
+        assert!(r.key(A, 0, true, false));
+        assert!(r.key(A, 0, false, false));
+        assert!(!r.key(A, 0, true, false));
+        assert_eq!(r.shared.emoji_session(), 0);
+        assert!(!r.shared.switch_panel(3, 4, PanelMode::Search));
+        assert!(matches!(r.posted().as_slice(), [
+            Posted::EmojiKey { key: EmojiKey::Nav(ClipKey::Delete), session: 1 },
+            Posted::EmojiKey { key: EmojiKey::Text { .. }, session: 2 }
+        ]));
+        r.shared.set_panel_session(5, PanelMode::Clipboard);
+        assert!(!r.key(0x08, 0, true, false));
+        assert!(!r.shared.renew_emoji(5));
+    }
+
+    #[test]
+    fn only_tab_accepts_shift_in_the_grid() {
+        let mut r = rig_with(false, false, false);
+        r.shared.set_emoji(true);
+        r.shared.set_emoji_session(9);
+        assert!(!r.key(VK_LSHIFT, 0x2A, true, false));
+        assert!(!r.key(LEFT, 0x4B, true, false));
+        assert!(!r.key(LEFT, 0x4B, false, false));
+        assert!(r.key(VK_TAB, SCAN_TAB, true, false));
+        assert!(!r.key(VK_LSHIFT, 0x2A, false, false));
+        r.shared.set_emoji_session(0);
+        assert!(r.key(VK_TAB, SCAN_TAB, false, false));
+        assert_eq!(r.posted(), vec![Posted::EmojiKey { key: EmojiKey::BackTab, session: 9 }]);
+    }
+
+    #[test]
+    fn emoji_takes_altgr_but_leaves_shortcuts_and_ime_keys_alone() {
+        let mut r = rig_with(false, false, false);
+        r.shared.set_emoji(true);
+        r.shared.set_emoji_session(3);
+        assert!(!r.key(VK_LCONTROL, 0, true, false));
+        assert!(!r.key(A, 0, true, false));
+        assert!(!r.key(A, 0, false, false));
+        assert!(!r.alt_down());
+        assert!(!r.key(A, 0, true, true));
+        assert!(!r.key(A, 0, false, true));
+        assert!(!r.alt_up());
+        assert!(!r.key(VK_RMENU, SCAN_ALT, true, true));
+        assert!(r.key(A, 0x1e, true, true));
+        assert!(r.key(A, 0x1e, true, true));
+        let posts = r.posted();
+        assert_eq!(posts.len(), 2);
+        assert!(matches!(posts[0], Posted::EmojiKey { key: EmojiKey::Text { altgr: true, .. }, session: 3 }));
+        assert!(!r.key(0xe5, 0, true, false));
+        assert!(!r.shared.renew_emoji(3));
+        assert!(r.key(A, 0x1e, false, false));
+    }
+
+    #[test]
+    fn text_releases_follow_their_press_and_overflow_stops_capture() {
+        let mut r = rig_with(false, false, false);
+        r.shared.set_emoji(true);
+        r.shared.set_emoji_session(3);
+        assert!(!r.feed.push_raw(A, 0, LLKHF_INJECTED, true));
+        assert!(!r.feed.push_raw_late(A, 0, 0, true));
+        assert!(r.key(A, 0, true, false));
+        r.shared.set_emoji_session(4);
+        assert!(r.key(A, 0, true, false));
+        assert!(r.key(A, 0, false, false));
+        assert_eq!(r.posted().len(), 1);
+        for _ in 0..super::super::queue::CAPACITY {
+            assert!(r.key(0x08, 0, true, false));
+        }
+        assert!(!r.key(A, 0, true, false));
+        assert_eq!(r.shared.emoji_session(), 0);
+        assert!(!r.shared.renew_emoji(4));
+        assert!(r.key(0x08, 0, false, false));
+    }
+
+    #[test]
+    fn emoji_navigation_is_leased_and_repeats_stay_with_their_opening() {
+        let mut r = rig_with(false, false, false);
+        r.shared.set_emoji(true);
+        r.shared.set_emoji_session(7);
+        assert!(r.key(LEFT, 0, true, false));
+        r.shared.set_emoji_session(8);
+        assert!(r.key(LEFT, 0, true, false));
+        assert!(r.key(LEFT, 0, false, false));
+        assert!(r.key(VK_TAB, SCAN_TAB, true, false));
+        assert!(r.key(VK_TAB, SCAN_TAB, false, false));
+        assert!(r.key(A, 0, true, false));
+        assert_eq!(r.posted(), vec![
+            Posted::EmojiKey { key: EmojiKey::Nav(ClipKey::Left), session: 7 },
+            Posted::EmojiKey { key: EmojiKey::Nav(ClipKey::Tab), session: 8 },
+            Posted::EmojiKey { key: EmojiKey::Text { vk: 65, scan: 0, extended: false, shift: false, altgr: false, caps: false, num: false }, session: 8 },
+        ]);
+        r.clock.set(r.clock.now_ms() + super::super::shared::CLIP_LEASE_MS);
+        r.shared.beat(false);
+        assert_eq!(r.shared.emoji_session(), 0);
+        assert!(!r.key(LEFT, 0, true, false));
+    }
+
+    #[test]
+    fn explorer_shortcuts_are_independent_and_a_release_follows_its_press() {
+        use crate::shellhost::input_panel::View;
+        use crate::winkey::Combo;
+        for emoji in [false, true] {
+            for history in [false, true] {
+                for (vk, take, view) in [(VK_OEM_PERIOD, emoji, View::Emoji), (VK_V, history, View::Clipboard)] {
+                    let mut r = rig_with(false, false, false);
+                    r.shared.set_emoji(emoji);
+                    r.shared.set_history(history);
+                    assert!(!r.win_down(VK_LWIN));
+                    assert_eq!(r.key(vk, 0, true, false), take);
+                    r.shared.set_history(false);
+                    r.shared.set_emoji(false);
+                    assert_eq!(r.key(vk, 0, true, false), take);
+                    assert_eq!(r.key(vk, 0, false, false), take);
+                    assert!(!r.win_up(VK_LWIN));
+                    let expected = take.then_some(Posted::WinCombo(Combo::InputPanel(view)));
+                    assert_eq!(r.posted(), expected.into_iter().collect::<Vec<_>>());
+                    assert_eq!(r.mask.sent(), u32::from(take));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipboard_beside_explorer_passes_when_delivery_is_unsafe() {
+        for case in 0..5 {
+            let mut r = rig_with(false, false, case == 0);
+            r.shared.set_history(true);
+            match case {
+                1 => r.shared.set_remote(true),
+                2 => r.shared.beat(true),
+                3 => r.clock.set(r.clock.now_ms() + STALE_AFTER_MS + 1),
+                4 => r.shared.delivery_failed(),
+                _ => {}
+            }
+            r.win_down(VK_LWIN);
+            assert!(!r.key(VK_V, 0, true, false));
+            assert!(!r.key(VK_V, 0, false, false));
+            r.win_up(VK_LWIN);
+            assert_eq!(r.posted().len(), usize::from(case == 0));
+            assert_eq!(r.mask.sent(), 0);
+        }
+    }
+
+    #[test]
+    fn a_failed_fallback_yields_only_its_own_shortcut_and_ends_capture() {
+        use crate::shellhost::input_panel::View;
+        let mut r = rig_with(false, false, false);
+        r.shared.set_emoji(true);
+        r.shared.set_history(true);
+        r.shared.panel_failed(View::Emoji);
+        r.shared.set_emoji_session(4);
+        r.win_down(VK_LWIN);
+        assert!(!r.key(VK_OEM_PERIOD, 0, true, false));
+        assert!(!r.key(VK_OEM_PERIOD, 0, false, false));
+        assert!(!r.shared.renew_emoji(4));
+        r.win_up(VK_LWIN);
+        r.win_down(VK_LWIN);
+        assert!(r.key(VK_V, 0, true, false));
+        assert!(r.key(VK_V, 0, false, false));
+    }
+
+    #[test]
+    fn without_overrides_only_the_shell_takes_the_panel_shortcuts() {
         use crate::shellhost::input_panel::View;
         use crate::winkey::Combo;
 
@@ -1045,6 +1633,57 @@ mod tests {
         r.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, false);
         r.win_up(VK_LWIN);
         assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Snip)]);
+    }
+
+    /// Issue 4296: with the chords ours, Win+Shift+S and Win+V can each be left to another program: press, repeat and release pass,
+    /// nothing is posted or masked, and the hold does not open Start. The other chords stay ours.
+    #[test]
+    fn the_snip_and_win_v_can_each_be_left_to_another_program() {
+        use crate::winkey::Combo;
+        for (snip, win_v) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut r = combo_rig(false);
+            r.shared.set_chords_left(snip, win_v);
+            r.win_down(VK_LWIN);
+            r.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, true);
+            for down in [true, true, false] {
+                assert_eq!(r.feed.push_raw(KEY_S, SCAN_S, 0, down), !snip, "S, left: {snip}");
+            }
+            r.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, false);
+            r.win_up(VK_LWIN);
+            r.win_down(VK_LWIN);
+            for down in [true, true, false] {
+                assert_eq!(r.feed.push_raw(VK_V, 0x2F, 0, down), !win_v, "V, left: {win_v}");
+            }
+            r.win_up(VK_LWIN);
+            let mut expected = Vec::new();
+            if !snip {
+                expected.push(Posted::WinCombo(Combo::Snip));
+            }
+            if !win_v {
+                expected.push(Posted::WinCombo(Combo::InputPanel(crate::shellhost::input_panel::View::Clipboard)));
+            }
+            assert_eq!(r.posted(), expected);
+            assert_eq!(r.mask.sent(), expected.len() as u32, "a chord that passes is not masked");
+            r.win_down(VK_LWIN);
+            assert!(r.feed.push_raw(VK_E, 0x12, 0, true), "Win+E stays ours");
+            r.feed.push_raw(VK_E, 0x12, 0, false);
+            r.win_up(VK_LWIN);
+            assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Explorer)]);
+        }
+    }
+
+    /// Our own clipboard history has its own switch: while that is on, Win+V is its key (issue 4296).
+    #[test]
+    fn our_own_clipboard_history_keeps_win_v() {
+        use crate::winkey::Combo;
+        let mut r = combo_rig(false);
+        r.shared.set_chords_left(false, true);
+        r.shared.set_history(true);
+        r.win_down(VK_LWIN);
+        assert!(r.feed.push_raw(VK_V, 0x2F, 0, true));
+        assert!(r.feed.push_raw(VK_V, 0x2F, 0, false));
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::InputPanel(crate::shellhost::input_panel::View::Clipboard))]);
     }
 
     /// Win+A and Win+N open the dock's control centre and notifications while the dock says so (each on its own), and are Windows'
@@ -1450,5 +2089,551 @@ mod tests {
         assert!(!stale.feed.push_raw(VK_R, SCAN_R, 0, true), "probe says Win is up: R passes as typing");
         assert!(!stale.feed.push_raw(VK_R, SCAN_R, 0, false));
         assert_eq!(stale.posted(), vec![]);
+    }
+
+    #[test]
+    fn injected_win_space_switches_once_per_press_only_as_the_shell() {
+        use crate::winkey::Combo;
+        for shell in [false, true] {
+            let mut r = rig();
+            r.shared.set_combos(shell);
+            assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, true));
+            for _ in 0..2 {
+                assert_eq!(r.feed.push_raw(VK_SPACE, 0x39, LLKHF_INJECTED, true), shell);
+                assert_eq!(r.feed.push_raw(VK_SPACE, 0x39, LLKHF_INJECTED, true), shell, "repeat");
+                assert_eq!(r.feed.push_raw(VK_SPACE, 0x39, LLKHF_INJECTED, false), shell);
+                assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::NextLayout); usize::from(shell)]);
+            }
+            assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, false));
+            assert!(!r.feed.push_raw(VK_SPACE, 0x39, LLKHF_INJECTED, true));
+            assert!(!r.feed.push_raw(VK_SPACE, 0x39, LLKHF_INJECTED, false));
+            assert!(r.posted().is_empty());
+        }
+    }
+
+    #[test]
+    fn injected_space_already_down_passes_until_release_and_a_lost_win_up_does_not_take_spaces() {
+        let probe = Arc::new(crate::winkey::fakes::FakeProbe::default());
+        let mut r = rig_probing(true, true, false, Some(probe.clone()));
+        r.shared.set_combos(true);
+        assert!(!r.feed.push_raw(VK_SPACE, 0x39, LLKHF_INJECTED, true));
+        assert!(!r.feed.push_raw(VK_RWIN, 0x5C, LLKHF_INJECTED, true));
+        probe.set(VK_RWIN, true);
+        for down in [true, false] {
+            assert!(!r.feed.push_raw(VK_SPACE, 0x39, LLKHF_INJECTED, down));
+        }
+        assert!(r.posted().is_empty());
+        for down in [true, false] {
+            assert!(r.feed.push_raw(VK_SPACE, 0x39, LLKHF_INJECTED, down));
+        }
+        assert_eq!(r.posted(), vec![Posted::WinCombo(crate::winkey::Combo::NextLayout)]);
+        probe.set(VK_RWIN, false);
+        for down in [true, false] {
+            assert!(!r.feed.push_raw(VK_SPACE, 0x39, LLKHF_INJECTED, down));
+        }
+        assert!(r.posted().is_empty());
+    }
+
+    #[test]
+    fn injected_win_space_leaves_modified_lower_integrity_and_stale_input_alone() {
+        let mut r = rig();
+        r.shared.set_combos(true);
+        assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, true));
+        for extra in [ALT_DOWN, 0x02] {
+            for down in [true, false] {
+                assert!(!r.feed.push_raw(VK_SPACE, 0x39, LLKHF_INJECTED | extra, down));
+            }
+        }
+        for modifier in [VK_LSHIFT, VK_LCONTROL] {
+            assert!(!r.feed.push_raw(modifier, 0, LLKHF_INJECTED, true));
+            for down in [true, false] {
+                assert!(!r.feed.push_raw(VK_SPACE, 0x39, LLKHF_INJECTED, down));
+            }
+            assert!(!r.feed.push_raw(modifier, 0, LLKHF_INJECTED, false));
+        }
+        r.clock.set(10_000 + STALE_AFTER_MS + 1);
+        assert!(!r.feed.push_raw(VK_SPACE, 0x39, LLKHF_INJECTED, true));
+        assert!(!r.feed.push_raw(VK_SPACE, 0x39, LLKHF_INJECTED, false));
+        assert!(r.posted().is_empty());
+        assert_eq!(r.mask.sent(), 0);
+    }
+
+    #[test]
+    fn injected_win_r_still_passes_without_opening_run_or_start() {
+        let mut r = rig();
+        r.shared.set_combos(true);
+        assert!(!r.feed.push_raw(VK_RWIN, 0x5C, LLKHF_INJECTED, true));
+        assert!(!r.feed.push_raw(VK_R, 0x13, LLKHF_INJECTED, true));
+        assert!(!r.feed.push_raw(VK_R, 0x13, LLKHF_INJECTED, false));
+        assert!(!r.feed.push_raw(VK_RWIN, 0x5C, LLKHF_INJECTED, false));
+        assert!(r.posted().is_empty());
+        assert_eq!(r.mask.sent(), 0);
+    }
+
+    #[test]
+    fn injected_e_cancels_a_physical_win_tap_without_opening_a_window() {
+        let mut r = rig();
+        r.shared.set_win_e(true);
+        assert!(!r.win_down(VK_LWIN));
+        for down in [true, false] {
+            assert!(!r.feed.push_raw(VK_E, 0x12, LLKHF_INJECTED, down));
+        }
+        assert!(!r.win_up(VK_LWIN));
+        assert!(r.posted().is_empty());
+    }
+
+    #[test]
+    fn injected_win_e_opens_one_window_per_press_only_when_we_own_the_shortcut() {
+        use crate::winkey::machine::Combo;
+        for (default_manager, shell, taken) in [(false, false, false), (true, false, true), (false, true, true)] {
+            let mut r = rig_with(shell, false, false);
+            r.shared.set_combos(shell);
+            r.shared.set_win_e(default_manager);
+            assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, true));
+            for _ in 0..2 {
+                for down in [true, true, false] {
+                    assert_eq!(r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, down), taken);
+                }
+                assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Explorer); usize::from(taken)]);
+            }
+            assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, false));
+            assert!(r.posted().is_empty());
+        }
+    }
+
+    #[test]
+    fn injected_e_held_before_win_and_injected_modified_chords_pass() {
+        let mut r = rig_with(false, false, false);
+        r.shared.set_win_e(true);
+        assert!(!r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, true));
+        assert!(!r.feed.push_raw(VK_RWIN, 0x5C, LLKHF_INJECTED, true));
+        for down in [true, false] {
+            assert!(!r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, down));
+        }
+        for modifier in [VK_LSHIFT, VK_LCONTROL] {
+            assert!(!r.feed.push_raw(modifier, 0, LLKHF_INJECTED, true));
+            for down in [true, false] {
+                assert!(!r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, down));
+            }
+            assert!(!r.feed.push_raw(modifier, 0, LLKHF_INJECTED, false));
+        }
+        for extra in [ALT_DOWN, 0x02] {
+            for down in [true, false] {
+                assert!(!r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED | extra, down));
+            }
+        }
+        assert!(r.posted().is_empty());
+        assert_eq!(r.mask.sent(), 0);
+    }
+
+    #[test]
+    fn injected_e_passes_after_a_missed_win_release_or_a_stale_heartbeat() {
+        use crate::winkey::machine::Combo;
+        let probe = Arc::new(crate::winkey::fakes::FakeProbe::default());
+        let mut r = rig_probing(false, false, false, Some(probe.clone()));
+        r.shared.set_win_e(true);
+        assert!(!r.feed.push_raw(VK_RWIN, 0x5C, LLKHF_INJECTED, true));
+        probe.set(VK_RWIN, true);
+        for down in [true, false] {
+            assert!(r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, down));
+        }
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Explorer)]);
+        probe.set(VK_RWIN, false);
+        for down in [true, false] {
+            assert!(!r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, down));
+        }
+        assert!(!r.feed.push_raw(VK_RWIN, 0x5C, LLKHF_INJECTED, true));
+        probe.set(VK_RWIN, true);
+        r.clock.set(10_000 + STALE_AFTER_MS + 1);
+        for down in [true, false] {
+            assert!(!r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, down));
+        }
+        assert!(r.posted().is_empty());
+        assert_eq!(r.mask.sent(), 1);
+    }
+
+    #[test]
+    fn injected_space_cancels_a_physical_win_tap_without_switching_layout() {
+        let mut r = rig();
+        r.shared.set_combos(true);
+        assert!(!r.win_down(VK_LWIN));
+        for down in [true, false] {
+            assert!(!r.feed.push_raw(VK_SPACE, 0x39, LLKHF_INJECTED, down));
+        }
+        assert!(!r.win_up(VK_LWIN));
+        assert!(r.posted().is_empty());
+    }
+
+    #[test]
+    fn injected_e_and_space_have_independent_repeats_and_releases() {
+        use crate::winkey::Combo;
+        let mut r = rig();
+        r.shared.set_combos(true);
+        r.shared.set_win_e(true);
+        assert!(!r.feed.push_raw(VK_LWIN, 0x5b, LLKHF_INJECTED, true));
+        for (vk, scan) in [(VK_E, 0x12), (VK_SPACE, 0x39), (VK_E, 0x12), (VK_SPACE, 0x39)] {
+            assert!(r.feed.push_raw(vk, scan, LLKHF_INJECTED, true));
+        }
+        for (vk, scan) in [(VK_SPACE, 0x39), (VK_E, 0x12)] {
+            assert!(r.feed.push_raw(vk, scan, LLKHF_INJECTED, false));
+        }
+        assert!(!r.feed.push_raw(VK_LWIN, 0x5b, LLKHF_INJECTED, false));
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Explorer), Posted::WinCombo(Combo::NextLayout)]);
+    }
+
+    #[test]
+    fn an_injected_win_tab_opens_the_switcher_only_in_shell_mode() {
+        // issue 5946: a mouse button whose software sends Win+Tab opened nothing with no Explorer
+        use crate::winkey::Combo;
+        for shell in [false, true] {
+            let mut r = rig();
+            r.shared.set_combos(shell);
+            assert!(!r.feed.push_raw(VK_LWIN, 0x5b, LLKHF_INJECTED, true));
+            assert_eq!(r.feed.push_raw(0x09, 0x0F, LLKHF_INJECTED, true), shell, "the press is taken in shell mode only");
+            assert_eq!(r.feed.push_raw(0x09, 0x0F, LLKHF_INJECTED, false), shell, "and so is its release");
+            assert!(!r.feed.push_raw(VK_LWIN, 0x5b, LLKHF_INJECTED, false));
+            if shell {
+                assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::TaskView)]);
+            } else {
+                assert!(r.posted().is_empty(), "beside Explorer Win+Tab stays Task View");
+            }
+        }
+    }
+
+    #[test]
+    fn physical_win_hold_cannot_confirm_a_lost_remote_win_release() {
+        let probe = Arc::new(crate::winkey::fakes::FakeProbe::default());
+        let mut r = rig_probing(true, true, false, Some(probe.clone()));
+        r.shared.set_combos(true);
+        r.shared.set_win_e(true);
+        assert!(!r.feed.push_raw(VK_LWIN, 0x5b, LLKHF_INJECTED, true));
+        assert!(!r.win_down(VK_LWIN));
+        probe.set(VK_LWIN, true);
+        for (vk, scan) in [(VK_E, 0x12), (VK_SPACE, 0x39)] {
+            assert!(!r.feed.push_raw(vk, scan, LLKHF_INJECTED, true));
+            assert!(!r.feed.push_raw(vk, scan, LLKHF_INJECTED, false));
+        }
+        assert!(!r.win_up(VK_LWIN));
+        assert!(r.posted().is_empty());
+        assert_eq!(r.mask.sent(), 0);
+    }
+
+    // ---------------------------------------------------------------- the clipboard panel's keys (rule 9)
+
+    const UP: u32 = 0x26;
+    const DOWN: u32 = 0x28;
+    const ENTER: u32 = 0x0D;
+    const DELETE: u32 = 0x2E;
+
+    fn open_panel(r: &Rig) {
+        r.shared.set_clip_open(true, r.clock.now_ms() + 100_000);
+    }
+
+    // ---------------------------------------------------------------- Alt+` left to the program in front (issue 4712)
+
+    #[test]
+    fn alt_grave_passes_and_opens_nothing_while_it_is_left_to_the_program_in_front() {
+        let mut r = rig();
+        r.shared.set_grave_left(true);
+        r.alt_down();
+        assert!(!r.key(GRAVE, SCAN_GRAVE, true, true), "the press reaches the program in front");
+        assert!(!r.key(GRAVE, SCAN_GRAVE, false, true), "and so does its release");
+        r.alt_up();
+        assert_eq!(r.posted(), vec![], "no switcher opened");
+        assert_eq!(r.mask.sent(), 0, "nothing was swallowed, so Alt needs no mask");
+    }
+
+    #[test]
+    fn alt_grave_opens_the_switcher_for_the_front_app_while_the_setting_is_off() {
+        let mut r = rig();
+        r.alt_down();
+        assert!(r.key(GRAVE, SCAN_GRAVE, true, true));
+        assert!(r.key(GRAVE, SCAN_GRAVE, false, true), "its release follows its press");
+        assert!(matches!(r.posted().as_slice(), [Posted::Chord { effect: Effect::Open { scope: Scope::ThisApp, .. }, .. }]));
+    }
+
+    #[test]
+    fn the_key_above_tab_still_steps_a_switcher_alt_tab_opened_while_alt_grave_is_left() {
+        let mut r = rig();
+        r.shared.set_grave_left(true);
+        r.alt_down();
+        assert!(r.tab_down());
+        r.tab_up();
+        assert!(r.key(GRAVE, SCAN_GRAVE, true, true), "inside the open switcher the key still steps");
+        assert!(r.key(GRAVE, SCAN_GRAVE, false, true));
+        let effects: Vec<Effect> = r.posted().into_iter().filter_map(|p| match p { Posted::Chord { effect, .. } => Some(effect), _ => None }).collect();
+        assert!(matches!(effects.as_slice(), [Effect::Open { scope: Scope::AllWindows, .. }, Effect::Step { backwards: false }]), "{effects:?}");
+    }
+
+    // ---------------------------------------------------------------- Ctrl+Shift+Esc
+
+    fn task_manager_rig() -> Rig {
+        let r = rig();
+        r.shared.set_task_manager(true);
+        r
+    }
+
+    fn ctrl_shift_down(r: &mut Rig) {
+        assert!(!r.feed.push_raw(VK_LCONTROL, 0x1D, 0, true), "Ctrl is never swallowed");
+        assert!(!r.feed.push_raw(VK_LSHIFT, 0x2A, 0, true), "Shift is never swallowed");
+    }
+
+    fn ctrl_shift_up(r: &mut Rig) {
+        assert!(!r.feed.push_raw(VK_LCONTROL, 0x1D, 0, false));
+        assert!(!r.feed.push_raw(VK_LSHIFT, 0x2A, 0, false));
+    }
+
+    #[test]
+    fn ctrl_shift_esc_is_swallowed_and_posted_once_with_its_release() {
+        let mut r = task_manager_rig();
+        ctrl_shift_down(&mut r);
+        assert!(r.feed.push_raw(ESC, 0x01, 0, true), "the press is swallowed");
+        assert!(r.feed.push_raw(ESC, 0x01, 0, true), "so is an auto-repeat");
+        assert!(r.feed.push_raw(ESC, 0x01, 0, false), "and the release");
+        ctrl_shift_up(&mut r);
+        assert_eq!(r.posted(), vec![Posted::TaskManager], "posted once, not for the repeat");
+        assert!(!r.feed.push_raw(ESC, 0x01, 0, false), "a release with no press of ours passes");
+    }
+
+    #[test]
+    fn ctrl_shift_esc_passes_while_the_setting_is_off() {
+        let mut r = rig();
+        ctrl_shift_down(&mut r);
+        assert!(!r.feed.push_raw(ESC, 0x01, 0, true));
+        assert!(!r.feed.push_raw(ESC, 0x01, 0, false));
+        ctrl_shift_up(&mut r);
+        assert_eq!(r.posted(), vec![]);
+    }
+
+    #[test]
+    fn ctrl_shift_esc_needs_exactly_ctrl_and_shift() {
+        let mut r = task_manager_rig();
+        // Esc alone, Ctrl+Esc and Shift+Esc are Windows' (Ctrl+Esc is the Start menu)
+        assert!(!r.feed.push_raw(ESC, 0x01, 0, true));
+        r.feed.push_raw(ESC, 0x01, 0, false);
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, true);
+        assert!(!r.feed.push_raw(ESC, 0x01, 0, true));
+        r.feed.push_raw(ESC, 0x01, 0, false);
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, false);
+        r.feed.push_raw(VK_LSHIFT, 0x2A, 0, true);
+        assert!(!r.feed.push_raw(ESC, 0x01, 0, true));
+        r.feed.push_raw(ESC, 0x01, 0, false);
+        // with Alt too (Ctrl+Shift+Alt+Esc)
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, true);
+        assert!(!r.feed.push_raw(ESC, 0x01, ALT_DOWN, true));
+        r.feed.push_raw(ESC, 0x01, ALT_DOWN, false);
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, false);
+        r.feed.push_raw(VK_LSHIFT, 0x2A, 0, false);
+        // with the Windows key too
+        ctrl_shift_down(&mut r);
+        r.win_down(VK_LWIN);
+        assert!(!r.feed.push_raw(ESC, 0x01, 0, true));
+        r.feed.push_raw(ESC, 0x01, 0, false);
+        r.win_up(VK_LWIN);
+        ctrl_shift_up(&mut r);
+        assert_eq!(r.posted().iter().filter(|p| **p == Posted::TaskManager).count(), 0);
+    }
+
+    #[test]
+    fn ctrl_shift_esc_works_with_the_right_hand_keys_too() {
+        let mut r = task_manager_rig();
+        r.feed.push_raw(0xA3, 0x1D, 0, true);
+        r.feed.push_raw(0xA1, 0x36, 0, true);
+        assert!(r.feed.push_raw(ESC, 0x01, 0, true));
+        assert!(r.feed.push_raw(ESC, 0x01, 0, false));
+        r.feed.push_raw(0xA1, 0x36, 0, false);
+        r.feed.push_raw(0xA3, 0x1D, 0, false);
+        assert_eq!(r.posted(), vec![Posted::TaskManager]);
+    }
+
+    #[test]
+    fn ctrl_shift_esc_release_follows_its_press_after_ctrl_came_up_or_the_layer_stood_down() {
+        let mut r = task_manager_rig();
+        ctrl_shift_down(&mut r);
+        assert!(r.feed.push_raw(ESC, 0x01, 0, true));
+        ctrl_shift_up(&mut r);
+        r.clock.set(r.clock.now_ms() + STALE_AFTER_MS + 1);
+        assert!(r.feed.push_raw(ESC, 0x01, 0, false), "the release of a taken press is swallowed though the layer stood down");
+        assert!(!r.feed.push_raw(ESC, 0x01, 0, false), "and only once");
+    }
+
+    #[test]
+    fn ctrl_shift_esc_fails_open_on_a_stale_heartbeat() {
+        let mut r = task_manager_rig();
+        r.clock.set(r.clock.now_ms() + STALE_AFTER_MS + 1);
+        ctrl_shift_down(&mut r);
+        assert!(!r.feed.push_raw(ESC, 0x01, 0, true), "no beat for a second: Windows gets the key");
+        r.feed.push_raw(ESC, 0x01, 0, false);
+        ctrl_shift_up(&mut r);
+        assert_eq!(r.posted(), vec![]);
+    }
+
+    #[test]
+    fn ctrl_shift_esc_passes_while_the_switcher_stands_down_for_a_full_screen_program() {
+        let mut r = task_manager_rig();
+        r.shared.beat(true);
+        ctrl_shift_down(&mut r);
+        assert!(!r.feed.push_raw(ESC, 0x01, 0, true));
+        r.feed.push_raw(ESC, 0x01, 0, false);
+        ctrl_shift_up(&mut r);
+        assert_eq!(r.posted(), vec![]);
+    }
+
+    #[test]
+    fn ctrl_shift_esc_sent_by_a_program_passes() {
+        let mut r = task_manager_rig();
+        ctrl_shift_down(&mut r);
+        assert!(!r.feed.push_raw(ESC, 0x01, LLKHF_INJECTED, true));
+        assert!(!r.feed.push_raw(ESC, 0x01, LLKHF_INJECTED, false));
+        ctrl_shift_up(&mut r);
+        assert_eq!(r.posted(), vec![]);
+    }
+
+    #[test]
+    fn ctrl_shift_esc_in_log_only_mode_posts_but_swallows_nothing() {
+        let mut r = rig_with(true, true, true);
+        r.shared.set_task_manager(true);
+        ctrl_shift_down(&mut r);
+        assert!(!r.feed.push_raw(ESC, 0x01, 0, true));
+        assert!(!r.feed.push_raw(ESC, 0x01, 0, false));
+        ctrl_shift_up(&mut r);
+        assert_eq!(r.posted(), vec![Posted::TaskManager]);
+    }
+
+    #[test]
+    fn clip_keys_are_swallowed_only_while_open() {
+        let mut r = rig();
+        assert!(!r.feed.push_raw(DOWN, 0x50, 0, true), "closed: the key passes");
+        r.feed.push_raw(DOWN, 0x50, 0, false);
+        assert_eq!(r.posted(), vec![]);
+        open_panel(&r);
+        for (key, k) in [(UP, ClipKey::Up), (DOWN, ClipKey::Down), (ENTER, ClipKey::Enter), (ESC, ClipKey::Esc), (DELETE, ClipKey::Delete)] {
+            assert!(r.feed.push_raw(key, 0x50, 0, true), "open: the press is swallowed");
+            assert!(r.feed.push_raw(key, 0x50, 0, false), "and so is the release");
+            assert_eq!(r.posted(), vec![Posted::ClipKey(k)]);
+        }
+    }
+
+    #[test]
+    fn clip_open_never_swallows_with_ctrl_alt_shift_or_win_held() {
+        let mut r = rig();
+        open_panel(&r);
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, true);
+        assert!(!r.feed.push_raw(DOWN, 0x50, 0, true));
+        r.feed.push_raw(DOWN, 0x50, 0, false);
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, false);
+        r.feed.push_raw(VK_LSHIFT, 0x2A, 0, true);
+        assert!(!r.feed.push_raw(DOWN, 0x50, 0, true));
+        r.feed.push_raw(DOWN, 0x50, 0, false);
+        r.feed.push_raw(VK_LSHIFT, 0x2A, 0, false);
+        assert!(!r.feed.push_raw(DOWN, 0x50, ALT_DOWN, true), "Alt held");
+        r.feed.push_raw(DOWN, 0x50, ALT_DOWN, false);
+        r.win_down(VK_LWIN);
+        assert!(!r.feed.push_raw(DOWN, 0x50, 0, true), "Windows key held");
+        r.feed.push_raw(DOWN, 0x50, 0, false);
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted().iter().filter(|p| matches!(p, Posted::ClipKey(_))).count(), 0);
+    }
+
+    #[test]
+    fn clip_key_up_follows_its_down_after_the_panel_closed() {
+        let mut r = rig();
+        open_panel(&r);
+        assert!(r.feed.push_raw(ENTER, 0x1C, 0, true));
+        r.shared.set_clip_open(false, 0);
+        assert!(r.feed.push_raw(ENTER, 0x1C, 0, false), "the release of a taken press is swallowed though the panel is closed");
+        assert!(!r.feed.push_raw(ENTER, 0x1C, 0, false), "and only once");
+        assert!(!r.feed.push_raw(ENTER, 0x1C, 0, true), "a new press passes now");
+        r.feed.push_raw(ENTER, 0x1C, 0, false);
+    }
+
+    #[test]
+    fn clip_open_fails_open_on_a_stale_heartbeat() {
+        let mut r = rig();
+        open_panel(&r);
+        r.clock.set(r.clock.now_ms() + STALE_AFTER_MS + 1);
+        assert!(!r.feed.push_raw(DOWN, 0x50, 0, true), "no beat for a second: every key passes");
+        r.feed.push_raw(DOWN, 0x50, 0, false);
+        assert_eq!(r.posted().iter().filter(|p| matches!(p, Posted::ClipKey(_))).count(), 0);
+    }
+
+    #[test]
+    fn clip_open_expires_at_its_deadline() {
+        let mut r = rig();
+        let now = r.clock.now_ms();
+        r.shared.set_clip_open(true, now + 500);
+        r.clock.set(now + 499);
+        assert!(r.shared.clip_open());
+        assert!(r.feed.push_raw(DOWN, 0x50, 0, true), "before the deadline the key is ours");
+        r.feed.push_raw(DOWN, 0x50, 0, false);
+        r.clock.set(now + 500);
+        r.shared.beat(false); // (keeps the heartbeat fresh; the lease is renewed by it, so close it first to look at the bare deadline)
+        assert!(r.shared.clip_open(), "a beat renews the lease");
+        r.shared.set_clip_open(true, now + 600);
+        r.clock.set(now + 600);
+        assert!(!r.shared.clip_open(), "at the deadline it is over");
+        assert!(!r.feed.push_raw(UP, 0x48, 0, true), "so the key passes again");
+        r.feed.push_raw(UP, 0x48, 0, false);
+    }
+
+    #[test]
+    fn letters_and_digits_pass_while_the_panel_is_open() {
+        let mut r = rig();
+        open_panel(&r);
+        for vk in [A, 0x42, 0x31, 0x39, 0x20, 0x08, GRAVE, 0x25, 0x27] {
+            assert!(!r.feed.push_raw(vk, 0x1E, 0, true), "{vk:#x} passes");
+            assert!(!r.feed.push_raw(vk, 0x1E, 0, false));
+        }
+        // each of them also asks the panel to close: the user is typing in the program in front (one request per press)
+        assert_eq!(r.posted(), vec![Posted::ClipKey(ClipKey::Esc); 9]);
+    }
+
+    #[test]
+    fn shortcuts_and_modifier_keys_leave_the_panel_open() {
+        let mut r = rig();
+        open_panel(&r);
+        // Ctrl+C: the copy lands in the open list
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, true);
+        assert!(!r.feed.push_raw(0x43, 0x2E, 0, true));
+        r.feed.push_raw(0x43, 0x2E, 0, false);
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, false);
+        // Shift alone, and Alt+letter
+        r.feed.push_raw(VK_LSHIFT, 0x2A, 0, true);
+        r.feed.push_raw(VK_LSHIFT, 0x2A, 0, false);
+        assert!(!r.feed.push_raw(A, 0x1E, ALT_DOWN, true));
+        r.feed.push_raw(A, 0x1E, ALT_DOWN, false);
+        assert_eq!(r.posted().iter().filter(|p| matches!(p, Posted::ClipKey(_))).count(), 0);
+        // closed: typing asks for nothing
+        r.shared.set_clip_open(false, 0);
+        assert!(!r.feed.push_raw(A, 0x1E, 0, true));
+        r.feed.push_raw(A, 0x1E, 0, false);
+        assert_eq!(r.posted().iter().filter(|p| matches!(p, Posted::ClipKey(_))).count(), 0);
+    }
+
+    #[test]
+    fn an_injected_clip_key_passes_and_the_moves_repeat_but_delete_does_not() {
+        let mut r = rig();
+        open_panel(&r);
+        assert!(!r.feed.push_raw(DOWN, 0x50, LLKHF_INJECTED, true), "a program's key is never ours");
+        r.feed.push_raw(DOWN, 0x50, LLKHF_INJECTED, false);
+        assert!(r.feed.push_raw(DOWN, 0x50, 0, true));
+        assert!(r.feed.push_raw(DOWN, 0x50, 0, true), "the auto-repeat is swallowed too");
+        assert!(r.feed.push_raw(DELETE, 0x53, 0, true));
+        assert!(r.feed.push_raw(DELETE, 0x53, 0, true));
+        assert_eq!(r.posted(), vec![Posted::ClipKey(ClipKey::Down), Posted::ClipKey(ClipKey::Down), Posted::ClipKey(ClipKey::Delete)]);
+    }
+
+    #[test]
+    fn win_v_still_posts_the_combo() {
+        use crate::winkey::Combo;
+        use crate::shellhost::input_panel::View;
+        let mut r = rig();
+        r.shared.set_combos(true);
+        open_panel(&r);
+        r.win_down(VK_LWIN);
+        assert!(r.feed.push_raw(VK_V, 0x2F, 0, true), "Win+V is swallowed as before");
+        r.feed.push_raw(VK_V, 0x2F, 0, false);
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::InputPanel(View::Clipboard))]);
     }
 }

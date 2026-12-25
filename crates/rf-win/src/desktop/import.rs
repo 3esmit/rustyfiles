@@ -41,7 +41,8 @@ pub struct ExplorerPositions {
     /// The distance between two neighbouring icons as the view reports it (`IFolderView::GetSpacing`), in the same units as the
     /// positions: across, down. `None` when the view would not say.
     pub spacing: Option<(i32, i32)>,
-    /// The icon's edge as the view reports it (`IFolderView2::GetViewModeAndIconSize`).
+    /// The icon's edge as the view reports it (`IFolderView2::GetViewModeAndIconSize`): the size at 100 % on every display
+    /// scale (issue 3687).
     pub icon_px: Option<i32>,
 }
 

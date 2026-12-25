@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use rf_core::attrs;
+use rf_core::media_duration::MediaProbe;
 use rf_core::propcols::{PropCell, PropKind, PropValue};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -312,6 +313,10 @@ pub fn precheck(attributes: u32) -> Result<(), ReadFail> {
 /// The one property a folder can answer from its own `desktop.ini` (issue 2038).
 pub const COMMENT: &str = "System.Comment";
 
+/// The target of a link: a shortcut answers it from the property system and an NTFS symbolic
+/// link or junction from its reparse point (issue 4784).
+pub const LINK_TARGET: &str = "System.Link.TargetParsingPath";
+
 /// The text of a `desktop.ini`. Windows writes UTF 16 with a mark or the ANSI code page of the
 /// machine. A Chinese note in GBK must not turn into replacement marks (issue 2038).
 fn ini_text(bytes: &[u8], acp: u32) -> String {
@@ -341,9 +346,10 @@ fn ini_text(bytes: &[u8], acp: u32) -> String {
     }
 }
 
-/// The cells of a folder. Only the Comment column has a value and it comes from the folder note.
+/// The cells of a folder. Only the Comment column from the folder note and the Link target
+/// column of a symbolic link or junction have a value.
 /// Explorer only honours `desktop.ini` in a folder marked read only or system so only those are read.
-fn folder_cells(path: &Path, attributes: u32, names: &[Arc<str>]) -> Vec<PropCell> {
+fn folder_cells(path: &Path, attributes: u32, names: &[Arc<str>], target: Option<&Path>) -> Vec<PropCell> {
     let note = if attributes & (attrs::READONLY | attrs::SYSTEM) != 0 {
         std::fs::read(path.join("desktop.ini")).ok().and_then(|bytes| {
             let acp = unsafe { windows::Win32::Globalization::GetACP() };
@@ -354,11 +360,158 @@ fn folder_cells(path: &Path, attributes: u32, names: &[Arc<str>]) -> Vec<PropCel
     };
     names
         .iter()
-        .map(|n| match &note {
-            Some(text) if &**n == COMMENT => PropCell::new(text, PropValue::text(text)),
-            _ => PropCell::empty(),
+        .map(|n| {
+            if &**n == COMMENT {
+                match &note {
+                    Some(text) => PropCell::new(text, PropValue::text(text)),
+                    None => PropCell::empty(),
+                }
+            } else if &**n == LINK_TARGET {
+                match target {
+                    Some(t) => {
+                        let text = t.to_string_lossy();
+                        PropCell::new(&text, PropValue::text(&text))
+                    }
+                    None => PropCell::empty(),
+                }
+            } else {
+                PropCell::empty()
+            }
         })
         .collect()
+}
+
+/// The cells with the Link target cell filled from the reparse point: the property system
+/// answers that column for a shortcut but not for an NTFS symbolic link or junction (issue 4784).
+fn with_link_target(mut cells: Vec<PropCell>, names: &[Arc<str>], target: Option<&Path>) -> Vec<PropCell> {
+    if let Some(target) = target {
+        let text = target.to_string_lossy();
+        for (n, cell) in names.iter().zip(&mut cells) {
+            if &**n == LINK_TARGET {
+                *cell = PropCell::new(&text, PropValue::text(&text));
+            }
+        }
+    }
+    cells
+}
+
+// ------------------------------------------------------------------ video values Windows left blank
+
+/// The video properties a file's own header can answer when Windows' handler cannot (issue 2852):
+/// MKV needs the optional Web Media Extensions handler and ProRes in MOV often has no frame rate
+/// or bitrate from the system, so those columns stood blank although the header carries the
+/// values. Only empty cells are filled, in Windows' own units, so a filled cell sorts and groups
+/// exactly like one the system gave.
+pub const DURATION: &str = "System.Media.Duration";
+pub const FRAME_WIDTH: &str = "System.Video.FrameWidth";
+pub const FRAME_HEIGHT: &str = "System.Video.FrameHeight";
+pub const FRAME_RATE: &str = "System.Video.FrameRate";
+pub const TOTAL_BITRATE: &str = "System.Video.TotalBitrate";
+
+fn cell_is_empty(cell: &PropCell) -> bool {
+    cell.value.is_empty() && cell.text.is_empty()
+}
+
+/// Whether any asked-for video cell came back empty.
+fn video_fallback_wanted(names: &[Arc<str>], cells: &[PropCell]) -> bool {
+    names.iter().zip(cells).any(|(n, c)| {
+        matches!(&**n, DURATION | FRAME_WIDTH | FRAME_HEIGHT | FRAME_RATE | TOTAL_BITRATE) && cell_is_empty(c)
+    })
+}
+
+/// The duration the cells already carry, in 100-nanosecond ticks.
+fn duration_ticks(names: &[Arc<str>], cells: &[PropCell]) -> Option<u64> {
+    names.iter().zip(cells).find_map(|(n, c)| match (&**n, &c.value) {
+        (DURATION, PropValue::Int(v)) if *v > 0 => Some(*v as u64),
+        _ => None,
+    })
+}
+
+/// Whether the header has to be read: a size, rate or duration cell is empty, or the bitrate is
+/// empty and no duration is known yet to divide the file size by.
+fn video_probe_wanted(names: &[Arc<str>], cells: &[PropCell]) -> bool {
+    let empty = |want: &str| names.iter().zip(cells).any(|(n, c)| &**n == want && cell_is_empty(c));
+    empty(DURATION) || empty(FRAME_WIDTH) || empty(FRAME_HEIGHT) || empty(FRAME_RATE) || (empty(TOTAL_BITRATE) && duration_ticks(names, cells).is_none())
+}
+
+/// The containers the header probe reads (the same list the status bar's duration uses).
+fn has_probe_ext(path: &Path) -> bool {
+    const EXTS: &[&str] = &["mp4", "m4v", "mov", "m4a", "3gp", "3g2", "mkv", "webm", "mka"];
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+}
+
+/// "HH:MM:SS", the text Explorer shows for a duration (and the status bar already writes).
+fn duration_text(ticks: u64) -> String {
+    let secs = rf_core::format::duration_secs_from_100ns(ticks).unwrap_or(0);
+    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
+/// A frame rate as a plain number ("30", "29.97"): the column's own header, in the UI language,
+/// already says what it is, so no unit text of ours is added beside it.
+fn frame_rate_text(milli: u32) -> String {
+    let (whole, frac) = (milli / 1000, milli % 1000);
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let mut text = format!("{whole}.{frac:03}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    text
+}
+
+/// The whole file's bitrate: what `System.Video.TotalBitrate` means, from size and duration.
+fn total_bitrate_bps(file_size: u64, duration_100ns: u64) -> Option<u64> {
+    if file_size == 0 || duration_100ns == 0 {
+        return None;
+    }
+    let bps = u128::from(file_size) * 8 * 10_000_000 / u128::from(duration_100ns);
+    (bps > 0).then(|| u64::try_from(bps).unwrap_or(u64::MAX))
+}
+
+fn int_cell(text: String, value: u64) -> PropCell {
+    PropCell::new(&text, PropValue::Int(value.min(i64::MAX as u64) as i64))
+}
+
+/// Fills the empty video cells from the header probe (and the bitrate from size and duration).
+/// A cell Windows answered is never touched.
+pub fn fill_video_cells(names: &[Arc<str>], cells: &mut [PropCell], probe: &MediaProbe, file_size: u64) {
+    for (name, cell) in names.iter().zip(cells.iter_mut()) {
+        if !cell_is_empty(cell) {
+            continue;
+        }
+        *cell = match &**name {
+            DURATION => probe.duration_100ns.map_or_else(PropCell::empty, |t| int_cell(duration_text(t), t)),
+            FRAME_WIDTH => probe.width.map_or_else(PropCell::empty, |w| int_cell(w.to_string(), u64::from(w))),
+            FRAME_HEIGHT => probe.height.map_or_else(PropCell::empty, |h| int_cell(h.to_string(), u64::from(h))),
+            FRAME_RATE => probe.frame_rate_milli.map_or_else(PropCell::empty, |f| int_cell(frame_rate_text(f), u64::from(f))),
+            _ => continue,
+        };
+    }
+    // the bitrate last: its duration may be the one just filled, or one Windows gave
+    let Some(ticks) = duration_ticks(names, cells).or(probe.duration_100ns) else { return };
+    let Some(bps) = total_bitrate_bps(file_size, ticks) else { return };
+    for (name, cell) in names.iter().zip(cells.iter_mut()) {
+        if &**name == TOTAL_BITRATE && cell_is_empty(cell) {
+            *cell = int_cell(format!("{} kbps", bps.saturating_add(500) / 1000), bps);
+        }
+    }
+}
+
+/// After a read: fills the video cells Windows left blank from the file's own header. Runs on the
+/// caller's thread, never the shell thread (parsing must not queue behind shell work) and never
+/// the interface thread (the caller is a read worker). The caller has already refused
+/// online-only files and folders, so the probe never downloads a placeholder (issue 2852).
+fn fill_missing_video_cells(path: &Path, names: &[Arc<str>], cells: &mut [PropCell], file_size: u64) {
+    if !video_fallback_wanted(names, cells) {
+        return;
+    }
+    let probe = if video_probe_wanted(names, cells) && has_probe_ext(path) {
+        rf_core::media_duration::probe(path)
+    } else {
+        MediaProbe::default()
+    };
+    fill_video_cells(names, cells, &probe, file_size);
 }
 
 /// Runs `f` on the shell thread. The two limits are kept apart: `queue_wait` is how long the job may
@@ -392,26 +545,46 @@ impl PropSource for SystemSource {
         // (asked on the caller's own thread: a placeholder's attributes are read without recalling it.
         // The caller only reads plain local folders: network shares are left out by the view, because
         // this call has no time limit of its own.)
+        let mut file_size = 0;
         match std::fs::symlink_metadata(path) {
             Ok(md) => {
+                file_size = md.len();
                 let attributes = md.file_attributes();
                 if is_online_only(attributes) {
                     return Err(ReadFail::OnlineOnly);
                 }
+                // the stored target of an NTFS link, read without following it: a broken link
+                // still answers, and a shortcut is not a reparse point so it is left to the
+                // property system (issue 4784). The ".." of a relative target are worked out by name
+                // alone, without asking the disk, so the column shows and sorts by the path it means
+                let target = if attributes & attrs::REPARSE_POINT != 0 && names.iter().any(|n| &**n == LINK_TARGET) {
+                    crate::listing::link_target(path).map(|t| std::path::absolute(&t).unwrap_or(t))
+                } else {
+                    None
+                };
                 if attributes & attrs::DIRECTORY != 0 {
-                    // a folder answers only the Comment column from its note (issue 2038)
-                    if names.iter().any(|n| &**n == COMMENT) {
-                        return Ok(folder_cells(path, attributes, names));
+                    // a folder answers only the Comment column from its note (issue 2038) and a
+                    // folder link the Link target column (issue 4784)
+                    if target.is_some() || names.iter().any(|n| &**n == COMMENT) {
+                        return Ok(folder_cells(path, attributes, names, target.as_deref()));
                     }
                     return Err(ReadFail::Unavailable);
                 }
+                let (p, n, keys, flags) = (path.to_path_buf(), names.to_vec(), self.keys.clone(), self.flags);
+                return match call_timed(QUEUE_WAIT, self.limit, move || read_on_sta(&p, &n, &keys, flags)) {
+                    Some(Ok(mut cells)) => {
+                        fill_missing_video_cells(path, names, &mut cells, file_size);
+                        Ok(with_link_target(cells, names, target.as_deref()))
+                    }
+                    // a broken link's store may not open at all: its stored target is still a value
+                    Some(Err(_)) if target.is_some() => {
+                        Ok(with_link_target(vec![PropCell::empty(); names.len()], names, target.as_deref()))
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Err(ReadFail::Timeout),
+                };
             }
-            Err(_) => return Err(ReadFail::Unavailable),
-        }
-        let (p, n, keys, flags) = (path.to_path_buf(), names.to_vec(), self.keys.clone(), self.flags);
-        match call_timed(QUEUE_WAIT, self.limit, move || read_on_sta(&p, &n, &keys, flags)) {
-            Some(r) => r,
-            None => Err(ReadFail::Timeout),
+            Err(_) => Err(ReadFail::Unavailable),
         }
     }
 }
@@ -849,6 +1022,63 @@ mod tests {
         assert!(!shared.state.lock().running);
     }
 
+    /// Issue 2852: a video whose handler is missing shows blank cells; the header fills them, in
+    /// Windows' units so they sort as numbers, and a cell Windows answered is left alone.
+    #[test]
+    fn empty_video_cells_fill_from_the_header_probe() {
+        let wanted = names(&[DURATION, FRAME_WIDTH, FRAME_HEIGHT, FRAME_RATE, TOTAL_BITRATE, "System.Title"]);
+        let probe = MediaProbe { duration_100ns: Some(900_000_000), width: Some(1_920), height: Some(1_080), frame_rate_milli: Some(29_970) };
+        // 90 seconds, 11_250_000 bytes: exactly 1_000_000 bits a second
+        let mut cells = vec![PropCell::empty(), PropCell::empty(), PropCell::empty(), PropCell::empty(), PropCell::empty(), cell("Clip")];
+        assert!(video_fallback_wanted(&wanted, &cells));
+        assert!(video_probe_wanted(&wanted, &cells));
+        fill_video_cells(&wanted, &mut cells, &probe, 11_250_000);
+        assert_eq!(cells[0], PropCell::new("00:01:30", PropValue::Int(900_000_000)));
+        assert_eq!(cells[1], PropCell::new("1920", PropValue::Int(1_920)));
+        assert_eq!(cells[2], PropCell::new("1080", PropValue::Int(1_080)));
+        assert_eq!(cells[3], PropCell::new("29.97", PropValue::Int(29_970)));
+        assert_eq!(cells[4], PropCell::new("1000 kbps", PropValue::Int(1_000_000)));
+        assert_eq!(cells[5], cell("Clip"), "not a video cell, not touched");
+
+        // what Windows gave stays, even when the header disagrees
+        let mut cells = vec![PropCell::new("00:00:10", PropValue::Int(100_000_000)), PropCell::empty()];
+        fill_video_cells(&names(&[DURATION, FRAME_WIDTH]), &mut cells, &probe, 11_250_000);
+        assert_eq!(cells[0].value, PropValue::Int(100_000_000));
+        assert_eq!(cells[1].value, PropValue::Int(1_920));
+
+        // nothing known: nothing invented
+        let mut cells = vec![PropCell::empty(), PropCell::empty()];
+        fill_video_cells(&names(&[FRAME_RATE, TOTAL_BITRATE]), &mut cells, &MediaProbe::default(), 11_250_000);
+        assert!(cells.iter().all(|c| c.value.is_empty() && c.text.is_empty()));
+        assert_eq!(frame_rate_text(30_000), "30");
+        assert_eq!(frame_rate_text(23_976), "23.976");
+        assert_eq!(total_bitrate_bps(0, 100_000_000), None);
+        assert_eq!(total_bitrate_bps(1_000, 0), None);
+    }
+
+    #[test]
+    fn a_blank_bitrate_needs_no_header_when_windows_gave_the_duration() {
+        // ProRes in MOV: duration and size from Windows, frame rate and bitrate blank. The
+        // bitrate divides out of size and duration; the rate still needs the header.
+        let wanted = names(&[DURATION, FRAME_RATE, TOTAL_BITRATE]);
+        let mut cells = vec![PropCell::new("00:00:10", PropValue::Int(100_000_000)), PropCell::empty(), PropCell::empty()];
+        assert!(video_probe_wanted(&wanted, &cells), "the frame rate is still missing");
+        let probe = MediaProbe { frame_rate_milli: Some(25_000), ..MediaProbe::default() };
+        fill_video_cells(&wanted, &mut cells, &probe, 12_500_000);
+        assert_eq!(cells[1], PropCell::new("25", PropValue::Int(25_000)));
+        assert_eq!(cells[2], PropCell::new("10000 kbps", PropValue::Int(10_000_000)));
+
+        // only the bitrate blank and the duration known: no header read at all
+        let wanted = names(&[DURATION, TOTAL_BITRATE]);
+        let cells = vec![PropCell::new("00:00:10", PropValue::Int(100_000_000)), PropCell::empty()];
+        assert!(video_fallback_wanted(&wanted, &cells));
+        assert!(!video_probe_wanted(&wanted, &cells));
+        // and a read with no video column in it never probes
+        assert!(!video_fallback_wanted(&names(&["System.Title"]), &[PropCell::empty()]));
+        assert!(has_probe_ext(Path::new("clip.MKV")));
+        assert!(!has_probe_ext(Path::new("clip.avi")));
+    }
+
     /// The real property system on files made here: sizes and names are always there.
     #[test]
     fn the_system_source_reads_a_file_made_here_and_skips_a_folder() {
@@ -871,6 +1101,74 @@ mod tests {
         assert!(cells[3].value.is_empty(), "an unknown name is an empty cell, not an error");
         assert_eq!(folder, Err(ReadFail::Unavailable));
         assert_eq!(missing, Err(ReadFail::Unavailable));
+    }
+
+
+    #[test]
+    fn a_link_target_fills_only_its_own_cell() {
+        let wanted = names(&[LINK_TARGET, "System.Size"]);
+        let cells = with_link_target(vec![PropCell::empty(), cell("x")], &wanted, Some(Path::new(r"C:\real")));
+        assert_eq!(&*cells[0].text, r"C:\real");
+        assert_eq!(cells[0].value, PropValue::text(r"C:\real"));
+        assert_eq!(&*cells[1].text, "x", "the other cells keep the value the store gave");
+        let cells = with_link_target(vec![cell("shortcut target"), cell("x")], &wanted, None);
+        assert_eq!(&*cells[0].text, "shortcut target", "no reparse target leaves the store value alone");
+    }
+
+    /// The Link target column of a junction reads its stored target and keeps answering once
+    /// the target folder is gone (issue 4784). A junction needs no rights to make.
+    #[test]
+    fn the_system_source_reads_the_target_of_a_junction() {
+        let dir = std::env::temp_dir().join(format!("rf-link-target-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(dir.join("joined"))
+            .arg(dir.join("real"))
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !made {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("mklink /J did not run here: skipped");
+            return;
+        }
+        let src = SystemSource::new(Duration::from_secs(20));
+        let wanted = names(&[LINK_TARGET, "System.Size"]);
+        let cells = src.read(&dir.join("joined"), &wanted).expect("the junction answers");
+        let plain = src.read(&dir.join("real"), &names(&[LINK_TARGET]));
+        std::fs::remove_dir_all(dir.join("real")).unwrap();
+        let broken = src.read(&dir.join("joined"), &wanted).expect("a broken junction still answers");
+        let _ = std::fs::remove_dir(dir.join("joined"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let want = dir.join("real").to_string_lossy().to_lowercase();
+        for cells in [&cells, &broken] {
+            assert_eq!(cells[0].text.trim_end_matches('\\').to_lowercase(), want, "the stored target is shown");
+            assert!(cells[1].value.is_empty(), "a folder link has no size value");
+        }
+        assert_eq!(plain, Err(ReadFail::Unavailable), "a plain folder still has no link target");
+    }
+
+    /// A relative target that goes up is shown as the path it means, as Windows shows it, with no ".." left in it: the column sorts
+    /// by this text (issue 4784). A symbolic link needs developer mode or administrator rights to make.
+    #[test]
+    fn a_relative_link_target_is_shown_without_dots() {
+        let dir = std::env::temp_dir().join(format!("rf-link-dots-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("links")).unwrap();
+        let (folder, file) = (dir.join("links").join("folder"), dir.join("links").join("file.txt"));
+        // (neither target is there: the text comes from the link alone)
+        let made = std::os::windows::fs::symlink_dir(r"..\real", &folder).is_ok() && std::os::windows::fs::symlink_file(r"..\real.txt", &file).is_ok();
+        let src = SystemSource::new(Duration::from_secs(20));
+        let read = made.then(|| [&folder, &file].map(|link| src.read(link, &names(&[LINK_TARGET]))));
+        let _ = std::fs::remove_dir(&folder);
+        let _ = std::fs::remove_dir_all(&dir);
+        let Some([folder, file]) = read else {
+            eprintln!("symbolic links cannot be made here: skipped");
+            return;
+        };
+        assert_eq!(&*folder.expect("the folder link answers")[0].text, dir.join("real").to_string_lossy());
+        assert_eq!(&*file.expect("the file link answers")[0].text, dir.join("real.txt").to_string_lossy());
     }
 
     #[test]

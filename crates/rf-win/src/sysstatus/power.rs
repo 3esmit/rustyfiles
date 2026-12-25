@@ -7,11 +7,12 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows::Win32::System::Power::{
-    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, GetSystemPowerStatus, HPOWERNOTIFY, PowerSettingRegisterNotification, PowerSettingUnregisterNotification, SYSTEM_POWER_STATUS,
+    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING, PowerSettingRegisterNotification, PowerSettingUnregisterNotification, SYSTEM_POWER_STATUS,
 };
 use windows::Win32::UI::WindowsAndMessaging::REGISTER_NOTIFICATION_FLAGS;
 use windows::core::GUID;
@@ -58,7 +59,24 @@ pub fn read() -> BatterySnapshot {
     if unsafe { GetSystemPowerStatus(&mut s) }.is_err() {
         return BatterySnapshot::default();
     }
-    from_status(s.ACLineStatus, s.BatteryFlag, s.BatteryLifePercent, s.SystemStatusFlag, s.BatteryLifeTime)
+    let mut b = from_status(s.ACLineStatus, s.BatteryFlag, s.BatteryLifePercent, s.SystemStatusFlag, s.BatteryLifeTime);
+    b.saver |= b.present && ENERGY_SAVER.load(Ordering::Relaxed);
+    b
+}
+
+/// Windows 11's energy saver is on, as its last notification said. Energy saver took the place of battery saver (22H2 and later),
+/// and it is not in `SYSTEM_POWER_STATUS`' flag: with energy saver on ("always", or below its level on the battery) the flag stays
+/// 0, so the dock never showed it. Windows tells it only through `GUID_ENERGY_SAVER_STATUS`, which is followed with the others
+/// below (it sends the current value as soon as the notification is registered).
+static ENERGY_SAVER: AtomicBool = AtomicBool::new(false);
+
+/// `GUID_ENERGY_SAVER_STATUS`: 0 off, 1 standard, 2 high savings.
+const ENERGY_SAVER_STATUS: GUID = GUID::from_u128(0x550e8400_e29b_41d4_a716_446655440000);
+
+/// The pure part of the callback: whether a notification of `setting` with `data` says energy saver is on. `None`: it is about
+/// something else.
+fn energy_saver_from(setting: &GUID, data: &[u8]) -> Option<bool> {
+    (*setting == ENERGY_SAVER_STATUS && data.len() >= 4).then(|| u32::from_le_bytes([data[0], data[1], data[2], data[3]]) != 0)
 }
 
 static HUB: OnceLock<Hub<BatterySnapshot>> = OnceLock::new();
@@ -75,18 +93,28 @@ struct Reg {
 static REG: Mutex<Reg> = Mutex::new(Reg { count: 0, handles: Vec::new() });
 
 /// Windows' callback. The system calls it on a thread of its own; it reads the battery again and tells every follower.
-unsafe extern "system" fn on_power(_context: *const c_void, _kind: u32, _setting: *const c_void) -> u32 {
+unsafe extern "system" fn on_power(_context: *const c_void, _kind: u32, setting: *const c_void) -> u32 {
+    // (a POWERBROADCAST_SETTING: the setting's GUID, the data's length, the data)
+    if !setting.is_null() {
+        let s = unsafe { &*(setting as *const POWERBROADCAST_SETTING) };
+        let data = unsafe { std::slice::from_raw_parts(s.Data.as_ptr(), s.DataLength as usize) };
+        if let Some(on) = energy_saver_from(&s.PowerSetting, data) {
+            ENERGY_SAVER.store(on, Ordering::Relaxed);
+        }
+    }
     if let Some(hub) = HUB.get() {
         hub.publish(read());
     }
     0
 }
 
-/// `GUID_BATTERY_PERCENTAGE_REMAINING`, `GUID_ACDC_POWER_SOURCE`, `GUID_POWER_SAVING_STATUS`.
-const SETTINGS: [GUID; 3] = [
+/// `GUID_BATTERY_PERCENTAGE_REMAINING`, `GUID_ACDC_POWER_SOURCE`, `GUID_POWER_SAVING_STATUS`, `GUID_ENERGY_SAVER_STATUS` (Windows
+/// 11's energy saver; on older Windows its registration fails and is left out).
+const SETTINGS: [GUID; 4] = [
     GUID::from_u128(0xa7ad8041_b45a_4cae_87a3_eecbb468a9e1),
     GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548),
     GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5),
+    ENERGY_SAVER_STATUS,
 ];
 
 /// The notification flag for "the recipient is a callback" (`DEVICE_NOTIFY_CALLBACK`).
@@ -162,6 +190,15 @@ mod tests {
         // plugged in, full, not charging
         let c = from_status(1, 1, 100, 0, u32::MAX);
         assert!(c.present && !c.charging && c.on_ac);
+    }
+
+    #[test]
+    fn windows_11s_energy_saver_is_read_from_its_own_notification() {
+        assert_eq!(energy_saver_from(&ENERGY_SAVER_STATUS, &1u32.to_le_bytes()), Some(true), "standard");
+        assert_eq!(energy_saver_from(&ENERGY_SAVER_STATUS, &2u32.to_le_bytes()), Some(true), "high savings");
+        assert_eq!(energy_saver_from(&ENERGY_SAVER_STATUS, &0u32.to_le_bytes()), Some(false));
+        assert_eq!(energy_saver_from(&ENERGY_SAVER_STATUS, &[1]), None, "too short to read");
+        assert_eq!(energy_saver_from(&SETTINGS[0], &1u32.to_le_bytes()), None, "the percentage, not energy saver");
     }
 
     #[test]

@@ -21,7 +21,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use gpui_kit::App;
+use gpui::App;
 use rf_win::dock::layout::Rect;
 use rf_win::shellhost::ShellMode;
 use rf_win::shellhost::appcmd::{Shell, shell_now};
@@ -260,13 +260,22 @@ pub struct WorkWant {
 
 /// The monitors whose work area the host keeps while there is no shell, pure. The primary monitor always (the home dock stands on
 /// it): its band is `home`, or nothing when the dock reserves none (`dock_reserve` off; the keeper then leaves the whole monitor
-/// less one pixel, and the islands still stand on the bottom edge). Another monitor only when a dock on it reserves a band (`others`,
-/// by device name). A monitor that is in no list keeps the work area it has.
-pub fn work_plan(displays: &[rf_win::dock::monitors::Display], home: Option<i32>, others: &[(String, i32)]) -> Vec<WorkWant> {
+/// less one pixel, and the islands still stand on the bottom edge). Another monitor when a dock stands on it (`docked`, by device
+/// name): its band is `others` when it reserves one, else 0 so that an old taskbar band is given back and the dock still sits on
+/// the monitor's edge. A monitor without a dock and band keeps the work area it has.
+pub fn work_plan(displays: &[rf_win::dock::monitors::Display], home: Option<i32>, others: &[(String, i32)], docked: &[String]) -> Vec<WorkWant> {
     displays
         .iter()
         .filter_map(|d| {
-            let band = if d.primary { Some(home.unwrap_or(0)) } else { others.iter().find(|(n, _)| *n == d.name).map(|(_, b)| *b) }?;
+            let band = if d.primary {
+                Some(home.unwrap_or(0))
+            } else if let Some((_, b)) = others.iter().find(|(n, _)| *n == d.name) {
+                Some(*b)
+            } else if docked.iter().any(|n| *n == d.name) {
+                Some(0)
+            } else {
+                None
+            }?;
             Some(WorkWant { name: d.name.clone(), primary: d.primary, monitor: d.info.rect, work: d.info.work, band })
         })
         .collect()
@@ -283,6 +292,7 @@ fn sync_work_area(cx: &App) {
     }
     let home = super::taskbar_hide::current_band().unwrap_or_else(|| band_thickness(cx));
     let others = super::taskbar_hide::other_bands();
+    let docked = crate::dock::secondary_dock_monitors(cx);
     let edge = crate::dock::dock_edge(cx);
     let spawned = std::thread::Builder::new().name("rf-workarea-sync".into()).spawn(move || {
         let mut g = WORK.lock().unwrap_or_else(|p| p.into_inner());
@@ -306,8 +316,8 @@ fn sync_work_area(cx: &App) {
             rf_win::dock::system::set_own_band(None);
             return;
         }
-        let plan = work_plan(&displays, home, &others);
-        // a monitor that left the plan (its dock went, or reserves nothing now) gets back what it had; one that is gone is forgotten
+        let plan = work_plan(&displays, home, &others, &docked);
+        // a monitor that left the plan (its dock went) gets back what it had; one that is gone is forgotten
         for (name, k) in g.iter_mut() {
             if k.active()
                 && !plan.iter().any(|w| w.name == *name)
@@ -370,14 +380,18 @@ mod tests {
         // the user's desk on 2026-11-23: Explorer closed, its taskbar's 48 px still out of both work areas
         let (m1, m2) = (Rect::new(0, 0, 2560, 1440), Rect::new(2560, -618, 4000, 1942));
         let d = [display("A", true, m1, Rect { bottom: 1392, ..m1 }), display("B", false, m2, Rect { bottom: 1894, ..m2 })];
-        let plan = work_plan(&d, Some(78), &[("B".into(), 78)]);
+        let plan = work_plan(&d, Some(78), &[("B".into(), 78)], &[]);
         assert_eq!(plan.len(), 2);
         assert_eq!((plan[0].name.as_str(), plan[0].primary, plan[0].band, plan[0].work.bottom), ("A", true, 78, 1392));
         assert_eq!((plan[1].name.as_str(), plan[1].primary, plan[1].band), ("B", false, 78));
-        // a second monitor whose dock reserves nothing (or that has no dock) is left as it is
-        assert_eq!(work_plan(&d, Some(78), &[]).iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["A"]);
+        // a second monitor with a dock that reserves nothing is still kept (band 0), so the old taskbar band is given back
+        let plan = work_plan(&d, Some(78), &[], &["B".into()]);
+        assert_eq!(plan.iter().map(|w| (w.name.as_str(), w.band)).collect::<Vec<_>>(), [("A", 78), ("B", 0)]);
+        assert_eq!(plan[1].work.bottom, 1894, "the monitor's own old work area is kept as the before value");
+        // a second monitor without a dock is left as it is
+        assert_eq!(work_plan(&d, Some(78), &[], &[]).iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["A"]);
         // the home dock reserves nothing: the primary is still kept (band 0), so the islands stand on the bottom edge
-        assert_eq!(work_plan(&d, None, &[]).iter().map(|w| (w.name.as_str(), w.band)).collect::<Vec<_>>(), [("A", 0)]);
+        assert_eq!(work_plan(&d, None, &[], &[]).iter().map(|w| (w.name.as_str(), w.band)).collect::<Vec<_>>(), [("A", 0)]);
     }
 
     #[test]

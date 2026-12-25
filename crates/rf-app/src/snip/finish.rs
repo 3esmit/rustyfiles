@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use gpui_kit::RenderImage;
+use gpui::RenderImage;
 use rf_core::desktop::geom::Rect;
 use rf_win::snip::clip::{ClipApi, SystemClipboard, write};
 use rf_win::snip::encode::Formats;
@@ -64,7 +64,8 @@ pub fn process(parts: &[Part<'_>], region: Rect, save_dir: Option<&Path>, clip: 
     let copied = write(clip, &formats);
     let png = (!formats.png.is_empty()).then(|| Arc::new(formats.png.clone()));
     let saved = match (save_dir, &png) {
-        (Some(dir), Some(png)) => Some(save_png(dir, png, &stem(), now).map_err(|e| e.to_string())),
+        // (the folder goes with the error: "the system cannot find the file specified" alone said nothing of where, Discord 2026-12-20)
+        (Some(dir), Some(png)) => Some(save_png(dir, png, &stem(), now).map_err(|e| format!("{}: {e}", dir.display()))),
         _ => None,
     };
     Made { outcome: Outcome { size: Some(size), copied, saved, has_png: png.is_some() }, png }
@@ -100,7 +101,7 @@ pub fn run(sources: &[Source], region: Rect, autosave: bool) -> Made {
 /// `Kaydet`: writes the PNG to `Pictures\Screenshots` under the name for this moment. Runs on a thread of its own.
 pub fn save_now(png: &[u8]) -> Result<std::path::PathBuf, String> {
     let dir = rf_win::snip::save::screenshots_dir().ok_or_else(|| "the Pictures folder could not be found".to_string())?;
-    save_png(&dir, png, &stem(), &rf_win::snip::save::local_time()).map_err(|e| e.to_string())
+    save_png(&dir, png, &stem(), &rf_win::snip::save::local_time()).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// The start of a saved snip's name, in the interface's language ("Screen snip" in English).

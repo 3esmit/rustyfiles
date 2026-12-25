@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
-use gpui_kit::gpui::{App, SharedString, Window};
-use gpui_kit::assets::IconName as L;
+use gpui::{App, SharedString, Window};
+use rf_ui::IconName as L;
 use rf_convert::video::{self, VideoJob, VideoOptions, VideoQuality, VideoTarget};
 
 use crate::fluent_menu::{Item, MenuIcon};
@@ -75,17 +75,20 @@ pub fn convert_one(source: &Path, target: VideoTarget, options: &VideoOptions, c
 }
 
 fn run_helper(job: &VideoJob, cancel: &AtomicBool, progress: &dyn Fn(u32)) -> anyhow::Result<()> {
+    #[cfg(windows)]
     use std::os::windows::process::CommandExt;
+    #[cfg(windows)]
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = std::env::current_exe()?;
-    let mut child = Command::new(exe)
-        .arg(crate::convert_video_helper::ARG)
+    let mut cmd = Command::new(exe);
+    cmd.arg(crate::convert_video_helper::ARG)
         .args(job.to_args())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()?;
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn()?;
     let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no pipe to the converter"))?;
     let (tx, rx) = std::sync::mpsc::channel::<Line>();
     std::thread::Builder::new().name("rf-convert-video-reader".into()).spawn(move || {

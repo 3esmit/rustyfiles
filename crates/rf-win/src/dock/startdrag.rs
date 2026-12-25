@@ -168,6 +168,8 @@ pub enum Where {
     Panel,
     /// Over the dock's middle island.
     Island,
+    /// Over the dock's left island (Start, search): an app let go there becomes one of that island's own launchers.
+    LeftIsland,
     /// Anywhere else.
     Outside,
 }
@@ -181,6 +183,8 @@ pub struct Scene {
     pub grid: Option<Grid>,
     /// The dock's middle island, screen device px.
     pub island: Option<Rect>,
+    /// The dock's left island, screen device px.
+    pub left: Option<Rect>,
 }
 
 /// Where the pointer is. `panel` is the pointer in panel pixels (they run on outside the window while the window holds the mouse),
@@ -193,6 +197,9 @@ pub fn where_is(panel: (f32, f32), screen: (i32, i32), scene: &Scene) -> Where {
     if scene.island.is_some_and(|r| r.contains(screen.0, screen.1)) {
         return Where::Island;
     }
+    if scene.left.is_some_and(|r| r.contains(screen.0, screen.1)) {
+        return Where::LeftIsland;
+    }
     Where::Outside
 }
 
@@ -203,6 +210,8 @@ pub enum Drop {
     Reorder { to: usize },
     /// The app is added to the dock's own pins (at the end of the pinned part).
     PinToDock,
+    /// The app becomes a launcher of the dock's left island (at the end of that island's own list).
+    PinToLeft,
     /// A real file drag starts (an app's shortcut, a recommended file): the target decides.
     HandToSystem,
     /// Everything stays as it was.
@@ -218,9 +227,10 @@ pub fn drop_for(item: Item, at: Where, from: Option<usize>, system_ok: bool) -> 
         // a file is a real drag from the first moment
         (Item::Recommended, _) => Drop::HandToSystem,
         (Item::Pinned | Item::Folder, Where::Grid(slot)) => if from == Some(slot) { Drop::Nothing } else { Drop::Reorder { to: slot } },
-        (Item::Folder, Where::Island | Where::Outside) => Drop::NotAllowed,
+        (Item::Folder, Where::Island | Where::LeftIsland | Where::Outside) => Drop::NotAllowed,
         (Item::Listed, Where::Grid(_)) | (_, Where::Panel) => Drop::Nothing,
         (_, Where::Island) => Drop::PinToDock,
+        (_, Where::LeftIsland) => Drop::PinToLeft,
         (_, Where::Outside) => if system_ok { Drop::HandToSystem } else { Drop::NotAllowed },
     }
 }
@@ -557,19 +567,78 @@ fn fold(s: &str) -> String {
     s.trim().to_lowercase()
 }
 
-/// The shortcut that stands for the app named `name`: the file name without `.lnk`, or the name Windows shows for it, compared without
-/// regard to case; the last one of `files` that has that name (the user's own folder is listed after the all-users one and wins). `None`
-/// when there is none.
-pub fn pick_shortcut(files: &[Listed], name: &str) -> Option<PathBuf> {
+/// Every shortcut that stands for the app named `name` by the file name without `.lnk` or by the name Windows shows for it.
+/// Case does not matter. The later folder comes first so the user folder wins over the all users folder.
+fn name_matches(files: &[Listed], name: &str) -> Vec<PathBuf> {
     let want = fold(name);
     if want.is_empty() {
-        return None;
+        return Vec::new();
     }
     files
         .iter()
         .rev()
-        .find(|f| f.path.file_stem().is_some_and(|s| fold(&s.to_string_lossy()) == want) || f.shown.as_deref().is_some_and(|n| fold(n) == want))
+        .filter(|f| f.path.file_stem().is_some_and(|s| fold(&s.to_string_lossy()) == want) || f.shown.as_deref().is_some_and(|n| fold(n) == want))
         .map(|f| f.path.clone())
+        .collect()
+}
+
+/// The shortcut that stands for the app named `name` when the name alone is trusted. `None` when there is none.
+pub fn pick_shortcut(files: &[Listed], name: &str) -> Option<PathBuf> {
+    name_matches(files, name).into_iter().next()
+}
+
+/// The shortcut of the app whose program is `target` with `args` when the name alone does not settle it. Issue 2889 has two
+/// vendors each shipping a `Configurator.lnk` for a different program. The name then picks whichever folder is read last. The
+/// name matches are read first. The one that starts the same program with the same arguments wins. When no name match starts
+/// it the whole list is read for that program. An app shown under a longer name still finds its own shortcut that way.
+/// `resolve` reads a shortcut and gives its target and arguments.
+pub(crate) fn pick_confirmed(files: &[Listed], name: &str, target: &Path, args: &str, resolve: impl Fn(&Path) -> Option<(PathBuf, String)>) -> Option<PathBuf> {
+    let same_args = |a: &str| a.trim().eq_ignore_ascii_case(args.trim());
+    let matches = name_matches(files, name);
+    let read: Vec<(PathBuf, Option<(PathBuf, String)>)> = matches.iter().map(|p| (p.clone(), resolve(p))).collect();
+    let starts_it = |r: &Option<(PathBuf, String)>| r.as_ref().is_some_and(|(t, _)| crate::apps_direct::same_target(t, target));
+    if let Some((p, _)) = read.iter().find(|(_, r)| starts_it(r) && r.as_ref().is_some_and(|(_, a)| same_args(a))) {
+        return Some(p.clone());
+    }
+    if let Some((p, _)) = read.iter().find(|(_, r)| starts_it(r)) {
+        return Some(p.clone());
+    }
+    // No shortcut of that name starts this program so the rest are read by target alone.
+    let mut exact: Vec<PathBuf> = Vec::new();
+    let mut by_target: Vec<PathBuf> = Vec::new();
+    for f in files.iter().rev() {
+        if matches.contains(&f.path) {
+            continue;
+        }
+        let Some((t, a)) = resolve(&f.path) else { continue };
+        if crate::apps_direct::same_target(&t, target) {
+            if same_args(&a) {
+                exact.push(f.path.clone());
+            } else {
+                by_target.push(f.path.clone());
+            }
+        }
+    }
+    if !exact.is_empty() {
+        // The whole list can hold several shortcuts to one program. The one whose file name and folder the app name carries
+        // is its own. A tie keeps the later folder so the user folder still wins.
+        let shown = fold(name);
+        let score = |p: &PathBuf| {
+            let stem = p.file_stem().map(|s| fold(&s.to_string_lossy())).unwrap_or_default();
+            let folder = p.parent().and_then(|d| d.file_name()).map(|s| fold(&s.to_string_lossy())).unwrap_or_default();
+            usize::from(!stem.is_empty() && shown.contains(&stem)) + usize::from(!folder.is_empty() && shown.contains(&folder))
+        };
+        let mut best = exact[0].clone();
+        for p in &exact[1..] {
+            if score(p) > score(&best) {
+                best = p.clone();
+            }
+        }
+        return Some(best);
+    }
+    // One shortcut starts the program and only its arguments are in doubt. It is the app own shortcut. Several would mean
+    // guessing so none is picked.
+    (by_target.len() == 1).then(|| by_target[0].clone())
 }
 
 /// The `file=value` lines of the `[LocalizedFileNames]` section of a folder's `desktop.ini`: the shortcut's file name (as written) and
@@ -626,7 +695,12 @@ fn collect_shortcuts(dir: &Path, depth: u32, out: &mut Vec<Listed>) {
         let p = e.path();
         match e.file_type() {
             Ok(t) if t.is_dir() && depth > 0 => collect_shortcuts(&p, depth - 1, out),
-            Ok(t) if t.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) => here.push(Listed { path: p, shown: None }),
+            Ok(t)
+                if t.is_file()
+                    && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk") || x.eq_ignore_ascii_case("url")) =>
+            {
+                here.push(Listed { path: p, shown: None })
+            }
             _ => {}
         }
     }
@@ -663,14 +737,34 @@ fn shortcut_files() -> Vec<Listed> {
     out
 }
 
-/// The Start-menu shortcut of an app, if it has one. A packaged app has none (it is started by its AppUserModelID, there is no file to
-/// hand to a folder or the desktop), and a classic app whose shortcut cannot be found by its name has none either: such an app can be
-/// dropped on the dock only. Reads the disk: a worker thread.
+/// The Start menu shortcut of an app if it has one. A packaged app has none. It is started by its AppUserModelID and there is
+/// no file to hand to a folder or the desktop. A classic app is found by its name when one shortcut carries that name. A name
+/// carried by none or by several is settled by the target each shortcut starts (issue 2889). Reads the disk and may ask the
+/// shell: a worker thread.
 pub fn shortcut_of(app: &App) -> Option<PathBuf> {
     if looks_packaged(&app.id) {
         return None;
     }
-    pick_shortcut(&shortcut_files(), &app.name)
+    let files = shortcut_files();
+    let matches = name_matches(&files, &app.name);
+    if matches.len() == 1 {
+        return matches.into_iter().next();
+    }
+    confirmed_shortcut(app, files)
+}
+
+/// The shortcut confirmed by its target for an app whose name matches none or several Start menu shortcuts (issue 2889). The
+/// shell thread reads the app target and the shortcut targets. `None` when the shell does not answer or nothing starts the
+/// app program. Blocks: a worker thread.
+fn confirmed_shortcut(app: &App, files: Vec<Listed>) -> Option<PathBuf> {
+    let app = app.clone();
+    crate::sta::call(Duration::from_secs(15), move || {
+        let parsing = app.parsing();
+        let target = super::startapps::target_of(&parsing)?;
+        let args = crate::apps_direct::arguments_of(&parsing).unwrap_or_default();
+        pick_confirmed(&files, &app.name, &target, &args, |p| crate::shortcut::resolve(p).ok().map(|i| (i.target, i.args)))
+    })
+    .flatten()
 }
 
 /// A shortcut file for `app`, for a drag out of Start or "Create desktop shortcut": the Start menu's own shortcut for a classic app
@@ -783,11 +877,75 @@ fn as_dock_app(p: &PinnedApp) -> DockApp {
     }
 }
 
+/// Where a pin of the Start panel sits in the dock's pin file: `(in_left, index)`.
+/// Checks the pin file's own matching rules first, and falls back to the executable path when the Start pin
+/// carries an AppUserModelID that the dock pin lacks (`as_dock_app` drops `exe` when `aumid` is set).
+/// Two pins with different AppUserModelIDs (for example a browser and its web app) are never confused.
+fn find_on_dock(file: &PinFile, p: &PinnedApp) -> Option<(bool, usize)> {
+    let app = as_dock_app(p);
+    if !app.key.is_empty() {
+        if let Some(i) = file.find(&app) {
+            return Some((false, i));
+        }
+        if let Some(i) = file.find_left(&app) {
+            return Some((true, i));
+        }
+    }
+    if p.aumid.is_some()
+        && let Some(exe) = p.exe.as_deref().filter(|e| !e.is_empty())
+    {
+        let exe = exe.to_lowercase();
+        let same_exe = |pin: &OwnPin| {
+            if pin.aumid.is_some() {
+                return false;
+            }
+            match &pin.exe {
+                Some(e) => e.to_lowercase() == exe,
+                None => matches!(&pin.launch, super::ownpins::LaunchRec::Exe { path, .. } if path.to_string_lossy().to_lowercase() == exe),
+            }
+        };
+        if let Some(i) = file.pins.iter().position(same_exe) {
+            return Some((false, i));
+        }
+        if let Some(i) = file.left.iter().position(same_exe) {
+            return Some((true, i));
+        }
+    }
+    None
+}
+
 /// Whether the dock's own list has this app already.
 pub fn already_on_dock(file: &PinFile, p: &PinnedApp) -> bool {
     // (an app with no identity at all cannot be told from another: it is not added)
     let app = as_dock_app(p);
-    app.key.is_empty() || file.is_pinned(&app)
+    app.key.is_empty() || find_on_dock(file, p).is_some()
+}
+
+/// Whether this app is on the middle island's pin list or the left island's launchers.
+/// Unlike [`already_on_dock`], a pin with no identity returns `false`.
+pub fn on_dock_lists(pins: &[PinnedApp], left: &[PinnedApp], p: &PinnedApp) -> bool {
+    let file = PinFile {
+        version: 1,
+        seeded: true,
+        pins: pins.iter().map(OwnPin::from_pinned).collect(),
+        left: left.iter().map(OwnPin::from_pinned).collect(),
+    };
+    find_on_dock(&file, p).is_some()
+}
+
+/// Removes the app from the dock's own list (middle island's pins or left island's launchers). False: nothing changed.
+pub fn remove_from_dock(file: &mut PinFile, p: &PinnedApp) -> bool {
+    match find_on_dock(file, p) {
+        Some((false, i)) => {
+            file.pins.remove(i);
+            true
+        }
+        Some((true, i)) => {
+            file.left.remove(i);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Adds the app to the end of the dock's list unless it is on it. `keep` is given the pin (the caller copies the shortcut into the
@@ -982,13 +1140,19 @@ mod tests {
 
     #[test]
     fn where_the_pointer_is_comes_from_the_rectangles() {
-        let scene = Scene { viewport: (642.0, 720.0), grid: Some(grid()), island: Some(Rect::new(800, 1300, 1700, 1380)) };
+        let scene = Scene { viewport: (642.0, 720.0), grid: Some(grid()), island: Some(Rect::new(800, 1300, 1700, 1380)), left: Some(Rect::new(20, 1300, 400, 1380)) };
         // inside the panel: over a cell, or elsewhere in the panel
         assert_eq!(where_is((40.0, 70.0), (40, 70), &scene), Where::Grid(18));
         assert_eq!(where_is((40.0, 400.0), (40, 400), &scene), Where::Panel);
         // outside the panel: over the island's rectangle (screen px), or anywhere else
         assert_eq!(where_is((900.0, 600.0), (1000, 1340), &scene), Where::Island);
         assert_eq!(where_is((900.0, 600.0), (1000, 1200), &scene), Where::Outside);
+        // over the left island's rectangle: an app let go there is that island's launcher; a folder of pins cannot go there
+        assert_eq!(where_is((-600.0, 600.0), (100, 1340), &scene), Where::LeftIsland);
+        assert_eq!(drop_for(Item::Pinned, Where::LeftIsland, Some(2), false), Drop::PinToLeft);
+        assert_eq!(drop_for(Item::Listed, Where::LeftIsland, None, true), Drop::PinToLeft);
+        assert_eq!(drop_for(Item::Folder, Where::LeftIsland, Some(1), true), Drop::NotAllowed);
+        assert_eq!(where_is((-600.0, 600.0), (100, 1340), &Scene { left: None, ..scene }), Where::Outside);
         assert_eq!(where_is((-5.0, 100.0), (-5, 100), &scene), Where::Outside, "left of the window");
         assert_eq!(where_is((300.0, 720.0), (300, 720), &scene), Where::Outside, "the window's bottom edge is outside it");
         // the all-apps page has no grid
@@ -1259,6 +1423,27 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_shortcut_name_is_settled_by_the_target_it_starts() {
+        // Issue 2889 has two vendors each shipping a Configurator shortcut for a different program.
+        let files = vec![
+            listed(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Equalizer APO\Configurator.lnk", None),
+            listed(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\ViPER4Windows\Configurator.lnk", None),
+            listed(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\ViPER4Windows\Control Panel.lnk", None),
+        ];
+        let resolve = |p: &Path| {
+            let target = if p.to_string_lossy().contains("Equalizer") { r"C:\Program Files\EqualizerAPO\Configurator.exe" } else { r"C:\Program Files\ViPER4Windows\ViPER4Windows.exe" };
+            Some((PathBuf::from(target), String::new()))
+        };
+        let viper = Path::new(r"C:\Program Files\ViPER4Windows\ViPER4Windows.exe");
+        assert_eq!(pick_confirmed(&files, "Configurator", viper, "", resolve), Some(files[1].path.clone()));
+        // An app shown under a longer name than its shortcut still finds that shortcut by target.
+        assert_eq!(pick_confirmed(&files, "ViPER4Windows Configurator", viper, "", resolve), Some(files[1].path.clone()));
+        // Nothing starts the program so no shortcut is guessed from the name alone.
+        let other = Path::new(r"C:\Program Files\Other\Other.exe");
+        assert_eq!(pick_confirmed(&files, "Configurator", other, "", resolve), None);
+    }
+
+    #[test]
     fn the_names_a_folder_gives_its_shortcuts_are_read_from_its_desktop_ini() {
         let ini = "[.ShellClassInfo]\r\nLocalizedResourceName=@x.dll,-1\r\n\r\n[LocalizedFileNames]\r\nNotepad.lnk=@%SystemRoot%\\system32\\shell32.dll,-22042\r\nPaint.lnk=Boyama\r\nBroken.lnk=@nothing,-1\r\n=empty\r\nNoValue.lnk=\r\n\r\n[Other]\r\nX.lnk=Not this one\r\n";
         let resolve = |r: &str| (r == "@%SystemRoot%\\system32\\shell32.dll,-22042").then(|| "Not Defteri".to_string());
@@ -1285,7 +1470,7 @@ mod tests {
     fn a_packaged_app_has_no_shortcut_to_drag_and_a_classic_one_may() {
         let store = App { name: "Calculator".into(), id: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into() };
         assert_eq!(shortcut_of(&store), None, "no folder is even looked at for a package");
-        let classic = App { name: "Zzz-no-such-app-1f3a9".into(), id: r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe".into() };
+        let classic = App { name: "Zzz-no-such-app-1f3a9".into(), id: r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\zzz-no-such-app-1f3a9.exe".into() };
         assert_eq!(shortcut_of(&classic), None, "nothing in the Start menu has this name");
     }
 
@@ -1357,6 +1542,38 @@ mod tests {
         let mut file = PinFile::default();
         assert!(!add_to_dock(&mut file, &nameless, |p| p));
         assert!(file.pins.is_empty());
+        assert!(!on_dock_lists(&[], &[], &nameless));
+        assert!(!remove_from_dock(&mut file, &nameless));
+    }
+
+    #[test]
+    fn start_pin_matches_and_removes_dock_pins_across_aumid_exe_and_left_lists() {
+        let steam_dock = pinned("Steam", None, Some(r"C:\Program Files (x86)\Steam\steam.exe"), Launch::Link(PathBuf::from(r"C:\cfg\dock-pins\Steam.lnk")));
+        let pwa_dock = pinned("Example App", Some("chrome._crx_abc"), Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"), Launch::Link(PathBuf::from(r"C:\cfg\dock-pins\Example.lnk")));
+        let left_tool = pinned("LeftTool", None, None, Launch::Exe { path: PathBuf::from(r"C:\Tools\left.exe"), args: String::new() });
+        let mut file = PinFile::default();
+        file.seed(&[steam_dock.clone(), pwa_dock.clone()]);
+        file.left.push(OwnPin::from_pinned(&left_tool));
+
+        // Start menu shortcut carries an AUMID while the dock pin only has the executable path.
+        let steam_start = pinned("Steam", Some("Valve.Steam.Client"), Some(r"C:\Program Files (x86)\Steam\Steam.exe"), Launch::Link(PathBuf::from(r"C:\ProgramData\Start Menu\Programs\Steam\Steam.lnk")));
+        assert!(already_on_dock(&file, &steam_start));
+        assert!(on_dock_lists(&[steam_dock.clone(), pwa_dock.clone()], &[left_tool.clone()], &steam_start));
+
+        // A different AUMID sharing the same executable is not treated as the same app.
+        let chrome_start = pinned("Google Chrome", Some("Chrome"), Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"), Launch::Link(PathBuf::from(r"C:\ProgramData\Start Menu\Programs\Google Chrome.lnk")));
+        assert!(!already_on_dock(&file, &chrome_start));
+        assert!(!on_dock_lists(&[steam_dock.clone(), pwa_dock.clone()], &[left_tool.clone()], &chrome_start));
+
+        // Removing Steam removes the matched pin; removing a left-island launcher removes it from `left`.
+        assert!(remove_from_dock(&mut file, &steam_start));
+        assert_eq!(file.pins.len(), 1);
+        assert_eq!(file.pins[0].name, "Example App");
+        let left_start = pinned("LeftTool", Some("Vendor.LeftTool"), Some(r"C:\Tools\left.exe"), Launch::Link(PathBuf::from(r"C:\Start\LeftTool.lnk")));
+        assert!(on_dock_lists(&[], &[left_tool], &left_start));
+        assert!(remove_from_dock(&mut file, &left_start));
+        assert!(file.left.is_empty());
+        assert!(!remove_from_dock(&mut file, &steam_start));
     }
 
     #[test]

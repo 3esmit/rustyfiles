@@ -14,11 +14,15 @@
 //! never left behind. If both see it the window is asked to close twice, which is harmless.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Handshake {
     hwnd: AtomicIsize,
     gave_up: AtomicBool,
+    cancel_lock: Mutex<()>,
+    cancel_wake: Condvar,
 }
 
 impl Handshake {
@@ -42,10 +46,38 @@ impl Handshake {
         self.gave_up.load(Ordering::SeqCst)
     }
 
-    /// Caller: stops waiting. Returns the window to close, if the host had published one.
+    /// Caller: stops waiting (or asks the host to stop). Wakes any startup wait immediately and returns the window to close, if the
+    /// host had published one.
     pub fn give_up(&self) -> isize {
+        let _guard = self.cancel_lock.lock().unwrap_or_else(|p| p.into_inner());
         self.gave_up.store(true, Ordering::SeqCst);
-        self.hwnd.load(Ordering::SeqCst)
+        let hwnd = self.hwnd.load(Ordering::SeqCst);
+        self.cancel_wake.notify_all();
+        hwnd
+    }
+
+    /// Host thread: waits up to `timeout` for `give_up`. Returns `true` immediately if the caller has already given up or stopped
+    /// the host (or does so during the wait), and `false` once `timeout` elapses.
+    pub fn wait_gave_up(&self, timeout: Duration) -> bool {
+        let mut guard = self.cancel_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if self.gave_up.load(Ordering::SeqCst) {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return self.gave_up.load(Ordering::SeqCst);
+            }
+            let (g, res) = self.cancel_wake.wait_timeout(guard, left).unwrap_or_else(|p| p.into_inner());
+            guard = g;
+            if self.gave_up.load(Ordering::SeqCst) {
+                return true;
+            }
+            if res.timed_out() {
+                return false;
+            }
+        }
     }
 
     /// Host thread: the window is gone.
@@ -101,5 +133,34 @@ mod tests {
             let host_saw = host.join().unwrap();
             assert!(host_saw || caller_saw == 0x77, "the window would have been left behind");
         }
+    }
+
+    #[test]
+    fn wait_gave_up_returns_immediately_when_already_stopped() {
+        let h = Handshake::new();
+        h.give_up();
+        let started = Instant::now();
+        assert!(h.wait_gave_up(Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn wait_gave_up_wakes_when_another_thread_stops() {
+        let h = Arc::new(Handshake::new());
+        let h2 = h.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            h2.give_up();
+        });
+        let started = Instant::now();
+        assert!(h.wait_gave_up(Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn wait_gave_up_returns_false_after_timeout() {
+        let h = Handshake::new();
+        assert!(!h.wait_gave_up(Duration::from_millis(10)));
     }
 }

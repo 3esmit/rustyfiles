@@ -2,13 +2,12 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::*;
+use rf_ui::IconName as L;
+use gpui::*;
 use rf_win::{Drive, DriveKind, KnownFolder};
 
 /// The pictures a folder of the Drives section can have instead of the folder's (issue 408): key, picture, name.
-pub const DRIVE_PLACE_ICONS: [(&str, gpui_kit::assets::IconName, &str); 11] = {
-    use gpui_kit::assets::IconName as L;
+pub const DRIVE_PLACE_ICONS: [(&str, L, &str); 11] = {
     [
         ("folder", L::Folder, "Klasör"),
         ("drive", L::HardDrive, "Disk"),
@@ -25,13 +24,13 @@ pub const DRIVE_PLACE_ICONS: [(&str, gpui_kit::assets::IconName, &str); 11] = {
 };
 
 /// The picture chosen for a folder of the Drives section, when one is.
-pub fn drive_place_icon(path: &std::path::Path, cx: &gpui_kit::App) -> Option<gpui_kit::assets::IconName> {
+pub fn drive_place_icon(path: &std::path::Path, cx: &gpui::App) -> Option<L> {
     let key = cx.global::<crate::settings::Settings>().drive_place_icons.iter().find(|(p, _)| p == path).map(|(_, k)| k.clone())?;
     DRIVE_PLACE_ICONS.iter().find(|(k, _, _)| *k == key).map(|(_, icon, _)| *icon)
 }
 
 /// Gives a folder of the Drives section the picture `key` ("folder": its own again).
-pub fn set_drive_place_icon(path: std::path::PathBuf, key: &'static str, cx: &mut gpui_kit::App) {
+pub fn set_drive_place_icon(path: std::path::PathBuf, key: &'static str, cx: &mut gpui::App) {
     crate::settings::update(cx, move |s| {
         s.drive_place_icons.retain(|(p, _)| *p != path);
         if key != "folder" {
@@ -57,9 +56,12 @@ pub fn pin_labels(pins: &[(String, &std::path::Path)]) -> Vec<String> {
 
 /// The name a pinned folder is shown with. A pin named after its folder keeps that name as it is (issue 2934: a folder
 /// named Test was shown with the Chinese word for test because the name went through the interface translation). Only a
-/// built in folder title is translated. A folder with a name of its own in desktop.ini shows that name.
-pub fn pin_title(pin: &Pinned) -> String {
-    if pin.title == rf_core::history::pin_name(&pin.path) {
+/// built in folder title is translated. A folder with a name of its own in desktop.ini shows that name. The name the user gave the
+/// pin (`names`: `Settings::pinned_names`, issue 3382) comes before all of them, as it was typed.
+pub fn pin_title(pin: &Pinned, names: &[(PathBuf, String)]) -> String {
+    if let Some((_, name)) = names.iter().find(|(p, _)| *p == pin.path) {
+        name.clone()
+    } else if pin.title == rf_core::history::pin_name(&pin.path) {
         rf_win::localized::label_if_known(&pin.path).map_or_else(|| pin.title.clone(), |l| l.to_string())
     } else {
         crate::i18n::td(&pin.title)
@@ -82,7 +84,23 @@ mod pin_label_tests {
     #[test]
     fn a_pin_named_after_its_folder_keeps_that_name() {
         let pin = super::Pinned { title: "Test".to_string(), path: std::path::PathBuf::from(r"C:\work\Test"), icon: super::L::Folder, shell_icon: None };
-        assert_eq!(super::pin_title(&pin), "Test");
+        assert_eq!(super::pin_title(&pin, &[]), "Test");
+    }
+
+    #[test]
+    fn a_pin_shows_the_name_the_user_gave_it() {
+        let at = |p: &str| std::path::PathBuf::from(p);
+        let pin = super::Pinned { title: "2026-Q4".to_string(), path: at(r"C:\work\2026-Q4"), icon: super::L::Folder, shell_icon: None };
+        let names = super::with_pin_name(&[], &pin.path, "  Reports ");
+        assert_eq!(super::pin_title(&pin, &names), "Reports");
+        // another one takes its place, an empty one gives the folder's own back
+        let names = super::with_pin_name(&names, &pin.path, "Accounts");
+        assert_eq!(names, [(pin.path.clone(), "Accounts".to_string())]);
+        assert!(super::with_pin_name(&names, &pin.path, " ").is_empty());
+        // it follows the folder, and goes with it
+        assert_eq!(super::pin_names_after(&names, &at(r"C:\work"), Some(&at(r"D:\old"))).unwrap(), [(at(r"D:\old\2026-Q4"), "Accounts".to_string())]);
+        assert_eq!(super::pin_names_after(&names, &pin.path, None).unwrap(), []);
+        assert!(super::pin_names_after(&names, &at(r"C:\other"), None).is_none(), "nothing to save");
     }
 
     /// The sidebar's user folders section lists them in the alphabetical order of their names, as "This PC" did (accents aside).
@@ -98,6 +116,12 @@ mod pin_label_tests {
 }
 
 pub fn drive_name(d: &Drive) -> String {
+    // Linux has no drive letters: the root file system ("/") has no label, and "Local Disk (C:)" named a drive that is not
+    // there. It is called what the desktop's own file managers call it.
+    #[cfg(target_os = "linux")]
+    if d.label.is_empty() && d.root == std::path::Path::new("/") {
+        return crate::t!("Dosya sistemi").to_string();
+    }
     if d.label.is_empty() {
         let kind = match d.kind {
             DriveKind::Removable => crate::t!("USB Sürücü"),
@@ -108,6 +132,62 @@ pub fn drive_name(d: &Drive) -> String {
         format!("{kind} ({}:)", d.letter)
     } else {
         d.display_name()
+    }
+}
+
+/// A drive as one line with its letter first, "C:  System" (or by its kind when it has no label: "E:  USB Sürücü"): the drive list of
+/// Alt+F1 and the single column of drives on Home.
+pub fn drive_name_letter_first(d: &Drive) -> String {
+    let name = if d.label.trim().is_empty() {
+        match d.kind {
+            DriveKind::Removable => crate::t!("USB Sürücü"),
+            DriveKind::Network => crate::t!("Ağ Sürücüsü"),
+            DriveKind::Optical => crate::t!("DVD Sürücü"),
+            _ => crate::t!("Yerel Disk"),
+        }
+        .to_string()
+    } else {
+        d.label.trim().to_string()
+    };
+    format!("{}:  {name}", d.letter.to_ascii_uppercase())
+}
+
+/// The drives in the order of their letters, A to Z (a stable sort: drives of one letter keep their order). Pure.
+pub fn sorted_by_letter(drives: &[Drive]) -> Vec<&Drive> {
+    let mut v: Vec<&Drive> = drives.iter().collect();
+    v.sort_by_key(|d| d.letter.to_ascii_uppercase());
+    v
+}
+
+/// Drive for desktop's virtual volume reports Windows space, not the Google account quota.
+pub fn is_google_drive_mount(d: &Drive) -> bool {
+    cfg!(windows) && matches_google_drive_mount(d.kind, d.external, &d.fs, &d.label)
+}
+
+fn matches_google_drive_mount(kind: DriveKind, external: bool, fs: &str, label: &str) -> bool {
+    // Like the indexer's cloud-drive check, but require the observed filesystem and provider label
+    // rather than treating every fixed FAT32 disk as Google Drive.
+    kind == DriveKind::Fixed && !external && fs.eq_ignore_ascii_case("FAT32") && label.trim().eq_ignore_ascii_case("Google Drive")
+}
+
+#[cfg(test)]
+mod google_drive_mount_tests {
+    use super::{DriveKind, matches_google_drive_mount};
+
+    #[test]
+    fn recognizes_the_google_mount_without_a_drive_letter() {
+        assert!(matches_google_drive_mount(DriveKind::Fixed, false, "FAT32", "Google Drive"));
+        assert!(matches_google_drive_mount(DriveKind::Fixed, false, "fat32", " Google Drive "));
+    }
+
+    #[test]
+    fn preserves_capacity_for_ordinary_volumes() {
+        assert!(!matches_google_drive_mount(DriveKind::Fixed, false, "FAT32", "DATA"));
+        assert!(!matches_google_drive_mount(DriveKind::Fixed, false, "NTFS", "Google Drive"));
+        assert!(!matches_google_drive_mount(DriveKind::Fixed, true, "FAT32", "Google Drive"));
+        assert!(!matches_google_drive_mount(DriveKind::Removable, false, "FAT32", "Google Drive"));
+        assert!(!matches_google_drive_mount(DriveKind::Network, false, "FAT32", "Google Drive"));
+        assert!(!matches_google_drive_mount(DriveKind::Fixed, false, "", "Google Drive"));
     }
 }
 
@@ -143,7 +223,7 @@ pub struct Recent {
 }
 
 /// Adds `path` to the sidebar's Drives section, or takes it out when it is there (issue 408).
-pub fn toggle_drive_place(path: PathBuf, cx: &mut gpui_kit::App) {
+pub fn toggle_drive_place(path: PathBuf, cx: &mut gpui::App) {
     crate::settings::update(cx, |s| {
         if let Some(i) = s.drive_places.iter().position(|p| *p == path) {
             s.drive_places.remove(i);
@@ -160,6 +240,8 @@ const RECENT_SHOWN: usize = 30;
 /// PC (issue 421: "show also files you've recently downloaded or copied to the PC, like many Android file managers do"), newest first.
 fn load_recent(limit: usize) -> Vec<Recent> {
     let mut all = windows_recent(limit);
+    #[cfg(target_os = "linux")]
+    all.extend(desktop_recent(limit));
     if RECENT_ARRIVALS.load(std::sync::atomic::Ordering::Relaxed) {
         all.extend(recent_downloads(limit));
         all.extend(arrivals());
@@ -468,6 +550,31 @@ fn windows_recent(limit: usize) -> Vec<Recent> {
     out
 }
 
+/// Linux: the desktop's recent items (`recently-used.xbel`, written by the programs that open files), as Windows' Recent
+/// folder is read above; only the places that still exist.
+#[cfg(target_os = "linux")]
+fn desktop_recent(limit: usize) -> Vec<Recent> {
+    let mut out = Vec::new();
+    for (target, used_ms) in rf_win::recent::items(limit * 3) {
+        if !recent_probe_allowed(&target) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&target) else { continue };
+        out.push(Recent {
+            name: target.file_name().map_or_else(|| target.display().to_string(), |n| n.to_string_lossy().into_owned()),
+            target,
+            used_ms,
+            is_dir: meta.is_dir(),
+            size: (!meta.is_dir()).then(|| meta.len()),
+            created_ms: meta.created().ok().map(ms_of),
+        });
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
 /// The two lists show the same files at the same times: nothing to draw again.
 fn same_recent(a: &[Recent], b: &[Recent]) -> bool {
     a.len() == b.len()
@@ -560,7 +667,10 @@ fn load_cloud_and_wsl() -> Vec<Pinned> {
         }
     }
     // (issue 3259: only G: and H: were looked at, so a folder on D:, or a virtual drive with another letter, was never listed)
+    #[cfg(windows)]
     let installed = windows_registry::CURRENT_USER.open(r"Software\Google\DriveFS").is_ok();
+    #[cfg(not(windows))]
+    let installed = false;
     let network: Vec<char> = rf_win::drives::mapped_drives().into_iter().map(|(l, _)| l).collect();
     let present: Vec<char> = ('A'..='Z').filter(|&l| !network.contains(&l) && rf_win::drives::letter_present(l)).collect();
     for path in google_drive_candidates(&present, dirs::home_dir().as_deref(), installed) {
@@ -579,6 +689,7 @@ fn load_cloud_and_wsl() -> Vec<Pinned> {
         add(r.name, r.path, L::Cloud, shell_icon);
     }
     // WSL distributions registered for this user
+    #[cfg(windows)]
     if let Ok(lxss) = windows_registry::CURRENT_USER.open(r"Software\Microsoft\Windows\CurrentVersion\Lxss") {
         if let Ok(keys) = lxss.keys() {
             for k in keys {
@@ -672,20 +783,27 @@ impl Places {
         let mut pins = cx.global::<crate::settings::Settings>().pinned.clone();
         let mut recycle_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let mut show_libraries = cx.global::<crate::settings::Settings>().show_libraries;
+        // (a pinned hidden folder leaves and comes back with "Show hidden items": issue 5075)
+        let mut show_hidden = cx.global::<crate::settings::Settings>().show_hidden;
+        let mut show_system = cx.global::<crate::settings::Settings>().show_system_files;
         cx.observe_global::<crate::settings::Settings>(move |p, cx| {
             let now = rf_win::drives::hidden();
             let settings = cx.global::<crate::settings::Settings>();
             let now_pins = settings.pinned.clone();
             let now_libraries = settings.show_libraries;
             let now_recycle_theme = settings.windows_file_explorer_theme;
+            let now_hidden = settings.show_hidden;
+            let now_system = settings.show_system_files;
             if recycle_theme && !now_recycle_theme {
                 p.set_recycle_icon_hovered(false, cx);
             }
             recycle_theme = now_recycle_theme;
-            if now != hidden || now_pins != pins || now_libraries != show_libraries {
+            if now != hidden || now_pins != pins || now_libraries != show_libraries || now_hidden != show_hidden || now_system != show_system {
                 hidden = now;
                 pins = now_pins;
                 show_libraries = now_libraries;
+                show_hidden = now_hidden;
+                show_system = now_system;
                 p.refresh(cx);
             }
         })
@@ -695,6 +813,11 @@ impl Places {
             let mut mask = rf_win::drives::drive_mask();
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                // (the window's sidebar is gone: stop. The loop looked only when the mask changed, so every closed window left a
+                // wake-up every 3 s behind for the rest of the run, found in Codex's audit of 2026-12-21)
+                if this.upgrade().is_none() {
+                    break;
+                }
                 let now = rf_win::drives::drive_mask();
                 if now != mask {
                     mask = now;
@@ -913,6 +1036,9 @@ impl Places {
         // (the libraries are listed in the sidebar only when the setting is on; reading them costs 30 to 50 ms of CPU at a start, and a
         // library that is opened some other way is read by its own listing: `Msg::LibrarySave`)
         let want_libraries = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.show_libraries);
+        let (show_hidden, show_system) = cx
+            .try_global::<crate::settings::Settings>()
+            .map_or((false, false), |s| (s.show_hidden, s.show_system_files));
         // Two pieces of work, so that the sidebar does not wait for the slow one. The recent items ask the disk about the place each
         // one names (a stat each), and so do the cloud entries (OneDrive, Dropbox, Google Drive...); a place that has to wake up first
         // (an offline share, a sleeping disk, a WSL folder opened lately) answers after seconds. The WSL distributions are read from
@@ -945,6 +1071,13 @@ impl Places {
                     })
                     .collect(),
             };
+            // A pinned folder with the Hidden attribute is not listed while hidden items are off, as in
+            // Explorer's Quick access; the pin itself stays in the settings and returns in its place
+            // when they are shown again (issue 5075). The attribute is read here, off the UI thread.
+            // (a drive's root reports itself Hidden and System, and Explorer lists it all the same: a pinned C:\ was gone in 1.3.4,
+            // Discord 2026-12-25)
+            let pinned: Vec<Pinned> =
+                pinned.into_iter().filter(|p| p.path.parent().is_none() || pin_shown(path_attrs(&p.path), show_hidden, show_system)).collect();
             // (less the drives the user hides and the ones Explorer hides)
             let drives = rf_win::drives::visible_drives();
             let libraries = if want_libraries { rf_win::libraries::list() } else { Vec::new() };
@@ -981,7 +1114,7 @@ impl Places {
             // thread and not in the piece the sidebar waits for
             let pin_paths: Vec<PathBuf> = pinned.iter().chain(user_folders.iter().map(|(_, f)| f)).flat_map(|p| crate::nav_touch::label_paths(&p.path)).collect();
             let pin_names = cx.background_spawn(async move { rf_win::localized::warm(pin_paths) });
-            let _ = this.update(cx, |p, cx| {
+            let gone = this.update(cx, |p, cx| {
                 // Demo hook (#3065): with RUSTYFILES_EJECT_FAKE=1 a made-up removable Z: drive is listed until it is force-stopped,
                 // and comes back once it is reconnected (the same switch the Dock's eject panel uses).
                 if std::env::var_os("RUSTYFILES_EJECT_FAKE").is_some() {
@@ -1009,10 +1142,6 @@ impl Places {
                     .map(|d| d.letter)
                     .filter(|l| !drives.iter().any(|d| d.letter == *l) && !rf_win::drives::letter_present(*l))
                     .collect();
-                for letter in gone {
-                    log::info!("places: {letter}: is gone; panes on it go Home");
-                    crate::workspace::release_drive(letter, cx);
-                }
                 p.pinned = pinned;
                 p.user_folders = user_folders;
                 p.drives = drives;
@@ -1023,7 +1152,22 @@ impl Places {
                 p.loaded = true;
                 p.remember_read();
                 cx.notify();
+                gone
             });
+            // The panes on a drive that is gone go Home AFTER the places are updated, not inside that update: a pane that goes Home
+            // asks the places for its lists, and an entity cannot be updated while it is being updated. Inside, rustyfiles ended
+            // with "cannot update Places while it is already being updated" when a Cryptomator vault locked with a tab in it
+            // (issue 3706); any drive that went away under an open tab took the same way.
+            if let Ok(gone) = gone
+                && !gone.is_empty()
+            {
+                let _ = cx.update(|cx| {
+                    for letter in gone {
+                        log::info!("places: {letter}: is gone; panes on it go Home");
+                        crate::workspace::release_drive(letter, cx);
+                    }
+                });
+            }
             let (recent, cloud) = extras.await;
             let _ = this.update(cx, |p, cx| {
                 // (the cloud entries can take seconds: the watch may have read the recent items again meanwhile)
@@ -1102,11 +1246,64 @@ pub fn pins_after(pins: &[std::path::PathBuf], from: &std::path::Path, to: Optio
     )
 }
 
+/// The names given to pins (`Settings::pinned_names`) with `path`'s now `name`: an empty one gives the folder's own name back.
+pub fn with_pin_name(names: &[(PathBuf, String)], path: &std::path::Path, name: &str) -> Vec<(PathBuf, String)> {
+    let mut next: Vec<_> = names.iter().filter(|(p, _)| p != path).cloned().collect();
+    if !name.trim().is_empty() {
+        next.push((path.to_path_buf(), name.trim().to_string()));
+    }
+    next
+}
+
+/// The names given to pins after `from` was deleted or moved, as [`pins_after`] does for the pins. `None` when none is touched.
+fn pin_names_after(names: &[(PathBuf, String)], from: &std::path::Path, to: Option<&std::path::Path>) -> Option<Vec<(PathBuf, String)>> {
+    names.iter().any(|(p, _)| p.starts_with(from)).then(|| {
+        let now = |p: &PathBuf| pins_after(std::slice::from_ref(p), from, to).map_or_else(|| Some(p.clone()), |moved| moved.into_iter().next());
+        names.iter().filter_map(|(p, name)| Some((now(p)?, name.clone()))).collect()
+    })
+}
+
+/// The names given to pins follow a folder renamed, moved or deleted in rustyfiles.
+pub fn pin_names_follow(cx: &mut App, from: &std::path::Path, to: Option<&std::path::Path>) {
+    if let Some(next) = pin_names_after(&cx.global::<crate::settings::Settings>().pinned_names, from, to) {
+        crate::settings::update(cx, move |s| s.pinned_names = next);
+    }
+}
+
+/// Whether a pinned folder with these Windows attributes is listed: the same rule a folder listing
+/// applies (`rf_core::Filter`), so a hidden pin follows "Show hidden items" and a hidden system pin
+/// also follows "Show protected operating system files" (issue 5075). Pure.
+fn pin_shown(attrs: u32, show_hidden: bool, show_system: bool) -> bool {
+    let hidden = attrs & rf_core::entry::attrs::HIDDEN != 0;
+    if hidden && !show_hidden {
+        return false;
+    }
+    !(hidden && attrs & rf_core::entry::attrs::SYSTEM != 0 && !show_system)
+}
+
+/// The Windows attributes of a pinned folder (0 when they cannot be read, so the pin stays listed).
+#[cfg(windows)]
+fn path_attrs(path: &std::path::Path) -> u32 {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::symlink_metadata(path).map_or(0, |m| m.file_attributes())
+}
+
+#[cfg(not(windows))]
+fn path_attrs(_path: &std::path::Path) -> u32 {
+    0
+}
+
 /// Applies [`pins_after`] to the user's own pin list (the default pins, when the user never changed them, are the known folders and
 /// stay as they are).
 pub fn pins_follow(cx: &mut App, from: &std::path::Path, to: Option<&std::path::Path>) {
     // (the sidebar's folder groups follow it too)
     crate::sidebar_groups::follow(cx, from, to);
+    pin_names_follow(cx, from, to);
+    // (and the folders of the projects that are not open)
+    let mut after = cx.global::<crate::settings::Settings>().clone();
+    if crate::projects::follow(&mut after, from, to) {
+        crate::settings::update(cx, move |s| *s = after);
+    }
     let Some(list) = cx.global::<crate::settings::Settings>().pinned.clone() else { return };
     if let Some(next) = pins_after(&list, from, to) {
         crate::settings::update(cx, move |s| s.pinned = Some(next));
@@ -1128,15 +1325,26 @@ struct DriveReading {
     name: Option<(String, String)>,
 }
 
-/// Puts the readings just taken on their drives. True when one of them changed. Pure.
+/// What of a drive's space is actually shown: the free, used and total numbers as they are
+/// written, and the bar's fill to a tenth of a percent. The exact byte counts are kept on the
+/// drive either way; only a change in what is shown is worth a redraw of every window.
+fn shown_space(free: u64, total: u64) -> (String, String, String, u64) {
+    let used = total.saturating_sub(free);
+    let permille = if total > 0 { used.saturating_mul(1000) / total } else { 0 };
+    (rf_core::format::size(free), rf_core::format::size(used), rf_core::format::size(total), permille)
+}
+
+/// Puts the readings just taken on their drives. True when what is shown of one of them changed:
+/// a system drive's free bytes move a little on nearly every reading, and that alone redrew every
+/// window every ten seconds although no number or bar on the screen had changed. Pure.
 fn put_space(drives: &mut [Drive], read: &[DriveReading]) -> bool {
     let mut changed = false;
     for reading in read {
         let Some(d) = drives.iter_mut().find(|d| d.letter == reading.letter) else { continue };
-        if (d.free, d.total) != (reading.free, reading.total) {
-            (d.free, d.total) = (reading.free, reading.total);
+        if shown_space(d.free, d.total) != shown_space(reading.free, reading.total) {
             changed = true;
         }
+        (d.free, d.total) = (reading.free, reading.total);
         if let Some((label, fs)) = &reading.name
             && (&d.label, &d.fs) != (label, fs)
         {
@@ -1171,6 +1379,18 @@ mod space_tests {
         assert!(!put_space(&mut drives, &[reading('C', 80, 500), reading('D', 7, 9)]));
         // (a drive that left the list meanwhile is skipped)
         assert!(!put_space(&mut drives, &[reading('E', 1, 2)]));
+    }
+
+    /// A system drive's free bytes move a little on nearly every reading: when no shown number
+    /// and no bar fill changes, nothing is redrawn, but the exact reading is still kept.
+    #[test]
+    fn a_small_move_of_free_bytes_redraws_nothing() {
+        let total = 500_000_000_000;
+        let mut drives = vec![drive('C', 100_000_000_000, total)];
+        assert!(!put_space(&mut drives, &[reading('C', 100_000_000_000 - 4096, total)]));
+        assert_eq!(drives[0].free, 100_000_000_000 - 4096);
+        // a move the numbers show does redraw
+        assert!(put_space(&mut drives, &[reading('C', 99_000_000_000, total)]));
     }
 
     /// Issue 2710: a drive formatted in another program shows the name and the file system it has
@@ -1352,5 +1572,40 @@ mod steady_device_tests {
         assert!(!super::apply_recycle_full(&mut full, true));
         assert!(super::apply_recycle_full(&mut full, false));
         assert_eq!(super::recycle_icon_state(full), 1);
+    }
+}
+
+#[cfg(test)]
+mod pin_visibility_tests {
+    use super::pin_shown;
+    use rf_core::entry::attrs;
+
+    /// Issue 5075: a pinned hidden folder follows "Show hidden items"; a plain pin always shows.
+    #[test]
+    fn a_pinned_hidden_folder_follows_show_hidden() {
+        assert!(pin_shown(attrs::DIRECTORY, false, false));
+        assert!(!pin_shown(attrs::DIRECTORY | attrs::HIDDEN, false, false));
+        assert!(pin_shown(attrs::DIRECTORY | attrs::HIDDEN, true, false));
+        // hidden and system together also need the system files setting, as in a folder listing
+        assert!(!pin_shown(attrs::DIRECTORY | attrs::HIDDEN | attrs::SYSTEM, true, false));
+        assert!(pin_shown(attrs::DIRECTORY | attrs::HIDDEN | attrs::SYSTEM, true, true));
+        // attributes that cannot be read (0) keep the pin listed
+        assert!(pin_shown(0, false, false));
+    }
+}
+
+#[cfg(test)]
+mod drive_name_tests {
+    use rf_win::{Drive, DriveKind};
+
+    fn drive(letter: char, label: &str, kind: DriveKind) -> Drive {
+        Drive { root: format!("{letter}:\\").into(), letter, label: label.into(), kind, total: 1, free: 1, fs: "NTFS".into(), external: false, no_media: false }
+    }
+
+    #[test]
+    fn a_drive_is_named_letter_first_and_listed_by_letter() {
+        let drives = [drive('l', "Видео разное", DriveKind::Fixed), drive('K', " DOC PROJECTS ", DriveKind::Fixed), drive('C', "SYSTEMA", DriveKind::Fixed), drive('A', "", DriveKind::Network)];
+        let names: Vec<String> = super::sorted_by_letter(&drives).into_iter().map(super::drive_name_letter_first).collect();
+        assert_eq!(names, ["A:  Ağ Sürücüsü", "C:  SYSTEMA", "K:  DOC PROJECTS", "L:  Видео разное"]);
     }
 }

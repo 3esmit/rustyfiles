@@ -33,11 +33,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::future::{Either, select};
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::apps::App as AppEntry;
 use rf_win::dock::IconSource;
 use rf_win::dock::panel::{self as geo, CloseCause, PanelId};
@@ -48,7 +47,6 @@ use rf_win::dock::startlist::{self, Cursor, Move, Row};
 use rf_win::dock::startpage::{self as page, Page, Spot};
 use rf_win::dock::startpins::{self, Loaded, PinFile, Plan};
 
-use super::backdrop::IslandGlass;
 use super::icons::{self, IconCache};
 use super::look::{Env, Palette};
 use super::search::{self, Entry, Files, Note, Selection};
@@ -62,7 +60,7 @@ use crate::theme::{self, Palette as ThemePalette};
 const PAD: f32 = page::SIDE_PAD;
 const BOTTOM_H: f32 = page::FOOTER_H;
 /// A pinned tile's width: the grid's six tiles share the width inside the side padding.
-const CELL_W: f32 = (page::PANEL_W - 2.0 * page::SIDE_PAD) / page::COLS as f32;
+const CELL_W: f32 = page::CELL_W;
 /// Where the list of results begins, from the panel's top.
 const RESULTS_TOP: f32 = page::TOP_PAD + page::SEARCH_H + page::SECTION_GAP;
 /// A start, a sign-out or a lock is waited for this long before the panel closes without knowing how it went; an answer that comes
@@ -97,6 +95,10 @@ struct AppMenu {
     at: Point<Pixels>,
     /// The program the app starts, once the shell has said (the item is shown only when there is one).
     location: Option<PathBuf>,
+    /// Whether the app can be pinned to the dock (starts true until the background check says otherwise).
+    can_pin_dock: bool,
+    /// Whether the app is currently pinned on the dock (middle island or left island launchers).
+    pinned_dock: bool,
     /// The menu of an app in the open folder (it can be taken out of it).
     in_folder: bool,
 }
@@ -146,7 +148,10 @@ fn free_link_path(dir: &std::path::Path, name: &str) -> PathBuf {
 
 impl AppMenu {
     fn items(&self) -> Vec<AppMenuItem> {
-        let mut v = vec![AppMenuItem::Pin, AppMenuItem::PinDock];
+        let mut v = vec![AppMenuItem::Pin];
+        if self.pinned_dock || self.can_pin_dock {
+            v.push(AppMenuItem::PinDock);
+        }
         if self.in_folder {
             v.push(AppMenuItem::OutOfFolder);
         }
@@ -159,8 +164,14 @@ impl AppMenu {
     }
 }
 
+/// The Start panel's measures at the size chosen in Settings (100 % where there are no settings: a test), a little narrower where the
+/// next island stands close (`grow_host::start_room`).
+pub(super) fn dims(cx: &App) -> page::Dims {
+    let d = cx.try_global::<Settings>().map_or(page::DIMS, |s| page::dims(s.dock_start_size));
+    super::grow_host::start_room(cx).map_or(d, |room| page::narrowed(d, room))
+}
+
 pub struct StartView {
-    island: Rc<RefCell<IslandGlass>>,
     hwnd: isize,
     popup: Option<PopupGlass>,
     _watch: Option<Task<()>>,
@@ -186,6 +197,8 @@ pub struct StartView {
     /// The last reading of the app list came back empty (the shell was busy or enumeration failed).
     apps_failed: bool,
     loading: bool,
+    /// The user's name and picture are being read (`load_user`).
+    loading_user: bool,
     turkish: bool,
     pins: PinFile,
     pins_loaded: bool,
@@ -223,6 +236,8 @@ pub struct StartView {
     /// The pinned grid's page, how the home page was last fitted to the window's height, and the wheel's page turning.
     grid_page: usize,
     layout: page::HomeLayout,
+    /// The panel's measures at the size chosen in Settings (`dock_start_size`): read when the panel opens.
+    pub(super) dims: page::Dims,
     wheel: page::WheelPager,
     /// Whether the last frame drew the "Tümü" / "Geri" button (Tab only stops on what is drawn).
     page_button_drawn: bool,
@@ -243,6 +258,8 @@ pub struct StartView {
     /// The keyboard is on "Evet" (it starts on "Hayır").
     confirm_yes: bool,
     _grace: Option<Task<()>>,
+    /// The power menu is to open as soon as the panel is on the screen (asked for from the desktop's Alt+F4, issue 4166).
+    power_on_shown: bool,
     /// Keyboard stops (Tab goes field, "Tümü" or "Geri", the gear, power).
     page_focus: FocusHandle,
     settings_focus: FocusHandle,
@@ -375,6 +392,9 @@ pub fn dock_pin_state(app: &rf_win::dock::DockApp, cx: &App) -> Option<bool> {
 /// Pins (or unpins) an app of the dock in this Start: in the open view's list when it has read its pins, else in the file, which
 /// the view reads when it opens.
 pub fn pin_dock_app(app: rf_win::dock::DockApp, pin: bool, cx: &mut App) {
+    // (an open view whose app list does not hold this app yet is no dead end: the fallback below re-reads the list and
+    // the pin file, exactly as when no view is open)
+    let mut done = false;
     if let Some(view) = super::panel::view(cx).filter(|v| v.read(cx).pins_loaded) {
         view.update(cx, |s, cx| {
             let Some(i) = startpins::app_for_dock(&app, &s.apps) else { return };
@@ -384,9 +404,12 @@ pub fn pin_dock_app(app: rf_win::dock::DockApp, pin: bool, cx: &mut App) {
             }
             s.rebuild_pin_cells();
             save_pins(s.pins.clone());
+            done = true;
             cx.notify();
         });
-        return;
+        if done {
+            return;
+        }
     }
     std::thread::spawn(move || {
         let apps = quick_search::apps();
@@ -415,7 +438,7 @@ fn set_pin(pins: &mut PinFile, app: &AppEntry, pin: bool) -> bool {
 }
 
 impl StartView {
-    pub fn new(island: Rc<RefCell<IslandGlass>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder_for(FieldAt::Top)));
         let subs = vec![cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, _, cx| {
             if let InputEvent::Change = ev {
@@ -423,7 +446,6 @@ impl StartView {
             }
         })];
         let me = StartView {
-            island,
             hwnd: crate::look::window::hwnd_of(window),
             popup: None,
             _watch: None,
@@ -438,6 +460,7 @@ impl StartView {
             apps_ready: false,
             apps_failed: false,
             loading: false,
+            loading_user: false,
             turkish: rf_win::encoding::user_locale_is_turkish(),
             pins: PinFile::default(),
             pins_loaded: false,
@@ -460,7 +483,8 @@ impl StartView {
             spot: None,
             cursor: None,
             grid_page: 0,
-            layout: page::home_layout(page::PANEL_MAX_H, 0, page::REC_MAX),
+            layout: page::home_layout_in(dims(cx), dims(cx).max_h, 0, page::REC_MAX),
+            dims: dims(cx),
             wheel: page::WheelPager::default(),
             page_button_drawn: false,
             overview: false,
@@ -472,10 +496,11 @@ impl StartView {
             app_hi: 0,
             power: PowerMenu::Closed,
             power_hi: 0,
-            power_items: power::items(false),
+            power_items: power::items(false, false),
             power_since: None,
             confirm_yes: false,
             _grace: None,
+            power_on_shown: false,
             page_focus: cx.focus_handle(),
             settings_focus: cx.focus_handle(),
             power_focus: cx.focus_handle(),
@@ -541,6 +566,7 @@ impl StartView {
         // (the panel always opens on its home page, at the first page of the pins, with the keyboard nowhere in particular)
         self.page = Page::Home;
         self.overview = cx.global::<Settings>().dock_start_app_overview;
+        self.dims = dims(cx);
         self.alphabet = None;
         self.spot = None;
         self.cursor = None;
@@ -593,6 +619,18 @@ impl StartView {
         }
     }
 
+    /// The power menu opens as the panel does (the desktop's Alt+F4, issue 4166). Open already: it opens now; still coming up: it
+    /// opens when the panel is on the screen (`on_shown`), because opening starts from a clean state.
+    pub fn show_power_menu(&mut self, cx: &mut Context<Self>) {
+        if self.open() && self.shown {
+            self.app_menu = None;
+            self.power_hi = 0;
+            self.set_power(PowerMenu::Open, cx);
+        } else {
+            self.power_on_shown = true;
+        }
+    }
+
     /// Opens the text-box right-click menu for the search field at `screen_pos` (logical screen coords).
     pub fn open_field_menu(&mut self, screen_pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         if self.open() {
@@ -614,6 +652,10 @@ impl StartView {
         }
         self.sync_placeholder(window, cx);
         self.focus_field(window, cx);
+        if std::mem::take(&mut self.power_on_shown) {
+            self.power_hi = 0;
+            self.set_power(PowerMenu::Open, cx);
+        }
         cx.notify();
     }
 
@@ -632,6 +674,7 @@ impl StartView {
         self.app_menu = None;
         self.folder = None;
         self.power = PowerMenu::Closed;
+        self.power_on_shown = false;
         cx.notify();
     }
 
@@ -645,7 +688,7 @@ impl StartView {
         self.popup = None;
         self._watch = None;
         // (the pictures of the entries recommended now stay too: at most six, and the next opening shows them at once)
-        self.trim_icons_on_hide();
+        self.trim_icons_on_hide(cx);
         self._recs_task = None;
         self.reset_query(window, cx);
         cx.notify();
@@ -675,6 +718,9 @@ impl StartView {
         self.entries.clear();
         self.selection = Selection::First;
         self.sel_ix = 0;
+        self.detail = detail::Detail::default();
+        self._detail = None;
+        self.pane_cursor = None;
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
         super::panel::set_typed("", cx);
     }
@@ -690,44 +736,29 @@ impl StartView {
     fn load_data(&mut self, cx: &mut Context<Self>) {
         // (Windows' settings catalogue too, so that the first search has its rows)
         crate::settings_rows::warm();
+        self.load_user(cx);
         if self.loading {
             return;
         }
         self.loading = true;
         let turkish = self.turkish;
         let have_pins = self.pins_loaded;
-        let have_user = !self.user.is_empty();
         let last = self.source.clone();
-        // the account picture is read once for each size it is drawn at (the registry, a small file: off the UI thread)
-        let avatar_px = home::avatar_px(cx.global::<Env>().scale);
-        let want_avatar = (self.avatar_px != avatar_px).then_some(avatar_px);
         cx.spawn(async move |this, cx| {
             let work = cx.background_executor().spawn(async move {
                 let list = quick_search::apps();
                 let fresh = last.as_ref().is_none_or(|l| !Arc::ptr_eq(l, &list));
                 let sorted = fresh.then(|| {
-                    let mut v: Vec<AppEntry> = (*list).clone();
-                    startlist::sort_apps(&mut v, turkish);
-                    let rows = startlist::rows(&v, turkish);
-                    (v, rows)
+                    startlist::sort_and_rows((*list).clone(), turkish)
                 });
                 let pins = if have_pins { None } else { load_or_seed_pins(&list) };
-                // (a domain account's display name can take a moment to come from the server: not on the UI thread)
-                let user = (!have_user).then(rf_win::dock::power::display_name);
-                let avatar = want_avatar.map(rf_win::dock::startuser::account_picture);
-                (list, sorted, pins, user, avatar)
+                (list, sorted, pins)
             });
-            let (list, sorted, pins, user, avatar) = work.await;
+            let (list, sorted, pins) = work.await;
             let _ = this.update(cx, |me, cx| {
                 me.loading = false;
-                if let Some(u) = user {
-                    me.user = u;
-                }
-                if let Some(picture) = avatar {
-                    // (also when there is none: the registry is not asked again at every opening)
-                    me.avatar_px = avatar_px;
-                    me.avatar = picture.and_then(icons::to_image);
-                }
+                // (the list of the last run was shown, and the shell's own came while this one was being sorted)
+                let newer = quick_search::apps_if_read().is_some_and(|l| !Arc::ptr_eq(&l, &list));
                 me.source = Some(list);
                 if let Some((v, rows)) = sorted {
                     me.apps_ready = !v.is_empty();
@@ -740,6 +771,44 @@ impl StartView {
                     me.pins_loaded = true;
                 }
                 me.rebuild_pin_cells();
+                cx.notify();
+                if newer && me.open() {
+                    me.load_data(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The user's name and picture, on their own: a domain account's display name can take long to come from the server, and the
+    /// list of apps stood at "Loading apps…" until it was there.
+    fn load_user(&mut self, cx: &mut Context<Self>) {
+        let want_user = self.user.is_empty();
+        // the account picture is read once for each size it is drawn at (the registry, a small file: off the UI thread)
+        let avatar_px = home::avatar_px(cx.global::<Env>().scale);
+        let want_avatar = self.avatar_px != avatar_px;
+        if self.loading_user || !(want_user || want_avatar) {
+            return;
+        }
+        self.loading_user = true;
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_executor().spawn(async move {
+                let user = want_user.then(rf_win::dock::power::display_name);
+                let avatar = want_avatar.then(|| rf_win::dock::startuser::account_picture(avatar_px));
+                (user, avatar)
+            });
+            let (user, avatar) = work.await;
+            let _ = this.update(cx, |me, cx| {
+                me.loading_user = false;
+                if let Some(u) = user {
+                    me.user = u;
+                }
+                if let Some(picture) = avatar {
+                    // (also when there is none: the registry is not asked again at every opening)
+                    me.avatar_px = avatar_px;
+                    let old = std::mem::replace(&mut me.avatar, picture.and_then(icons::to_image));
+                    super::tray_strip::retire(old.into_iter().collect(), cx);
+                }
                 cx.notify();
             });
         })
@@ -1032,9 +1101,7 @@ impl StartView {
         Self::let_it_come_forward();
         std::thread::spawn(move || {
             // (the path is not logged: it can be a document from the user's recent files)
-            if rf_win::sta::call(Duration::from_secs(15), move || rf_win::openrules::open(&path)).and_then(Result::ok).is_none() {
-                log::warn!("start: a file or folder could not be opened");
-            }
+            super::panel_parts::open_now("start: a file or folder could not be opened", move || rf_win::openrules::open(&path));
         });
     }
 
@@ -1071,14 +1138,25 @@ impl StartView {
         self.app_hi = 0;
         let id = app.id.clone();
         let a = app.clone();
-        self.app_menu = Some(AppMenu { app, at, location: None, in_folder });
+        let pinned_dock = self.detail.loaded
+            && matches!(
+                self.entries.get(self.sel_ix),
+                Some(Entry::Item(Item { target: Target::App { id: sel, .. }, .. })) if sel.eq_ignore_ascii_case(&id)
+            )
+            && self.detail.pinned_dock;
+        self.app_menu = Some(AppMenu { app, at, location: None, can_pin_dock: true, pinned_dock, in_folder });
         cx.spawn(async move |this, cx| {
-            let loc = cx.background_executor().spawn(async move { startapps::location(&a) }).await;
+            let (loc, (can_pin_dock, pinned_dock)) = cx
+                .background_executor()
+                .spawn(async move { (startapps::location(&a), crate::dock::own_pins::start_app_dock_state(&a)) })
+                .await;
             let _ = this.update(cx, |me, cx| {
                 if let Some(m) = me.app_menu.as_mut()
                     && m.app.id == id
                 {
                     m.location = loc;
+                    m.can_pin_dock = can_pin_dock;
+                    m.pinned_dock = pinned_dock;
                     cx.notify();
                 }
             });
@@ -1098,9 +1176,31 @@ impl StartView {
         // nothing happens").
         match item {
             AppMenuItem::Pin => self.toggle_pin(&m.app, cx),
+            AppMenuItem::PinDock if m.pinned_dock => {
+                if let Some(Entry::Item(Item { target: Target::App { id, .. }, .. })) = self.entries.get(self.sel_ix)
+                    && id.eq_ignore_ascii_case(&m.app.id)
+                {
+                    self.detail.pinned_dock = false;
+                }
+                crate::dock::own_pins::unpin_start_app(m.app, cx);
+            }
             AppMenuItem::PinDock => {
-                crate::dock::own_pins::pin_start_app(m.app, cx);
-                self.say(t!("Dock'a sabitlendi"), cx);
+                let id = m.app.id.clone();
+                let this = cx.entity().downgrade();
+                crate::dock::own_pins::pin_start_app_then(m.app, cx, move |pinned, cx| {
+                    if !pinned {
+                        return;
+                    }
+                    let _ = this.update(cx, |me, cx| {
+                        if let Some(Entry::Item(Item { target: Target::App { id: sel, .. }, .. })) = me.entries.get(me.sel_ix)
+                            && sel.eq_ignore_ascii_case(&id)
+                        {
+                            me.detail.pinned_dock = true;
+                        }
+                        me.say(t!("Dock'a sabitlendi"), cx);
+                        cx.notify();
+                    });
+                });
             }
             AppMenuItem::Admin => self.launch_app_as_admin(m.app, cx),
             AppMenuItem::OutOfFolder => self.take_out_of_folder(&m.app, cx),
@@ -1132,9 +1232,9 @@ impl StartView {
                     return None;
                 }
                 let app = self.pin_cells.get(i).and_then(|&a| self.apps.get(a)).cloned()?;
-                let (col, row) = (i % page::COLS, (i % self.layout.per_page.max(1)) / page::COLS);
+                let (col, row) = (i % self.dims.cols, (i % self.layout.per_page.max(1)) / self.dims.cols);
                 let top = RESULTS_TOP + page::HEAD_H;
-                Some((app, point(px(PAD + col as f32 * CELL_W + CELL_W / 2.0), px(top + row as f32 * page::TILE_H + page::TILE_H / 2.0))))
+                Some((app, point(px(PAD + col as f32 * self.dims.cell + self.dims.cell / 2.0), px(top + row as f32 * page::TILE_H + page::TILE_H / 2.0))))
             }
             // (a recommended entry is a document: it has no app menu)
             (_, _, Some(Cursor::App(j))) => {
@@ -1211,9 +1311,7 @@ impl StartView {
                         let launch = launch.clone();
                         Self::let_it_come_forward();
                         std::thread::spawn(move || {
-                            if rf_win::sta::call(Duration::from_secs(15), move || crate::settings_rows::open(&launch)).and_then(Result::ok).is_none() {
-                                log::warn!("start: a settings page could not be opened");
-                            }
+                            super::panel_parts::open_now("start: a settings page could not be opened", move || crate::settings_rows::open(&launch));
                         });
                         self.finish(cx);
                     }
@@ -1292,7 +1390,7 @@ impl StartView {
         let before = self.power;
         self.power = menu;
         if menu == PowerMenu::Open && before == PowerMenu::Closed {
-            self.power_items = power::items(power::hibernate_offered());
+            self.power_items = power::items(power::hibernate_offered(), power::switch_user_offered());
         }
         if matches!(menu, PowerMenu::Confirming(_)) {
             if before != menu {
@@ -1320,7 +1418,7 @@ impl StartView {
         if !self.live() {
             return;
         }
-        let (menu, step) = self.power.choose(action);
+        let (menu, step) = self.power.choose(action, super::skip_power_confirmation(cx));
         self.quiet();
         self.set_power(menu, cx);
         self.run_power(step, cx);
@@ -1473,7 +1571,7 @@ impl StartView {
             cx.stop_propagation();
             return;
         }
-        if !m.control && !m.alt && !m.platform && key == "f4" && self.query.trim().is_empty() && self.overview && self.apps_ready {
+        if !m.control && !m.alt && !m.platform && key == "f4" && self.query.trim().is_empty() && page::letters_offered(self.page, self.overview) && self.apps_ready {
             self.open_alphabet(window, cx);
             cx.stop_propagation();
             return;
@@ -1549,12 +1647,12 @@ impl StartView {
         if self.overview && self.page == Page::Home {
             if self.cursor == Some(Cursor::App(0)) && mv == Move::Up && !self.pin_cells.is_empty() {
                 let end = page::page_range(self.grid_page, self.layout.per_page, self.pin_cells.len()).end;
-                self.spot = end.checked_sub(1).map(|j| Spot::Pin(j / page::COLS * page::COLS));
+                self.spot = end.checked_sub(1).map(|j| Spot::Pin(j / self.dims.cols * self.dims.cols));
                 self.cursor = None;
                 return;
             }
             let last_pin_row = match self.spot {
-                Some(Spot::Pin(i)) => i / page::COLS + 1 >= page::page_range(self.grid_page, self.layout.per_page, self.pin_cells.len()).end.div_ceil(page::COLS),
+                Some(Spot::Pin(i)) => i / self.dims.cols + 1 >= page::page_range(self.grid_page, self.layout.per_page, self.pin_cells.len()).end.div_ceil(self.dims.cols),
                 _ => false,
             };
             let from_lower_field = field == FieldAt::Bottom && self.spot.is_none() && matches!(mv, Move::Up | Move::PageUp);
@@ -1567,7 +1665,7 @@ impl StartView {
         match self.page {
             Page::Home => {
                 let (per, shown) = (self.layout.per_page, self.rec_shown());
-                self.spot = startkeys::home_step(field, self.spot, mv, self.grid_page, per, self.pin_cells.len(), shown);
+                self.spot = startkeys::home_step_in(self.dims.cols, field, self.spot, mv, self.grid_page, per, self.pin_cells.len(), shown);
                 if let Some(Spot::Pin(i)) = self.spot {
                     self.grid_page = page::page_of(i, per);
                 }
@@ -1613,7 +1711,7 @@ impl StartView {
     }
 
     fn open_alphabet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.overview || !self.live() || !self.apps_ready {
+        if !page::letters_offered(self.page, self.overview) || !self.live() || !self.apps_ready {
             return;
         }
         let cells = startlist::jump_index(&self.rows, self.turkish);
@@ -1679,7 +1777,7 @@ impl StartView {
         let px_size = self.icon_px(logical);
         let key = format!("{key}@{px_size}");
         if let Some(img) = self.icons.get(&key) {
-            return gpui_kit::img(img).size(px(logical)).into_any_element();
+            return gpui::img(img).size(px(logical)).into_any_element();
         }
         if self.icons.start_loading(&key, Instant::now()) {
             let k = key.clone();
@@ -1734,9 +1832,10 @@ impl Render for StartView {
         let scale = cx.global::<Env>().scale;
         if (scale - self.icon_scale).abs() > 0.001 {
             self.icon_scale = scale;
-            self.icons.clear();
+            let evicted = self.icons.clear_returning();
+            super::tray_strip::retire(evicted, cx);
         }
-        let (pal, _) = super::host::frame_palette(&self.island, window);
+        let pal = super::panel::palette(cx);
         let dark = pal.mix < 0.5;
         // The island's glass is growing into this panel (the setting "Paneller adalardan büyüyerek açılsın"): the motion decides what is seen
         // (the glass's shape, the content's opacity, the field's place) and the panel's own 120 ms easing stays out of it.
@@ -1774,7 +1873,7 @@ impl Render for StartView {
         let grown_head = grown.and_then(|g| g.layout.map(|l| (l, g)));
         let top = match grown_head {
             Some((l, g)) => self.render_grown_head(l.head, g.content, pal, theme, cx),
-            None => self.render_search_field(pal, crate::seasonal::on_dock(cx)).into_any_element(),
+            None => self.render_search_field(pal, crate::seasonal::on_dock(cx), cx).into_any_element(),
         };
         let own_row = grown_head.is_none().then(|| (div().h(px(page::DIVIDER_H)).w_full().bg(pal.separator().hsla()), self.render_footer(pal, theme, cx)));
         // (the grown panel's content stands in the rectangle `grow_head::layout` gives, 24 px under the header; the ordinary panel's
@@ -1886,7 +1985,7 @@ impl StartView {
                 Entry::StartMain => (
                     t!("Dosyaları aramak için rustyfiles'ı arka planda başlat").into(),
                     t!("Dosya dizini ana uygulamada tutulur; 10 dakika aranmazsa kendiliğinden kapanır").to_string(),
-                    Icon::new(L::HardDrive).size(px(20.)).text_color(secondary).into_any_element(),
+                    Icon::new(L::HardDrive).size(icon::XL).text_color(secondary).into_any_element(),
                 ),
                 Entry::Item(item) => {
                     let title: SharedString = match &item.target {
@@ -1896,11 +1995,11 @@ impl StartView {
                     let icon = match &item.target {
                         Target::App { id, name } => self.app_picture(&AppEntry { id: id.clone(), name: name.clone() }, 28.0, pal, cx),
                         Target::Path { path, .. } => self.picture(format!("file:{}", path.to_string_lossy().to_lowercase()), IconSource::File(path.clone()), &item.title, 28.0, pal, cx),
-                        Target::Url { .. } => Icon::new(L::Globe).size(px(20.)).text_color(secondary).into_any_element(),
-                        Target::Web { .. } => Icon::new(L::Search).size(px(20.)).text_color(secondary).into_any_element(),
-                        Target::Setting { .. } => Icon::new(L::Settings).size(px(20.)).text_color(secondary).into_any_element(),
-                        Target::Calc { .. } => Icon::new(L::Copy).size(px(20.)).text_color(secondary).into_any_element(),
-                        Target::RecycleBin => Icon::new(L::Trash).size(px(20.)).text_color(secondary).into_any_element(),
+                        Target::Url { .. } => Icon::new(L::Globe).size(icon::XL).text_color(secondary).into_any_element(),
+                        Target::Web { .. } => Icon::new(L::Search).size(icon::XL).text_color(secondary).into_any_element(),
+                        Target::Setting { .. } => Icon::new(L::Settings).size(icon::XL).text_color(secondary).into_any_element(),
+                        Target::Calc { .. } => Icon::new(L::Copy).size(icon::XL).text_color(secondary).into_any_element(),
+                        Target::RecycleBin => Icon::new(L::Trash).size(icon::XL).text_color(secondary).into_any_element(),
                     };
                     (title, item.detail.clone(), icon)
                 }
@@ -1943,7 +2042,7 @@ impl StartView {
                         .opacity(if sel { 1.0 } else { 0.0 })
                         .group_hover("start-result", |s| s.opacity(1.0))
                         .when(!sel, |d| d.hover(move |s| s.bg(hover)))
-                        .child(Icon::new(L::ChevronRight).size(px(14.)).text_color(tertiary))
+                        .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(tertiary))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             this.selection = Selection::at(&this.entries, ix);
@@ -2045,7 +2144,7 @@ impl StartView {
                 .text_sm()
                 .when(hot, |d| d.bg(pressed))
                 .when(!hot, |d| d.hover(move |s| s.bg(hover)))
-                .child(Icon::new(icon).size(px(16.)).text_color(text))
+                .child(Icon::new(icon).size(icon::MD).text_color(text))
                 .child(label)
         };
         let dismiss = dismiss_listener;
@@ -2068,10 +2167,12 @@ impl StartView {
         // ---- the app menu
         if let Some(m) = &self.app_menu {
             let pinned = self.pins.is_pinned(&m.app.id);
+            let dock_pinned = m.pinned_dock;
             let items = m.items();
             let label_of = |it: AppMenuItem| match it {
                 AppMenuItem::Pin if pinned => (L::PinOff, t!("Sabitlemeyi kaldır")),
                 AppMenuItem::Pin => (L::Pin, t!("Başlat'a sabitle")),
+                AppMenuItem::PinDock if dock_pinned => (L::PinOff, t!("Dock'tan kaldır")),
                 AppMenuItem::PinDock => (L::Pin, t!("Dock'a sabitle")),
                 AppMenuItem::Admin => (L::ShieldCheck, t!("Yönetici olarak çalıştır")),
                 AppMenuItem::Location => (L::FolderOpen, t!("Dosya konumunu aç")),
@@ -2210,6 +2311,7 @@ pub(super) fn power_label(a: PowerAction) -> &'static str {
         PowerAction::Lock => t!("Kilitle"),
         PowerAction::Sleep => t!("Uyku"),
         PowerAction::Hibernate => t!("Hazırda beklet"),
+        PowerAction::SwitchUser => t!("Kullanıcı değiştir"),
         PowerAction::SignOut => t!("Oturumu kapat"),
         PowerAction::Restart => t!("Yeniden başlat"),
         PowerAction::Shutdown => t!("Bilgisayarı kapat"),
@@ -2221,6 +2323,7 @@ pub(super) fn power_icon(a: PowerAction) -> L {
         PowerAction::Lock => L::Lock,
         PowerAction::Sleep => L::Moon,
         PowerAction::Hibernate => L::Snowflake,
+        PowerAction::SwitchUser => L::Users,
         PowerAction::SignOut => L::LogOut,
         PowerAction::Restart => L::RotateCw,
         PowerAction::Shutdown => L::Power,
@@ -2245,7 +2348,7 @@ mod tests {
     }
 
     fn menu(location: Option<&str>) -> AppMenu {
-        AppMenu { app: rf_win::apps::App { name: "Paint".into(), id: "p!App".into() }, at: gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)), location: location.map(Into::into), in_folder: false }
+        AppMenu { app: rf_win::apps::App { name: "Paint".into(), id: "p!App".into() }, at: gpui::point(gpui::px(0.), gpui::px(0.)), location: location.map(Into::into), can_pin_dock: true, pinned_dock: false, in_folder: false }
     }
 
     /// The field in the island's row shows the word the island's own field shows (a long sentence was cut mid-word in the 220 unit pill:
@@ -2267,6 +2370,9 @@ mod tests {
         let mut m = menu(None);
         m.in_folder = true;
         assert_eq!(m.items(), [AppMenuItem::Pin, AppMenuItem::PinDock, AppMenuItem::OutOfFolder, AppMenuItem::Admin, AppMenuItem::DesktopShortcut], "an app in a folder can be taken out");
+        let mut unpinnable = menu(None);
+        unpinnable.can_pin_dock = false;
+        assert_eq!(unpinnable.items(), [AppMenuItem::Pin, AppMenuItem::Admin, AppMenuItem::DesktopShortcut], "an app that cannot be pinned hides PinDock");
     }
 
     #[test]

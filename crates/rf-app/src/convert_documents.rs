@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use gpui_kit::{App, SharedString, Window};
+use gpui::{App, SharedString, Window};
 use rf_convert::{DocFormat, PictureFormat, PictureOptions};
 
 use crate::t;
@@ -28,7 +28,7 @@ pub fn all_pdf(items: &[PathBuf]) -> bool {
 pub const PAGE_FORMATS: [PictureFormat; 2] = [PictureFormat::Png, PictureFormat::Jpeg];
 
 /// The dots an inch the options dialog offers for PDF pages (150 is the usual).
-const DPIS: [u32; 5] = [72, 96, 150, 200, 300];
+const DPIS: [u32; 6] = [72, 96, 150, 200, 300, 600];
 const QUALITIES: [u8; 6] = [60, 75, 85, 90, 95, 100];
 
 /// The name of a job's files as the card shows it: the first and how many more.
@@ -107,6 +107,10 @@ fn dirs_of(sources: &[PathBuf]) -> Vec<PathBuf> {
 pub fn convert_documents(cx: &mut App, sources: Vec<PathBuf>, format: DocFormat) {
     let title = format!("{} {} → {}", t!("Dönüştürülüyor:"), named(&sources), format.label());
     let dirs = dirs_of(&sources);
+    let docx_template = {
+        let path = cx.global::<crate::settings::Settings>().docx_template.trim().to_string();
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    };
     job(cx, title, dirs, move |t| {
         let mut report = Report::new();
         let n = sources.len() as u32;
@@ -118,7 +122,8 @@ pub fn convert_documents(cx: &mut App, sources: Vec<PathBuf>, format: DocFormat)
             let name = rf_core::history::display_name(source);
             (t.on_progress)(n, i as u32, Some(name.clone()));
             // (the readers are our own safe Rust; a panic in one still ends only this file where panics unwind)
-            let result = std::panic::catch_unwind(|| rf_convert::convert_document_file(source, format)).unwrap_or_else(|_| Err(anyhow::anyhow!("the file could not be read")));
+            let result = std::panic::catch_unwind(|| rf_convert::convert_document_file_with_template(source, format, docx_template.as_deref()))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the file could not be read")));
             match result {
                 Ok(done) => report.note(&name, sources.len() > 1, &done.notes),
                 Err(e) => {
@@ -258,9 +263,9 @@ mod tests {
     #[test]
     fn the_menu_gets_the_targets_that_make_sense() {
         assert_eq!(doc_targets(&[p("a.md"), p("b.txt")]), [DocFormat::Pdf, DocFormat::Docx]);
-        assert_eq!(doc_targets(&[p("a.DOCX")]), [DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
-        assert_eq!(doc_targets(&[p("a.epub"), p("b.odt")]), [DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
-        assert!(doc_targets(&[p("a.md"), p("b.docx")]).is_empty());
+        assert_eq!(doc_targets(&[p("a.DOCX")]), [DocFormat::Pdf, DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
+        assert_eq!(doc_targets(&[p("a.epub"), p("b.odt")]), [DocFormat::Pdf, DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
+        assert_eq!(doc_targets(&[p("a.md"), p("b.docx")]), [DocFormat::Pdf], "the one thing both can become");
         assert!(doc_targets(&[p("a.png")]).is_empty());
         assert!(doc_targets(&[]).is_empty());
         assert!(all_pdf(&[p("a.pdf"), p("B.PDF")]));

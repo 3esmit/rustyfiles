@@ -63,6 +63,13 @@ fn confirm_state() -> bool {
     ss._bitfield1 & NO_CONFIRM_BIT == 0
 }
 
+/// Whether Windows asks before an item goes to the Recycle Bin: the bin's "Display delete confirmation dialog" (`fNoConfirmRecycle`
+/// off), or the group policy that forces it. Explorer asks then; rustyfiles' "only for permanent deletes" follows it (issue 4356).
+/// Two quick reads (the shell keeps the setting in memory).
+pub fn windows_asks_before_recycling() -> bool {
+    confirm_state() || confirm_forced_by_policy()
+}
+
 fn confirm_forced_by_policy() -> bool {
     CURRENT_USER.open(POLICY_KEY).and_then(|k| k.get_u32("ConfirmFileDelete")).is_ok_and(|v| v == 1)
 }

@@ -34,6 +34,7 @@
 //! What the tests never do (scanned in `scans` below): create a window, send or post a message, broadcast, start the host.
 
 pub mod adopt;
+pub mod appbar_server;
 pub mod clicks;
 pub mod core;
 pub mod fakes;
@@ -67,6 +68,7 @@ mod scans {
     fn sources() -> Vec<(&'static str, &'static str)> {
         vec![
             ("adopt.rs", include_str!("adopt.rs")),
+            ("appbar_server.rs", include_str!("appbar_server.rs")),
             ("own_icons.rs", include_str!("own_icons.rs")),
             ("clicks.rs", include_str!("clicks.rs")),
             ("core.rs", include_str!("core.rs")),
@@ -148,7 +150,7 @@ mod scans {
             let first = call.split(',').next().unwrap_or("").trim();
             assert!(["h", "me", "child"].contains(&first), "SetWindowPos on `{first}`");
         }
-        assert_eq!(calls, 3, "the raise, the window mirror and the child mirror");
+        assert_eq!(calls, 4, "the raise, the window mirror, the child mirror and the band in shell mode");
         // one ShowWindow, on our own window, only for the visible option
         assert_eq!(win.matches("ShowWindow(").count(), 1);
         assert!(win.contains("ShowWindow(hwnd, SW_SHOWNOACTIVATE)"));
@@ -258,11 +260,13 @@ mod scans {
     #[test]
     fn the_tick_does_not_walk_every_window_and_a_closed_window_is_forgotten_by_its_object() {
         let win = code_of(include_str!("win.rs"));
-        // one EnumWindows: the finder that looks for Explorer's window when its cached handle is gone; the 250 ms tick uses FindWindow
-        assert_eq!(win.matches("EnumWindows(").count(), 1);
+        // no EnumWindows anywhere in win.rs: both the finder (FindWindowExW by class) and the 250 ms tick (FindWindowW) stay in the window manager
+        assert_eq!(win.matches("EnumWindows(").count(), 0);
         let first = win.split("fn first_tray_hwnd").nth(1).unwrap_or("").split("
 pub struct").next().unwrap_or("");
         assert!(first.contains("FindWindowW(") && !first.contains("EnumWindows"));
+        let tick = win.split("fn tick()").nth(1).unwrap_or("").split("static RUNNING").next().unwrap_or("");
+        assert!(tick.contains("next_tick_mirrors()"));
         // WM_CLOSE and WM_ENDSESSION destroy through the window object, which removes the properties first and forgets the handle
         for arm in ["WM_ENDSESSION =>", "WM_CLOSE =>"] {
             let body = win.split(arm).nth(1).unwrap_or("").split("LRESULT(0)").next().unwrap_or("");

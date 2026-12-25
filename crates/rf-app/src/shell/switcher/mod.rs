@@ -9,7 +9,7 @@
 //! that runs here. The shell host, later, calls [`open`] when its chord fires and feeds the chord's effects to [`apply_effect`]
 //! (the chord and the hook are `rf_win::switcher::{chord, hook}`).
 //!
-//! WHAT EXISTS WHEN. Nothing while the switcher is closed: no window, no thumbnails, no timer, no thread of its own. [`open`] makes
+//! WHAT EXISTS WHEN. Nothing while the switcher is closed: no window, no thumbnails, no timer (one idle thread stays: `sta::call_desktops`). [`open`] makes
 //! the window (a transparent pop-up, created when needed, not kept hidden: creating it is the cost, measured live and logged at
 //! info level as "switcher: opened in ..."), lists the windows once, and registers one DWM picture per live card; [`close`] removes
 //! all of it. Only a few dozen small icon bitmaps are kept in memory between two openings (`view::forget_icons` lets go of them).
@@ -25,7 +25,7 @@ mod view;
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::panel as geo;
 use rf_win::switcher::activate::{self, Outcome, Win32Ops};
 use rf_win::switcher::chord::{Effect, Scope};
@@ -88,6 +88,17 @@ pub fn open_preview(cx: &mut App) -> bool {
     open(OpenRequest::default(), cx)
 }
 
+/// Win+Tab with no Explorer (issue 4366): the first press opens the switcher to stay and every later press while it is open
+/// steps the selection forward. The keyboard layer takes each Win+Tab press before the switcher window can see the Tab key
+/// so a later press that only asked to open again left the selection where it was.
+pub fn open_task_view(cx: &mut App) -> bool {
+    if is_open(cx) {
+        apply_effect(Effect::Step { backwards: false }, cx);
+        return true;
+    }
+    open(OpenRequest::default(), cx)
+}
+
 /// Opens the switcher (does nothing when it is open). The windows are listed now, the panel is made on the monitor under the
 /// pointer and shown, and the pictures are registered once it is on the screen. False when it could not be opened (no monitor
 /// under the pointer, the window could not be made); true when it is open, already or now.
@@ -100,7 +111,7 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
         log::warn!("switcher: no monitor under the pointer");
         return false;
     };
-    let listing = rf_win::switcher::list(ComRoute::ShellThread, Options::default());
+    let listing = rf_win::switcher::list(ComRoute::OwnThread, Options::default());
     let listed_at = started.elapsed();
     let previous = rf_win::dock::foreground_root();
     let mut session = Session::open_from(listing.items, req.scope, req.backwards, listing.front_listed);
@@ -135,6 +146,11 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
     };
     let created_at = started.elapsed();
     let Ok(hwnd) = handle.update(cx, |v, _, _| v.hwnd()) else { return false };
+    if hooked {
+        // a hooked switcher stands over a full-screen program: a click on a card must still choose, never activate
+        // the switcher and take the foreground at the press (choosing activates the target itself)
+        rf_win::window::answer_no_activate(hwnd);
+    }
     cx.set_global(Active { handle, on_closed: req.on_closed });
     let counts = listing.counts;
     let took = listing.took;

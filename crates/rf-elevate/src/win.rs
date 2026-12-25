@@ -572,17 +572,28 @@ fn save_shortcut_com(path: &Path, d: &crate::ShortcutDetails) -> windows::core::
     Ok(())
 }
 
-/// Asks, in the helper's own window, whether a shortcut shared by all users may start something else from now on. Turkish when
-/// Windows' display language is Turkish, else English (the helper carries no translations).
+/// Asks, in the helper's own window, whether a shortcut shared by all users may start something else from now on. Turkish or Russian
+/// when Windows' display language is one of them, else English (the helper carries no translations).
 fn confirm_shortcut_change(path: &Path, old_target: &str, old_args: &str, target: &str, args: &str, dir: &str) -> bool {
     use windows::Win32::Globalization::GetUserDefaultUILanguage;
     use windows::Win32::UI::WindowsAndMessaging::{
         IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
     };
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let turkish = unsafe { GetUserDefaultUILanguage() } & 0x3FF == 0x1F;
+    let lang = unsafe { GetUserDefaultUILanguage() } & 0x3FF;
+    let turkish = lang == 0x1F;
+    let russian = lang == 0x19;
     let line = |t: &str, a: &str| if a.is_empty() { t.to_string() } else { format!("{t} {a}") };
-    let (title, text) = if turkish {
+    let (title, text) = if russian {
+        (
+            "rustyfiles — помощник администратора",
+            format!(
+                "Программа хочет изменить общий для всех пользователей ярлык \"{name}\".\n\nСейчас он запускает:\n{}\n\nТеперь будет запускать:\n{}\nРабочая папка: {dir}\n\nЭто изменение сделали вы? Если не уверены, нажмите «Нет».",
+                line(old_target, old_args),
+                line(target, args)
+            ),
+        )
+    } else if turkish {
         (
             "rustyfiles yönetici yardımcısı",
             format!(
@@ -623,19 +634,26 @@ fn public_desktop() -> Option<PathBuf> {
     Some(std::fs::canonicalize(&raw).unwrap_or(raw))
 }
 
-/// Asks, in the helper's own window, whether these items of the desktop every account shares may be deleted for good. Turkish when
-/// Windows' display language is Turkish, else English (the helper carries no translations).
+/// Asks, in the helper's own window, whether these items of the desktop every account shares may be deleted for good. Turkish or Russian
+/// when Windows' display language is one of them, else English (the helper carries no translations).
 fn confirm_shared_delete(names: &[String]) -> bool {
     use windows::Win32::Globalization::GetUserDefaultUILanguage;
     use windows::Win32::UI::WindowsAndMessaging::{
         IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
     };
-    let turkish = unsafe { GetUserDefaultUILanguage() } & 0x3FF == 0x1F;
+    let lang = unsafe { GetUserDefaultUILanguage() } & 0x3FF;
+    let turkish = lang == 0x1F;
+    let russian = lang == 0x19;
     let mut list: String = names.iter().take(12).map(|n| format!("\n  {n}")).collect();
     if names.len() > 12 {
         list.push_str(&format!("\n  … (+{})", names.len() - 12));
     }
-    let (title, text) = if turkish {
+    let (title, text) = if russian {
+        (
+            "rustyfiles — помощник администратора",
+            format!("Эти объекты с общего рабочего стола всех учётных записей будут удалены у всех и навсегда:\n{list}\n\nВы это запрашивали? Если не уверены, нажмите «Нет»."),
+        )
+    } else if turkish {
         (
             "rustyfiles yönetici yardımcısı",
             format!("Bütün hesapların masaüstündeki şu öğeler herkes için kalıcı olarak silinecek:\n{list}\n\nBunu siz mi istediniz? Emin değilseniz Hayır'a basın."),
@@ -796,6 +814,29 @@ fn id_of(node: u32) -> String {
 /// `usbstop <letter>`: force-stop the USB device behind the drive. Only the disk's parent node whose own id starts with `USB\`
 /// is disabled, so an internal, NVMe or SCSI disk is refused before Windows is asked anything. Answers `ok <device id>` or
 /// `err <code>`.
+/// The user's yes for a USB request, asked by the helper itself: any program of the user can reach the helper's pipe, so a force-stop
+/// (which can cut a write short) or an enable (which can undo an administrator's choice) is never done on the caller's word alone
+/// (a private security report, 2026-12-18). `stop` is a drive letter for a stop, `None` for an enable of `what`.
+fn confirm_usb(stop: Option<char>, what: &str) -> bool {
+    use windows::Win32::Globalization::GetUserDefaultUILanguage;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    };
+    let lang = unsafe { GetUserDefaultUILanguage() } & 0x3FF;
+    let (title, text) = match (lang, stop) {
+        (0x19, Some(l)) => ("rustyfiles — помощник администратора", format!("Принудительно остановить USB-диск {l}:?\n\nФайлы, которые сейчас записываются на него, могут быть потеряны. Если вы этого не просили, нажмите «Нет».")),
+        (0x19, None) => ("rustyfiles — помощник администратора", format!("Снова включить это USB-устройство?\n\n  {what}\n\nЕсли вы этого не просили, нажмите «Нет».")),
+        (0x1F, Some(l)) => ("rustyfiles yönetici yardımcısı", format!("{l}: USB sürücüsü zorla durdurulsun mu?\n\nŞu anda ona yazılan dosyalar kaybolabilir. Bunu siz istemediyseniz Hayır'ı seçin.")),
+        (0x1F, None) => ("rustyfiles yönetici yardımcısı", format!("Bu USB aygıtı yeniden açılsın mı?\n\n  {what}\n\nBunu siz istemediyseniz Hayır'ı seçin.")),
+        (_, Some(l)) => ("rustyfiles administrator helper", format!("Force-stop the USB drive {l}:?\n\nFiles being written to it now can be lost. If you did not ask for this, choose No.")),
+        (_, None) => ("rustyfiles administrator helper", format!("Turn this USB device back on?\n\n  {what}\n\nIf you did not ask for this, choose No.")),
+    };
+    let answer = unsafe {
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND | MB_SYSTEMMODAL)
+    };
+    answer == IDYES
+}
+
 fn serve_usb_stop(pipe: HANDLE, letter: char) {
     let Some(disk) = disk_node(letter) else {
         write_line(pipe, &format!("err {}", CR_NO_SUCH_DEVNODE.0));
@@ -808,6 +849,10 @@ fn serve_usb_stop(pipe: HANDLE, letter: char) {
     let id = id_of(parent);
     if !id.to_ascii_uppercase().starts_with("USB\\") {
         write_line(pipe, &format!("err {}", CR_ACCESS_DENIED.0));
+        return;
+    }
+    if !confirm_usb(Some(letter.to_ascii_uppercase()), &id) {
+        write_line(pipe, "declined");
         return;
     }
     // SAFETY: `parent` is a device node found by Windows' device manager; the flag keeps Windows from showing its own UI
@@ -832,6 +877,10 @@ fn serve_usb_resume(pipe: HANDLE, id: &str) {
     }
     if !id_of(node).to_ascii_uppercase().starts_with("USB\\") {
         write_line(pipe, &format!("err {}", CR_ACCESS_DENIED.0));
+        return;
+    }
+    if !confirm_usb(None, id) {
+        write_line(pipe, "declined");
         return;
     }
     // SAFETY: `node` is a located device node and was checked to be a USB device

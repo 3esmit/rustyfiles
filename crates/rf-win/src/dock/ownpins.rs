@@ -18,13 +18,10 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{DockApp, IconSource, Launch, PinnedApp, looks_packaged};
+use super::model::{DockApp, IconSource, Launch, PinnedApp, is_uuid, is_web_app, looks_packaged};
 
 /// The file's name in the config folder.
 pub const FILE: &str = "dock-pins.json";
-
-/// Most pins the first seeding takes from the taskbar.
-pub const SEED_MAX: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -106,13 +103,27 @@ impl OwnPin {
     }
 }
 
+/// The AppUserModelID in a dock app's key, for a pin that starts the program `exe` (lower case); `None` when the key is a path or a
+/// process. WHY a classic app's id is kept too: its jump list is named by it, and with the app closed there is no window left to ask
+/// (Visual Studio, pinned from its window, lost Pinned and Recent from its menu each time it was closed). A browser's site is left
+/// out: the pin starts the browser, and with the site's id it would no longer take the browser's windows (issues 150 and 2687).
+fn app_id_of(key: &str, exe: &str) -> Option<String> {
+    let key = key.to_lowercase();
+    let program = key == exe || key.contains(['\\', '/']) || key.starts_with("pid:");
+    (!key.is_empty() && !program && !is_web_app(&key) && !is_uuid(&key)).then_some(key)
+}
+
 /// The pin for a dock app that is not pinned yet. `None` when the app cannot be started again (no known way to start it): a pin that
 /// does nothing is no pin.
 pub fn pin_from_app(app: &DockApp) -> Option<OwnPin> {
     let launch = app.launch.as_ref()?;
     let (launch_rec, exe, aumid) = match launch {
         Launch::Link(path) => (LaunchRec::Link { path: path.clone() }, None, None),
-        Launch::Exe { path, args } => (LaunchRec::Exe { path: path.clone(), args: args.clone() }, Some(path.to_string_lossy().to_lowercase()), looks_packaged(&app.key).then(|| app.key.to_lowercase())),
+        Launch::Exe { path, args } => {
+            let exe = path.to_string_lossy().to_lowercase();
+            let id = app_id_of(&app.key, &exe);
+            (LaunchRec::Exe { path: path.clone(), args: args.clone() }, Some(exe), id)
+        }
         Launch::Packaged(id) => (LaunchRec::Packaged { id: id.clone() }, None, Some(id.to_lowercase())),
     };
     // the icon: the app's own; a running window's own icon cannot be kept, so the program's (or the package's) is used
@@ -135,12 +146,65 @@ pub struct PinFile {
     /// The taskbar's pins have been copied in (once): from here on the file is the list, an empty list is the user's choice.
     pub seeded: bool,
     pub pins: Vec<OwnPin>,
+    /// The left island's own launchers (an app dropped on that island): they stand there whether they run or not and are not among
+    /// the middle island's apps. An app is on one of the two lists, never on both. Left out of the file while there are none, so a
+    /// file nobody dropped anything on the left island for stays as it was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<OwnPin>,
 }
 
 impl Default for PinFile {
     fn default() -> Self {
-        PinFile { version: 1, seeded: false, pins: Vec::new() }
+        PinFile { version: 1, seeded: false, pins: Vec::new(), left: Vec::new() }
     }
+}
+
+/// Whether two pins are the same launcher: the same AppUserModelID, the same program, or the same thing to start.
+fn same_pin(p: &OwnPin, pin: &OwnPin) -> bool {
+    (pin.aumid.is_some() && p.aumid == pin.aumid)
+        || (pin.exe.is_some() && p.exe == pin.exe)
+        || match (&p.launch, &pin.launch) {
+            (LaunchRec::Link { path: a }, LaunchRec::Link { path: b }) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+            (LaunchRec::Exe { path: pa, args: aa }, LaunchRec::Exe { path: pb, args: ab }) => {
+                pa.to_string_lossy().eq_ignore_ascii_case(&pb.to_string_lossy()) && aa == ab
+            }
+            (LaunchRec::Packaged { id: a }, LaunchRec::Packaged { id: b }) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        }
+}
+
+/// The index in `list` of the pin that stands for this dock app (see [`PinFile::find`] for the order of the evidence).
+fn find_in(list: &[OwnPin], app: &DockApp) -> Option<usize> {
+    let key = app.key.to_lowercase();
+    let same = |f: &dyn Fn(&OwnPin) -> bool| list.iter().position(f);
+    same(&|p| p.aumid.as_deref() == Some(key.as_str()))
+        .or_else(|| same(&|p| p.exe.as_deref() == Some(key.as_str())))
+        .or_else(|| {
+            let theirs = match &app.launch {
+                Some(Launch::Exe { path, .. }) | Some(Launch::Link(path)) => Some(path.to_string_lossy().to_lowercase()),
+                _ => None,
+            }?;
+            same(&|p| p.program().as_deref() == Some(theirs.as_str()))
+        })
+        .or_else(|| {
+            // The name is the weakest evidence: a different program with the same name (a second build of the same app, a copy)
+            // must not count as pinned. It is used only for an app the dock itself already shows as pinned (the dock matched it
+            // to a pin by rules this file cannot see, such as "any of its windows' programs"), to find which pin that was.
+            let name = app.name.trim().to_lowercase();
+            (app.pinned && !name.is_empty()).then(|| same(&|p| p.name.trim().to_lowercase() == name)).flatten()
+        })
+}
+
+/// The indices of the pins of `list` whose program or shortcut still exists.
+fn alive_in(list: &[OwnPin], exists: impl Fn(&Path) -> bool) -> Vec<usize> {
+    list.iter()
+        .enumerate()
+        .filter(|(_, p)| match &p.launch {
+            LaunchRec::Link { path } | LaunchRec::Exe { path, .. } => exists(path),
+            LaunchRec::Packaged { .. } => true,
+        })
+        .map(|(i, _)| i)
+        .collect()
 }
 
 impl PinFile {
@@ -157,20 +221,27 @@ impl PinFile {
             .and_then(|p| p.as_array())
             .map(|a| a.iter().filter_map(|e| serde_json::from_value::<OwnPin>(e.clone()).ok()).filter(|p| !p.name.trim().is_empty()).collect())
             .unwrap_or_default();
+        let left = obj
+            .get("left")
+            .and_then(|p| p.as_array())
+            .map(|a| a.iter().filter_map(|e| serde_json::from_value::<OwnPin>(e.clone()).ok()).filter(|p| !p.name.trim().is_empty()).collect())
+            .unwrap_or_default();
         Some(PinFile {
             version: obj.get("version").and_then(|x| x.as_u64()).unwrap_or(1) as u32,
             seeded: obj.get("seeded").and_then(|x| x.as_bool()).unwrap_or(false),
             pins,
+            left,
         })
     }
 
-    /// Copies the taskbar's pins in and marks the file seeded. Done once; an already seeded file is left alone.
+    /// Copies the taskbar's pins in and marks the file seeded. Done once; an already seeded file is left alone. Every pin the read
+    /// returned is kept. A cap here would make the first change from the dock menu drop pins the mirror was showing (#4012).
     pub fn seed(&mut self, taskbar: &[PinnedApp]) {
         if self.seeded {
             return;
         }
         if self.pins.is_empty() {
-            self.pins = taskbar.iter().take(SEED_MAX).map(OwnPin::from_pinned).collect();
+            self.pins = taskbar.iter().map(OwnPin::from_pinned).collect();
         }
         self.seeded = true;
     }
@@ -179,28 +250,17 @@ impl PinFile {
     /// from the pin's, so the match goes from the surest to the weakest: the pin's AppUserModelID is the app's key; the pin's program is
     /// the key; the pin starts the very program the app does; the same name (only for an app the dock shows as pinned).
     pub fn find(&self, app: &DockApp) -> Option<usize> {
-        let key = app.key.to_lowercase();
-        let same = |f: &dyn Fn(&OwnPin) -> bool| self.pins.iter().position(f);
-        same(&|p| p.aumid.as_deref() == Some(key.as_str()))
-            .or_else(|| same(&|p| p.exe.as_deref() == Some(key.as_str())))
-            .or_else(|| {
-                let theirs = match &app.launch {
-                    Some(Launch::Exe { path, .. }) | Some(Launch::Link(path)) => Some(path.to_string_lossy().to_lowercase()),
-                    _ => None,
-                }?;
-                same(&|p| p.program().as_deref() == Some(theirs.as_str()))
-            })
-            .or_else(|| {
-                // The name is the weakest evidence: a different program with the same name (a second build of the same app, a copy)
-                // must not count as pinned. It is used only for an app the dock itself already shows as pinned (the dock matched it
-                // to a pin by rules this file cannot see, such as "any of its windows' programs"), to find which pin that was.
-                let name = app.name.trim().to_lowercase();
-                (app.pinned && !name.is_empty()).then(|| same(&|p| p.name.trim().to_lowercase() == name)).flatten()
-            })
+        find_in(&self.pins, app)
     }
 
+    /// The index of the left island's launcher that stands for this dock app, if any (the same evidence as [`find`](Self::find)).
+    pub fn find_left(&self, app: &DockApp) -> Option<usize> {
+        find_in(&self.left, app)
+    }
+
+    /// Whether the app is on the dock: among the middle island's pins or the left island's launchers.
     pub fn is_pinned(&self, app: &DockApp) -> bool {
-        self.find(app).is_some()
+        self.find(app).is_some() || self.find_left(app).is_some()
     }
 
     /// Pins an app at the end of the list. False when it already is, or cannot be.
@@ -213,6 +273,10 @@ impl PinFile {
     /// copied Firefox shortcuts in the config folder; the Firefox pin vanished from the Dock, and "Pin to the dock" did nothing
     /// because the hidden pin still matched (Discord, 2026-12-14).
     pub fn pin_with(&mut self, app: &DockApp, exists: impl Fn(&Path) -> bool) -> bool {
+        // (a launcher of the left island is on the dock already: it is not pinned a second time in the middle)
+        if self.find_left(app).is_some() {
+            return false;
+        }
         if let Some(i) = self.find(app) {
             let alive = match &self.pins[i].launch {
                 LaunchRec::Link { path } | LaunchRec::Exe { path, .. } => exists(path),
@@ -241,18 +305,7 @@ impl PinFile {
     /// Pins a custom launcher entry (such as This PC, a folder, or a desktop shortcut) at the end of the list.
     /// Returns `false` if an equivalent pin is already present.
     pub fn pin_custom(&mut self, pin: OwnPin) -> bool {
-        let same = self.pins.iter().any(|p| {
-            (pin.aumid.is_some() && p.aumid == pin.aumid)
-                || (pin.exe.is_some() && p.exe == pin.exe)
-                || match (&p.launch, &pin.launch) {
-                    (LaunchRec::Link { path: a }, LaunchRec::Link { path: b }) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
-                    (LaunchRec::Exe { path: pa, args: aa }, LaunchRec::Exe { path: pb, args: ab }) => {
-                        pa.to_string_lossy().eq_ignore_ascii_case(&pb.to_string_lossy()) && aa == ab
-                    }
-                    (LaunchRec::Packaged { id: a }, LaunchRec::Packaged { id: b }) => a.eq_ignore_ascii_case(b),
-                    _ => false,
-                }
-        });
+        let same = self.pins.iter().chain(&self.left).any(|p| same_pin(p, &pin));
         if same {
             return false;
         }
@@ -267,8 +320,72 @@ impl PinFile {
                 self.pins.remove(i);
                 true
             }
+            // (a launcher of the left island leaves the dock the same way: "Unpin" in its menu)
+            None => match self.find_left(app) {
+                Some(i) => {
+                    self.left.remove(i);
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+
+    /// Puts a launcher at the end of the left island's list. A pin of the middle island that is the same launcher MOVES there (an
+    /// app is on one list only). False when the left island has it already.
+    pub fn pin_left(&mut self, pin: OwnPin) -> bool {
+        if self.left.iter().any(|p| same_pin(p, &pin)) {
+            return false;
+        }
+        match self.pins.iter().position(|p| same_pin(p, &pin)) {
+            // (the middle island's own record of it is kept: it holds the shortcut's copy and the icon the dock already shows)
+            Some(i) => {
+                let own = self.pins.remove(i);
+                self.left.push(own);
+            }
+            None => self.left.push(pin),
+        }
+        true
+    }
+
+    /// An app of the middle island (pinned or only running) dropped on the left island: its pin moves there, or one is made for it.
+    /// False when it is there already, or cannot be started again (a launcher that starts nothing is none).
+    pub fn pin_left_app(&mut self, app: &DockApp) -> bool {
+        if self.find_left(app).is_some() {
+            return false;
+        }
+        match self.find(app) {
+            Some(i) => {
+                let own = self.pins.remove(i);
+                self.left.push(own);
+                true
+            }
+            None => match pin_from_app(app) {
+                Some(pin) => {
+                    self.left.push(pin);
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+
+    /// A launcher of the left island dragged back onto the middle island: it becomes a pin there again, at the end of the list.
+    /// False when the left island does not hold it.
+    pub fn pin_middle_app(&mut self, app: &DockApp) -> bool {
+        match self.find_left(app) {
+            Some(i) => {
+                let own = self.left.remove(i);
+                self.pins.push(own);
+                true
+            }
             None => false,
         }
+    }
+
+    /// The left island's launchers as it shows them: those whose program or shortcut still exists, in the file's order.
+    pub fn left_alive(&self, exists: impl Fn(&Path) -> bool) -> Vec<PinnedApp> {
+        alive_in(&self.left, exists).into_iter().map(|i| self.left[i].to_pinned()).collect()
     }
 
     /// The pins as the island shows them: those whose program or shortcut still exists (`exists`), in the file's order. A pin whose
@@ -279,15 +396,7 @@ impl PinFile {
 
     /// The file's indices of the pins `alive` returns, in the same order: the island's n-th pinned app is the pin at the n-th index.
     pub fn alive_indices(&self, exists: impl Fn(&Path) -> bool) -> Vec<usize> {
-        self.pins
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| match &p.launch {
-                LaunchRec::Link { path } | LaunchRec::Exe { path, .. } => exists(path),
-                LaunchRec::Packaged { .. } => true,
-            })
-            .map(|(i, _)| i)
-            .collect()
+        alive_in(&self.pins, exists)
     }
 }
 
@@ -413,6 +522,21 @@ pub fn relocated(path: &Path, list_dirs: impl Fn(&Path) -> Vec<PathBuf>, exists:
         .max_by(|a, b| version_key(a).cmp(&version_key(b)))
 }
 
+/// The program of the version in use, when `path` is an add-on's program in the folder of another version
+/// (`addons\inalterm\0.1.9\inalterm.exe` while `addons\inalterm\installed.json` names 0.2.0).
+///
+/// WHY not [`relocated`] alone: an update cannot remove the older version while it runs, so its program stays on the disk, and the pin
+/// went on starting it; the new version stood beside the pin as an app of its own.
+fn addon_in_use(path: &Path) -> Option<PathBuf> {
+    let addon = path.parent()?.parent()?;
+    if !addon.parent()?.file_name()?.eq_ignore_ascii_case("addons") {
+        return None;
+    }
+    let installed: serde_json::Value = serde_json::from_slice(&std::fs::read(addon.join("installed.json")).ok()?).ok()?;
+    let program = addon.join(installed["version"].as_str()?).join(path.file_name()?);
+    (program != path && program.exists()).then_some(program)
+}
+
 /// The part of a folder name before its version ("app-" of "app-1.0.9120", "" of "1.2.3"), when the name has a version in it.
 fn version_stem(name: &str) -> Option<String> {
     let at = name.find(|c: char| c.is_ascii_digit())?;
@@ -453,9 +577,35 @@ fn repair_taskbar_tab_icon(pin: &mut OwnPin) -> bool {
     true
 }
 
+/// A pin saved from a desktop shortcut before issue 3843 was fixed holds no program and no app id. Its running window had
+/// nothing to match and stood beside the pin as a second icon. The shortcut it starts is read again and what it says is
+/// kept. An icon the user chose himself is left alone. Pure with the reading given.
+fn repair_link_pins(pins: &mut [OwnPin], resolve: impl Fn(&Path, &str) -> Option<PinnedApp>) -> usize {
+    let mut count = 0;
+    for pin in pins {
+        if pin.exe.is_some() || pin.aumid.is_some() {
+            continue;
+        }
+        let LaunchRec::Link { path } = &pin.launch else { continue };
+        let path = path.clone();
+        let Some(read) = resolve(&path, &pin.name) else { continue };
+        if read.exe.is_none() && read.aumid.is_none() {
+            continue;
+        }
+        pin.exe = read.exe.clone();
+        pin.aumid = read.aumid.clone();
+        if matches!(&pin.icon, IconRec::File { path: icon } if *icon == path) {
+            pin.icon = OwnPin::from_pinned(&read).icon;
+        }
+        count += 1;
+    }
+    count
+}
+
 /// Points the pins whose program moved to a newer version folder ([`relocated`]) at it: the program it starts and the program a
 /// running window is matched by and the icon file when it was the program. It also repairs a Firefox pin saved with a taskbartabs
-/// site picture. Writes the file when something changed. Blocks on disk so it belongs on a worker thread.
+/// site picture and a desktop shortcut pin saved with no program to match its window by (issue 3843). Writes the file when
+/// something changed. Blocks on disk so it belongs on a worker thread.
 /// Returns how many pins changed.
 pub fn heal(path: &Path) -> usize {
     let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -463,17 +613,39 @@ pub fn heal(path: &Path) -> usize {
     let list_dirs = |d: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(d).map(|r| r.flatten().filter(|e| e.path().is_dir()).map(|e| e.path()).collect()).unwrap_or_default()
     };
-    let mut changed = 0;
-    for pin in &mut file.pins {
+    let mut changed = repair_store_pins(&mut file.pins, super::identity::store_id);
+    changed += repair_link_pins(&mut file.pins, super::pins::pinned_from_shortcut);
+    changed += repair_link_pins(&mut file.left, super::pins::pinned_from_shortcut);
+    let started: Vec<PathBuf> = file.pins.iter().chain(&file.left).filter_map(|p| match &p.launch {
+        LaunchRec::Exe { path, .. } => Some(path.clone()),
+        _ => None,
+    }).collect();
+    for pin in file.pins.iter_mut().chain(file.left.iter_mut()) {
         if repair_taskbar_tab_icon(pin) {
             log::info!("dock: the pin of {} got its own icon back", pin.name);
             changed += 1;
         }
         let LaunchRec::Exe { path: old, .. } = &pin.launch else { continue };
-        if old.exists() {
+        // (not when the user pinned the new version beside the old one: that would be the same pin twice)
+        let in_use = addon_in_use(old).filter(|new| !started.contains(new));
+        if in_use.is_none() && old.exists() {
+            // the program is still there but the installer folder its icon was taken from is gone (an MSI update removes the
+            // folder named after the old product code, issue 5128): the program's own icon stands in for it. Only that folder:
+            // a picture the user chose himself may be on a drive that is away for now and must not be replaced
+            let icon_gone = match &pin.icon {
+                IconRec::File { path } | IconRec::Resource { file: path, .. } => {
+                    path != old && !path.exists() && path.to_string_lossy().replace('/', "\\").to_lowercase().contains("\\microsoft\\installer\\")
+                }
+                _ => false,
+            };
+            if icon_gone {
+                pin.icon = IconRec::File { path: old.clone() };
+                log::info!("dock: the pin of {} lost its icon file, the program's own icon stands in", pin.name);
+                changed += 1;
+            }
             continue;
         }
-        let Some(new) = relocated(old, list_dirs, |f| f.exists()) else { continue };
+        let Some(new) = in_use.or_else(|| relocated(old, list_dirs, |f| f.exists())) else { continue };
         let old = old.clone();
         if let LaunchRec::Exe { path, .. } = &mut pin.launch {
             *path = new.clone();
@@ -496,6 +668,34 @@ pub fn heal(path: &Path) -> usize {
         log::warn!("dock: the healed pins could not be written: {e}");
     }
     changed
+}
+
+/// Older pins made from a running Store window kept its versioned executable and lost the window icon on close (#3961).
+/// Only repair plain executable pins. If Start already supplied the same pin, keep its position and picture.
+/// An id the window set at run time is no package's, so it does not make the pin another app's.
+fn repair_store_pins(pins: &mut Vec<OwnPin>, resolve: impl Fn(&Path) -> Option<String>) -> usize {
+    let mut known: Vec<String> = pins.iter().filter_map(|p| match &p.launch {
+        LaunchRec::Packaged { id } => Some(id.to_lowercase()),
+        _ => None,
+    }).collect();
+    let mut count = 0;
+    pins.retain_mut(|pin| {
+        let LaunchRec::Exe { path, args } = &pin.launch else { return true };
+        if !args.is_empty() || pin.aumid.as_deref().is_some_and(|id| looks_packaged(id) || is_web_app(id) || is_uuid(id)) || !matches!(&pin.icon, IconRec::File { path: icon } if icon == path) {
+            return true;
+        }
+        let Some(id) = resolve(path) else { return true };
+        count += 1;
+        let key = id.to_lowercase();
+        if known.contains(&key) { return false; }
+        known.push(key.clone());
+        pin.aumid = Some(key);
+        pin.exe = None;
+        pin.launch = LaunchRec::Packaged { id: id.clone() };
+        pin.icon = IconRec::Packaged { id };
+        true
+    });
+    count
 }
 
 /// Why a change was not made.
@@ -525,6 +725,14 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// "no pins": seeding the dock's list from it would make an empty list the user's list for good.
 pub fn empty_read_is_believable(folder_listed: bool, unreadable_links: usize) -> bool {
     folder_listed && unreadable_links == 0
+}
+
+/// Whether the shortcuts that could not be read (`first`, their file names) are broken rather than held for a moment: the same ones
+/// could not be read again (`again`) a little later. A broken shortcut is left out of the seeding, as it is when other pins are read
+/// beside it. Without this a single broken shortcut in the pin folder, with no other pin, made every "Pin to the dock" fail for good
+/// (Discord, 1.3.4-beta.3: "TaskbarUnavailable" on every try, for days).
+pub fn unreadable_lasts(first: &[String], again: &[String]) -> bool {
+    !first.is_empty() && first == again
 }
 
 /// Applies `edit` to the list (seeding it first from `taskbar`, which is asked for only when the list is not seeded yet) and writes the
@@ -609,6 +817,100 @@ mod tests {
     }
 
     #[test]
+    fn only_a_plain_store_exe_pin_is_repaired_and_the_original_start_pin_wins() {
+        let id = "Demo_publisher!App";
+        let path = PathBuf::from(r"C:\Apps\sample.exe");
+        let plain = OwnPin { name: "Sample".into(), aumid: None, exe: Some(path.to_string_lossy().to_lowercase()),
+            launch: LaunchRec::Exe { path: path.clone(), args: String::new() }, icon: IconRec::File { path: path.clone() } };
+        let mut pins = vec![plain.clone()];
+        assert_eq!(repair_store_pins(&mut pins, |_| Some(id.into())), 1);
+        assert_eq!(pins[0].icon, IconRec::Packaged { id: id.into() });
+        assert_eq!(pins[0].launch, LaunchRec::Packaged { id: id.into() });
+        let mut start = pins[0].clone();
+        start.name = "From Start".into();
+        let custom = OwnPin { icon: IconRec::File { path: "chosen.ico".into() }, ..plain.clone() };
+        let args = OwnPin { launch: LaunchRec::Exe { path, args: "--profile work".into() }, ..plain.clone() };
+        let mut pins = vec![plain, custom.clone(), start.clone(), args.clone()];
+        assert_eq!(repair_store_pins(&mut pins, |_| Some(id.into())), 1);
+        assert_eq!(pins, [custom, start, args]);
+        assert_eq!(repair_store_pins(&mut pins, |_| panic!("nothing to repair")), 0);
+        // the id a Store app's window set at run time does not stand in the way, a package's own id does
+        let named = |id: &str| OwnPin { aumid: Some(id.into()), exe: Some(r"c:\apps\sample.exe".into()), launch: LaunchRec::Exe { path: r"C:\Apps\sample.exe".into(), args: String::new() },
+            icon: IconRec::File { path: r"C:\Apps\sample.exe".into() }, name: "Sample".into() };
+        let mut pins = vec![named("desktop.runtime"), named("other_family!app")];
+        assert_eq!(repair_store_pins(&mut pins, |_| Some(id.into())), 1);
+        assert_eq!(pins[0].launch, LaunchRec::Packaged { id: id.into() });
+        assert_eq!(pins[1], named("other_family!app"));
+    }
+
+    #[test]
+    fn a_desktop_shortcut_pin_saved_without_its_program_learns_it_from_the_shortcut() {
+        // issue 3843: the pin of a desktop shortcut with its own icon was saved with no program and no app id. The app
+        // running stood beside it as a second icon. The shortcut says both and its icon location too.
+        let link = PathBuf::from(r"C:\pins\YapFast.lnk");
+        let saved = OwnPin { name: "YapFast".into(), aumid: None, exe: None,
+            launch: LaunchRec::Link { path: link.clone() }, icon: IconRec::File { path: link.clone() } };
+        let known = OwnPin { exe: Some(r"c:\apps\other.exe".into()), ..saved.clone() };
+        let unreadable = OwnPin { name: "Gone".into(), launch: LaunchRec::Link { path: PathBuf::from(r"C:\pins\Gone.lnk") }, ..saved.clone() };
+        let mut pins = vec![saved, known.clone(), unreadable.clone()];
+        let read = |path: &Path, name: &str| {
+            (path == link).then(|| PinnedApp {
+                name: name.into(),
+                aumid: None,
+                exe: Some(r"c:\apps\yapfast.exe".into()),
+                launch: Launch::Link(path.to_path_buf()),
+                icon: IconSource::Resource { file: PathBuf::from(r"C:\icons\mine.ico"), index: 0 },
+            })
+        };
+        assert_eq!(repair_link_pins(&mut pins, read), 1);
+        assert_eq!(pins[0].exe.as_deref(), Some(r"c:\apps\yapfast.exe"));
+        assert_eq!(pins[0].icon, IconRec::Resource { file: PathBuf::from(r"C:\icons\mine.ico"), index: 0 }, "the chosen icon stays");
+        assert_eq!(pins[1], known, "a pin that knows its program is left alone");
+        assert_eq!(pins[2], unreadable, "a shortcut that cannot be read changes nothing");
+        assert_eq!(repair_link_pins(&mut pins, read), 0, "nothing more to repair");
+    }
+
+    #[test]
+    fn an_app_dropped_on_the_left_island_stands_there_and_nowhere_else() {
+        let (a, b) = (pinned("A", None, Some(r"c:\a.exe")), pinned("B", None, Some(r"c:\b.exe")));
+        let mut f = PinFile::default();
+        f.seed(&[a.clone(), b.clone()]);
+        assert!(!f.to_json().contains("\"left\""), "a file with no left launchers is written as it always was");
+        // a pin of the middle island dropped on the left island moves there, with the record the dock already had
+        let running_a = DockApp { windows: vec![7], ..dock_app("A", r"c:\a.exe", Some(a.launch.clone()), true) };
+        assert!(f.pin_left_app(&running_a));
+        assert_eq!(f.alive(|_| true), [b.clone()]);
+        assert_eq!(f.left_alive(|_| true), [a.clone()]);
+        assert!(!f.pin_left_app(&running_a), "it is there already");
+        assert!(f.is_pinned(&running_a), "its menu says it is on the dock");
+        assert!(!f.pin(&running_a), "and it is not pinned a second time in the middle");
+        // a running app with no pin gets one there; one that cannot be started again does not
+        let c = dock_app("C", r"c:\c.exe", Some(Launch::Exe { path: PathBuf::from(r"c:\c.exe"), args: String::new() }), false);
+        assert!(f.pin_left_app(&c));
+        assert!(!f.pin_left_app(&dock_app("Ghost", "ghost", None, false)));
+        assert_eq!(f.left.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["A", "C"]);
+        // a file dropped there: the same launcher is not added twice, and one the middle island holds moves over
+        assert!(!f.pin_left(OwnPin::from_pinned(&a)));
+        assert!(f.pin_left(OwnPin::from_pinned(&b)));
+        assert!(f.pins.is_empty() && f.left.len() == 3);
+        // the list survives the file, a launcher whose program is gone stays in it and out of the island
+        let back = PinFile::parse(&f.to_json()).unwrap();
+        assert_eq!(back, f);
+        assert_eq!(back.left_alive(|p| !p.to_string_lossy().contains("C.lnk") && !p.to_string_lossy().ends_with("c.exe")).len(), 2);
+        // dragged back onto the middle island it is a pin there again, last, and no longer on the left
+        let mut h = back.clone();
+        assert!(h.pin_middle_app(&running_a));
+        assert_eq!(h.pins.last().map(|p| p.name.as_str()), Some("A"));
+        assert!(h.find_left(&running_a).is_none() && !h.pin_middle_app(&running_a));
+        // "Unpin" in a launcher's menu takes it off the dock
+        let mut g = back.clone();
+        assert!(g.unpin(&running_a));
+        assert!(g.find_left(&running_a).is_none() && !g.is_pinned(&running_a));
+        // an older file has no such list
+        assert!(PinFile::parse(r#"{"version":1,"seeded":true,"pins":[]}"#).unwrap().left.is_empty());
+    }
+
+    #[test]
     fn a_pin_survives_the_round_trip_through_json() {
         let p = pinned("Paint", Some("Microsoft.Paint_8wekyb3d8bbwe!App"), None);
         let mut p2 = pinned("Chrome", None, Some(r"C:\a\chrome.exe"));
@@ -679,11 +981,12 @@ mod tests {
     }
 
     #[test]
-    fn the_seed_is_capped() {
-        let many: Vec<PinnedApp> = (0..SEED_MAX + 10).map(|i| pinned(&format!("A{i}"), None, Some(&format!("a{i}.exe")))).collect();
+    fn the_seed_keeps_every_pin_the_taskbar_returned() {
+        let many: Vec<PinnedApp> = (0..42).map(|i| pinned(&format!("A{i}"), None, Some(&format!("a{i}.exe")))).collect();
         let mut f = PinFile::default();
         f.seed(&many);
-        assert_eq!(f.pins.len(), SEED_MAX);
+        assert_eq!(f.pins.len(), many.len());
+        assert_eq!(f.pins[41].name, "A41");
     }
 
     #[test]
@@ -743,6 +1046,35 @@ mod tests {
         assert_eq!(p.icon, IconSource::File(PathBuf::from(r"C:\N\notepad.exe")));
         // and it is found again as a running app with the same key
         assert!(f.is_pinned(&app));
+    }
+
+    #[test]
+    fn a_classic_app_pinned_from_its_window_keeps_its_id_when_it_is_closed() {
+        // Visual Studio's jump list is named by the id its windows carry. The pin kept only the program, so with the app closed the
+        // menu looked for a list named by the program's path, which does not exist, and showed no Pinned and no Recent.
+        const DEVENV: &str = r"C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\devenv.exe";
+        let mut f = PinFile { seeded: true, ..PinFile::default() };
+        let running = dock_app("Devenv", "VisualStudio.e4cb6bf8", Some(Launch::Exe { path: PathBuf::from(DEVENV), args: String::new() }), false);
+        assert!(f.pin(&running));
+        assert_eq!(f.pins[0].aumid.as_deref(), Some("visualstudio.e4cb6bf8"));
+        assert_eq!(f.pins[0].exe, Some(DEVENV.to_lowercase()), "a window that names itself otherwise is still matched by its program");
+        assert!(f.is_pinned(&running));
+        let items = super::super::model::merge(&[f.pins[0].to_pinned()], vec![], 0);
+        let super::super::model::DockItem::App(closed) = &items[0] else { panic!("the pin is not shown") };
+        assert!(!closed.running());
+        assert_eq!(crate::jumplists::AppKey::from_dock_app(closed).aumid.as_deref(), Some("visualstudio.e4cb6bf8"));
+    }
+
+    #[test]
+    fn a_pin_that_starts_the_program_takes_no_id_from_a_path_a_process_or_a_site() {
+        let exe = r"C:\B\browser.exe";
+        for key in [r"c:\b\browser.exe", r"c:\b\helper.exe", "pid:5", "", "chrome._crx_abc", "firefox:taskbartab", "0b0e4c1a-1111-2222-3333-444455556666"] {
+            let app = dock_app("Browser", key, Some(Launch::Exe { path: PathBuf::from(exe), args: String::new() }), false);
+            assert_eq!(pin_from_app(&app).unwrap().aumid, None, "{key}");
+        }
+        // (a program with no folder in its name is its own key too)
+        let bare = dock_app("Notepad", "n.exe", Some(Launch::Exe { path: PathBuf::from("n.exe"), args: String::new() }), false);
+        assert_eq!(pin_from_app(&bare).unwrap().aumid, None);
     }
 
     #[test]
@@ -914,6 +1246,15 @@ mod tests {
     }
 
     #[test]
+    fn a_shortcut_that_cannot_be_read_twice_in_a_row_is_taken_for_broken() {
+        let a = vec!["Broken.lnk".to_string()];
+        assert!(unreadable_lasts(&a, &a.clone()), "the same shortcut failed again: broken, left out");
+        assert!(!unreadable_lasts(&a, &[]), "it could be read the second time: it was held for a moment");
+        assert!(!unreadable_lasts(&a, &["Other.lnk".to_string()]), "another one failed: still a passing failure");
+        assert!(!unreadable_lasts(&[], &[]), "nothing was unreadable: nothing to decide here");
+    }
+
+    #[test]
     fn writes_leave_no_temporary_file_behind() {
         let dir = tmp("tmp");
         let path = dir.join(FILE);
@@ -962,7 +1303,7 @@ mod relocate_tests {
             icon: IconRec::File { path: old.clone() },
         };
         let file_path = root.join("dock-pins.json");
-        save(&file_path, &PinFile { version: 1, seeded: true, pins: vec![pin] }).unwrap();
+        save(&file_path, &PinFile { version: 1, seeded: true, pins: vec![pin], left: Vec::new() }).unwrap();
         assert_eq!(heal(&file_path), 1);
         let Loaded::Found(f) = load_checked(&file_path) else { panic!("the file is gone") };
         let want = new_dir.join("App.exe");
@@ -970,6 +1311,46 @@ mod relocate_tests {
         assert_eq!(f.pins[0].exe, Some(want.to_string_lossy().to_lowercase()));
         assert_eq!(f.pins[0].icon, IconRec::File { path: want });
         assert_eq!(heal(&file_path), 0, "nothing more to move");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn heal_moves_an_addons_pin_while_the_older_version_is_still_there() {
+        use super::{IconRec, LaunchRec, Loaded, OwnPin, PinFile, heal, load_checked, save};
+        let root = std::env::temp_dir().join(format!("rf-heal-addon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let addon = root.join("addons").join("term");
+        let program = |version: &str| addon.join(version).join("term.exe");
+        for version in ["0.1.9", "0.2.0"] {
+            std::fs::create_dir_all(addon.join(version)).unwrap();
+            std::fs::write(program(version), b"").unwrap();
+        }
+        let pin = |version: &str| OwnPin {
+            name: "Term".into(),
+            aumid: None,
+            exe: Some(program(version).to_string_lossy().to_lowercase()),
+            launch: LaunchRec::Exe { path: program(version), args: String::new() },
+            icon: IconRec::File { path: program(version) },
+        };
+        let file_path = root.join("dock-pins.json");
+        let pins = |pins: Vec<OwnPin>| save(&file_path, &PinFile { version: 1, seeded: true, pins, left: Vec::new() }).unwrap();
+        let now = || {
+            let Loaded::Found(f) = load_checked(&file_path) else { panic!("the file is gone") };
+            f.pins
+        };
+        // the older version is the one in use: the pin stays
+        std::fs::write(addon.join("installed.json"), br#"{"version":"0.1.9","exe":"term.exe"}"#).unwrap();
+        pins(vec![pin("0.1.9")]);
+        assert_eq!(heal(&file_path), 0);
+        // updated while it ran, so 0.1.9 could not be removed
+        std::fs::write(addon.join("installed.json"), br#"{"version":"0.2.0","exe":"term.exe"}"#).unwrap();
+        assert_eq!(heal(&file_path), 1);
+        assert_eq!(now(), vec![pin("0.2.0")]);
+        assert_eq!(heal(&file_path), 0, "nothing more to move");
+        // both pinned by hand: not the same pin twice
+        pins(vec![pin("0.1.9"), pin("0.2.0")]);
+        assert_eq!(heal(&file_path), 0);
+        assert_eq!(now(), vec![pin("0.1.9"), pin("0.2.0")]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -992,7 +1373,7 @@ mod relocate_tests {
         let other = PathBuf::from(r"C:\Apps\Other\other.exe");
         let pins = vec![pin("Firefox", firefox.clone(), site.clone()), pin("Firefox custom", firefox.clone(), custom.clone()), pin("Other", other, site)];
         let file_path = root.join("dock-pins.json");
-        save(&file_path, &PinFile { version: 1, seeded: true, pins }).unwrap();
+        save(&file_path, &PinFile { version: 1, seeded: true, pins, left: Vec::new() }).unwrap();
         assert_eq!(heal(&file_path), 1);
         let Loaded::Found(f) = load_checked(&file_path) else { panic!("the file is gone") };
         assert_eq!(f.pins[0].icon, IconRec::File { path: firefox });
@@ -1003,11 +1384,42 @@ mod relocate_tests {
     }
 
     #[test]
+    fn heal_stands_the_program_in_for_a_missing_icon_file() {
+        // issue 5128: an MSI update removed the installer folder the pin's icon lived in, the program itself stayed
+        use super::{IconRec, LaunchRec, Loaded, OwnPin, PinFile, heal, load_checked, save};
+        let root = std::env::temp_dir().join(format!("rf-heal-icon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let program = root.join("frame-rust.exe");
+        std::fs::write(&program, b"x").unwrap();
+        let kept_icon = root.join("mine.ico");
+        std::fs::write(&kept_icon, b"x").unwrap();
+        let pin = |name: &str, icon: PathBuf| OwnPin {
+            name: name.into(),
+            aumid: None,
+            exe: Some(program.to_string_lossy().to_lowercase()),
+            launch: LaunchRec::Exe { path: program.clone(), args: String::new() },
+            icon: IconRec::File { path: icon },
+        };
+        let gone = root.join("Microsoft").join("Installer").join("{old-product}").join("AppIcon.ico");
+        let pins = vec![pin("Gone", gone), pin("Kept", kept_icon.clone()), pin("Chosen", root.join("mine-gone.ico"))];
+        let file_path = root.join("dock-pins.json");
+        save(&file_path, &PinFile { version: 1, seeded: true, pins, left: Vec::new() }).unwrap();
+        assert_eq!(heal(&file_path), 1);
+        let Loaded::Found(f) = load_checked(&file_path) else { panic!("the file is gone") };
+        assert_eq!(f.pins[0].icon, IconRec::File { path: program });
+        assert_eq!(f.pins[1].icon, IconRec::File { path: kept_icon }, "an icon file that is still there stays");
+        assert!(matches!(&f.pins[2].icon, IconRec::File { path } if path.ends_with("mine-gone.ico")), "a chosen picture that is away for now stays");
+        assert_eq!(heal(&file_path), 0, "nothing more to repair");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_custom_virtual_pin_is_deduplicated_and_kept_alive() {
         use super::{IconRec, LaunchRec, OwnPin, PinFile};
         use std::path::{Path, PathBuf};
 
-        let mut f = PinFile { version: 1, seeded: true, pins: Vec::new() };
+        let mut f = PinFile { version: 1, seeded: true, pins: Vec::new(), left: Vec::new() };
         let this_pc = OwnPin {
             name: "This PC".into(),
             aumid: Some("rustyfiles:virtual:::{20d04fe0-3aea-1069-a2d8-08002b30309d}".into()),

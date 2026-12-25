@@ -14,6 +14,12 @@ use crate::{
     Error,
 };
 
+/// Sent on the progress channel of [`UpdateManager::download_updates`] when the delta packages have
+/// arrived and the full package is being built from them: that step reports no percent of its own
+/// and can take a minute, so the caller can say the update is being prepared instead of leaving
+/// the last download percent standing (rustyfiles issue 3319).
+pub const PROGRESS_PREPARING: i16 = -1;
+
 /// Configure how the update process should wait before applying updates.
 pub enum ApplyWaitMode {
     /// NOT RECOMMENDED: Will not wait for any process before continuing. This could result in the update process being
@@ -396,7 +402,8 @@ impl UpdateManager {
         UpdateInfo::new_delta(latest_remote.0.clone(), local_asset, remotes_greater_than_local)
     }
 
-    /// Downloads the specified updates to the local app packages directory. Progress is reported back to the caller via an optional Sender.
+    /// Downloads the specified updates to the local app packages directory. Progress is reported back to the caller via an optional Sender:
+    /// 0 to 100 while bytes arrive, and [`PROGRESS_PREPARING`] while delta packages are patched into the full one.
     /// This function will acquire a global update lock so may fail if there is already another update operation in progress.
     /// - If the update contains delta packages and the delta feature is enabled
     ///   this method will attempt to unpack and prepare them.
@@ -525,7 +532,7 @@ impl UpdateManager {
             fs::rename(&partial_file, &delta_file)?;
             debug!("Successfully downloaded file: '{}'", delta.FileName);
             if let Some(progress) = &progress {
-                let _ = progress.send(((i as f64 / update.DeltasToTarget.len() as f64) * 70.0) as i16);
+                let _ = progress.send((((i + 1) as f64 / update.DeltasToTarget.len() as f64) * 70.0) as i16);
             }
 
             args.push("--delta".into());
@@ -535,7 +542,7 @@ impl UpdateManager {
         info!("Applying {} patches to {:?}.", update.DeltasToTarget.len(), output_file);
 
         if let Some(progress) = &progress {
-            let _ = progress.send(70);
+            let _ = progress.send(PROGRESS_PREPARING);
         }
 
         let output = std::process::Command::new(self.inner.locator.get_update_path()).args(args).output()?;
@@ -713,4 +720,97 @@ pub(crate) fn local_path_to_asset(manifest: &Manifest, path: &Path) -> VelopackA
         NotesMarkdown: manifest.release_notes.clone(),
         NotesHtml: manifest.release_notes_html.clone(),
     }
+}
+
+/// An update as rustyfiles' own code takes it, from a local feed, into a scratch install (rustyfiles' own test, for changes of
+/// the zip crate; ignored, the user's real install is never touched). `RF_TEST_FEED` is a folder with `releases.win.json` and the
+/// packages of version B (full, and a delta from A when `RF_TEST_DELTA` is set); `RF_TEST_FROM` is version A's `-full.nupkg`;
+/// `RF_TEST_UPDATE_EXE` is an `Update.exe` that can run `patch` (the delta path needs one). Checks, downloads (by delta or whole),
+/// takes the new `Update.exe` out of the package and finds the update as the one waiting for the restart: every step of the
+/// update that reads a package with the zip crate. The apply itself is Update.exe's, not this crate's.
+///
+///     RF_TEST_FEED=<dir> RF_TEST_FROM=<A-full.nupkg> RF_TEST_UPDATE_EXE=<Update.exe> [RF_TEST_DELTA=1] \
+///         cargo test --lib an_update_from_a_local_feed -- --ignored --nocapture
+#[test]
+#[ignore]
+fn an_update_from_a_local_feed() {
+    let feed = PathBuf::from(std::env::var("RF_TEST_FEED").expect("RF_TEST_FEED"));
+    let from = PathBuf::from(std::env::var("RF_TEST_FROM").expect("RF_TEST_FROM"));
+    let update_exe = PathBuf::from(std::env::var("RF_TEST_UPDATE_EXE").expect("RF_TEST_UPDATE_EXE"));
+    let delta = std::env::var_os("RF_TEST_DELTA").is_some();
+
+    // a scratch install of version A: its manifest from A's own package, A's package in `packages` (the delta's base), an Update.exe
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("app");
+    let (current, packages) = (root.join("current"), root.join("packages"));
+    std::fs::create_dir_all(&current).unwrap();
+    std::fs::create_dir_all(&packages).unwrap();
+    let a = crate::bundle::load_bundle_from_file(&from).unwrap();
+    let nuspec = a.find_zip_file(|n| n.ends_with(".nuspec")).expect("A's package has its manifest");
+    a.extract_zip_idx_to_path(nuspec, current.join("sq.version")).unwrap();
+    if delta {
+        std::fs::copy(&from, packages.join(from.file_name().unwrap())).unwrap();
+    }
+    let our_update = root.join("Update.exe");
+    std::fs::copy(&update_exe, &our_update).unwrap();
+    let before = std::fs::read(&our_update).unwrap();
+
+    let config = crate::locator::VelopackLocatorConfig {
+        RootAppDir: root.clone(),
+        UpdateExePath: our_update.clone(),
+        PackagesDir: packages.clone(),
+        ManifestPath: current.join("sq.version"),
+        CurrentBinaryDir: current.clone(),
+        IsPortable: false,
+    };
+    let um = UpdateManager::new(crate::sources::FileSource::new(&feed), None, Some(config)).unwrap();
+    let from_version = um.get_current_version_as_string();
+    let UpdateCheck::UpdateAvailable(info) = um.check_for_updates().unwrap() else { panic!("the feed offers no update over {from_version}") };
+    println!("from {from_version} to {}: base {:?}, {} delta(s)", info.TargetFullRelease.Version, info.BaseRelease.as_ref().map(|b| &b.Version), info.DeltasToTarget.len());
+    assert_eq!(!info.DeltasToTarget.is_empty(), delta, "the delta path is taken exactly when asked for");
+
+    let (tx, rx) = std::sync::mpsc::channel::<i16>();
+    let watch = std::thread::spawn(move || rx.into_iter().max().unwrap_or(-1));
+    um.download_updates(&info, Some(tx)).unwrap();
+    println!("progress reached {}", watch.join().unwrap());
+
+    // the package is there, and nothing partial is left. Downloaded whole, it is the feed's own file (its size); rebuilt from the
+    // delta by `Update.exe patch`, the zip is written anew and its size differs (Velopack does not check it), so then every entry
+    // is compared with the feed's full package, read with the zip crate on both sides.
+    let target = packages.join(&info.TargetFullRelease.FileName);
+    if delta {
+        let rebuilt = crate::bundle::load_bundle_from_file(&target).unwrap();
+        let fed = crate::bundle::load_bundle_from_file(feed.join(&info.TargetFullRelease.FileName)).unwrap();
+        let (mut names, mut fed_names) = (rebuilt.get_file_names().unwrap(), fed.get_file_names().unwrap());
+        names.sort();
+        fed_names.sort();
+        assert_eq!(names, fed_names, "the rebuilt package has the full package's entries");
+        let mut bytes = 0u64;
+        for (k, name) in names.iter().enumerate() {
+            let (x, y) = (tmp.path().join(format!("r{k}")), tmp.path().join(format!("f{k}")));
+            rebuilt.extract_zip_idx_to_path(rebuilt.find_zip_file(|n| n == name).unwrap(), &x).unwrap();
+            fed.extract_zip_idx_to_path(fed.find_zip_file(|n| n == name).unwrap(), &y).unwrap();
+            let (a, b) = (std::fs::read(&x).unwrap(), std::fs::read(&y).unwrap());
+            assert!(a == b, "{name}: the rebuilt entry differs from the full package's");
+            bytes += a.len() as u64;
+            let _ = (std::fs::remove_file(&x), std::fs::remove_file(&y));
+        }
+        println!("rebuilt package: {} entries, {bytes} bytes, all equal to the full package's", names.len());
+    } else {
+        assert_eq!(std::fs::metadata(&target).unwrap().len(), info.TargetFullRelease.Size, "the downloaded package has the feed's size");
+    }
+    assert!(std::fs::read_dir(&packages).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".partial")));
+    // the new Update.exe was taken out of the package with the zip crate: the same bytes as the package's Squirrel.exe
+    let b = crate::bundle::load_bundle_from_file(&target).unwrap();
+    let idx = b.find_zip_file(|n| n.ends_with("Squirrel.exe")).expect("the package carries Squirrel.exe");
+    let squirrel_file = tmp.path().join("Squirrel.exe");
+    b.extract_zip_idx_to_path(idx, &squirrel_file).unwrap();
+    let squirrel = std::fs::read(&squirrel_file).unwrap();
+    let after = std::fs::read(&our_update).unwrap();
+    assert_eq!(after, squirrel, "Update.exe is the package's own");
+    println!("Update.exe {} bytes, {} before", after.len(), if after == before { "the same as" } else { "different from" });
+    // and the update is found as the one that waits for the restart (the start reads the packages with the zip crate for this)
+    let waiting = um.get_update_pending_restart().expect("the downloaded update waits for the restart");
+    assert_eq!(waiting.Version, info.TargetFullRelease.Version);
+    println!("waiting for the restart: {}", waiting.Version);
 }

@@ -99,7 +99,7 @@ the release of a later, plain Tab.
 | The switcher could not be opened: the chord is given up at once | `when_the_switcher_could_not_be_opened_the_chord_is_given_up_at_once` (layer), `a_switcher_that_could_not_be_opened_gives_the_chord_up_at_once` and `when_the_switcher_cannot_open_the_next_tab_goes_to_windows_through_the_whole_path` (rf-app `keylayer`) |
 | The switcher closed by itself | `a_switcher_that_closes_by_itself_ends_the_chord_and_the_next_tab_opens_a_new_one`, `a_late_close_of_an_older_opening_does_not_end_the_newer_one` |
 | Setting switched off in the middle of a chord | `switching_the_setting_off_in_the_middle_of_a_chord_closes_it_tells_the_interface_and_passes_new_keys` |
-| Injected events ignored | `injected_windows_key_events_are_ignored_...`, `injected_alt_tab_is_ignored`, machine `events_a_program_sent_are_ignored_whatever_they_are` |
+| Injected events ignored except for remote Win+E and Win+Space when rustyfiles owns them | `injected_win_space_switches_once_per_press_only_as_the_shell`, `injected_windows_key_events_are_ignored_...`, `injected_alt_tab_is_ignored`, machine `events_a_program_sent_are_ignored_whatever_they_are` |
 | A key already down when the hook came up | `a_windows_key_that_was_already_down_when_the_hook_came_up_does_not_tap_on_its_release` |
 | Log-only mode | `log_only_decides_and_posts_but_swallows_nothing_and_sends_nothing` (layer), `in_log_only_mode_nothing_is_done_and_the_lines_say_would` (keylayer) |
 | One SendInput, the mask key's | `winkey::scans::the_only_send_input_in_the_keyboard_layer_is_the_mask_keys` |
@@ -204,6 +204,20 @@ keys Explorer answers is in `shell-gaps.md`.
 WIN+SHIFT+S (our screen snip, `snip.md`) is the one chord with a modifier. `WinMachine::feed_ex` takes it when the Windows key was held alone (a Shift may come before it or after it; Ctrl or Alt
 anywhere in the hold makes it Windows' again), S is pressed with Shift down and nothing else, and the hold is clean. The layer then swallows S (and its repeats and release), sends the one mask key and posts
 `WinCombo(Snip)`; the Shift and the Windows key pass as always. Win+S alone, Win+Shift+E and Win+Ctrl+Shift+S are untouched. Beside Explorer the chord is Explorer's.
+
+## The clipboard panel's keys (rule 9; `clip_panel.rs`, off unless `shell_clip_panel` is on)
+
+Win+V is already taken in shell mode (rule 8); with the switch on the host answers it with its own clipboard history panel instead of
+Windows'. The panel never takes the foreground (the program the entry is pasted into keeps the keyboard), so the arrows, Enter, Esc
+and Delete have to come through the hook while it is open: `Shared::clip_open` (a lease the interface renews at every beat, 1 s, so a
+stalled interface lets go by itself; written by the interface thread only) makes the callback take Up, Down, Home, End, PageUp,
+PageDown, Enter, Esc and Delete, and post them as `Posted::ClipKey`. Only with no Ctrl, Shift, Alt or Windows key held, never an injected
+event, never while the heartbeat is stale; a release is swallowed because its press was, also after the panel closed. Every other key,
+letters and digits included, passes: typing to filter is NOT in this slice (turning a key code into a character inside the hook is not
+safe). The paste's `SendInput` (Ctrl+V) is in `rf_win::cliphist::paste`, outside the layer, so the layer's one `SendInput` stays the
+mask key's. A key typed into the program in front with no Ctrl, Alt or Windows key held also closes the panel (posted as
+`ClipKey::Esc`; the key itself passes): otherwise the next Enter would paste an entry into the line being written. Tests: `clip_*`,
+`letters_and_digits_pass_while_the_panel_is_open` and `shortcuts_and_modifier_keys_leave_the_panel_open` in `layer.rs`.
 
 ## Known limits
 

@@ -122,14 +122,6 @@ impl ChosenColumns {
             c.width = width.clamp(MIN_WIDTH, MAX_WIDTH);
         }
     }
-
-    /// Moves a column to a new place (the others close up).
-    pub fn move_to(&mut self, from: usize, to: usize) {
-        if from < self.cols.len() && to < self.cols.len() && from != to {
-            let c = self.cols.remove(from);
-            self.cols.insert(to, c);
-        }
-    }
 }
 
 /// How many of the columns, taken in order, fit into `room` pixels (a column is shown whole or not at all).
@@ -264,12 +256,14 @@ impl PropCell {
 pub fn sort_order(entries: &[Entry], values: &[PropValue], spec: &SortSpec) -> Vec<u32> {
     let empty = PropValue::Empty;
     let mut idx: Vec<u32> = (0..entries.len() as u32).collect();
+    // (a property is never the name: see `set_folders_first_by_name_only`)
+    let mixed = crate::sort::folders_first_by_name_only();
     idx.sort_unstable_by(|&x, &y| {
         let (a, b) = (&entries[x as usize], &entries[y as usize]);
-        if spec.dirs_first && a.is_dir() != b.is_dir() {
+        if spec.dirs_first && !mixed && a.is_dir() != b.is_dir() {
             return if a.is_dir() { Ordering::Less } else { Ordering::Greater };
         }
-        if spec.files_first && a.is_dir() != b.is_dir() {
+        if spec.files_first && !mixed && a.is_dir() != b.is_dir() {
             return if a.is_dir() { Ordering::Greater } else { Ordering::Less };
         }
         let (va, vb) = (values.get(x as usize).unwrap_or(&empty), values.get(y as usize).unwrap_or(&empty));
@@ -297,7 +291,8 @@ pub fn group_keys(cells: &[PropCell], kind: PropKind, month_name: &dyn Fn(u32) -
         return cells
             .iter()
             .map(|c| match &c.value {
-                PropValue::Int(ms) if *ms > 0 => match chrono::Local.timestamp_millis_opt(*ms).single() {
+                // Only 0 is "no time": a negative one is a real date before 1970 (issue 2615).
+                PropValue::Int(ms) if *ms != 0 => match chrono::Local.timestamp_millis_opt(*ms).single() {
                     Some(t) => {
                         let (y, m) = (t.year().clamp(0, 9999) as u32, t.month());
                         ((10_000 - y) * 12 + (12 - m), format!("{} {y}", month_name(m)))
@@ -535,7 +530,7 @@ pub fn category_of_ext(ext: &str) -> Option<Category> {
         Some(Category::Pictures)
     } else if is(&["mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "ape", "alac"]) {
         Some(Category::Music)
-    } else if is(&["mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "ts", "mts", "m2ts", "mpg", "mpeg", "3gp", "flv"]) {
+    } else if is(&["mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "ts", "mts", "m2ts", "mpg", "mpeg", "3gp", "flv", "mxf", "m2v", "vob"]) {
         Some(Category::Video)
     } else if is(&["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf"]) {
         Some(Category::Documents)
@@ -624,6 +619,10 @@ mod tests {
     fn a_folder_is_of_the_kind_most_of_its_files_are() {
         assert_eq!(category_of_ext("JPG"), Some(Category::Pictures));
         assert_eq!(category_of_ext("ts"), Some(Category::Video));
+        // the player opens these too, so their folder offers the video properties (issue 2852)
+        assert_eq!(category_of_ext("mxf"), Some(Category::Video));
+        assert_eq!(category_of_ext("M2V"), Some(Category::Video));
+        assert_eq!(category_of_ext("vob"), Some(Category::Video));
         assert_eq!(category_of_ext("txt"), None);
         let photos = [Some("jpg"), Some("jpg"), Some("png"), None, Some("txt")];
         assert_eq!(dominant_category(photos), Some(Category::Pictures));
@@ -660,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn columns_are_capped_toggled_and_moved() {
+    fn columns_are_capped_and_toggled() {
         let mut c = ChosenColumns::default();
         for i in 0..MAX_COLUMNS + 3 {
             c.toggle(&format!("System.Test.P{i}"), 100);
@@ -670,8 +669,6 @@ mod tests {
         assert_eq!(c.len(), MAX_COLUMNS - 1);
         assert!(c.toggle("System.Test.New", 5), "room again");
         assert_eq!(c.get(c.len() - 1).unwrap().width, MIN_WIDTH, "a width is kept in range");
-        c.move_to(0, 2);
-        assert_eq!(c.get(2).unwrap().name, "System.Test.P1");
         c.set_width(0, 5000);
         assert_eq!(c.get(0).unwrap().width, MAX_WIDTH);
         assert!(!c.toggle("bad name", 100));
@@ -771,12 +768,18 @@ mod tests {
             cell("b", PropValue::Int(ms(2026, 1, 9))),
             cell("c", PropValue::Int(ms(2024, 3, 28))),
             cell("", PropValue::Empty),
+            // before 1970 is a real date too (issue 2615), not "no date"
+            cell("d", PropValue::Int(ms(1965, 6, 15))),
+            cell("e", PropValue::Int(0)),
         ];
         let g = group_keys(&cells, PropKind::DateTime, &|m| format!("M{m}"));
         assert_eq!(g[0], g[2]);
         assert_eq!(g[0].1, "M3 2024");
         assert!(g[1].0 < g[0].0, "2026 before 2024");
         assert_eq!(g[3].0, u32::MAX);
+        assert_eq!(g[4].1, "M6 1965");
+        assert!(g[4].0 > g[0].0, "1965 after 2024, newest first");
+        assert_eq!(g[5].0, u32::MAX, "0 is still no date");
     }
 
     #[test]

@@ -23,3 +23,13 @@ crc32fast.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
+# the document previews (docs), shared with rf-win
+zip.workspace = true
+roxmltree = "0.20"
+encoding_rs = "0.8"
+# SFTP (sftp.rs, issue 1379): the Windows build's own, pure Rust; the same crates and features as rf-win
+russh = { version = "0.66", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = "4"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
+# the recursive search's walk (search.rs), as in rf-win
+rayon.workspace = true

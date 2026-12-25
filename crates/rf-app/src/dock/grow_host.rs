@@ -92,7 +92,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::grow::{self, Again, Arrival, Corner, FRect, Frame, Phase, Resize, Run, Shrink, Spec, Stays};
 use rf_win::dock::grow_panels;
 use rf_win::dock::hit;
@@ -193,11 +193,18 @@ struct Grow {
     resize_end: Option<Task<()>>,
 }
 
-/// Whether a panel's glass goes to a new size on a spring while it stands. The notifications' does (its list gets shorter and longer
-/// under the user's eyes); the control centre moves its own parts on springs inside a window that is placed at once, and the others
-/// do not change their size.
+/// These panels change height while open: animate their glass on a spring inside a still window instead of resizing the HWND per tick (issue 3295).
 fn resizes_on_a_spring(id: PanelId) -> bool {
-    id == super::panel::NOTIFICATIONS
+    id == super::panel::NOTIFICATIONS || id == PanelId::CONTROL_CENTRE
+}
+
+/// Reserve clipped transparent headroom above the Control Centre so opening a detail (including spring overshoot) avoids a Win32 window resize (issue 3295).
+fn window_with_headroom(id: PanelId, grown: Rect, scale: f32, work_top: i32) -> Rect {
+    if id != PanelId::CONTROL_CENTRE {
+        return grown;
+    }
+    let room = layout::px(super::cc_model::detail_height(super::cc_model::DETAIL_USABLE_ROWS) + super::cc_model::GAP + 12.0, scale);
+    Rect::new(grown.left, (grown.top - room).max(work_top), grown.right, grown.bottom)
 }
 
 #[derive(Default)]
@@ -249,7 +256,7 @@ impl Push {
         let glass = || {
             rf_win::glass::set_options(
                 self.hwnd,
-                GlassOptions { dark: self.dark, radius_px: Some(self.radius), cut_corners: true, shape: Some(self.shape), shadow: None },
+                GlassOptions { dark: self.dark, radius_px: Some(self.radius), cut_corners: true, shape: Some(self.shape), shadow: None, notch_ear: None },
             )
         };
         if self.growing {
@@ -342,6 +349,25 @@ pub fn fits(cfg: Cfg, island_glass: Rect, panel: Rect, scale: f32, cx: &App) -> 
     }
 }
 
+/// The width (logical px) the Start panel has before its grown glass would reach the next island, by the rule of [`fits`]: its tiles
+/// give way a little to stay inside it (`startpage::narrowed`, issue 5446). `None` where the panel does not grow out of the left
+/// island whatever its width (the setting is off, a dock at the side, Start in the middle) or no island stands to the right.
+pub fn start_room(cx: &App) -> Option<f32> {
+    config(PanelId::START, Kind::Left, cx)?;
+    if host::vertical(cx) || host::start_in_middle(cx) {
+        return None;
+    }
+    let (scale, _) = host::monitor_work(cx)?;
+    let left = host::visible_glass_rect(Kind::Left, cx)?.left;
+    let next = [Kind::Middle, Kind::Right]
+        .into_iter()
+        .filter_map(|k| host::visible_glass_rect(k, cx))
+        .filter(|r| r.width() > 0 && r.height() > 0 && r.left > left)
+        .map(|r| r.left)
+        .min()?;
+    Some((next - layout::px(rf_win::dock::panel::GAP, scale) - left) as f32 / scale)
+}
+
 /// The corner of its island a panel's growth is anchored by.
 fn cfg_corner(cfg: Cfg) -> Corner {
     match cfg.kind {
@@ -370,7 +396,7 @@ pub fn prepare(p: Prep, cx: &mut App) -> Option<Rect> {
     let grown = spec.grown;
     let extra = grown.bottom - p.panel.bottom;
     // (the Start panel is as wide as its glass; a narrow panel of the right island is lined up with the island's right edge in a glass as wide as the island)
-    let content = grow_panels::content_rect_in(grown, p.panel, Corner::from(p.side), p.id != super::panel::OVERFLOW);
+    let content = super::panel::grown_content(p.id, grown, p.panel, p.side);
     let mon = host::active(cx);
     // (the pinned apps that are not running stand at the left island's right end: the field stops before them, so they stay usable)
     let pins_room = host::left_island_on(mon, cx).map_or(0.0, |l| super::left::pins_extra(l.read(cx).pins()));
@@ -380,6 +406,8 @@ pub fn prepare(p: Prep, cx: &mut App) -> Option<Rect> {
     let head = (p.cfg.stays == Stays::RowAndField).then(|| grow_head::layout_with_field(p.island_glass, p.panel, grown, unit, p.scale, pins_room, field_units));
     let animate = crate::settings::animations();
     let now = backdrop::now_ms();
+    let work_top = host::monitor_work(cx).map_or(grown.top, |(_, w)| w.top);
+    let base_window = window_with_headroom(p.id, grown, p.scale, work_top);
     if let Some(g) = grow_mut(cx)
         && g.id == p.id
     {
@@ -399,20 +427,27 @@ pub fn prepare(p: Prep, cx: &mut App) -> Option<Rect> {
         // A standing panel whose size changed: the glass goes there on a spring, in a window that holds it all the way (see `Resize`).
         // The same size asked again while it is under way (the island's layout looked at again) changes nothing.
         let mut resize_for = None;
+        let held = |need: Rect, prev: Rect| {
+            if p.id == PanelId::CONTROL_CENTRE {
+                Rect::new(need.left, prev.top.min(need.top), need.right, need.bottom)
+            } else {
+                need
+            }
+        };
         if animate && standing && resizes_on_a_spring(p.id) {
             if grown != was {
                 let r = Resize::start(glass_now, vel_now, grown, now);
-                g.window = Resize::window(glass_now, grown);
+                g.window = held(Resize::window(glass_now, grown), g.window);
                 g.resize = Some(r);
                 resize_for = Some(r.remaining_ms(now));
                 log::info!("dock: grow resize: {}x{} -> {}x{} px on a spring, {} ms", was.width(), was.height(), grown.width(), grown.height(), r.remaining_ms(now));
             } else if g.resize.is_none() {
-                g.window = grown;
+                g.window = held(grown, g.window);
             }
         } else {
             g.resize = None;
             g.resize_end = None;
-            g.window = grown;
+            g.window = held(grown, g.window);
         }
         let window = g.window;
         if let Again::TurnedBack { from, remaining_ms } = g.run.reopen(now, animate) {
@@ -449,11 +484,11 @@ pub fn prepare(p: Prep, cx: &mut App) -> Option<Rect> {
         sent: None,
         arm: None,
         deadline: None,
-        window: grown,
+        window: base_window,
         resize: None,
         resize_end: None,
     })));
-    Some(grown)
+    Some(base_window)
 }
 
 /// One timer per change of size: when the spring has come to rest (and a little over) the glass is the new size, and the window, which

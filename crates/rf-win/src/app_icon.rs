@@ -26,7 +26,7 @@ pub fn candidates() -> Vec<PathBuf> {
 }
 
 /// Whether a shortcut's target is rustyfiles' program.
-fn points_at_us(target: &str) -> bool {
+pub(crate) fn points_at_us(target: &str) -> bool {
     Path::new(target).file_name().is_some_and(|n| n.eq_ignore_ascii_case("rustyfiles.exe"))
 }
 
@@ -58,10 +58,12 @@ pub fn apply_to(links: &[PathBuf], wanted: Option<&str>) -> usize {
     changed
 }
 
-/// [`apply_to`] the usual places ([`candidates`]), and the shell is told when anything changed (it keeps icons in its cache).
+/// [`apply_to`] the usual places ([`candidates`]) and our entry under "Open with" (issue 5789), and the shell is told when anything
+/// changed (it keeps icons in its cache). Returns how many shortcuts were changed.
 pub fn apply(wanted: Option<&str>) -> usize {
     let changed = apply_to(&candidates(), wanted);
-    if changed > 0 {
+    let entry = crate::default_fm::set_app_icon(wanted, crate::default_fm::CLASSES);
+    if changed > 0 || entry {
         unsafe {
             use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
             SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
@@ -118,8 +120,11 @@ pub fn apply_to_windows(wanted: Option<&str>) -> usize {
         unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
         let mut name = [0u16; 32];
         let n = unsafe { GetClassNameW(h, &mut name) };
-        // gpui's window class; the dock's and the desktop's windows are of it too and take the icon harmlessly
-        if pid == unsafe { GetCurrentProcessId() } && String::from_utf16_lossy(&name[..n.max(0) as usize]) == "Zed::Window" {
+        // gpui's window class; the dock's and the desktop's windows are of it too and take the icon harmlessly. rf-gpui names it
+        // "GPUI::Window"; the old fork's "Zed::Window" stayed here, so no window was found and the setting changed only the shortcuts
+        // (Discord, 2026-12-20: "App icon fails to change")
+        let class = String::from_utf16_lossy(&name[..n.max(0) as usize]);
+        if pid == unsafe { GetCurrentProcessId() } && (class == "GPUI::Window" || class == "Zed::Window") {
             out.push(h.0 as isize);
         }
         BOOL(1)

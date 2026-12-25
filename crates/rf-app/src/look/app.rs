@@ -2,11 +2,14 @@
 //! rustyfiles'tan iletiler (`ipc::Msg`) ve isteğe bağlı sistem geneli klavye kancasıyla çalışır.
 //! rustyfiles'ın `settings.toml`'undan yalnız dil ve temayı okur, hiç yazmaz.
 
-use gpui_kit::*;
+use crate::settings::SettingsExt as _;
+#[cfg(target_os = "linux")]
+use crate::gpui_platform_windows;
+use gpui::*;
 
 use super::config::LookSettings;
 use super::ipc::{Msg, ToApp, app_name};
-use super::{LookManager, ShowOpts};
+use super::{LookManager, ShowOpts, ToggleAction};
 
 /// Açılış argümanları: `--msg <ileti>` (rustyfiles), `--look <yol> [top,pin]` (komut satırı),
 /// `--background` (Windows'la başlama, ön ısıtma).
@@ -41,6 +44,17 @@ pub(crate) fn step(forward: bool) {
     });
 }
 
+/// Delete (Shift+Delete: `permanently`) on the shown file: rustyfiles deletes it from the list the preview was opened from, asking
+/// its own question, and answers with `Msg::AfterDelete`. Nothing is deleted here: the list holds the file and knows the user's
+/// way of deleting (the Recycle Bin, Total Commander's question). The window that asks may come in front of this one, so this
+/// process lets it take the foreground.
+pub(crate) fn delete(path: std::path::PathBuf, permanently: bool) {
+    rf_win::look::win::allow_any_foreground();
+    std::thread::spawn(move || {
+        let _ = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &ToApp::Delete(path, permanently).encode());
+    });
+}
+
 /// Ayarlar sayfasını rustyfiles'ta açar (çalışmıyorsa başlatır).
 fn open_settings() {
     std::thread::spawn(|| {
@@ -48,7 +62,7 @@ fn open_settings() {
             return;
         }
         if let Ok(me) = std::env::current_exe() {
-            let _ = std::process::Command::new(me.with_file_name("rustyfiles.exe")).arg("--settings=directlook").spawn();
+            let _ = std::process::Command::new(me.with_file_name("rustyfiles.exe")).arg("--settings=preview/directlook").spawn();
         }
     });
 }
@@ -127,14 +141,13 @@ fn sync_tray(cx: &App) {
 fn handle(msg: Msg, cx: &mut App) {
     match msg {
         Msg::Show(p, o) => LookManager::show(p, o, cx),
-        Msg::Toggle(p) => {
-            if LookManager::is_visible(cx) {
-                LookManager::close(cx);
-            } else {
+        Msg::Toggle(p) => match LookManager::toggle_action_for(cx) {
+            ToggleAction::Close => LookManager::close(cx),
+            ToggleAction::Open | ToggleAction::Raise => {
                 super::system::app_source(cx);
                 super::system::show_filtered(p, ShowOpts::default(), cx);
             }
-        }
+        },
         Msg::Follow(p) => {
             if LookManager::is_visible(cx) {
                 LookManager::switch(p, cx);
@@ -146,13 +159,16 @@ fn handle(msg: Msg, cx: &mut App) {
             LookManager::compare(a, b, cx);
         }
         Msg::Close => LookManager::close(cx),
+        Msg::AfterDelete(Some(p)) => LookManager::show_after_delete(p, cx),
+        Msg::AfterDelete(None) => LookManager::close(cx),
         Msg::Reload => {
             cx.set_global(LookSettings::load());
             // rustyfiles' settings too: language, theme, and whether it has a tray icon
             let settings = crate::settings::Settings::load();
-            let explorer_theme_changed = cx.global::<crate::settings::Settings>().windows_file_explorer_theme != settings.windows_file_explorer_theme;
+            let changed = crate::settings::window_theme_changed(cx.global::<crate::settings::Settings>(), &settings);
             cx.set_global(settings);
-            if explorer_theme_changed {
+            if changed {
+                crate::settings::apply_window_theme(cx);
                 cx.refresh_windows();
             }
             sync_tray(cx);
@@ -195,11 +211,15 @@ fn parent_of(args: &[String]) -> Option<u32> {
     args.get(at + 1)?.parse().ok()
 }
 
-/// directlook.exe
+/// The first argument of rustyfiles.exe that runs DirectLook in it (rf-launcher's directlook.exe passes it on).
+pub const DISPATCH_ARG: &str = "--directlook";
+
+/// DirectLook: `rustyfiles.exe --directlook ...` (see [`DISPATCH_ARG`]).
 pub fn main() {
     // (not in the installation folder: see `rf_win::ownfolder`)
     rf_win::ownfolder::leave();
     crate::install_panic_log();
+    rf_win::fp_guard::install();
     rf_win::shell::suppress_critical_error_dialogs();
     rf_win::thumbs::keep_gdiplus_alive();
     // Into rustyfiles.log too, as the app's own lines (the file takes lines from several processes). WHY (issue 660): DirectLook has no
@@ -210,7 +230,9 @@ pub fn main() {
         .init();
     crate::background::DIRECTLOOK_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
 
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+    // (the tray icon is DirectLook's own: resource 2 of rustyfiles.exe, see rustyfiles.rc)
+    rf_win::tray::set_icon_resource(2);
+    let raw: Vec<String> = std::env::args().skip(1).skip_while(|a| a == DISPATCH_ARG).collect();
     let first = parse_args(&raw.iter().map(String::as_str).collect::<Vec<_>>());
     let _instance = match rf_win::single_instance::acquire_app(&app_name(), &first.encode()) {
         rf_win::single_instance::Role::Forwarded => return,
@@ -235,19 +257,35 @@ pub fn main() {
     // (DirectLook opens on the card: the fast start is for the file manager's own window only, see `fast_start::before_app`)
     crate::fast_start::before_app(false);
     gpui_platform_windows::hybrid::set_mode(crate::settings::start_renderer_mode(false));
-    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
-        rf_win::shell::mark_ui_thread();
-        gpui_kit::init(cx);
+    crate::run_ui(rf_ui::Interface::Viewer, move |cx| {
         // rustyfiles'ın ayarları: yalnız dil, tema, tarih biçimi için okunur, asla yazılmaz
         cx.set_global(crate::settings::Settings::load());
         if !rf_win::encoding::user_locale_is_turkish() {
             rf_core::textload::set_locale_hint(None);
         }
-        crate::settings::apply_component_theme(cx);
+        crate::settings::apply_window_theme(cx);
+        crate::theme::follow_system_accent(cx);
         cx.set_global(LookSettings::load());
         sync_tray(cx);
         // önizleme penceresi kapanınca DirectLook çalışmayı sürdürür (arka planda bekler)
-        cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+        cx.set_quit_mode(QuitMode::Explicit);
+        // A drive that is about to be ejected: a preview of a file on it closes (issue 4225: Windows' event log named directlook.exe
+        // beside rustyfiles.exe as holding the disk; the file shown, its folder's watch and the working directory are handles on it).
+        // The working directory is left by `rf_win::removal` itself.
+        {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<(char, std::sync::mpsc::Sender<()>)>();
+            rf_win::removal::start(move |letter, ack| {
+                let _ = tx.unbounded_send((letter, ack));
+            });
+            cx.spawn(async move |cx| {
+                use futures::StreamExt;
+                while let Some((letter, ack)) = rx.next().await {
+                    cx.update(|cx| LookManager::release_drive(letter, cx));
+                    let _ = ack.send(());
+                }
+            })
+            .detach();
+        }
         cx.on_window_closed(|cx, _| {
             if !LookManager::is_visible(cx) {
                 let stays = cx.global::<LookSettings>().stays_alone();

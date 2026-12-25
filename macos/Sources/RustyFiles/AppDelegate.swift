@@ -122,6 +122,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if parts.count > 1 { CommandPalette.demoType(parts[1]) }
             }
         }
+        // RF_DEMO_HYPERSEARCH=<text> (development): HyperSearch open, typed into
+        if let text = ProcessInfo.processInfo.environment["RF_DEMO_HYPERSEARCH"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                HyperSearch.show()
+                HyperSearch.demoType(text)
+            }
+        }
         if ProcessInfo.processInfo.environment["RF_DEMO_STATUS"] != nil {
             StatusCenter.demo()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
@@ -145,7 +152,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let wc = openWindow(at: home)
                 wc.openSettings(nil)
                 let page = env.split(separator: ":").dropFirst().first.map(String.init) ?? ""
-                if let p = SettingsPage.allCases.first(where: { "\($0)" == page }) { wc.showSettingsPage(p) }
+                if let p = SettingsPage.allCases.first(where: { "\($0)" == page }) {
+                    wc.showSettingsPage(p)
+                } else if let c = SettingsCategory.allCases.first(where: { "\($0)" == page }) {
+                    wc.list.settingsView?.show(category: c)
+                }
             } else if env == "downloads" {
                 // RF_START=downloads: HyperDownload's page
                 openWindow(at: BrowserTab.downloadsURL)
@@ -180,7 +191,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let main = self?.controllers.first?.window
             // RF_SNAPSHOT_POPOVER: the popover open over the window instead
             let popover = ProcessInfo.processInfo.environment["RF_SNAPSHOT_POPOVER"] != nil ? NSApp.windows.first { $0.className.contains("Popover") && $0.isVisible } : nil
-            let shown = popover ?? main?.attachedSheet ?? main?.childWindows?.last ?? main
+            // HyperSearch is a window of its own, drawn when it is open
+            let shown = popover ?? HyperSearch.window ?? main?.attachedSheet ?? main?.childWindows?.last ?? main
             guard let view = shown?.contentView?.superview,
                 let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
             else { exit(1) }
@@ -263,19 +275,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
             let asFolder = isDir.boolValue || (isArchive(path: url.path) && AppSettings.archivesAsFolders)
-            guard asFolder else {
-                openWindow(at: url.deletingLastPathComponent(), selecting: url.lastPathComponent)
-                continue
-            }
+            // A revealed file shows its parent folder with the file selected. It follows the same
+            // window setting as a folder instead of always opening a new window (issue 4587).
+            let shown = asFolder ? url : url.deletingLastPathComponent()
+            let selecting: String? = asFolder ? nil : url.lastPathComponent
             if let t = target {
-                t.openTab(url, activate: true)
+                t.openTab(shown, activate: true, selecting: selecting)
             } else if !AppSettings.externalInNewWindow, let front = frontController {
                 // General › Folders opened from other apps open in a new window; off: a tab
-                front.openTab(url, activate: true)
+                front.openTab(shown, activate: true, selecting: selecting)
                 front.window?.makeKeyAndOrderFront(nil)
                 target = front
             } else {
-                target = openWindow(at: url)
+                target = openWindow(at: shown, selecting: selecting)
             }
         }
     }
@@ -325,6 +337,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         controllers.append(wc)
         return wc
+    }
+
+    /// Combines all open browser windows' tabs into the active window (Finder's Window › Merge All Windows).
+    @objc func mergeAllBrowserWindows(_ sender: Any?) {
+        guard controllers.count > 1,
+            let target = controllers.first(where: { $0.window?.isKeyWindow == true }) ?? controllers.first
+        else { return }
+        let others = controllers.filter { $0 !== target }
+        for other in others {
+            for url in other.tabURLs { target.openTab(url, activate: false) }
+            other.window?.close()
+        }
+        target.window?.makeKeyAndOrderFront(nil)
     }
 
     @objc func newWindow(_ sender: Any?) {

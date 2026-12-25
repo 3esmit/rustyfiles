@@ -8,7 +8,7 @@
 //! of every glass's picture of the screen (it lies on the bar's glass, which must not see it). Opened when the bar is out, closed when
 //! it starts to go, when the decorations are off or out of season. Nothing moves in it: it is drawn once when it opens.
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::layout::Rect;
 
 use super::host::{self, MonId};
@@ -44,7 +44,10 @@ struct StripView {
 }
 
 impl Render for StripView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // (an island places its clicks, its magnification and its region from its left edge: it is not mirrored for a right-to-left
+        // language, as a dock reads the same both ways; `i18n::set`)
+        window.keep_left_to_right(true);
         div().size_full().child(crate::seasonal::snow_strip(self.dark))
     }
 }

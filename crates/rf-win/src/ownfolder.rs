@@ -63,12 +63,30 @@ pub fn must_leave(exe: &Path, cwd: &Path) -> bool {
 /// `::{…}`) and addresses (`ftp://…`) do not. Anything else counts as needing it, an option's value too (`--select=notes.txt`,
 /// `/select,notes.txt`): keeping the directory is what every version did, so a doubt changes nothing. Pure.
 pub fn needs_the_folder(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        let a = a.trim().trim_matches('"');
+    let mut args = args.iter().map(|a| a.trim().trim_matches('"'));
+    while let Some(a) = args.next() {
+        // our own option and its process number: rustyfiles starts DirectLook with `--parent <pid>`, and that number is no path (issue 4225:
+        // it kept DirectLook in whatever folder it was started in, a disk's root included, and a disk with a process standing in it
+        // cannot be ejected)
+        if a == "--parent" {
+            args.next();
+            continue;
+        }
         let whole = Path::new(a).is_absolute() || a.starts_with(r"\\") || a.starts_with("::") || a.contains("://") || a.to_ascii_lowercase().starts_with("shell:");
         let bare_option = a.starts_with("--") && !a.contains('=');
-        !(a.is_empty() || whole || bare_option)
-    })
+        if !(a.is_empty() || whole || bare_option || is_bare_drive(a)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `I:` and nothing more: a drive without a folder (issue 4225: `rustyfiles.exe "I:"`). Windows would read it as the drive's own
+/// current directory, but the program opens the drive's root for it (tried with the working directory in a folder of the drive), so
+/// nothing here needs the folder the process stands in.
+fn is_bare_drive(a: &str) -> bool {
+    let b = a.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
 /// Called first thing by every program of rustyfiles: leaves the installation folder when the process was started in it, and any
@@ -90,6 +108,21 @@ pub fn leave() -> Option<PathBuf> {
         return None;
     }
     std::env::set_current_dir(&to).ok().map(|()| to)
+}
+
+/// A drive is about to be ejected: when this process's working directory is on it, the process leaves it (issue 4225). Whoever
+/// started rustyfiles chose that directory, and `.` or a relative path keeps it for good ([`needs_the_folder`]); a process standing
+/// in a folder of a disk is a handle on it that no window of ours shows. Returns whether it moved.
+pub fn leave_drive(letter: char) -> bool {
+    let Ok(cwd) = std::env::current_dir() else { return false };
+    let s = cwd.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let mut c = s.chars();
+    if !matches!((c.next(), c.next()), (Some(l), Some(':')) if l.eq_ignore_ascii_case(&letter)) {
+        return false;
+    }
+    let to = neutral(std::env::var_os("USERPROFILE").map(PathBuf::from).filter(|p| p.is_dir()), std::env::temp_dir());
+    std::env::set_current_dir(&to).is_ok()
 }
 
 #[cfg(test)]
@@ -153,6 +186,35 @@ mod tests {
         assert!(needs(&["--select=notes.txt"]));
         assert!(needs(&["/select,notes.txt"]));
         assert!(needs(&[r"N:\", "."]));
+    }
+
+    /// Issue 4225: the Event Log named rustyfiles.exe ("I:") and directlook.exe (`--background --parent <pid>`) as the two programs that
+    /// stopped an eject. Neither argument is a path that needs the folder the process was started in.
+    #[test]
+    fn a_bare_drive_and_our_own_process_number_need_no_folder() {
+        let needs = |a: &[&str]| needs_the_folder(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(!needs(&["I:"]));
+        assert!(!needs(&[r#""i:""#]));
+        assert!(!needs(&["--background", "--parent", "26788"]));
+        assert!(needs(&["--msg", "x"]), "an option's other values still count");
+        assert!(!needs(&["--parent", "26788", "--background"]));
+        // the number belongs to the option only: a path after it still counts
+        assert!(needs(&["--parent", "26788", "notes.txt"]));
+        // more than the drive is something else
+        assert!(needs(&["I:notes.txt"]));
+        assert!(needs(&["I:."]));
+        assert!(!is_bare_drive("I"));
+        assert!(!is_bare_drive("1:"));
+        assert!(!is_bare_drive("I:\\"));
+    }
+
+    #[test]
+    fn a_process_not_standing_on_the_drive_stays_put() {
+        let here = std::env::current_dir().unwrap();
+        let on = here.to_string_lossy().chars().next().unwrap().to_ascii_uppercase();
+        let other = if on == 'Q' { 'R' } else { 'Q' };
+        assert!(!leave_drive(other));
+        assert_eq!(std::env::current_dir().unwrap(), here);
     }
 
     #[test]

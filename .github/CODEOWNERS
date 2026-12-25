@@ -1,2 +1,5 @@
 # Changes to the workflows and to this file are looked at by the owner.
 /.github/ @gelenmedya
+# The add-on and theme lists: what they name is downloaded and run or applied on users' PCs.
+/addons.json @gelenmedya
+/themes.json @gelenmedya

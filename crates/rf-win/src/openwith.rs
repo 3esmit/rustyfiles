@@ -31,30 +31,53 @@ use crate::ctxmenu::ShellIcon;
 #[derive(Debug, Clone)]
 pub struct App {
     pub name: String,
+    /// The handler identity Windows gives (`GetName`): the program path or the package id.
+    /// Two installed versions can share one display name (issue 3725) so rows are told
+    /// apart and opened by this and never by the display name alone.
+    pub id: String,
     pub icon_location: String,
     pub icon_index: i32,
     pub icon: Option<ShellIcon>,
 }
 
-/// The apps Windows offers for `ext` (".glb"): the recommended ones first, then the rest, each
-/// once, nameless rows left out. Call on a thread with COM (see the module note); it asks the
-/// shell twice (recommended, then all) and merges by name, keeping the first occurrence.
+/// The apps Windows offers for `ext` (".glb"): the recommended ones Explorer shows in its
+/// own Open with submenu and no others (issue 3725: asking for every handler flooded the
+/// submenu with apps Explorer keeps inside its chooser). A type with no recommended
+/// handler falls back to every handler so the submenu still lists apps there. Each
+/// handler stands once by its identity and nameless rows are left out. Call on a thread
+/// with COM (see the module note).
 pub fn handlers(ext: &str) -> Vec<App> {
     crate::shell::ensure_com();
     let mut out: Vec<App> = Vec::new();
-    for filter in [ASSOC_FILTER_RECOMMENDED, ASSOC_FILTER_NONE] {
-        for mut app in enumerate(ext, filter) {
-            if app.name.is_empty() {
-                continue;
-            }
-            if out.iter().any(|a| a.name == app.name) {
-                continue;
-            }
-            app.icon = app_icon(&app.icon_location, app.icon_index);
-            out.push(app);
+    for app in enumerate(ext, ASSOC_FILTER_RECOMMENDED) {
+        push_handler(&mut out, app);
+    }
+    if out.is_empty() {
+        for app in enumerate(ext, ASSOC_FILTER_NONE) {
+            push_handler(&mut out, app);
         }
     }
+    for app in &mut out {
+        app.icon = app_icon(&app.icon_location, app.icon_index);
+    }
     out
+}
+
+/// Adds one handler unless it has no name or its identity already stands in the list.
+/// Two versions of one program share a display name and differ by identity so both
+/// stand (issue 3725).
+fn push_handler(out: &mut Vec<App>, app: App) {
+    if app.name.is_empty() || out.iter().any(|a| a.id == app.id) {
+        return;
+    }
+    out.push(app);
+}
+
+/// A handler identity: `GetName` gives the program path or the package id. A handler
+/// that gives none is told by its display name as before.
+fn handler_id(h: &IAssocHandler, name: &str) -> String {
+    let id = handler_text(h, |h| unsafe { h.GetName() });
+    if id.is_empty() { name.to_string() } else { id }
 }
 
 fn enumerate(ext: &str, filter: windows::Win32::UI::Shell::ASSOC_FILTER) -> Vec<App> {
@@ -70,6 +93,7 @@ fn enumerate(ext: &str, filter: windows::Win32::UI::Shell::ASSOC_FILTER) -> Vec<
         }
         let Some(h) = h[0].take() else { break };
         let name = handler_text(&h, |h| unsafe { h.GetUIName() });
+        let id = handler_id(&h, &name);
         let mut location = windows::core::PWSTR::null();
         let mut index = 0i32;
         let icon_location = if unsafe { h.GetIconLocation(&mut location, &mut index) }.is_ok() {
@@ -77,7 +101,7 @@ fn enumerate(ext: &str, filter: windows::Win32::UI::Shell::ASSOC_FILTER) -> Vec<
         } else {
             String::new()
         };
-        out.push(App { name, icon_location, icon_index: index, icon: None });
+        out.push(App { name, id, icon_location, icon_index: index, icon: None });
     }
     out
 }
@@ -156,25 +180,26 @@ pub fn ext_for_items(items: &[PathBuf]) -> Option<String> {
     items.iter().all(|p| ext(p).as_ref() == Some(&first)).then_some(first)
 }
 
-/// Opens `items` with the handler named `name` for `ext`: re-enumerates the handlers on the
-/// calling thread (a shell STA, so the data object and the `Invoke` are on one apartment),
-/// finds the one by the name the menu showed, and invokes it with the items' data object, as
-/// Explorer invokes its "Open with" rows. Errors when no handler has that name any more.
+/// Opens `items` with the handler whose identity is `id` for `ext`: re-enumerates the
+/// handlers on the calling thread (a shell STA, so the data object and the `Invoke` are
+/// on one apartment), finds the one by the identity the menu row carried and invokes it
+/// with the items' data object, as Explorer invokes its "Open with" rows. Errors when no
+/// handler has that identity any more.
 ///
 /// The data object is the shell's own for the items (the one a folder's `GetUIObjectOf` gives,
 /// carrying `CF_HDROP` and the shell formats), via [`crate::ctxmenu::data_object_for`]: the
 /// same object the classic menu was built from, so what opens here is what Explorer's row
 /// opens. (The probe confirmed `Invoke` accepts it; earlier `E_INVALIDARG`s were the probe's
 /// forward-slash paths, which `SHParseDisplayName` rejects — selections here carry backslashes.)
-pub fn invoke(ext: &str, name: &str, items: &[PathBuf]) -> anyhow::Result<()> {
+pub fn invoke(ext: &str, id: &str, items: &[PathBuf]) -> anyhow::Result<()> {
     crate::shell::ensure_com();
-    let handler = find_handler(ext, name).ok_or_else(|| anyhow::anyhow!("no handler named {name:?} for {ext}"))?;
+    let handler = find_handler(ext, id).ok_or_else(|| anyhow::anyhow!("no handler {id:?} for {ext}"))?;
     let data = crate::ctxmenu::data_object_for(items)?;
     unsafe { handler.Invoke(Some(&data)) }?;
     Ok(())
 }
 
-fn find_handler(ext: &str, name: &str) -> Option<IAssocHandler> {
+fn find_handler(ext: &str, id: &str) -> Option<IAssocHandler> {
     for filter in [ASSOC_FILTER_RECOMMENDED, ASSOC_FILTER_NONE] {
         let Ok(en) = (unsafe { windows::Win32::UI::Shell::SHAssocEnumHandlers(&windows::core::HSTRING::from(ext), filter) }) else {
             continue;
@@ -186,7 +211,8 @@ fn find_handler(ext: &str, name: &str) -> Option<IAssocHandler> {
                 break;
             }
             let Some(h) = h[0].take() else { break };
-            if handler_text(&h, |h| unsafe { h.GetUIName() }) == name {
+            let name = handler_text(&h, |h| unsafe { h.GetUIName() });
+            if handler_id(&h, &name) == id {
                 return Some(h);
             }
         }
@@ -196,7 +222,7 @@ fn find_handler(ext: &str, name: &str) -> Option<IAssocHandler> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ext_for_items, package_icon_file, split_location};
+    use super::{ext_for_items, package_icon_file, push_handler, split_location, App};
     use std::path::PathBuf;
 
     #[test]
@@ -206,6 +232,17 @@ mod tests {
         assert_eq!(ext_for_items(&[PathBuf::from(r"C:\a\b.glb"), PathBuf::from(r"C:\a\c.mkv")]), None);
         assert_eq!(ext_for_items(&[PathBuf::from(r"C:\a\b")]), None);
         assert_eq!(ext_for_items(&[]), None);
+    }
+
+    #[test]
+    fn two_versions_with_one_display_name_both_stand() {
+        let app = |name: &str, id: &str| App { name: name.into(), id: id.into(), icon_location: String::new(), icon_index: 0, icon: None };
+        let mut out = Vec::new();
+        push_handler(&mut out, app("TouchDesigner", r"C:\TD2023\TouchDesigner.exe"));
+        push_handler(&mut out, app("TouchDesigner", r"C:\TD2025\TouchDesigner.exe"));
+        push_handler(&mut out, app("TouchDesigner", r"C:\TD2023\TouchDesigner.exe"));
+        push_handler(&mut out, app("", r"C:\x.exe"));
+        assert_eq!(out.len(), 2);
     }
 
     #[test]

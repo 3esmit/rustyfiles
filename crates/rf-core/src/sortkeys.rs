@@ -34,13 +34,15 @@ pub const SYNC_ALWAYS_HERE: u8 = 2;
 pub const SYNC_NONE: u8 = 3;
 
 /// The sync column's state of an entry: the same cases the column draws. Only an item of a cloud
-/// sync folder counts as available here. The listing marks those with the Cloud Files tag
-/// (`Entry::cloud`, issue 1719) and the online only and pinned attributes only ever sit on such
-/// an item, so a plain local item beside a sync folder gets no state.
+/// sync folder counts as available here, or as kept here on purpose. The listing marks those with
+/// the Cloud Files tag (`Entry::cloud`, issue 1719). The pinned attribute alone is not enough
+/// (issue 3437): Windows leaves it on files and folders that were once synced and are no longer
+/// connected to a sync folder, and showing "always on this device" for them reads as if the sync
+/// were alive. So a plain local item, and one that only carries the old attribute, gets no state.
 pub fn sync_rank(e: &Entry) -> u8 {
     if e.is_cloud_placeholder() {
         SYNC_ONLINE_ONLY
-    } else if e.attrs & ATTR_PINNED != 0 {
+    } else if e.cloud && e.attrs & ATTR_PINNED != 0 {
         SYNC_ALWAYS_HERE
     } else if e.cloud {
         SYNC_AVAILABLE
@@ -192,13 +194,25 @@ mod tests {
         Entry::new(name, EntryKind::File, 1, 1, 1, a)
     }
 
+    /// Issue 3437: a folder that was synced once and is no longer connected keeps the pinned attribute ("always keep on this device")
+    /// but has lost the Cloud Files tag; it has no sync state, not a state that looks like a live sync.
+    #[test]
+    fn a_pinned_attribute_without_the_cloud_tag_is_no_sync_state() {
+        let old = file("old", attrs::DIRECTORY | ATTR_PINNED);
+        assert_eq!(sync_rank(&old), SYNC_NONE);
+        let mut live = file("live", attrs::DIRECTORY | ATTR_PINNED);
+        live.cloud = true;
+        assert_eq!(sync_rank(&live), SYNC_ALWAYS_HERE);
+    }
+
     #[test]
     fn sync_states_follow_the_columns_three_cases_in_the_stated_order() {
         let online = file("a", attrs::OFFLINE);
         let recall = file("b", attrs::RECALL_ON_DATA_ACCESS);
         let mut here = file("c", attrs::ARCHIVE);
         here.cloud = true;
-        let pinned = file("d", attrs::ARCHIVE | ATTR_PINNED);
+        let mut pinned = file("d", attrs::ARCHIVE | ATTR_PINNED);
+        pinned.cloud = true;
         // a placeholder that is also pinned is still only online (the column draws the cloud first)
         let both = file("e", attrs::OFFLINE | ATTR_PINNED);
         // a plain local folder beside a sync folder has no sync state (issue 2613)

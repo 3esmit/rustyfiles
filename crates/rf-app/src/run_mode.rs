@@ -78,6 +78,9 @@ pub fn plan(to: Mode, now: &Facts, running_as_shell: bool) -> Plan {
         Mode::WithDock => (true, true, Some(true), Some(true), true, false),
         Mode::Shell => (true, true, Some(true), None, true, true),
     };
+    // (Linux: a start at sign-in opens a window there, as there is no tray icon to start beside yet, which no mode asks for; the
+    // switch is left to the user)
+    let start = start.filter(|_| !cfg!(target_os = "linux"));
     set(&mut p.default_fm, now.default_fm, fm);
     set(&mut p.catch_explorer, now.catch_explorer, catch);
     if let Some(bg) = bg {
@@ -126,6 +129,8 @@ mod tests {
     #[test]
     fn the_switches_make_one_mode_or_custom() {
         assert_eq!(mode_of(&Facts::default()), Some(Mode::Beside));
+        // (Linux: no mode turns the start at sign-in on, since it opens a window there)
+        assert_eq!(plan(Mode::Instead, &Facts::default(), false).start_with_windows, (!cfg!(target_os = "linux")).then_some(true));
         assert_eq!(mode_of(&facts(false, false, true, false, false)), Some(Mode::Beside), "running in the background alone is still beside");
         assert_eq!(mode_of(&facts(true, true, true, false, false)), Some(Mode::Instead));
         assert_eq!(mode_of(&facts(true, true, true, true, false)), Some(Mode::WithDock));
@@ -162,7 +167,8 @@ mod tests {
         let now = facts(true, true, true, false, false);
         assert_eq!(plan(Mode::Instead, &Facts { start_with_windows: true, ..now }, false), Plan::default());
         let p = plan(Mode::WithDock, &now, false);
-        assert_eq!(p, Plan { dock: Some(true), start_with_windows: Some(true), ..Plan::default() });
+        // (on Linux the sign-in start is not part of a mode: `plan` leaves it to its own switch)
+        assert_eq!(p, Plan { dock: Some(true), start_with_windows: (!cfg!(target_os = "linux")).then_some(true), ..Plan::default() });
         // going back beside leaves the background and the start alone
         let p = plan(Mode::Beside, &now, false);
         assert_eq!((p.background, p.start_with_windows), (None, None));

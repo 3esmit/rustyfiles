@@ -74,7 +74,7 @@ pub fn info_for_totals(path: &Path) -> std::io::Result<Info> {
     Ok(Info {
         is_dir,
         size: if is_dir { 0 } else { m.len() },
-        size_on_disk: if is_dir { None } else { size_on_disk(path) },
+        size_on_disk: if is_dir { None } else { size_on_disk(path, m.len()) },
         created_ms: ms(m.created()),
         modified_ms: ms(m.modified()),
         accessed_ms: ms(m.accessed()),
@@ -84,16 +84,21 @@ pub fn info_for_totals(path: &Path) -> std::io::Result<Info> {
     })
 }
 
-/// Bytes the file occupies: compressed size rounded up to whole clusters.
-pub fn size_on_disk(path: &Path) -> Option<u64> {
-    let raw = held_bytes(path)?;
+/// Bytes the file of `size` bytes occupies: compressed size rounded up to whole clusters (its plain size on a router's share, which
+/// is not asked for the compressed one).
+pub fn size_on_disk(path: &Path, size: u64) -> Option<u64> {
+    let raw = if crate::netprobe::on_router_share(path) { size } else { held_bytes(path)? };
     let cluster = cluster_size(path).unwrap_or(4096).max(1);
     Some(raw.div_ceil(cluster) * cluster)
 }
 
 /// What the file system holds of the file's data: less than its size for an NTFS-compressed or
-/// sparse file, its size for any other.
+/// sparse file, its size for any other. `None` when it can't be told, and always on a share of this PC's router: the question can
+/// take a router down (see netprobe's "router shares"), and the caller has the file's plain size.
 pub fn held_bytes(path: &Path) -> Option<u64> {
+    if crate::netprobe::on_router_share(path) {
+        return None;
+    }
     let w = wide(path);
     let mut high = 0u32;
     let low = unsafe { GetCompressedFileSizeW(PCWSTR(w.as_ptr()), Some(&mut high)) };

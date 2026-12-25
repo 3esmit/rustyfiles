@@ -107,8 +107,25 @@ pub fn pictures_to_pdfs(sources: &[PathBuf], options: &PictureOptions, cancel: &
     out
 }
 
-/// The most pixels wide a page is rendered, whatever the dots an inch asked for (Windows' engine's own limit is the same).
-const MAX_PAGE_WIDTH: u32 = crate::look::pdf::MAX_WIDTH;
+/// The most pixels wide a page is rendered for a picture, whatever the dots an inch asked for.
+const MAX_PAGE_WIDTH: u32 = crate::look::pdf::MAX_EXPORT_WIDTH;
+
+/// The most pixels in all one page picture has (100 million: 400 MB as RGBA while it is made). A bigger page or dpi is drawn smaller.
+const MAX_PAGE_PIXELS: u64 = 100_000_000;
+
+/// How wide a page of `w_dip` x `h_dip` (device-independent pixels, 96 to the inch) is drawn at `dpi` dots an inch: the size the dots
+/// ask for, brought down to [`MAX_PAGE_WIDTH`] and then until the picture has no more than [`MAX_PAGE_PIXELS`] pixels, so that a
+/// request for more than the machine can hold gives the biggest picture it can instead of none (issue 3407). Pure.
+fn page_width_for(w_dip: f32, h_dip: f32, dpi: u32) -> u32 {
+    let scale = dpi as f32 / 96.0;
+    let mut width = (w_dip * scale).round().clamp(16.0, MAX_PAGE_WIDTH as f32);
+    let height = (h_dip * (width / w_dip.max(1.0))).max(1.0);
+    let pixels = f64::from(width) * f64::from(height);
+    if pixels > MAX_PAGE_PIXELS as f64 {
+        width = (f64::from(width) * (MAX_PAGE_PIXELS as f64 / pixels).sqrt()).floor() as f32;
+    }
+    width.max(16.0) as u32
+}
 
 /// What became of one PDF turned into pictures.
 pub struct PagesOutcome {
@@ -150,9 +167,9 @@ pub fn pdf_pages(
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let (w_dip, _) = pdf.page_size(i)?;
-                let width = ((w_dip / 96.0 * dpi as f32).round() as u32).clamp(16, MAX_PAGE_WIDTH);
-                let page = pdf.render(i, width)?;
+                let (w_dip, h_dip) = pdf.page_size(i)?;
+                let width = page_width_for(w_dip, h_dip, dpi);
+                let page = pdf.render_up_to(i, width, MAX_PAGE_WIDTH)?;
                 let mut rgba = page.data;
                 for px in rgba.chunks_exact_mut(4) {
                     px.swap(0, 2);
@@ -217,6 +234,40 @@ mod tests {
         std::fs::write(&bad, b"%PDF-1.4 broken").unwrap();
         let out = pdf_pages(&[bad, pdf_path], PictureFormat::Jpeg, &PictureOptions::default(), 72, &AtomicBool::new(false), &|_, _, _| {});
         assert!(out[0].result.is_err() && out[1].result.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue 3407: 600 dpi gives an A4 page its 4961 px, not the 4096 the screen's renderer stops at; what is more than a picture may
+    /// hold is brought down to a size that fits, not to nothing.
+    #[test]
+    fn the_width_of_a_page_picture_follows_the_dots_within_a_budget() {
+        // A4 is 793.7 x 1122.5 device-independent pixels
+        let (w, h) = (793.7_f32, 1122.5_f32);
+        assert_eq!(page_width_for(w, h, 96), 794);
+        assert_eq!(page_width_for(w, h, 150), 1240);
+        assert_eq!(page_width_for(w, h, 300), 2480);
+        assert_eq!(page_width_for(w, h, 600), 4961, "issue 3407: cut at 4096 before");
+        // A4 at 1200 dpi would be 139 million pixels: drawn smaller, within the budget
+        let big = page_width_for(w, h, 1200);
+        assert!(big < 9921 && big > 4961, "{big}");
+        assert!(f64::from(big) * f64::from(big) * f64::from(h) / f64::from(w) <= MAX_PAGE_PIXELS as f64);
+        // a page as wide as a poster is held to the widest picture
+        assert!(page_width_for(8000.0, 100.0, 1200) <= MAX_PAGE_WIDTH);
+        // a tiny page or dpi is never narrower than 16
+        assert_eq!(page_width_for(10.0, 10.0, 36), 16);
+    }
+
+    /// The same through Windows' engine: a PDF page exported at 600 dpi is more than 4096 px wide.
+    #[test]
+    fn a_page_exported_at_600_dpi_is_wider_than_the_screens_limit() {
+        let dir = temp("pdf600");
+        let md_path = dir.join("page.md");
+        std::fs::write(&md_path, "# Fine lines\n\nSmall labels on a technical drawing.\n").unwrap();
+        let made = rf_convert::convert_document_file(&md_path, rf_convert::DocFormat::Pdf).unwrap();
+        let out = pdf_pages(&[made.files[0].clone()], PictureFormat::Png, &PictureOptions::default(), 600, &AtomicBool::new(false), &|_, _, _| {});
+        let files = out[0].result.as_ref().unwrap();
+        let first = image::open(&files[0]).unwrap();
+        assert!(first.width() > crate::look::pdf::MAX_WIDTH && (4955..=4967).contains(&first.width()), "{} px wide", first.width());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

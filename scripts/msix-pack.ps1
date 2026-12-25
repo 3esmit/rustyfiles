@@ -1,6 +1,10 @@
 # Packs the Microsoft Store edition (MSIX) from a folder of release files (notes/design/2026-12-08-store-edition.md).
 #
-#   scripts\msix-pack.ps1 -Files publish -Version 1.1.6 -Arch x64 -Out rustyfiles-x64.msix
+#   scripts\msix-pack.ps1 -Files publish -Version 1.1.6 -Arch x64 -Out rustyfiles-x64.msix -Open target\release\rustyfiles-open.exe
+#
+# -Open is the Store edition's launcher (cargo build --release -p rf-launcher --bin rustyfiles-open): the app copies it out of the
+# package and gives Windows its path, so an uninstall that runs none of our code still gets undone
+# (notes/design/2026-12-16-store-uninstall-safety.md). The package is refused without it.
 #
 # The package is not signed: the Store signs what is uploaded to it. For a trial on this PC, -Stage leaves the unpacked layout
 # for `Add-AppxPackage -Register <stage>\AppxManifest.xml` (needs Windows' Developer Mode), or sign the .msix with a test
@@ -14,7 +18,8 @@ param(
     [string]$Name = 'GelenMedya.rustyfiles',
     [string]$Publisher = 'CN=DB74A1A4-2231-4AE9-B7B8-219A71D703EF',
     [string]$PublisherDisplay = 'Gelen Medya',
-    [string]$Stage = ''
+    [string]$Stage = '',
+    [Parameter(Mandatory = $true)][string]$Open
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -30,6 +35,8 @@ New-Item -ItemType Directory $Stage | Out-Null
 
 # the program files, without what belongs to the Velopack edition only (its launcher)
 Get-ChildItem $Files -File | Where-Object { $_.Name -ne 'rustyfiles-launcher.exe' } | Copy-Item -Destination $Stage
+if (-not (Test-Path $Open -PathType Leaf)) { throw "msix-pack: the launcher $Open is missing" }
+Copy-Item $Open -Destination (Join-Path $Stage 'rustyfiles-open.exe')
 Copy-Item (Join-Path $root 'packaging/msix/Assets') -Destination (Join-Path $Stage 'Assets') -Recurse
 
 $m = Get-Content (Join-Path $root 'packaging/msix/AppxManifest.xml') -Raw

@@ -1,8 +1,9 @@
 //! Comparing the folders of the two panes: what the other folder lacks, which file is newer, which differs in size, and, when
 //! asked for, which files of the same size and time differ in their contents.
 //!
-//! Only the two folders themselves are compared, not the folders inside them: a folder that both sides have is equal here. The
-//! comparison reads nothing from the disk but the contents check ([`same_content`]), which the caller runs off the UI thread.
+//! Only the two folders themselves are compared here: a folder that both sides have is equal, unless the caller knows from a walk
+//! of the subfolders ([`crate::treecompare`]) that something inside it differs ([`compare_with_inside`]). The comparison reads
+//! nothing from the disk but the contents check ([`same_content`]), which the caller runs off the UI thread.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -27,13 +28,17 @@ pub enum Mark {
     KindDiffers,
     /// Same size and time, other contents (known only after a contents check).
     ContentDiffers,
+    /// A folder both sides have, with something inside it that differs (known only when the subfolders are compared).
+    DiffersInside,
 }
 
 impl Mark {
     /// Whether the item is one to copy to the other side: what is missing there, newer here, or not the same. An older file is
-    /// not (copying it would replace the newer one), nor a file against a folder (neither can replace the other).
+    /// not (copying it would replace the newer one), nor a file against a folder (neither can replace the other), nor a folder that
+    /// differs inside: copying it whole would merge it into the other one, and the copy would ask about every file both have,
+    /// older ones included, where "replace all" puts an older file over a newer one. Its differences are selected inside it.
     pub fn worth_copying(self) -> bool {
-        !matches!(self, Mark::Older | Mark::KindDiffers)
+        !matches!(self, Mark::Older | Mark::KindDiffers | Mark::DiffersInside)
     }
 }
 
@@ -113,6 +118,12 @@ pub struct Comparison {
 /// Compares the items of the left folder with those of the right one. `checks` are the contents checks made so far (keyed and
 /// sided as [`content_pairs`] gives them).
 pub fn compare(left: &[Item], right: &[Item], checks: &ContentChecks) -> Comparison {
+    compare_with_inside(left, right, checks, &|_| false)
+}
+
+/// [`compare`], with `inside` saying by [`name_key`] which folders that both sides have differ inside (from a walk of the
+/// subfolders): those get [`Mark::DiffersInside`] on both sides instead of counting as equal.
+pub fn compare_with_inside(left: &[Item], right: &[Item], checks: &ContentChecks, inside: &dyn Fn(&str) -> bool) -> Comparison {
     let right_by_key: HashMap<String, &Item> = right.iter().map(|i| (name_key(i.name), i)).collect();
     let mut out = Comparison::default();
     let mut matched: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -123,7 +134,11 @@ pub fn compare(left: &[Item], right: &[Item], checks: &ContentChecks) -> Compari
             continue;
         };
         matched.insert(r.name);
-        if let Some((lm, rm)) = pair_marks(l, r, checks.get(&key)) {
+        let marks = match pair_marks(l, r, checks.get(&key)) {
+            None if l.dir && r.dir && inside(&key) => Some((Mark::DiffersInside, Mark::DiffersInside)),
+            m => m,
+        };
+        if let Some((lm, rm)) = marks {
             out.left.add(key.clone(), lm);
             out.right.add(key, rm);
         }
@@ -142,7 +157,7 @@ impl Marks {
             Mark::Unique => self.summary.unique += 1,
             Mark::Newer => self.summary.newer += 1,
             Mark::Older => self.summary.older += 1,
-            Mark::Differs | Mark::KindDiffers | Mark::ContentDiffers => self.summary.differs += 1,
+            Mark::Differs | Mark::KindDiffers | Mark::ContentDiffers | Mark::DiffersInside => self.summary.differs += 1,
         }
         self.by_key.insert(key, mark);
     }
@@ -322,6 +337,20 @@ mod tests {
         // a file cannot replace a folder, nor a folder a file: neither side is one to select for copying
         assert!(!Mark::KindDiffers.worth_copying());
         assert!(Mark::Differs.worth_copying());
+    }
+
+    #[test]
+    fn a_folder_known_to_differ_inside_is_marked_on_both_sides() {
+        let left = [dir("same"), dir("Changed"), file("x", 1, T)];
+        let right = [dir("same"), dir("changed"), dir("x")];
+        let c = compare_with_inside(&left, &right, &ContentChecks::new(), &|k| k == "changed" || k == "x");
+        assert_eq!(c.left.get("Changed"), Some(Mark::DiffersInside));
+        assert_eq!(c.right.get("changed"), Some(Mark::DiffersInside));
+        assert_eq!(c.left.get("same"), None);
+        // a file against a folder stays what it was
+        assert_eq!(c.left.get("x"), Some(Mark::KindDiffers));
+        assert_eq!(c.left.summary.differs, 2);
+        assert!(!Mark::DiffersInside.worth_copying());
     }
 
     #[test]

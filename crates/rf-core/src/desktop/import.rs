@@ -13,8 +13,8 @@ use super::grid::{Cell, Grid, GridMetrics, IconSize, metrics};
 use super::items::ItemId;
 use super::layout::MonitorSpec;
 
-/// What one reading of Explorer's desktop view gave: the positions, and the spacing and icon size the view reports for itself (the
-/// same units as the positions), when it says.
+/// What one reading of Explorer's desktop view gave: the positions and the spacing and icon size the view reports for itself when
+/// it says. The spacing is in the same units as the positions. The icon size is the size at 100 % (issue 3687).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RawView {
     pub positions: Vec<RawPosition>,

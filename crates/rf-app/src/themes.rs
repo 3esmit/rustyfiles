@@ -2,11 +2,14 @@
 //! step towards themes and icon packs).
 //!
 //! A theme is a folder in `<settings folder>\themes\` (Settings > Appearance > Theme folder picks one):
-//! * `theme.toml`: colours over the built-in palette, in a `[dark]` and a `[light]` table (one is enough), each key a colour of the
+//! * `theme.toml`: optional font family and text size at the top level, and colours over the built-in palette, in a `[dark]` and a `[light]` table (one is enough), each key a colour of the
 //!   palette (`accent`, `text`, `window_bg` ...: [`COLOR_KEYS`]) and each value `#RRGGBB` or `#RRGGBBAA`;
+//! * `fonts/`: optional TrueType or OpenType faces of the selected family.
 //! * `icons\`: pictures (`.png`, `.svg` or `.ico`) for folders (`folder`), for file types by extension (`pdf`, `zip` ...) and for
 //!   every other file (`file`). A program's own icon (an .exe's, a shortcut's) stays unless the theme has a picture for exactly
 //!   its extension.
+//! * `[[file_colors]]` in `theme.toml`: a colour for the names of files by their extension (issue 2324), used only while Settings >
+//!   Appearance > "Colour file names by type" is on.
 //!
 //! Read when the setting changes; a theme that cannot be read is no theme (and says why in the log). `docs/themes.md` has an
 //! example.
@@ -15,14 +18,17 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use gpui_kit::Hsla;
+use gpui::Hsla;
 
 use crate::theme::Palette;
 
+mod fonts;
+pub use fonts::{personal_fonts, prepare_font};
+
 /// The palette's colours a theme may set, by their names in `theme.toml`.
 pub const COLOR_KEYS: &[&str] = &[
-    "window_bg", "titlebar_bg", "sidebar_bg", "content_bg", "card_bg", "bar_bg", "tile_bg", "tile_hover", "border", "divider", "text",
-    "text_secondary", "text_tertiary", "accent", "accent_text", "hover", "pressed", "selection", "selection_border", "tab_active",
+    "window_bg", "titlebar_bg", "sidebar_bg", "content_bg", "address_bar_bg", "card_bg", "bar_bg", "tile_bg", "tile_hover", "border", "divider", "text",
+    "text_secondary", "text_tertiary", "accent", "accent_text", "hover", "menu_hover_bg", "menu_hover_text", "pressed", "selection", "selection_border", "tab_active",
     "danger",
 ];
 
@@ -33,8 +39,30 @@ pub struct Theme {
     pub name: String,
     dark: Vec<(String, Hsla)>,
     light: Vec<(String, Hsla)>,
+    // The dock can read just the glass tint without rebuilding a window palette.
+    cards: [Option<Hsla>; 2],
+    font: Option<String>,
+    text_percent: Option<u16>,
+    font_started: std::sync::OnceLock<()>,
+    resolved_font: std::sync::OnceLock<Option<String>>,
     /// "folder", "file" or an extension (lower case) -> its picture.
     icons: HashMap<String, PathBuf>,
+    /// The colours of file names by extension (`[[file_colors]]`).
+    file_colors: FileColors,
+}
+
+/// Extension (lower case, no dot) -> the colour of a file name with it, for the dark and the light theme. Issue 2324: file types are
+/// told apart at a glance in a folder of mixed files, the way Directory Opus and Total Commander colour them.
+#[derive(Default, Debug, PartialEq)]
+pub struct FileColors {
+    dark: HashMap<String, Hsla>,
+    light: HashMap<String, Hsla>,
+}
+
+impl FileColors {
+    fn len(&self) -> usize {
+        self.dark.len().max(self.light.len())
+    }
 }
 
 static CURRENT: RwLock<Option<Arc<Theme>>> = RwLock::new(None);
@@ -53,6 +81,8 @@ pub fn list() -> Vec<String> {
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
+        // (a store install unpacks into `.<id>.<pid>.install` first: one left by a crash is not a theme)
+        .filter(|n| !n.starts_with('.'))
         .collect();
     v.sort_by_key(|s| s.to_lowercase());
     v
@@ -77,14 +107,27 @@ fn current() -> Option<Arc<Theme>> {
     CURRENT.read().ok()?.clone()
 }
 
+/// Resolve once per loaded theme, not on every settings change.
+pub fn font() -> Option<String> {
+    current()?.resolved_font.get()?.clone()
+}
+
+fn match_family(family: &str, names: Vec<String>) -> Option<String> {
+    names.into_iter().find(|name| name.eq_ignore_ascii_case(family))
+}
+
+pub fn text_percent() -> Option<u16> {
+    current()?.text_percent
+}
+
 /// Reads a theme folder. Colours that cannot be read are left out and logged.
 pub fn load(folder: &Path, name: &str) -> Theme {
     let mut t = Theme { name: name.to_string(), ..Default::default() };
     let file = folder.join("theme.toml");
     match std::fs::read(&file) {
         Ok(bytes) => match toml_text(&bytes) {
-            Some(text) => match parse_colors(&text) {
-                Ok((dark, light)) => (t.dark, t.light) = (dark, light),
+            Some(text) => match parse(&text) {
+                Ok(parsed) => t = Theme { name: t.name, ..parsed },
                 Err(e) => log::warn!("theme {name}: theme.toml: {e}"),
             },
             None => log::warn!("theme {name}: theme.toml is not UTF-8 or UTF-16 text; its colours are not used"),
@@ -106,7 +149,7 @@ pub fn load(folder: &Path, name: &str) -> Theme {
         }
     }
     // what was found, in the log, so that a theme that "does nothing" says why (issue 997: "Nothing is written to rustyfiles.log")
-    log::info!(target: "rustyfiles::start", "theme {name}: {} dark and {} light colours, {} icons", t.dark.len(), t.light.len(), t.icons.len());
+    log::info!(target: "rustyfiles::start", "theme {name}: {} dark and {} light colours, {} icons, {} file name colours", t.dark.len(), t.light.len(), t.icons.len(), t.file_colors.len());
     t
 }
 
@@ -126,8 +169,19 @@ fn rank(ext: &str) -> usize {
     ICON_EXTS.iter().position(|e| *e == ext).map_or(usize::MAX, |i| [1, 0, 2][i])
 }
 
-/// `[dark]` and `[light]` of a `theme.toml`. Pure.
-pub fn parse_colors(text: &str) -> Result<(Vec<(String, Hsla)>, Vec<(String, Hsla)>), String> {
+impl Theme {
+    #[cfg(test)]
+    pub fn has_both_palettes(&self) -> bool {
+        !self.dark.is_empty() && !self.light.is_empty()
+    }
+
+    pub fn has_overrides(&self) -> bool {
+        !self.dark.is_empty() || !self.light.is_empty() || self.font.is_some() || self.text_percent.is_some() || self.file_colors.len() > 0
+    }
+}
+
+/// Invalid overrides are independent: keep the rest of the theme.
+pub fn parse(text: &str) -> Result<Theme, String> {
     let table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
     let part = |key: &str| -> Vec<(String, Hsla)> {
         let Some(toml::Value::Table(t)) = table.get(key) else { return Vec::new() };
@@ -148,7 +202,97 @@ pub fn parse_colors(text: &str) -> Result<(Vec<(String, Hsla)>, Vec<(String, Hsl
             })
             .collect()
     };
-    Ok((part("dark"), part("light")))
+    let font = table.get("font").and_then(|v| {
+        let name = v.as_str().map(str::trim).filter(|s| !s.is_empty() && !s.contains(char::is_control));
+        if name.is_none() {
+            log::warn!("theme: font must be a non-empty family name");
+        }
+        name.map(str::to_owned)
+    });
+    let text_percent = table.get("text_percent").and_then(|v| {
+        let size = v.as_integer().filter(|n| (75..=125).contains(n));
+        if size.is_none() {
+            log::warn!("theme: text_percent must be an integer from 75 to 125");
+        }
+        size.map(|n| n as u16)
+    });
+    let (light, dark) = (part("light"), part("dark"));
+    let cards = [&light, &dark].map(|set| set.iter().find(|(key, _)| key == "card_bg").map(|(_, c)| *c));
+    Ok(Theme { dark, light, cards, font, text_percent, file_colors: parse_file_colors(text), ..Default::default() })
+}
+
+/// The `[[file_colors]]` of a `theme.toml`: each entry a list of `extensions` and its colour, `dark` and `light` for each theme or
+/// `color` for both (`dark` / `light` win over it). The first entry that names an extension gives its colour. An entry that cannot
+/// be read is left out and logged. Pure.
+pub fn parse_file_colors(text: &str) -> FileColors {
+    let mut out = FileColors::default();
+    let Ok(table) = text.parse::<toml::Table>() else { return out };
+    let Some(entries) = table.get("file_colors") else { return out };
+    let Some(entries) = entries.as_array() else {
+        log::warn!("theme: file_colors is a list of [[file_colors]] entries (docs/themes.md)");
+        return out;
+    };
+    for (i, entry) in entries.iter().enumerate() {
+        let Some(entry) = entry.as_table() else { continue };
+        let colour = |key: &str| -> Option<Hsla> {
+            let v = entry.get(key)?;
+            let c = v.as_str().and_then(parse_hex);
+            if c.is_none() {
+                log::warn!("theme: file_colors[{i}].{key} is no #RRGGBB colour");
+            }
+            c
+        };
+        let both = colour("color");
+        let (dark, light) = (colour("dark").or(both), colour("light").or(both));
+        let exts: Vec<String> = entry
+            .get("extensions")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().trim_start_matches('.').to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if exts.is_empty() || (dark.is_none() && light.is_none()) {
+            log::warn!("theme: file_colors[{i}] needs extensions and a colour (color, dark or light)");
+            continue;
+        }
+        for ext in exts {
+            if let Some(c) = dark {
+                out.dark.entry(ext.clone()).or_insert(c);
+            }
+            if let Some(c) = light {
+                out.light.entry(ext).or_insert(c);
+            }
+        }
+    }
+    out
+}
+
+/// The theme's colours for file names, taken once for a list's drawing: `None` while Settings > "Colour file names by type" is off
+/// (`on`) or the theme has none, so the list keeps its own text colour.
+pub fn name_colors(on: bool, dark: bool) -> Option<NameColors> {
+    let theme = current().filter(|_| on)?;
+    let has = if dark { !theme.file_colors.dark.is_empty() } else { !theme.file_colors.light.is_empty() };
+    has.then_some(NameColors { theme, dark })
+}
+
+/// See [`name_colors`].
+pub struct NameColors {
+    theme: Arc<Theme>,
+    dark: bool,
+}
+
+impl NameColors {
+    /// The colour of `e`'s name; folders keep the list's own. A part of a split archive (`x.zip.004`) is coloured as its archive,
+    /// as its icon is.
+    pub fn of(&self, e: &rf_core::Entry) -> Option<Hsla> {
+        if e.is_dir() {
+            return None;
+        }
+        let set = if self.dark { &self.theme.file_colors.dark } else { &self.theme.file_colors.light };
+        set.get(crate::icons::icon_ext(e)).copied()
+    }
 }
 
 /// `#RRGGBB` or `#RRGGBBAA`. Pure.
@@ -156,19 +300,41 @@ pub fn parse_hex(s: &str) -> Option<Hsla> {
     let h = s.trim().strip_prefix('#')?;
     let v = u32::from_str_radix(h, 16).ok()?;
     match h.len() {
-        6 => Some(gpui_kit::rgb(v).into()),
-        8 => Some(gpui_kit::rgba(v).into()),
+        6 => Some(gpui::rgb(v).into()),
+        8 => Some(gpui::rgba(v).into()),
         _ => None,
     }
+}
+
+#[cfg(windows)]
+pub fn popup_card(dark: bool) -> Option<Hsla> {
+    CURRENT.read().ok()?.as_ref()?.cards[usize::from(dark)]
 }
 
 /// Puts the theme's colours over a palette (its dark or light set, as the palette is).
 pub fn apply(p: &mut Palette) {
     let Some(t) = current() else { return };
+    apply_colours(p, &t);
+}
+
+fn apply_colours(p: &mut Palette, t: &Theme) {
+    p.custom_card = t.cards[usize::from(p.dark)].is_some();
     let set = if p.dark { &t.dark } else { &t.light };
+    put(p, set);
+}
+
+fn put(p: &mut Palette, set: &[(String, Hsla)]) {
     for (k, c) in set {
-        if let Some(slot) = field(p, k) {
-            *slot = *c;
+        match k.as_str() {
+            // (the ones that fall back to another colour when a theme leaves them out)
+            "address_bar_bg" => p.address_bar_bg = Some(*c),
+            "menu_hover_bg" => p.menu_hover_bg = Some(*c),
+            "menu_hover_text" => p.menu_hover_text = Some(*c),
+            _ => {
+                if let Some(slot) = field(p, k) {
+                    *slot = *c;
+                }
+            }
         }
     }
 }
@@ -223,6 +389,45 @@ fn pick_icon(icons: &HashMap<String, PathBuf>, is_dir: bool, ext: &str, own_pict
 mod tests {
     use super::*;
 
+    #[test]
+    fn font_and_size_are_independent_of_the_palette() {
+        let t = parse("font = '  Inal Sans  '\ntext_percent = 112\n[dark]\ntext = '#FFFFFF'").unwrap();
+        assert_eq!(t.font.as_deref(), Some("Inal Sans"));
+        assert_eq!(t.text_percent, Some(112));
+        assert_eq!(t.dark.len(), 1);
+        assert!(parse("font = 'Segoe UI'").unwrap().has_overrides());
+        for size in [75, 100, 125] {
+            let t = parse(&format!("text_percent = {size}")).unwrap();
+            assert_eq!(t.text_percent, Some(size));
+            assert!(t.font.is_none() && t.has_overrides());
+        }
+    }
+
+    #[test]
+    fn invalid_type_settings_do_not_discard_valid_overrides() {
+        for size in ["74", "126", "-1", "65536", "100.5", "'112'"] {
+            let t = parse(&format!("font = 'Arial'\ntext_percent = {size}")).unwrap();
+            assert_eq!(t.font.as_deref(), Some("Arial"));
+            assert_eq!(t.text_percent, None);
+        }
+        for font in ["'  '", "false", "42", r#""a\nb""#] {
+            let t = parse(&format!("font = {font}\ntext_percent = 93\n[light]\ntext = '#101010'")).unwrap();
+            assert!(t.font.is_none());
+            assert_eq!(t.text_percent, Some(93));
+            assert_eq!(t.light.len(), 1);
+        }
+        assert!(!parse("font = ''\ntext_percent = 0").unwrap().has_overrides());
+        let plain = parse("[dark]\ntext = '#FFFFFF'").unwrap();
+        assert!(plain.font.is_none() && plain.text_percent.is_none());
+    }
+
+    #[test]
+    fn a_missing_theme_font_leaves_the_personal_font_in_use() {
+        let names = vec![String::from("Segoe UI")];
+        assert_eq!(match_family("segoe ui", names.clone()).as_deref(), Some("Segoe UI"));
+        assert_eq!(match_family("Missing", names), None);
+    }
+
     /// Issue 997: a theme.toml saved as UTF-16 (Windows PowerShell's `>`) or with a UTF-8 byte order mark is read like a plain one.
     #[test]
     fn a_theme_file_in_utf16_or_with_a_byte_order_mark_is_read() {
@@ -238,20 +443,62 @@ accent = \"#4CC3FF\"
         for bytes in [le, be, bom, text.as_bytes().to_vec()] {
             let read = toml_text(&bytes).expect("read");
             assert_eq!(read, text);
-            let (dark, _) = parse_colors(&read).unwrap();
+            let dark = parse(&read).unwrap().dark;
             assert_eq!(dark.len(), 1);
         }
         assert!(toml_text(&[0xC3, 0x28]).is_none(), "bytes that are no text are refused, not read as an empty file");
     }
 
     #[test]
+    fn only_an_explicit_card_tints_popup_glass() {
+        use rf_ui::look::Popup;
+        let theme = parse("[dark]\ncard_bg = '#2C2C2C'\n[light]\ncard_bg = '#EDDDD204'").unwrap();
+        for mut p in [Palette::light(), Palette::dark()] {
+            apply_colours(&mut p, &theme);
+            let card = theme.cards[usize::from(p.dark)].unwrap();
+            assert_eq!(p.popup_fill(Popup::Glass, None), Hsla { a: if p.dark { 0.82 } else { 0.86 }, ..card });
+            assert_eq!(p.popup_fill(Popup::Card, None), Hsla { a: 1., ..card });
+            assert_eq!(p.popup_fill(Popup::Mica, None), Hsla { a: 0.8, ..card });
+        }
+        let mut p = Palette::dark();
+        let neutral = p.popup_fill(Popup::Glass, None);
+        apply_colours(&mut p, &parse("[dark]\ntext = '#C0FFFF'").unwrap());
+        assert_eq!(p.popup_fill(Popup::Glass, None), neutral);
+    }
+
+    #[test]
     fn colours_are_read_by_the_palettes_names() {
-        let (dark, light) = parse_colors("[dark]\naccent = \"#88C0D0\"\nwindow_bg = \"#2E3440CC\"\nnot_a_colour = \"#FFFFFF\"\ntext = \"blue\"\n[light]\naccent = \"#5E81AC\"\n").unwrap();
+        let Theme { dark, light, .. } = parse("[dark]\naccent = \"#88C0D0\"\nwindow_bg = \"#2E3440CC\"\nnot_a_colour = \"#FFFFFF\"\ntext = \"blue\"\n[light]\naccent = \"#5E81AC\"\n").unwrap();
         let keys: Vec<&str> = dark.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, ["accent", "window_bg"], "unknown keys and colours that are no #RRGGBB are left out");
         assert_eq!(light.len(), 1);
         assert!((dark[1].1.a - 0.8).abs() < 0.01, "#RRGGBBAA keeps its alpha");
-        assert!(parse_colors("[dark\n").is_err());
+        assert!(parse("[dark\n").is_err());
+    }
+
+    /// Issue 2324: `[[file_colors]]` gives a colour to file names by extension.
+    #[test]
+    fn file_colours_are_read_by_extension_for_each_theme() {
+        let text = "[dark]\naccent = \"#88C0D0\"\n\n\
+            [[file_colors]]\nextensions = [\"png\", \".JPG\"]\ndark = \"#C792EA\"\nlight = \"#8E44AD\"\n\n\
+            [[file_colors]]\nextensions = [\"rs\", \"png\"]\ncolor = \"#30B0C7\"\n\n\
+            [[file_colors]]\nextensions = [\"md\"]\ncolor = \"#7D8FB3\"\nlight = \"#506080\"\n\n\
+            [[file_colors]]\nextensions = [\"txt\"]\ncolor = \"blue\"\n\n\
+            [[file_colors]]\ncolor = \"#FFFFFF\"\n";
+        let f = parse_file_colors(text);
+        let hex = |s: &str| parse_hex(s).unwrap();
+        assert_eq!(f.dark.get("png"), Some(&hex("#C792EA")), "the first entry that names an extension wins");
+        assert_eq!(f.light.get("jpg"), Some(&hex("#8E44AD")), "extensions are read without their dot, in lower case");
+        assert_eq!(f.dark.get("rs"), Some(&hex("#30B0C7")), "color is for both themes");
+        assert_eq!(f.light.get("rs"), Some(&hex("#30B0C7")));
+        assert_eq!(f.dark.get("md"), Some(&hex("#7D8FB3")));
+        assert_eq!(f.light.get("md"), Some(&hex("#506080")), "light wins over color");
+        assert!(!f.dark.contains_key("txt"), "a colour that is no #RRGGBB is left out");
+        assert_eq!(f.len(), 4);
+        // the palette's colours are read as before beside it
+        assert_eq!(parse(text).unwrap().dark.len(), 1);
+        assert_eq!(parse_file_colors("[dark]\naccent = \"#88C0D0\"\n"), FileColors::default(), "a theme without file_colors has none");
+        assert_eq!(parse_file_colors("file_colors = 3\n"), FileColors::default());
     }
 
     #[test]
@@ -263,5 +510,35 @@ accent = \"#4CC3FF\"
         assert_eq!(pick_icon(&icons, false, "txt", false), Some(PathBuf::from("x.svg")), "any other file");
         assert_eq!(pick_icon(&icons, false, "exe", true), None, "a program's own icon stays");
         assert_eq!(pick_icon(&icons, false, "lnk", true), Some(PathBuf::from("lnk.svg")), "unless its extension has a picture");
+    }
+
+    #[test]
+    fn address_bar_bg_parses_and_falls_back_to_content_bg() {
+        let Theme { dark, .. } = parse("[dark]\ncontent_bg = \"#140C1BB3\"\naddress_bar_bg = \"#0C0910\"\n").unwrap();
+        assert!(dark.iter().any(|(k, _)| k == "address_bar_bg"));
+        let mut p = Palette::dark();
+        assert_eq!(p.address_bar_fill(), p.content_bg);
+        let custom = parse_hex("#0C0910").unwrap();
+        p.address_bar_bg = Some(custom);
+        assert_eq!(p.address_bar_fill(), custom);
+    }
+
+    /// Issue 4980: the menus' highlighted row has a fill and a text colour of its own, and a theme without them keeps `hover` and
+    /// `text` there.
+    #[test]
+    fn a_menus_highlighted_row_can_have_its_own_colours() {
+        let set = |text: &str| {
+            let mut p = Palette::dark();
+            put(&mut p, &parse(text).unwrap().dark);
+            p
+        };
+        let (hover, fill) = (parse_hex("#334455").unwrap(), parse_hex("#FFFFFF12").unwrap());
+        assert_eq!(set("[dark]\nhover = \"#334455\"\n").menu_hover_fill(), hover);
+        let p = set("[dark]\nhover = \"#334455\"\nmenu_hover_bg = \"#FFFFFF12\"\n");
+        assert_eq!((p.menu_hover_fill(), p.hover), (fill, hover), "the other lists keep `hover`");
+        assert_eq!(p.menu_hover_ink(), p.text, "one key does not need the other");
+        let ink = parse_hex("#DA8530").unwrap();
+        let q = set("[dark]\nmenu_hover_text = \"#DA8530\"\n");
+        assert_eq!((q.menu_hover_ink(), q.text, q.menu_hover_fill()), (ink, p.text, q.hover), "the other rows keep `text`");
     }
 }

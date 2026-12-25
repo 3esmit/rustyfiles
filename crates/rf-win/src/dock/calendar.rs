@@ -9,12 +9,10 @@
 //!
 //! THE GRID. [`month_grid`] always gives six rows of seven days, so the panel keeps its height from month to month. The week starts on
 //! the user's own first day ([`first_day_of_week`], Windows' `LOCALE_IFIRSTDAYOFWEEK`: 0 is Monday, 6 is Sunday). Days of the
-//! neighbouring months are in the grid, marked `in_month: false` (the panel dims them). Week numbers are not shown.
+//! neighbouring months are in the grid, marked `in_month: false` (the panel dims them). An optional ISO week column uses each row's Thursday.
 //!
-//! NAMES. The month and day names are this module's own tables, Turkish and English, picked by the app's language, not by the
-//! Windows region: the rest of the panel's words come from the app's language setting, and a mix of the two would read badly. Any
-//! other language of the app gets the English table. (Windows' locale API could give the names of any locale, at the price of the
-//! panel speaking Windows' language where the app speaks another.)
+//! NAMES. The pure name helpers expose Turkish and English tables. The panel formats labels through Windows using either its explicit
+//! app language or the user's regional locale when the app follows system language.
 
 /// The first and last year the panel goes to.
 pub const MIN_YEAR: i32 = 1900;
@@ -83,6 +81,14 @@ fn locale_long_date(d: Date, locale: &str) -> Option<String> {
         GetDateFormatEx(windows::core::PCWSTR(name.as_ptr()), ENUM_DATE_FORMATS_FLAGS(0), Some(&st), windows::core::PCWSTR(format.as_ptr()), Some(&mut buf), windows::core::PCWSTR::null())
     };
     (n > 1).then(|| capital(&String::from_utf16_lossy(&buf[..n as usize - 1])))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalendarLocale {
+    Turkish,
+    English,
+    System,
+    Named(&'static str),
 }
 
 /// A day of the calendar.
@@ -197,6 +203,14 @@ pub struct Cell {
 /// Six rows of seven days.
 pub type Grid = [[Cell; 7]; 6];
 
+/// A row can span two ISO weeks when Windows starts the week on another day. Its Thursday always belongs to the majority
+/// week. The first Thursday in its calendar year is in ISO week 1, even when the row starts in December.
+pub fn row_iso_week(row: &[Cell; 7]) -> u8 {
+    let thursday = row[usize::from((3 + 7 - row[0].date.weekday()) % 7)].date;
+    let since_january = thursday.days() - days_from_civil(thursday.year, 1, 1);
+    (since_january / 7 + 1) as u8
+}
+
 /// The grid of a month. `first_dow` is the day the week starts on (0 Monday .. 6 Sunday; a larger number is read modulo 7). The grid
 /// starts on the last such day on or before the 1st of the month. Dates outside the years of the panel are still given (the grid of
 /// January 1900 starts in December 1899): they are only dimmed days.
@@ -284,6 +298,123 @@ pub fn long_date(d: Date, lang: Lang) -> String {
     }
 }
 
+#[derive(Default)]
+pub struct LocalizedLabels {
+    lang: Option<CalendarLocale>,
+    month_key: Option<(i32, u8)>,
+    date_key: Option<Date>,
+    month_title: String,
+    long_date: String,
+    weekdays: [String; 7],
+}
+
+impl LocalizedLabels {
+    pub fn update(&mut self, lang: CalendarLocale, year: i32, month: u8, today: Date) {
+        if self.lang != Some(lang) {
+            self.weekdays = std::array::from_fn(|weekday| {
+                windows_weekday_short(lang, weekday as u8)
+                    .unwrap_or_else(|| day_short(weekday as u8, fallback_lang(lang)).to_owned())
+            });
+            self.lang = Some(lang);
+            self.month_key = None;
+            self.date_key = None;
+        }
+        if self.month_key != Some((year, month)) {
+            self.month_title = windows_month_title(year, month, lang)
+                .unwrap_or_else(|| month_title(year, month, fallback_lang(lang)));
+            self.month_key = Some((year, month));
+        }
+        if self.date_key != Some(today) {
+            self.long_date = windows_long_date(today, lang).unwrap_or_else(|| long_date(today, fallback_lang(lang)));
+            self.date_key = Some(today);
+        }
+    }
+
+    pub fn month_title(&self) -> &str {
+        &self.month_title
+    }
+
+    pub fn long_date(&self) -> &str {
+        &self.long_date
+    }
+
+    pub fn day_short(&self, weekday: u8) -> &str {
+        self.weekdays.get(usize::from(weekday)).map_or("", String::as_str)
+    }
+}
+
+fn fallback_lang(lang: CalendarLocale) -> Lang {
+    match lang {
+        CalendarLocale::Turkish => Lang::Tr,
+        CalendarLocale::English | CalendarLocale::System | CalendarLocale::Named(_) => Lang::En,
+    }
+}
+
+fn windows_locale_name(lang: CalendarLocale) -> (Vec<u16>, bool) {
+    let name = match lang {
+        CalendarLocale::Turkish => "tr-TR",
+        CalendarLocale::English => "en-US",
+        CalendarLocale::Named(name) => name,
+        CalendarLocale::System => return (Vec::new(), true),
+    };
+    (name.encode_utf16().chain(std::iter::once(0)).collect(), false)
+}
+
+fn windows_date(
+    date: Date,
+    lang: CalendarLocale,
+    flags: windows::Win32::Globalization::ENUM_DATE_FORMATS_FLAGS,
+    pattern: Option<&str>,
+) -> Option<String> {
+    use windows::Win32::Foundation::SYSTEMTIME;
+    use windows::Win32::Globalization::GetDateFormatEx;
+    use windows::core::PCWSTR;
+    let (locale_name, use_user_locale) = windows_locale_name(lang);
+    let locale = if use_user_locale { PCWSTR::null() } else { PCWSTR(locale_name.as_ptr()) };
+    let date = SYSTEMTIME { wYear: date.year as u16, wMonth: u16::from(date.month), wDay: u16::from(date.day), ..Default::default() };
+    let pattern_wide: Vec<u16> = pattern.map(|value| value.encode_utf16().chain(std::iter::once(0)).collect()).unwrap_or_default();
+    let pattern = if pattern_wide.is_empty() { PCWSTR::null() } else { PCWSTR(pattern_wide.as_ptr()) };
+    let required = unsafe { GetDateFormatEx(locale, flags, Some(&date), pattern, None, PCWSTR::null()) };
+    if required <= 1 {
+        return None;
+    }
+    let mut buffer = vec![0u16; required as usize];
+    let written = unsafe { GetDateFormatEx(locale, flags, Some(&date), pattern, Some(&mut buffer), PCWSTR::null()) };
+    (written > 1).then(|| String::from_utf16_lossy(&buffer[..written as usize - 1]))
+}
+
+fn windows_month_title(year: i32, month: u8, lang: CalendarLocale) -> Option<String> {
+    use windows::Win32::Globalization::{ENUM_DATE_FORMATS_FLAGS, LOCALE_SYEARMONTH};
+    let pattern = windows_locale_text(lang, LOCALE_SYEARMONTH)?;
+    windows_date(Date { year, month, day: 1 }, lang, ENUM_DATE_FORMATS_FLAGS(0), Some(&pattern))
+}
+
+fn windows_long_date(date: Date, lang: CalendarLocale) -> Option<String> {
+    use windows::Win32::Globalization::DATE_LONGDATE;
+    windows_date(date, lang, DATE_LONGDATE, None)
+}
+
+fn windows_weekday_short(lang: CalendarLocale, weekday: u8) -> Option<String> {
+    use windows::Win32::Globalization::{LOCALE_SABBREVDAYNAME1, LOCALE_SSHORTESTDAYNAME1};
+    let offset = u32::from(weekday % 7);
+    for kind in [LOCALE_SSHORTESTDAYNAME1 + offset, LOCALE_SABBREVDAYNAME1 + offset] {
+        if let Some(value) = windows_locale_text(lang, kind).filter(|value| !value.is_empty()) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn windows_locale_text(lang: CalendarLocale, kind: u32) -> Option<String> {
+    use windows::Win32::Globalization::GetLocaleInfoEx;
+    use windows::core::PCWSTR;
+    let (locale_name, use_user_locale) = windows_locale_name(lang);
+    let locale = if use_user_locale { PCWSTR::null() } else { PCWSTR(locale_name.as_ptr()) };
+    let mut buffer = [0u16; 128];
+    let length = unsafe { GetLocaleInfoEx(locale, kind, Some(&mut buffer)) };
+    (length > 1).then(|| String::from_utf16_lossy(&buffer[..length as usize - 1]))
+}
+
 // ------------------------------------------------------------------ the keyboard
 
 /// The keys the grid answers to.
@@ -355,12 +486,7 @@ pub fn with_seconds(pattern: &str) -> String {
 }
 
 fn locale_text(lctype: u32) -> String {
-    use windows::Win32::Globalization::GetLocaleInfoEx;
-    use windows::core::PCWSTR;
-    let mut buf = [0u16; 80];
-    // (LOCALE_NAME_USER_DEFAULT is a null name)
-    let n = unsafe { GetLocaleInfoEx(PCWSTR::null(), lctype, Some(&mut buf)) };
-    if n > 1 { crate::wide::from_wide(&buf) } else { String::new() }
+    windows_locale_text(CalendarLocale::System, lctype).unwrap_or_default()
 }
 
 /// The user's long time pattern (with seconds: `HH:mm:ss`, `h:mm:ss tt`), for the clock in the panel. When the locale's long pattern
@@ -490,6 +616,19 @@ mod tests {
     }
 
     #[test]
+    fn iso_weeks_follow_the_rows_thursday_across_new_year() {
+        let weeks = |y, m, start| month_grid(y, m, start, None).each_ref().map(row_iso_week);
+        assert_eq!(weeks(2026, 12, 0), [49, 50, 51, 52, 53, 1]);
+        assert_eq!(weeks(2027, 1, 6), [53, 1, 2, 3, 4, 5]);
+        assert_eq!(weeks(2024, 12, 0), [48, 49, 50, 51, 52, 1]);
+        for start in 0..7 {
+            let grid = month_grid(2021, 1, start, None);
+            let row = grid.iter().find(|row| row.iter().any(|c| c.date == d(2021, 1, 7))).unwrap();
+            assert_eq!(row_iso_week(row), 1, "first day {start}");
+        }
+    }
+
+    #[test]
     fn the_grid_marks_today_once_and_only_in_its_own_cell() {
         let today = d(2026, 11, 12);
         let g = month_grid(2026, 11, 0, Some(today));
@@ -581,6 +720,25 @@ mod tests {
         assert_eq!(long_date(d(2026, 12, 6), Lang::Es), "Domingo, 6 de diciembre de 2026");
         assert_eq!(month_title(2026, 12, Lang::Es), "Diciembre 2026");
         assert_eq!(day_short(6, Lang::Es), "Do");
+    }
+
+    #[test]
+    fn localized_labels_follow_windows_grammar_and_refresh_for_the_selected_month() {
+        let mut labels = LocalizedLabels::default();
+        labels.update(CalendarLocale::Named("ru-RU"), 2026, 11, d(2026, 11, 12));
+        assert!(labels.month_title().to_lowercase().contains("ноябр"), "{}", labels.month_title());
+        assert!(labels.long_date().to_lowercase().contains("ноября"), "{}", labels.long_date());
+        assert_eq!(labels.day_short(0).to_lowercase(), "пн");
+        let november = labels.month_title().to_owned();
+        labels.update(CalendarLocale::Named("ru-RU"), 2026, 12, d(2026, 11, 12));
+        assert_ne!(labels.month_title(), november);
+        assert!(labels.month_title().to_lowercase().contains("декабр"), "{}", labels.month_title());
+        let russian_long_date = labels.long_date().to_owned();
+        labels.update(CalendarLocale::Named("en-US"), 2026, 11, d(2026, 11, 12));
+        assert_eq!(labels.month_title(), "November 2026");
+        assert!(labels.long_date().contains("November") && labels.long_date().contains("12") && labels.long_date().contains("2026"), "{}", labels.long_date());
+        assert_eq!(labels.day_short(0), "Mo");
+        assert_ne!(labels.long_date(), russian_long_date);
     }
 
     #[test]

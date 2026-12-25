@@ -12,10 +12,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_player::{AudioSink, Player, PlayerState};
 
 use super::rd_video;
@@ -339,7 +338,7 @@ pub struct MediaView {
     rd_fallback: Option<Kind>,
     rd_opening: bool,
     rd_rect: Option<[i32; 4]>,
-    rd_state: Option<rustdecoder::window::WindowState>,
+    rd_state: Option<rd_video::WindowState>,
     /// The video's own window reported a double click: the next render toggles fullscreen (it
     /// has the window).
     want_fullscreen: bool,
@@ -361,7 +360,7 @@ pub struct MediaView {
 impl MediaView {
     fn new(path: PathBuf, kind: Kind, cx: &mut Context<Self>) -> Self {
         let s = cx.global::<LookSettings>();
-        let (volume, looping) = (s.look_volume.clamp(0.0, 1.0), s.look_loop);
+        let (volume, looping, muted) = (s.look_volume.clamp(0.0, 1.0), s.look_loop, s.look_muted);
         let mut v = Self {
             path: path.clone(),
             video: false,
@@ -375,7 +374,7 @@ impl MediaView {
             converting: false,
             target: (0, 0),
             volume,
-            muted: false,
+            muted,
             looping,
             controls: true,
             hovered_controls: false,
@@ -444,6 +443,7 @@ impl MediaView {
                 let (volume, looping) = (self.volume, self.looping);
                 let mut p = Player::new(media, sink());
                 p.set_volume(volume);
+                p.set_mute(self.muted);
                 p.set_loop(looping);
                 p.play();
                 self.player = Some(p);
@@ -512,7 +512,7 @@ impl MediaView {
                 let Some(rd) = v.rd.as_ref() else { return false };
                 let st = rd.state();
                 let events = rd.take_events();
-                let coarse = |s: &rustdecoder::window::WindowState| ((s.position * 10.0) as i64, s.playing, s.ended, (s.duration * 10.0) as i64);
+                let coarse = |s: &rd_video::WindowState| ((s.position * 10.0) as i64, s.playing, s.ended, (s.duration * 10.0) as i64);
                 if v.rd_state.as_ref().is_none_or(|o| coarse(o) != coarse(&st)) {
                     cx.notify();
                 }
@@ -531,20 +531,20 @@ impl MediaView {
                         // the popup swallows the pointer, so what the viewer's own root does for the
                         // other routes (click plays, double click is fullscreen, the wheel is the
                         // volume, moving shows the controls) is done here from the popup's events
-                        rustdecoder::window::WindowEvent::Click => v.toggle_play(cx),
+                        rd_video::WindowEvent::Click => v.toggle_play(cx),
                         // the second half of a double click: its first click's toggle is taken back
-                        rustdecoder::window::WindowEvent::DoubleClick => {
+                        rd_video::WindowEvent::DoubleClick => {
                             v.toggle_play(cx);
                             v.want_fullscreen = true;
                             cx.notify();
                         }
-                        rustdecoder::window::WindowEvent::Wheel(d) => {
+                        rd_video::WindowEvent::Wheel(d) => {
                             v.set_volume(v.volume + 0.04 * d as f32 / 120.0, cx);
                             v.show_controls(cx);
                         }
-                        rustdecoder::window::WindowEvent::MouseMove => v.show_controls(cx),
-                        rustdecoder::window::WindowEvent::Leave => v.arm_hide(cx),
-                        rustdecoder::window::WindowEvent::Closed => {}
+                        rd_video::WindowEvent::MouseMove => v.show_controls(cx),
+                        rd_video::WindowEvent::Leave => v.arm_hide(cx),
+                        rd_video::WindowEvent::Closed => {}
                     }
                 }
                 true
@@ -875,7 +875,7 @@ impl MediaView {
         let playing = playing || self.scrub_resume;
         let fg: Hsla = if light_text { white().into() } else { rgb(0x1a1a1a).into() };
         let track: Hsla = if light_text { hsla(0., 0., 1., 0.3) } else { hsla(0., 0., 0., 0.2) };
-        let accent = cx.global::<gpui_kit::component::Theme>().primary;
+        let accent = cx.global::<rf_ui::Theme>().accent;
         let bar = self.bar.clone();
         let btn = |id: &'static str, icon: L, active: bool| {
             div()
@@ -887,7 +887,7 @@ impl MediaView {
                 .rounded(px(6.))
                 .when(active, |d| d.bg(hsla(0., 0., 1., 0.18)))
                 .hover(|s| s.bg(hsla(0., 0., 1., 0.12)))
-                .child(Icon::new(icon).size(px(16.)).text_color(fg))
+                .child(Icon::new(icon).size(icon::MD).text_color(fg))
         };
         h_flex()
             .id("look-media-controls")
@@ -1104,7 +1104,10 @@ impl Render for MediaView {
                 let owner = crate::look::window::hwnd_of(window);
                 self.mf_owner = owner;
                 let path = self.path.clone();
+                #[cfg(windows)]
                 let r = windows::Win32::Foundation::RECT { left: rect[0], top: rect[1], right: rect[2], bottom: rect[3] };
+                #[cfg(not(windows))]
+                let r = rect;
                 if first {
                     rf_win::preview_host::begin_show(owner);
                 }
@@ -1118,7 +1121,7 @@ impl Render for MediaView {
             }
         } else if let Some(img) = self.image.clone() {
             root = root.child(
-                gpui_kit::img(img)
+                gpui::img(img)
                     .absolute()
                     .left(px(((aw - dw) / 2.0).floor()))
                     .top(px(((ah - dh) / 2.0).floor()))
@@ -1154,7 +1157,6 @@ impl MediaView {
     /// sung, then the waveform as the timeline and the transport row under it.
     fn render_audio_inner(&mut self, cover: Option<Arc<RenderImage>>, window: &mut Window, cx: &mut Context<Self>, lyric: Option<String>) -> AnyElement {
         let p = crate::theme::Palette::for_window(window);
-        // (the system's accent, as the app's selection: DirectLook's own theme colour is a neutral grey)
         let accent = p.accent;
         let field = |k: &str| self.meta.iter().find(|(l, _)| *l == k).map(|(_, v)| v.clone()).filter(|v| !v.trim().is_empty());
         let title = field("Başlık").unwrap_or_else(|| {
@@ -1173,7 +1175,7 @@ impl MediaView {
             .items_center()
             .justify_center()
             .map(|d| match cover {
-                Some(c) => d.child(gpui_kit::img(c).size_full().object_fit(ObjectFit::Cover)).into_any_element(),
+                Some(c) => d.child(gpui::img(c).size_full().object_fit(ObjectFit::Cover)).into_any_element(),
                 // the view's own art: the accent's tint with a note, quiet enough to sit beside any title
                 None => d
                     .bg(accent.opacity(0.16))
@@ -1282,7 +1284,7 @@ impl MediaView {
                 .cursor_pointer()
                 .when(on, |d| d.bg(accent.opacity(0.16)))
                 .hover(move |s| s.bg(hover))
-                .child(Icon::new(icon).size(px(16.)).text_color(if on { accent } else { quiet }))
+                .child(Icon::new(icon).size(icon::MD).text_color(if on { accent } else { quiet }))
         };
         let play = div()
             .id("music-play")
@@ -1294,7 +1296,7 @@ impl MediaView {
             .cursor_pointer()
             .bg(accent)
             .hover(|s| s.opacity(0.9))
-            .child(Icon::new(if playing { L::Pause } else { L::Play }).size(px(20.)).text_color(white()))
+            .child(Icon::new(if playing { L::Pause } else { L::Play }).size(icon::XL).text_color(white()))
             .on_click(cx.listener(|v, _, _, cx| v.toggle_play(cx)));
         let volume = self.volume;
         let vol_bar: Rc<Cell<Option<Bounds<Pixels>>>> = Default::default();

@@ -17,6 +17,7 @@ mod ipc;
 
 /// One line to `%LOCALAPPDATA%/rustyfiles/dialog.log` (kept under 256 KB): which app asked,
 /// whether rustyfiles answered, and how the app read the result. For diagnosing apps.
+#[cfg(windows)]
 pub(crate) fn log(line: &str) {
     use std::io::Write;
     let Some(base) = std::env::var_os("LOCALAPPDATA") else { return };
@@ -444,9 +445,12 @@ mod com {
             // Windows' dialog tells its event sinks that its first folder is in place (OnFolderChange) as it opens. Firefox's input
             // protection (FileDialogInputProtector) refuses any OnFileOk that comes before that, or within its delay after it, with
             // S_FALSE: without this every pick in Firefox was refused (issue 116). Told now, before the user is asked.
+            // An app that takes a folder too is not told: after a folder change the JetBrains runtime takes a cancelled dialog
+            // for use the folder that was open, so cancelling in GoLand opened the starting folder as a project (issue 4300).
             {
                 let sinks: Vec<IFileDialogEvents> = self.st.borrow().sinks.iter().map(|(_, s)| s.clone()).collect();
-                if !sinks.is_empty()
+                if req.folder_label.is_empty()
+                    && !sinks.is_empty()
                     && let Ok(me) = self.to_interface::<IFileOpenDialog>().cast::<IFileDialog>()
                 {
                     for s in &sinks {
@@ -703,7 +707,15 @@ mod com {
         }
         fn GetResult(&self) -> Result<IShellItem> {
             trace("GetResult");
-            if let Some(first) = self.first_picked() {
+            // WHY (issue 5943: an MFC app read only the first of many picked files). Windows says GetResult fails when many
+            // items were chosen and the app must read them with GetResults. An app that trusts that answer takes a success
+            // here as one file and never asks for the rest.
+            if let Some(picked) = self.picked() {
+                if picked.len() != 1 {
+                    crate::log(&format!("GetResult -> FAILED ({} items picked)", picked.len()));
+                    return Err(E_FAIL.into());
+                }
+                let first = picked.into_iter().next().unwrap();
                 let r = item_for(&first);
                 // whether the app gets a file system item (what print drivers check)
                 let fs = r.as_ref().ok().and_then(|i| unsafe { i.GetAttributes(windows::Win32::System::SystemServices::SFGAO_FILESYSTEM) }.ok()).is_some_and(|a| a.0 & windows::Win32::System::SystemServices::SFGAO_FILESYSTEM.0 != 0);
@@ -1276,6 +1288,90 @@ mod com {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        /// Issue 5943: GetResult fails when many files are picked so an app that trusts Windows reads them all with
+        /// GetResults. One picked file still comes back from GetResult.
+        #[test]
+        fn get_result_fails_when_many_files_are_picked() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let temp = std::env::temp_dir();
+            let temp = temp.canonicalize().map(|p| std::path::PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"))).unwrap_or(temp);
+            let dir = temp.join(format!("rf-dialog-many-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let paths: Vec<String> = ["one.dwg", "two.dwg"].iter().map(|name| dir.join(name).to_string_lossy().into_owned()).collect();
+            for path in &paths {
+                std::fs::write(path, b"x").unwrap();
+            }
+            for count in [1, 2] {
+                let dialog: IFileOpenDialog = Dialog::new(false).unwrap().into();
+                CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: true, paths: paths[..count].to_vec(), filter_index: 1, windows: false }));
+                unsafe { dialog.Show(None).unwrap() };
+                let one = unsafe { dialog.cast::<IFileDialog>().unwrap().GetResult() };
+                assert_eq!(one.is_ok(), count == 1, "picked: {count}");
+                assert_eq!(unsafe { dialog.GetResults().unwrap().GetCount().unwrap() }, count as u32, "picked: {count}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Issue 4300: an app that takes a folder too (the JetBrains runtime) is never told a folder
+        /// change before the picker. After that one it takes a cancelled dialog for use the folder
+        /// that was open. A plain app is still told, as Firefox needs it (issue 116).
+        #[implement(IFileDialogEvents)]
+        struct FolderTaker {
+            folder_changes: std::rc::Rc<std::cell::Cell<usize>>,
+            takes_folder: bool,
+        }
+
+        #[allow(non_snake_case)]
+        impl IFileDialogEvents_Impl for FolderTaker_Impl {
+            fn OnFileOk(&self, _: Ref<IFileDialog>) -> Result<()> {
+                Ok(())
+            }
+            fn OnFolderChanging(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<()> {
+                Ok(())
+            }
+            fn OnFolderChange(&self, _: Ref<IFileDialog>) -> Result<()> {
+                self.folder_changes.set(self.folder_changes.get() + 1);
+                Ok(())
+            }
+            fn OnSelectionChange(&self, pfd: Ref<IFileDialog>) -> Result<()> {
+                if self.takes_folder {
+                    let d = pfd.ok()?;
+                    let path = unsafe { d.GetCurrentSelection()?.GetDisplayName(SIGDN_FILESYSPATH)?.to_string()? };
+                    let label = if std::path::Path::new(&path).is_dir() { w!("Select Folder") } else { w!("Open") };
+                    unsafe { d.SetOkButtonLabel(label)? };
+                }
+                Ok(())
+            }
+            fn OnShareViolation(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<FDE_SHAREVIOLATION_RESPONSE> {
+                Ok(FDESVR_DEFAULT)
+            }
+            fn OnTypeChange(&self, _: Ref<IFileDialog>) -> Result<()> {
+                Ok(())
+            }
+            fn OnOverwrite(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<FDE_OVERWRITE_RESPONSE> {
+                Ok(FDEOR_DEFAULT)
+            }
+        }
+
+        #[test]
+        fn a_cancelled_pick_tells_no_folder_change_to_an_app_that_takes_a_folder() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            for (takes_folder, told) in [(true, 0), (false, 1)] {
+                let dialog: IFileOpenDialog = Dialog::new(false).unwrap().into();
+                let folder_changes = std::rc::Rc::new(std::cell::Cell::new(0));
+                let sink: IFileDialogEvents = FolderTaker { folder_changes: folder_changes.clone(), takes_folder }.into();
+                unsafe { dialog.Advise(&sink).unwrap() };
+                CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: false, paths: Vec::new(), filter_index: 1, windows: false }));
+                let shown = unsafe { dialog.Show(None) };
+                assert!(shown.is_err(), "a cancel stays a cancel");
+                assert_eq!(folder_changes.get(), told, "takes a folder: {takes_folder}");
+            }
+        }
+
         #[test]
         fn request_extracts_folder_from_absolute_file_name() {
             unsafe {
@@ -1431,6 +1527,7 @@ mod com {
 }
 
 /// Whether `RUSTYFILES_WINDOWS_DIALOG` enables native Windows dialogs for this process and its children.
+#[cfg(any(windows, test))]
 pub(crate) fn env_bypass_enabled(val: Option<&str>) -> bool {
     val.map(str::trim).is_some_and(|v| v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("on"))
 }

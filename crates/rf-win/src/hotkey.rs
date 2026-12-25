@@ -20,8 +20,10 @@ use windows::core::w;
 
 const ID: i32 = 0x5251; // "RQ"
 const ID_SECOND: i32 = 0x5252; // "RR"
+const ID_THIRD: i32 = 0x5253; // "RS"
 const WM_SET: u32 = WM_APP + 31;
 const WM_SET_SECOND: u32 = WM_APP + 32;
+const WM_SET_THIRD: u32 = WM_APP + 33;
 
 /// Why a shortcut can't be the hotkey.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +42,10 @@ struct Hotkey {
     /// The same pair for the second hotkey, kept apart so setting one never disturbs the other.
     pending_second: Mutex<Option<(Option<(HOT_KEY_MODIFIERS, u32)>, Sender<Result<(), HotkeyError>>)>>,
     on_press_second: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// The third: Win+Shift+S held for the screen snip while no Explorer is the shell, for the times the keyboard hook cannot
+    /// see it (a program running as administrator is in front).
+    pending_third: Mutex<Option<(Option<(HOT_KEY_MODIFIERS, u32)>, Sender<Result<(), HotkeyError>>)>>,
+    on_press_third: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 fn hotkey() -> &'static Hotkey {
@@ -70,6 +76,8 @@ fn hotkey() -> &'static Hotkey {
             on_press: Mutex::new(None),
             pending_second: Mutex::new(None),
             on_press_second: Mutex::new(None),
+            pending_third: Mutex::new(None),
+            on_press_third: Mutex::new(None),
         }
     })
 }
@@ -100,6 +108,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if let Some(f) = hotkey().on_press_second.lock().as_ref() {
                 f();
             }
+            LRESULT(0)
+        }
+        WM_HOTKEY if wp.0 as i32 == ID_THIRD => {
+            if let Some(f) = hotkey().on_press_third.lock().as_ref() {
+                f();
+            }
+            LRESULT(0)
+        }
+        WM_SET_THIRD => {
+            apply_pending(hwnd, ID_THIRD, &hotkey().pending_third);
             LRESULT(0)
         }
         WM_SET => {
@@ -152,6 +170,17 @@ pub fn set(keys: Option<&str>) -> Result<(), HotkeyError> {
 /// it). Same answer as [`set`].
 pub fn set_second(keys: Option<&str>) -> Result<(), HotkeyError> {
     set_on(&hotkey().pending_second, WM_SET_SECOND, keys)
+}
+
+/// Where a press of the third hotkey (the snip's Win+Shift+S) goes (called on the hotkey thread; the newest caller wins).
+pub fn set_third_handler(f: impl Fn() + Send + 'static) {
+    *hotkey().on_press_third.lock() = Some(Box::new(f));
+}
+
+/// The third hotkey (the snip's Win+Shift+S while no Explorer is the shell): makes `keys` the hotkey, or drops it. Same answer as
+/// [`set`].
+pub fn set_third(keys: Option<&str>) -> Result<(), HotkeyError> {
+    set_on(&hotkey().pending_third, WM_SET_THIRD, keys)
 }
 
 /// "alt-space" → (MOD_ALT, VK_SPACE). A modifier is required (a bare key would be taken from

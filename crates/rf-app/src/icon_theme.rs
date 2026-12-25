@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::SystemTime};
 
-use gpui_kit::RenderImage;
+use gpui::RenderImage;
 
 use crate::icons::Category;
 #[cfg(test)]
@@ -449,14 +449,39 @@ fn decode(path: &Path, px: u32) -> Option<Arc<RenderImage>> {
     let img = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
         raster_svg_bytes(&bytes, px)
     } else {
-        image::load_from_memory(&bytes).ok().map(|i| {
-            let mut buf = i.to_rgba8();
-            to_bgra(buf.as_mut());
-            Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
+        decode_apng(&bytes).or_else(|| {
+            image::load_from_memory(&bytes).ok().map(|i| {
+                let mut buf = i.to_rgba8();
+                to_bgra(buf.as_mut());
+                Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
+            })
         })
     };
     cache.lock().unwrap().insert(key, img.clone());
     img
+}
+
+/// An animated PNG keeps every frame and its delay, so GPUI's `img` plays it where the element has an id.
+/// A pack is third-party content: frames and canvas are capped, since 4 MB of APNG can inflate to far more.
+const MAX_APNG_FRAMES: usize = 120;
+const MAX_APNG_SIDE: u32 = 512;
+
+fn decode_apng(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    use image::{AnimationDecoder, ImageDecoder};
+    let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (w, h) = decoder.dimensions();
+    if !decoder.is_apng().ok()? || w > MAX_APNG_SIDE || h > MAX_APNG_SIDE {
+        return None;
+    }
+    let mut frames = Vec::new();
+    for frame in decoder.apng().ok()?.into_frames().take(MAX_APNG_FRAMES) {
+        let frame = frame.ok()?;
+        let delay = frame.delay();
+        let mut buf = frame.into_buffer();
+        to_bgra(buf.as_mut());
+        frames.push(image::Frame::from_parts(buf, 0, 0, delay));
+    }
+    (frames.len() > 1).then(|| Arc::new(RenderImage::new(frames)))
 }
 
 /// Freedesktop icon name for a file kind. Extensions with a well-known name win; the category is the fallback.
@@ -693,10 +718,41 @@ mod tests {
 
     static SEQ: AtomicU32 = AtomicU32::new(0);
 
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// 4x4, two frames: red for 100 ms, then blue for 250 ms.
+    const APNG_HEX: &str = "89504e470d0a1a0a0000000d4948445200000004000000040806000000a9f19e7e000000086163544c0000000200000000f38d93700000001a6663544c0000000000000004000000040000000000000000006403e80000be7350fc0000001249444154789c63f8cfc0f01f1933902e00003c401fe1e08177b40000001a6663544c000000010000000400000004000000000000000000fa03e800004b362359000000156664415400000002789c636060f8ff1f15932c00001c601fe15b4a7d490000000049454e44ae426082";
+
+    #[test]
+    fn an_animated_png_keeps_its_frames_and_delays() {
+        let im = decode_apng(&unhex(APNG_HEX)).expect("an APNG decodes to frames");
+        assert_eq!(im.frame_count(), 2);
+        assert_eq!(im.frame_duration(0), std::time::Duration::from_millis(100));
+        assert_eq!(im.frame_duration(1), std::time::Duration::from_millis(250));
+        // BGRA: red is [0, 0, 255, 255], blue is [255, 0, 0, 255]
+        assert_eq!(&im.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
+        assert_eq!(&im.as_bytes(1).unwrap()[..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_still_png_is_left_to_the_plain_decoder() {
+        // the APNG's IHDR and its first IDAT alone make an ordinary one-frame PNG
+        let bytes = unhex(APNG_HEX);
+        let mut still = bytes[..33].to_vec();
+        let idat = bytes.windows(4).position(|w| w == b"IDAT").unwrap() - 4;
+        let len = u32::from_be_bytes(bytes[idat..idat + 4].try_into().unwrap()) as usize;
+        still.extend_from_slice(&bytes[idat..idat + 12 + len]);
+        still.extend_from_slice(&bytes[bytes.len() - 12..]);
+        assert!(decode_apng(&still).is_none());
+        assert!(image::load_from_memory(&still).is_ok());
+    }
+
     #[test]
     fn a_prewarmed_picture_can_cross_threads() {
         fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<Arc<gpui_kit::RenderImage>>();
+        assert_send_sync::<Arc<gpui::RenderImage>>();
         assert_send_sync::<Mutex<HashMap<(String, String, u32), Option<PathBuf>>>>();
     }
 
@@ -861,12 +917,21 @@ mod tests {
 
     #[test]
     fn special_folders_get_their_own_icon_names_without_leaking_to_subfolders() {
-        assert_eq!(special_folder_names(Path::new(r"C:\Users\x\Downloads"))[0], "folder-downloads");
-        assert_eq!(special_folder_names(Path::new(r"C:\Users\x\Documents"))[0], "folder-documents");
-        assert_eq!(special_folder_names(Path::new(r"C:\Users\x\OneDrive\Pictures"))[0], "folder-pictures");
+        use rf_win::known::KnownFolder;
+        for (kind, parent, expected) in [
+            (KnownFolder::Downloads, r"C:\Users\x", "folder-downloads"),
+            (KnownFolder::Documents, r"C:\Users\x", "folder-documents"),
+            (KnownFolder::Pictures, r"C:\Users\x\OneDrive", "folder-pictures"),
+        ] {
+            // The name the folder has on this PC, which need not be the English one (issue 5506): OneDrive can name it in another
+            // language ("Documentos"), and a moved folder has any name, or none when it is a whole drive.
+            let path = kind.path();
+            let Some(name) = path.as_deref().and_then(Path::file_name) else { continue };
+            assert_eq!(special_folder_names(&Path::new(parent).join(name)).first(), Some(&expected), "{kind:?} is {name:?} here");
+            assert!(special_folder_names(&Path::new(r"C:\Users\x\Downloads").join(name)).is_empty(), "a nested {name:?} inside Downloads stays a plain folder");
+            assert!(special_folder_names(&Path::new(r"H:\Workspace\repo").join(name)).is_empty(), "project folders named {name:?} stay plain folders");
+        }
         assert!(special_folder_names(Path::new(r"C:\Users\x\Downloads\Subfolder")).is_empty(), "subfolders inside Downloads stay plain folders");
-        assert!(special_folder_names(Path::new(r"C:\Users\x\Downloads\Pictures")).is_empty(), "a nested Pictures inside Downloads stays a plain folder");
-        assert!(special_folder_names(Path::new(r"H:\Workspace\repo\Documents")).is_empty(), "project folders named Documents stay plain folders");
         assert!(special_folder_names(Path::new(r"C:\Users\x\Random")).is_empty());
     }
 

@@ -26,8 +26,13 @@ pub fn icon_bgra(src: &IconSource, px: u32) -> anyhow::Result<Bgra> {
 /// What the system gives for `src` when about `px` is wanted, at the size it came in (not fitted to a square). The dock's own loader
 /// (`iconload`) takes it from here and does the resampling itself, from this picture, once for every size it keeps.
 pub(super) fn raw_icon(src: &IconSource, px: u32) -> anyhow::Result<Bgra> {
+    raw_icon_in(src, px, false)
+}
+
+/// [`raw_icon`]; `first`: the shell is asked before everything that waits for it.
+fn raw_icon_in(src: &IconSource, px: u32, first: bool) -> anyhow::Result<Bgra> {
     anyhow::ensure!((1..=1024).contains(&px), "icon size {px} out of range");
-    let shell = |p: &Path| on_shell_thread(p.to_path_buf(), request_size(px));
+    let shell = |p: &Path| on_shell_thread(p.to_path_buf(), request_size(px), first);
     let got = match src {
         IconSource::File(p) => shell(p)?,
         IconSource::Shell(name) => shell(Path::new(name))?,
@@ -49,12 +54,24 @@ pub(super) fn raw_icon(src: &IconSource, px: u32) -> anyhow::Result<Bgra> {
 /// The first of `srcs` that gives a picture (see [`crate::dock::DockApp::icon_chain`]): the app's own icon, then what its windows have
 /// set themselves, then its package's logo. The error is the first source's, which is the one that says why the app has no icon of its
 /// own. An empty list is an error too.
+///
+/// For what the user is looking at now (the cards of Alt+Tab): the shell is asked before the icons that wait for it, or a card would
+/// stay empty behind the hundreds Start's "All apps" asks for.
 pub fn icon_bgra_chain(srcs: &[IconSource], px: u32) -> anyhow::Result<Bgra> {
     let mut first_error = None;
     for src in srcs {
         let t = std::time::Instant::now();
         log::debug!("dock icon: asking {src:?} at {px} px on tid {}", unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
-        match icon_bgra(src, px) {
+        // A packaged app's own logo file first, its unplated form when the package has one, as the dock loads it
+        // (`iconload::fetch`): the shell's icon for `shell:AppsFolder\id` is the logo small on a plate of the accent colour
+        // (issue 3555, as "Open with" had in 1198). The shell stays the fallback for a package whose files cannot be read.
+        if let IconSource::Packaged(id) = src
+            && let Some(logo) = super::iconload::package_logo(id, px)
+        {
+            log::debug!("dock icon: {src:?} gave its package's logo in {:?}", t.elapsed());
+            return Ok(fit_square(&logo.bgra, px));
+        }
+        match raw_icon_in(src, px, true).map(|b| fit_square(&b, px)) {
             Ok(b) => {
                 log::debug!("dock icon: {src:?} gave a picture in {:?}", t.elapsed());
                 return Ok(b);
@@ -92,8 +109,10 @@ const SHELL_QUEUE_CAP: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The shell's icon for `p`, asked on the shell thread and waited for here, with a limit (see [`crate::sta::call`] for what happened
 /// when the dock's worker threads asked the shell themselves).
-fn on_shell_thread(p: std::path::PathBuf, size: u32) -> anyhow::Result<Bgra> {
-    match crate::sta::call_from_start(SHELL_TIMEOUT, SHELL_QUEUE_CAP, move || shell_icon(&p, size)) {
+fn on_shell_thread(p: std::path::PathBuf, size: u32, first: bool) -> anyhow::Result<Bgra> {
+    let ask = move || shell_icon(&p, size);
+    let got = if first { crate::sta::call_first_from_start(SHELL_TIMEOUT, SHELL_QUEUE_CAP, ask) } else { crate::sta::call_from_start(SHELL_TIMEOUT, SHELL_QUEUE_CAP, ask) };
+    match got {
         Some(r) => r,
         None => anyhow::bail!("the shell did not give the icon in {SHELL_TIMEOUT:?}"),
     }
@@ -220,22 +239,43 @@ pub(crate) fn extract_resource(file: &Path, index: i32, px: u32) -> Option<Bgra>
     r
 }
 
+/// The generic Windows application icon (`IDI_APPLICATION`) that classes get by default. It must not be treated as a window's own
+/// icon, or it beats the program's embedded icon when `WM_GETICON` returns 0 or times out during startup.
+fn is_stock_app_icon(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
+    unsafe { LoadIconW(None, IDI_APPLICATION).is_ok_and(|stock| icon.0 == stock.0) }
+}
+
+/// The handle of the icon a window has set itself, 0 when it has none. `None`: it did not answer in time.
+pub(super) fn asked_icon(hwnd: isize) -> Option<isize> {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL2, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_GETICON};
+    let ask = |kind: u32| {
+        let mut out = 0usize;
+        let r = unsafe { SendMessageTimeoutW(HWND(hwnd as *mut _), WM_GETICON, WPARAM(kind as usize), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, Some(&mut out)) };
+        // the stock application icon every class gets by default is not the window's own: it counts as none
+        (r.0 != 0).then_some(if out != 0 && is_stock_app_icon(windows::Win32::UI::WindowsAndMessaging::HICON(out as *mut _)) { 0 } else { out as isize })
+    };
+    match ask(ICON_BIG)? {
+        0 => ask(ICON_SMALL2),
+        icon => Some(icon),
+    }
+}
+
 /// The icon a window has set itself (or its class has), asked without ever waiting long for a window that does not answer.
 pub(super) fn window_icon(hwnd: isize, px: u32) -> Option<Bgra> {
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, HICON, ICON_BIG, ICON_SMALL2, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_GETICON};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, HICON};
     let h = HWND(hwnd as *mut _);
-    let ask = |kind: u32| -> Option<HICON> {
-        let mut out = 0usize;
-        let r = unsafe { SendMessageTimeoutW(h, WM_GETICON, WPARAM(kind as usize), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, Some(&mut out)) };
-        (r.0 != 0 && out != 0).then_some(HICON(out as *mut _))
-    };
+    let asked = asked_icon(hwnd);
+    // (a window that is busy now, or gets another icon later, is looked at again)
+    super::iconwatch::read(hwnd, asked);
     let class = |idx| {
         let v = unsafe { GetClassLongPtrW(h, idx) };
-        (v != 0).then_some(HICON(v as *mut _))
+        (v != 0).then_some(HICON(v as *mut _)).filter(|&h| !is_stock_app_icon(h))
     };
     // never destroyed: these belong to the window or its class
-    let icon = ask(ICON_BIG).or_else(|| ask(ICON_SMALL2)).or_else(|| class(GCLP_HICON)).or_else(|| class(GCLP_HICONSM))?;
+    let icon = asked.filter(|i| *i != 0).map(|i| HICON(i as *mut _)).or_else(|| class(GCLP_HICON)).or_else(|| class(GCLP_HICONSM))?;
     let _ = px;
     hicon_to_bgra(icon)
 }
@@ -396,6 +436,15 @@ mod tests {
     }
 
     #[test]
+    fn stock_app_icon_is_recognized() {
+        use windows::Win32::UI::WindowsAndMessaging::{HICON, IDI_APPLICATION, LoadIconW};
+        let stock = unsafe { LoadIconW(None, IDI_APPLICATION) }.expect("stock IDI_APPLICATION icon");
+        assert!(is_stock_app_icon(stock));
+        assert!(!is_stock_app_icon(HICON::default()));
+        assert!(!is_stock_app_icon(HICON(1 as *mut _)));
+    }
+
+    #[test]
     fn rgba_swaps_red_and_blue() {
         let b = solid(1, 1, [1, 2, 3, 4]);
         assert_eq!(to_rgba(&b), vec![3, 2, 1, 4]);
@@ -436,5 +485,18 @@ mod tests {
         if let Ok(img) = img {
             assert_eq!((img.width, img.height), (44, 44));
         }
+    }
+
+    #[test]
+    fn the_chain_draws_a_packaged_app_without_its_coloured_plate() {
+        // Issue 3555: the shell's icon for a package is the logo on an opaque plate of the accent colour; the chain takes the
+        // package's own file, which has transparent pixels. (Settings is on every Windows 10 and 11; skipped where it cannot be read.)
+        let id = "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+        if super::super::iconload::package_logo(id, 48).is_none() {
+            return;
+        }
+        let img = icon_bgra_chain(&[IconSource::Packaged(id.into())], 48).unwrap();
+        assert_eq!((img.width, img.height), (48, 48));
+        assert!(img.data.as_chunks::<4>().0.iter().any(|p| p[3] == 0), "transparent around the logo, not a plate");
     }
 }

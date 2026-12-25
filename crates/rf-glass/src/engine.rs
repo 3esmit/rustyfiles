@@ -388,9 +388,19 @@ struct DwmFacts {
 /// is made or its glass changes shape), and a command for the window asks again at once (`Engine::command`).
 const DWM_ASK_EVERY: Duration = Duration::from_millis(250);
 
+/// `DWM_CLOAKED_APP`: the window's own app cloaked it.
+const CLOAKED_BY_APP: u32 = 1;
+
+/// Whether a window whose `DWMWA_CLOAKED` is `value` is off the screen for the glass. A window opening with the glass
+/// (`set_opening`) is cloaked by its own app until the glass has drawn: that cloak alone does not count. Pure.
+fn counts_as_cloaked(value: u32, opening: bool) -> bool {
+    if opening { value & !CLOAKED_BY_APP != 0 } else { value != 0 }
+}
+
 unsafe fn ask_dwm(h: HWND, now: Instant) -> DwmFacts {
     let mut cloaked = 0u32;
-    let cloaked = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, size_of::<u32>() as u32).is_ok() && cloaked != 0;
+    let asked = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, size_of::<u32>() as u32).is_ok();
+    let cloaked = asked && counts_as_cloaked(cloaked, super::is_opening(h.0 as isize));
     // What the system does with the corners: the attribute does not exist before Windows 11 (the call fails: square corners there).
     let mut pref = DWMWCP_DEFAULT;
     let round = if DwmGetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &mut pref as *mut _ as *mut c_void, size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32).is_err() || pref == DWMWCP_DONOTROUND {
@@ -592,6 +602,8 @@ struct Win {
     /// The glass is only this rectangle of the window (device px from its top left corner), see `GlassOptions::shape`.
     shape: Option<[f32; 4]>,
     shadow: Option<Shadow>,
+    /// Notch ears, see `GlassOptions::notch_ear`.
+    notch_ear: Option<[f32; 2]>,
     effects: super::GlassEffects,
     /// When the shape last changed: while that is recent the engine does not wait long for a frame (`Engine::frame_wait_ms`).
     shape_changed: Option<Instant>,
@@ -636,6 +648,7 @@ impl Win {
             cut_corners: opts.cut_corners,
             shape: opts.shape,
             shadow: opts.shadow,
+            notch_ear: opts.notch_ear,
             effects: super::GlassEffects::default(),
             shape_changed: None,
             visible: false,
@@ -713,20 +726,27 @@ impl Win {
     /// worth it right now: the shape of a covered window moved (it may be in view now), or the glass was nothing at all (an island
     /// attached with an empty shape, which is never "covered") and now has an area.
     fn set_options(&mut self, opts: GlassOptions) -> bool {
-        let before = GlassOptions { dark: self.dark, radius_px: self.radius_px, cut_corners: self.cut_corners, shape: self.shape, shadow: self.shadow };
+        let before = GlassOptions { dark: self.dark, radius_px: self.radius_px, cut_corners: self.cut_corners, shape: self.shape, shadow: self.shadow, notch_ear: self.notch_ear };
         if before == opts {
             return false;
         }
         let relook = before.shape != opts.shape && (self.covered || shape_is_empty(before.shape));
-        let cheap = before.only_the_shape_differs(&opts) || before.only_the_shape_and_radius_differ(&opts);
+        let shape_grew_to_full = self.geo.is_some_and(|g| {
+            let full = (g.w as f32) * (g.h as f32);
+            full > 0.0
+                && before.shape.is_some_and(|s| s[2].max(0.0) * s[3].max(0.0) < 0.95 * full)
+                && opts.shape.is_some_and(|s| s[2].max(0.0) * s[3].max(0.0) >= 0.95 * full)
+        });
+        let cheap = !shape_grew_to_full && (before.only_the_shape_differs(&opts) || before.only_the_shape_and_radius_differ(&opts));
         self.dark = opts.dark;
         self.radius_px = opts.radius_px;
         self.cut_corners = opts.cut_corners;
-        if before.shape != opts.shape || before.shadow != opts.shadow {
+        if before.shape != opts.shape || before.shadow != opts.shadow || before.notch_ear != opts.notch_ear {
             self.shape_changed = Some(Instant::now());
         }
         self.shape = opts.shape;
         self.shadow = opts.shadow;
+        self.notch_ear = opts.notch_ear;
         if cheap {
             // Only the shape or the shadow moved: the backdrop under the window is the one the region holds, so one draw with another
             // constant is all it takes (no copy of the screen, no pyramid, no read back). This is what an animation of the shape costs.
@@ -789,7 +809,7 @@ fn glass_on_screen(geo: &WinGeo, shape: Option<[f32; 4]>) -> Option<Rc> {
     if geo.w == 0 || geo.h == 0 || shape_is_empty(shape) {
         return None;
     }
-    let [x, y, gw, gh] = Geometry { w: geo.w, h: geo.h, origin: (0, 0), scale: 1.0, radius_px: 0.0, cut_corners: false, shape, shadow: None }.glass_rect();
+    let [x, y, gw, gh] = Geometry { w: geo.w, h: geo.h, origin: (0, 0), scale: 1.0, radius_px: 0.0, cut_corners: false, shape, shadow: None, notch_ear: None }.glass_rect();
     let r = Rc::new(geo.x + x.floor() as i32, geo.y + y.floor() as i32, geo.x + (x + gw).ceil() as i32, geo.y + (y + gh).ceil() as i32);
     (!r.is_empty()).then_some(r)
 }
@@ -853,6 +873,7 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
         cut_corners: w.cut_corners,
         shape: w.shape,
         shadow: w.shadow,
+        notch_ear: w.notch_ear,
     };
     // the corner radius is the glass's own: a shape's is kept inside the shape, not inside the window that holds it
     let [_, _, glass_w, glass_h] = g.glass_rect();
@@ -1030,8 +1051,6 @@ struct Engine {
     /// The popup menus among the windows `foreign` holds (a menu is told from a glass window by its class at the scan; the set
     /// remembers it for the time the window is held after it left the scan).
     menus: BTreeSet<isize>,
-    /// A glass window of another process of ours was seen at the last scan (above or below ours): the turn then stays as short as the scan.
-    foreign_seen: bool,
     /// Why the thread woke (statistics).
     turns: Turns,
     last_access_check: Instant,
@@ -1131,7 +1150,6 @@ impl Engine {
             last_scan: Instant::now(),
             scan_now: false,
             menus: BTreeSet::new(),
-            foreign_seen: false,
             turns: Turns::default(),
             last_access_check: Instant::now(),
             access_job: None,
@@ -1169,10 +1187,15 @@ impl Engine {
                 watch::start();
                 self.cover_due = true;
                 self.excl.attach(hwnd);
+                let is_new = !self.wins.contains_key(&hwnd);
                 if self.mode == CaptureMode::Affinity && self.reveal_until.is_none() {
-                    // The caller set the flag already; set again here because a Detach of an earlier attach of the same window may have
-                    // been handled since (it lifts the flag) and this command comes after it in the queue.
-                    let _ = super::set_affinity(hwnd, true);
+                    // The caller set the flag already; re-apply here in case a Detach or hide/show transition left stale affinity.
+                    let _ = super::reapply_affinity(hwnd);
+                    if is_new {
+                        unsafe {
+                            let _ = DwmFlush();
+                        }
+                    }
                 }
                 let w = self.wins.entry(hwnd).or_insert_with(|| Win::new(hwnd, opts));
                 w.set_options(opts);
@@ -1228,8 +1251,11 @@ impl Engine {
                 self.excl.detach(hwnd);
                 if let Some(w) = self.wins.remove(&hwnd) {
                     self.teardown(w);
-                    // only now may the window be captured again: its target is off it
-                    super::clear_affinity(hwnd);
+                    // Only lift capture exclusion if the window was not already re-attached on the UI thread (e.g. a
+                    // Start menu closed and quickly reopened before this queued Detach ran).
+                    if !super::is_active(hwnd) {
+                        super::clear_affinity(hwnd);
+                    }
                 }
             }
             Cmd::ExtrasChanged => self.excl.set_extras(super::extras_snapshot()),
@@ -1277,7 +1303,7 @@ impl Engine {
             let ms = quiet_wait_ms(self.mode, self.wins.values().any(|w| w.active() && w.lenses.occupied()));
             // Seen glass but none in front: nothing it would notice in time needs a shorter wait (`rest.rs`). Only for a capture session,
             // whose wait also ends for a command; Desktop Duplication's cannot be interrupted, so a longer wait would delay a lens.
-            rest::quiet_wait_ms(ms, self.mode == CaptureMode::Session, self.none_in_front(), self.foreign_seen)
+            rest::quiet_wait_ms(ms, self.mode == CaptureMode::Session, self.none_in_front())
         } else if self.mode == CaptureMode::Session && self.none_in_front() {
             // NOT QUIET, BUT NOTHING IN FRONT. The short wait exists to notice a glass window that MOVES (nothing says so: its place is
             // read every turn), and a window that is neither in front nor under the pointer is not being dragged. Everything else it
@@ -1541,9 +1567,7 @@ impl Engine {
             match unsafe { measure(k, &mut self.dwm, Instant::now()) } {
                 Seen::Gone => {
                     // The app destroyed it without a detach. Nothing to restore on the window; the state goes with it.
-                    self.wins.remove(&k);
-                    self.excl.detach(k);
-                    super::forget(k);
+                    self.drop_gone(k);
                 }
                 Seen::Hidden => {
                     self.excl.set_visible(k, false);
@@ -1786,10 +1810,11 @@ impl Engine {
     /// Desktop Duplication with the display-affinity exclusion from now on: the flag goes on every window of ours that must stay out of the
     /// picture BEFORE any capture is made, and the sessions (if there are any) are closed. `fell_back`: a session was in use and failed.
     fn use_affinity(&mut self, why: &str, fell_back: bool, failure: bool) {
+        // at warn: it is the only trace in a normal rustyfiles.log of why the windows are missing from screenshots (#5901)
         if fell_back {
-            log::info!("glass: the capture session failed ({why}); falling back to Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings");
+            log::warn!("glass: the capture session failed ({why}); falling back to Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings");
         } else {
-            log::info!("glass: screen capture through Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings ({why})");
+            log::warn!("glass: screen capture through Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings ({why})");
         }
         self.mode = CaptureMode::Affinity;
         set_mode(CaptureMode::Affinity);
@@ -1902,8 +1927,6 @@ impl Engine {
         let margin = seen.iter().filter_map(|w| w.geo).map(|g| region_pad(g.scale())).max().unwrap_or(0) as i32;
         let mine: BTreeSet<isize> = self.wins.keys().copied().collect();
         let (order, menus) = crossproc::scan(&mine);
-        // (a menu is no glass window: it does not shorten the quiet wait the way a glass window of another process does)
-        self.foreign_seen = order.iter().any(|e| !e.mine && !menus.contains(&e.hwnd));
         let wanted = crossproc::foreign_above(&order, margin);
         self.foreign.update(&wanted, now, wgc::is_window);
         // the held windows, each to its list: the menus (any program's) apart from the glass windows of our other processes
@@ -2020,6 +2043,12 @@ impl Engine {
         let todo: Vec<isize> =
             self.wins.values().filter(|w| w.active() && w.dirty && w.draw_due(now, gap)).map(|w| w.hwnd).collect();
         for k in todo {
+            // A short-lived popup or backdrop can be destroyed on the UI thread between `measure_all` and `draw_dirty`
+            // (e.g. while `sync_monitors` runs): drop it before allocating a swap chain and composition target for a dead handle.
+            if !unsafe { IsWindow(Some(hwnd_of(k))).as_bool() } {
+                self.drop_gone(k);
+                continue;
+            }
             let Some(gfx) = self.gfx.as_ref() else { return };
             let Some(w) = self.wins.get_mut(&k) else { continue };
             let looked = w.stale;
@@ -2052,7 +2081,10 @@ impl Engine {
                         w.last_draw = Some(Instant::now());
                     }
                 }
-                Err(Fail::Window(why)) => self.fail_window(k, &why),
+                Err(Fail::Window(why)) => {
+                    let alive = unsafe { IsWindow(Some(hwnd_of(k))).as_bool() };
+                    self.handle_window_draw_error(k, &why, alive);
+                }
                 Err(Fail::Device(why)) => {
                     self.fail_all(&why);
                     return;
@@ -2148,6 +2180,25 @@ impl Engine {
         }
     }
 
+    /// Drops a window that was destroyed on another thread: nothing left to restore on it, no fallback warning, and its state
+    /// goes with it (same path as `Seen::Gone`).
+    fn drop_gone(&mut self, hwnd: isize) {
+        self.dwm.remove(&hwnd);
+        self.wins.remove(&hwnd);
+        self.excl.detach(hwnd);
+        super::forget(hwnd);
+    }
+
+    /// Handles a per-window draw error: if the window was destroyed between `measure_all` and `draw` (for example
+    /// `CreateTargetForHwnd` failing with `E_INVALIDARG` / `0x80070057`), drop it quietly; otherwise fall back and warn.
+    fn handle_window_draw_error(&mut self, hwnd: isize, why: &str, alive: bool) {
+        if !alive {
+            self.drop_gone(hwnd);
+        } else {
+            self.fail_window(hwnd, why);
+        }
+    }
+
     /// A window falls back: its glass is taken off, the capture exclusion lifted, the state says why. The app then shows Mica.
     fn fail_window(&mut self, hwnd: isize, why: &str) {
         self.excl.detach(hwnd);
@@ -2198,7 +2249,6 @@ impl Engine {
         set_mode(CaptureMode::Off);
         self.excl = Exclusion::default();
         self.foreign = Foreign::default();
-        self.foreign_seen = false;
         super::set_not_front(BTreeSet::new());
     }
 }
@@ -2207,6 +2257,16 @@ impl Engine {
 mod tests {
     use super::super::LookParams;
     use super::*;
+
+    /// A window opening with the glass is cloaked by its own app until the glass has drawn: only that cloak is let through.
+    #[test]
+    fn only_an_opening_windows_own_cloak_counts_as_shown() {
+        assert!(!counts_as_cloaked(0, false));
+        assert!(counts_as_cloaked(CLOAKED_BY_APP, false), "a window its app hid for another reason stays hidden");
+        assert!(!counts_as_cloaked(CLOAKED_BY_APP, true));
+        assert!(counts_as_cloaked(2, true), "the shell's cloak (another virtual desktop) still counts");
+        assert!(counts_as_cloaked(CLOAKED_BY_APP | 4, true), "cloaked through its owner too");
+    }
 
     #[test]
     fn only_the_users_ordinary_input_desktop_may_be_captured() {
@@ -2353,7 +2413,7 @@ mod tests {
     /// The look is part of what the loop guard compares: the same picture with another look is not skipped.
     #[test]
     fn the_loop_guard_sees_a_new_look() {
-        let geo = Geometry { w: 400, h: 300, origin: (0, 0), scale: 1.0, radius_px: 8.0, cut_corners: false, shape: None, shadow: None };
+        let geo = Geometry { w: 400, h: 300, origin: (0, 0), scale: 1.0, radius_px: 8.0, cut_corners: false, shape: None, shadow: None, notch_ear: None };
         let lenses = LensList::default();
         let a = Presented { hash: 7, geo, look: Look::regular(false, &LookParams::DEFAULT), lenses, effects: super::super::GlassEffects::default() };
         let b = Presented { look: Look::regular(false, &LookParams { frost: 80.0, ..LookParams::DEFAULT }), ..a };
@@ -2483,7 +2543,7 @@ mod tests {
         w.geo = Some(geo);
         w.dirty = false;
         w.stale = false;
-        let g = Geometry { w: geo.w, h: geo.h, origin: (geo.x, geo.y), scale: 1.0, radius_px: 8.0, cut_corners: false, shape: None, shadow: None };
+        let g = Geometry { w: geo.w, h: geo.h, origin: (geo.x, geo.y), scale: 1.0, radius_px: 8.0, cut_corners: false, shape: None, shadow: None, notch_ear: None };
         w.presented = Some(Presented { hash: 7, geo: g, look: Look::regular(true, &LookParams::DEFAULT), lenses: LensList::default(), effects: super::super::GlassEffects::default() });
         w
     }
@@ -2839,10 +2899,6 @@ mod tests {
         e.wins.insert(1, a);
         assert!(e.none_in_front());
         assert_eq!(e.frame_wait_ms(), 100, "twice the 50 ms of a quiet desktop with something in front");
-        // a glass window of another process was seen at the last scan: the turn stays as short as the scan (crossproc.rs)
-        e.foreign_seen = true;
-        assert_eq!(e.frame_wait_ms(), QUIET_WAIT_MS);
-        e.foreign_seen = false;
         let mut b = settled_window(2, geo_at(500, 0, 400, 300, 1));
         b.care = Care::Front;
         e.wins.insert(2, b);
@@ -3038,5 +3094,70 @@ mod tests {
         e.command(Cmd::LookChanged);
         assert_eq!(e.turns.commands.get("care"), Some(&2));
         assert_eq!(e.turns.commands.get("look"), Some(&1));
+    }
+
+    /// DirectComposition returns `E_INVALIDARG` (`0x80070057`) when `CreateTargetForHwnd` is given a window that was destroyed
+    /// on the UI thread before the engine drew its first frame.
+    #[test]
+    fn a_destroyed_window_fails_target_creation_with_e_invalidarg() {
+        use windows::Win32::Foundation::{E_INVALIDARG, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_POPUP,
+        };
+        use windows::core::w;
+
+        unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        let Ok(gpu) = (unsafe { Gpu::offscreen(true) }) else { return };
+        let Ok(dxgi) = gpu.dev.cast::<IDXGIDevice>() else { return };
+        let Ok(dcomp): windows::core::Result<IDCompositionDevice> = (unsafe { DCompositionCreateDevice(&dxgi) }) else { return };
+        let inst = unsafe { GetModuleHandleW(None) }.unwrap();
+        let class = w!("rf-glass-destroyed-target-test");
+        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst.into(), lpszClassName: class, ..Default::default() };
+        unsafe { RegisterClassW(&wc) };
+
+        let h = unsafe {
+            CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!(""), WS_POPUP, 0, 0, 100, 100, None, None, Some(inst.into()), None)
+        }
+        .unwrap();
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+        assert!(!unsafe { IsWindow(Some(h)) }.as_bool());
+        let err = unsafe { dcomp.CreateTargetForHwnd(h, false) }.expect_err("destroyed HWND must not accept a composition target");
+        assert_eq!(err.code(), E_INVALIDARG);
+    }
+
+    /// A draw error on a window that is already gone drops it cleanly without marking `GlassState::Failed`; a real error on a
+    /// live window still falls back and reports `GlassState::Failed`.
+    #[test]
+    fn a_draw_error_on_a_destroyed_window_drops_it_quietly_without_marking_failed() {
+        let (gone, live) = (0x7e57_0011isize, 0x7e57_0012isize);
+        {
+            let mut st = super::super::states();
+            st.insert(gone, GlassState::Starting);
+            st.insert(live, GlassState::Starting);
+        }
+        let mut e = idle_engine(CaptureMode::Session);
+        let facts = DwmFacts { at: Instant::now(), cloaked: false, round: 8.0 };
+        for hwnd in [gone, live] {
+            e.wins.insert(hwnd, settled_window(hwnd, geo_at(0, 0, 200, 100, 1)));
+            e.excl.attach(hwnd);
+            e.dwm.insert(hwnd, facts);
+        }
+
+        e.handle_window_draw_error(gone, "creating the composition target: The parameter is incorrect. (0x80070057)", false);
+        assert!(!e.wins.contains_key(&gone));
+        assert!(!e.dwm.contains_key(&gone));
+        assert_eq!(super::super::state(gone), GlassState::Off, "a gone window is forgotten, not marked failed");
+
+        e.handle_window_draw_error(live, "creating the composition target: real error", true);
+        assert!(!e.wins.contains_key(&live));
+        assert_eq!(super::super::state(live), GlassState::Failed("creating the composition target: real error".into()));
+        super::super::forget(live);
     }
 }

@@ -8,9 +8,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::h_flex;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex};
 use parking_lot::RwLock;
 use rf_core::textload::TextFile;
 
@@ -105,7 +104,7 @@ impl Viewer for TextViewer {
 }
 
 /// Satır başına renk aralıkları (bayt aralığı, renk 0xRRGGBB).
-type Spans = Vec<Vec<(Range<usize>, u32)>>;
+pub(crate) type Spans = Vec<Vec<(Range<usize>, u32)>>;
 
 pub struct TextView {
     file: Option<Arc<TextFile>>,
@@ -125,20 +124,13 @@ pub struct TextView {
     copying: Option<Task<()>>,
 }
 
-fn syntax_highlight(path: &Path, text: &str, dark: bool) -> Option<Spans> {
+pub(crate) fn syntax_highlight(path: &Path, text: &str, dark: bool) -> Option<Spans> {
     use syntect::easy::HighlightLines;
     use syntect::highlighting::ThemeSet;
-    use syntect::parsing::SyntaxSet;
     use std::sync::OnceLock;
-    static SS: OnceLock<SyntaxSet> = OnceLock::new();
     static TS: OnceLock<ThemeSet> = OnceLock::new();
-    let ss = SS.get_or_init(SyntaxSet::load_defaults_newlines);
     let ts = TS.get_or_init(ThemeSet::load_defaults);
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let syntax = ss.find_syntax_by_extension(ext).or_else(|| ss.find_syntax_by_first_line(text.lines().next().unwrap_or("")))?;
-    if syntax.name == "Plain Text" {
-        return None;
-    }
+    let (ss, syntax) = super::code_syntax::find(path, text.lines().next().unwrap_or(""))?;
     let theme = &ts.themes[if dark { "base16-ocean.dark" } else { "InspiredGitHub" }];
     let mut h = HighlightLines::new(syntax, theme);
     let mut out = Vec::new();
@@ -477,6 +469,8 @@ impl Render for TextView {
         let (numbers, wrap) = (s.look_text_line_numbers, s.look_text_wrap);
         let font_size = s.look_text_font_size.clamp(6.0, 72.0);
         let font: SharedString = if s.look_text_font.trim().is_empty() { "Cascadia Mono".into() } else { s.look_text_font.clone().into() };
+        // (the built-in Inal Sans is in the font list of Settings: it is loaded where it is asked for)
+        crate::ui_font::prepare(&font, cx);
         let Some(file) = self.file.clone() else {
             return div().size_full().p_4().text_color(p.danger).child(self.error.clone().unwrap_or_default()).into_any_element();
         };
@@ -563,7 +557,7 @@ impl Render for TextView {
                     } else {
                         let room = view_w - 16.0 - if numbers { f32::from(gutter) } else { 0.0 } - font_size;
                         let rows = if wrap && room > font_size * 4.0 {
-                            let mut wrapper = window.text_system().line_wrapper(gpui_kit::font(family.clone()), px(font_size));
+                            let mut wrapper = window.text_system().line_wrapper(gpui::font(family.clone()), px(font_size));
                             let ends: Vec<usize> = wrapper.wrap_line(&[LineFragment::text(&line)], px(room), IndentAdjustment::NoIndent).map(|b| b.ix).collect();
                             rows_between(&line, &ends)
                         } else {
@@ -698,7 +692,7 @@ impl Render for TextView {
 #[cfg(test)]
 mod tests {
     use super::{PDF, RLE, expand_tabs, link_target, links, rows_between, rtl_row};
-    use gpui_kit::HighlightStyle;
+    use gpui::HighlightStyle;
 
     #[test]
     fn web_links_are_found_without_the_punctuation_around_them() {

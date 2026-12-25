@@ -10,6 +10,17 @@ publish.workspace = true
 name = "rustyfiles-launcher"
 path = "src/main.rs"
 
+# The Microsoft Store edition's stand-in outside the package (src/open.rs): what Windows is given to start, so that an uninstall
+# that runs none of our code still gets undone the next time Windows starts it.
+[[bin]]
+name = "rustyfiles-open"
+path = "src/open.rs"
+
+# DirectLook runs inside rustyfiles.exe (`--directlook`); this small file keeps directlook.exe's name, icon and Run entry (src/directlook.rs).
+[[bin]]
+name = "directlook"
+path = "src/directlook.rs"
+
 # (build time only: the icon and the version resource)
 [build-dependencies]
 embed-resource = "3"
@@ -17,4 +28,7 @@ embed-resource = "3"
 # As small as it can be: std and one call of the windows crate. Antivirus engines judge a small unsigned launcher by what is in it,
 # so nothing goes in that it does not need.
 [dependencies]
-windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Foundation"] }
+# rustyfiles-open only: the registry undo it shares with rf-win (default_fm_undo.rs, dialog_reg.rs)
+windows-registry = "0.6"
+anyhow.workspace = true

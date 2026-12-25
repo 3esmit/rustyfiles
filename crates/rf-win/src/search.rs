@@ -5,6 +5,7 @@
 //! streamed in batches to the calling thread (which owns `on_batch` and `cancelled`).
 //! Blocking: call off the UI thread.
 
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -20,7 +21,7 @@ use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THR
 use windows::core::PCWSTR;
 
 use crate::listing::to_entry;
-use crate::wide::long_path;
+use crate::wide::{from_wide, long_path};
 
 const BATCH: usize = 200;
 
@@ -51,94 +52,29 @@ pub struct SearchStats {
     pub cancelled: bool,
 }
 
-/// Lowercases and drops the combining dot above (U+0307) that `"İ".to_lowercase()` yields, so
-/// "İ" and "i" compare equal.
-/// Case-folded for matching. Dotless ı counts as i (and İ, lowered to i + combining dot, loses
-/// the dot), so "IŞIK", "ışık" and "Işık" find each other, as Windows' own comparison does.
-/// The other Turkish letters count as their plain ones too (ş = s, ğ = g, ü = u, ö = o, ç = c,
-/// and the circumflexed â î û): "sarki" finds "Şarkı", as people type on a keyboard without them.
-fn fold(s: &str) -> Vec<char> {
-    s.to_lowercase()
-        .chars()
-        .filter(|&c| c != '\u{307}')
-        .map(|c| match c {
-            'ı' | 'î' => 'i',
-            'ş' => 's',
-            'ğ' => 'g',
-            'ü' | 'û' => 'u',
-            'ö' => 'o',
-            'ç' => 'c',
-            'â' => 'a',
-            c => c,
-        })
-        .collect()
-}
+// the matching itself is shared with the Linux build, which has no FindFirstFileExW to walk with
+mod matcher;
+pub use matcher::Matcher;
 
-pub(crate) enum Matcher {
-    All,
-    Substr(Vec<char>),
-    Glob(Vec<char>),
-    /// `ext:pdf` words in the text: the extension is one of those, and the name matches what the other words ask.
-    Ext(Box<Matcher>, rf_core::namefilter::NameFilter),
+/// Match recent paths by the same filename rules as indexed results.
+pub fn name_matcher(pattern: &str) -> impl Fn(&str) -> bool + use<> {
+    let matcher = Matcher::new(pattern);
+    move |name| matcher.is_match(name)
 }
-
-impl Matcher {
-    pub(crate) fn new(pattern: &str) -> Self {
-        if rf_core::namefilter::has_ext_word(pattern) {
-            let f = rf_core::namefilter::parse(pattern);
-            return Matcher::Ext(Box::new(Matcher::new(&f.name)), f);
-        }
-        let p = fold(pattern.trim());
-        if p.is_empty() {
-            Matcher::All
-        } else if p.iter().any(|&c| c == '*' || c == '?') {
-            Matcher::Glob(p)
-        } else {
-            Matcher::Substr(p)
-        }
-    }
-
-    pub(crate) fn is_match(&self, name: &str) -> bool {
-        match self {
-            Matcher::All => true,
-            Matcher::Substr(p) => {
-                let n = fold(name);
-                n.len() >= p.len() && n.windows(p.len()).any(|w| w == p.as_slice())
-            }
-            Matcher::Glob(p) => glob_match(p, &fold(name)),
-            Matcher::Ext(m, f) => f.ext_ok(name) && m.is_match(name),
-        }
-    }
-}
-
-/// `*` = any run (including empty), `?` = exactly one char. Iterative with backtracking.
-fn glob_match(p: &[char], n: &[char]) -> bool {
-    let (mut pi, mut ni) = (0, 0);
-    let (mut star, mut mark) = (usize::MAX, 0);
-    while ni < n.len() {
-        if pi < p.len() && p[pi] == '*' {
-            star = pi;
-            mark = ni;
-            pi += 1;
-        } else if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            pi += 1;
-            ni += 1;
-        } else if star != usize::MAX {
-            pi = star + 1;
-            mark += 1;
-            ni = mark;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
+#[cfg(test)]
+use matcher::{fold, glob_match};
 
 /// Enumerates `dir`, calling `f` per raw find record (including "." and ".."). Err = Win32 error code.
 pub(crate) fn for_each_raw(dir: &Path, mut f: impl FnMut(&WIN32_FIND_DATAW)) -> Result<(), u32> {
+    for_each_raw_while(dir, |d| {
+        f(d);
+        ControlFlow::Continue(())
+    })
+}
+
+/// Enumerates `dir` like [`for_each_raw`], stopping immediately and closing the find handle when
+/// `f` returns [`ControlFlow::Break`].
+fn for_each_raw_while(dir: &Path, mut f: impl FnMut(&WIN32_FIND_DATAW) -> ControlFlow<()>) -> Result<(), u32> {
     let mut pattern = long_path(dir);
     pattern.pop();
     if pattern.last() != Some(&(b'\\' as u16)) {
@@ -162,7 +98,9 @@ pub(crate) fn for_each_raw(dir: &Path, mut f: impl FnMut(&WIN32_FIND_DATAW)) -> 
         return if e == ERROR_FILE_NOT_FOUND { Ok(()) } else { Err(e.0) };
     };
     let res = loop {
-        f(&data);
+        if f(&data).is_break() {
+            break Ok(());
+        }
         if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
             let e = unsafe { GetLastError() };
             break if e == ERROR_NO_MORE_FILES { Ok(()) } else { Err(e.0) };
@@ -172,6 +110,19 @@ pub(crate) fn for_each_raw(dir: &Path, mut f: impl FnMut(&WIN32_FIND_DATAW)) -> 
         let _ = FindClose(handle);
     }
     res
+}
+
+/// Whether a raw `WIN32_FIND_DATAW::cFileName` is "." or "..".
+fn is_dot_dir(name: &[u16; 260]) -> bool {
+    name[0] == b'.' as u16 && (name[1] == 0 || (name[1] == b'.' as u16 && name[2] == 0))
+}
+
+/// Cloud Files placeholder reparse tag (`IO_REPARSE_TAG_CLOUD` and its 16 subtypes), matching
+/// `crate::listing::to_entry` so cloud-backed folders are walked while symlinks and junctions are not.
+fn is_cloud_tag(tag: u32) -> bool {
+    const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+    const SUBTYPE_BITS: u32 = 0x0000_F000;
+    tag & !SUBTYPE_BITS == IO_REPARSE_TAG_CLOUD
 }
 
 struct Shared<'a> {
@@ -193,29 +144,48 @@ fn walk<'s>(sc: &rayon::Scope<'s>, sh: &'s Shared<'s>, dir: PathBuf) {
     let mut batch: Vec<SearchHit> = Vec::new();
     let mut subdirs: Vec<PathBuf> = Vec::new();
     let mut count = 0usize;
-    let r = for_each_raw(&dir, |d| {
+    let mut ascii = [0u8; 260];
+    let r = for_each_raw_while(&dir, |d| {
         if sh.stop.load(Ordering::Relaxed) {
-            return;
+            return ControlFlow::Break(());
         }
-        let Some(entry) = to_entry(d) else { return };
+        if is_dot_dir(&d.cFileName) {
+            return ControlFlow::Continue(());
+        }
         count += 1;
-        let a = entry.attrs;
-        if a & attrs::HIDDEN != 0 && !sh.include_hidden {
-            return;
+        let raw_attrs = d.dwFileAttributes;
+        if raw_attrs & attrs::HIDDEN != 0 && !sh.include_hidden {
+            return ControlFlow::Continue(());
         }
-        if entry.is_dir() && a & attrs::REPARSE_POINT == 0 {
-            subdirs.push(dir.join(&*entry.name));
+        // Check the name before building an Entry (which allocates an Arc<str>, looks up
+        // shared_ext, and converts both FILETIMEs). ASCII names decode into the stack buffer.
+        let len = d.cFileName.iter().position(|&u| u == 0 || u > 0x7f).unwrap_or(d.cFileName.len());
+        let decoded;
+        let name = if d.cFileName.get(len).is_none_or(|&u| u == 0) {
+            for (src, dst) in d.cFileName[..len].iter().zip(&mut ascii[..len]) {
+                *dst = *src as u8;
+            }
+            std::str::from_utf8(&ascii[..len]).expect("ASCII file name")
+        } else {
+            decoded = from_wide(&d.cFileName);
+            &decoded
+        };
+        if raw_attrs & attrs::DIRECTORY != 0 && (raw_attrs & attrs::REPARSE_POINT == 0 || is_cloud_tag(d.dwReserved0)) {
+            subdirs.push(dir.join(name));
         }
-        if sh.matcher.is_match(&entry.name) {
+        if sh.matcher.is_match(name) {
             if sh.reserved.fetch_add(1, Ordering::Relaxed) >= sh.max {
                 sh.stop.store(true, Ordering::Relaxed);
-                return;
+                return ControlFlow::Break(());
             }
-            batch.push(SearchHit { path: dir.join(&*entry.name), entry });
-            if batch.len() >= BATCH {
-                let _ = sh.tx.send(std::mem::take(&mut batch));
+            if let Some(entry) = to_entry(d) {
+                batch.push(SearchHit { path: dir.join(&*entry.name), entry });
+                if batch.len() >= BATCH {
+                    let _ = sh.tx.send(std::mem::take(&mut batch));
+                }
             }
         }
+        ControlFlow::Continue(())
     });
     sh.dirs.fetch_add(1, Ordering::Relaxed);
     sh.entries.fetch_add(count, Ordering::Relaxed);
@@ -228,8 +198,10 @@ fn walk<'s>(sc: &rayon::Scope<'s>, sh: &'s Shared<'s>, dir: PathBuf) {
     if !batch.is_empty() {
         let _ = sh.tx.send(batch);
     }
-    for sub in subdirs {
-        sc.spawn(move |sc| walk(sc, sh, sub));
+    if !sh.stop.load(Ordering::Relaxed) {
+        for sub in subdirs {
+            sc.spawn(move |sc| walk(sc, sh, sub));
+        }
     }
 }
 
@@ -263,17 +235,6 @@ pub fn search(
         })
         .build()?;
 
-    let shared = Shared {
-        matcher: &matcher,
-        include_hidden: q.include_hidden,
-        max,
-        stop: &stop,
-        reserved: &reserved,
-        dirs: &dirs,
-        entries: &entries,
-        skipped: &skipped,
-        tx: &tx,
-    };
     let mut hits = 0usize;
     let mut was_cancelled = false;
     let mut emit = |mut b: Vec<SearchHit>, was_cancelled: bool| {
@@ -286,9 +247,22 @@ pub fn search(
     };
     std::thread::scope(|ts| {
         let walker = ts.spawn(|| {
+            // Move `tx` into the walker so dropping it on exit wakes `rx` immediately instead of
+            // waiting for the next 10 ms `recv_timeout` tick.
+            let tx = tx;
             if max > 0 {
-                let sh = &shared;
-                pool.scope(|sc| walk(sc, sh, q.root.clone()));
+                let shared = Shared {
+                    matcher: &matcher,
+                    include_hidden: q.include_hidden,
+                    max,
+                    stop: &stop,
+                    reserved: &reserved,
+                    dirs: &dirs,
+                    entries: &entries,
+                    skipped: &skipped,
+                    tx: &tx,
+                };
+                pool.scope(|sc| walk(sc, &shared, q.root.clone()));
             }
         });
         loop {
@@ -378,6 +352,28 @@ mod tests {
     }
 
     #[test]
+    fn arabic_names_are_found_without_hamza() {
+        let root = tree("ar");
+        for f in ["d/أحمد.txt", "d/تقرير ٢٠٢٦.txt"] {
+            std::fs::write(root.join(f), b"x").unwrap();
+        }
+        assert_eq!(run(&root, "احمد", 100).0, vec!["أحمد.txt"]);
+        assert_eq!(run(&root, "تقرير 2026", 100).0, vec!["تقرير ٢٠٢٦.txt"]);
+        assert_eq!(run(&root, "اح*.txt", 100).0, vec!["أحمد.txt"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn persian_names_are_found_with_and_without_the_half_space() {
+        let root = tree("fa");
+        std::fs::write(root.join("d/می\u{200C}خواهم.txt"), b"x").unwrap();
+        for typed in ["میخواهم", "می\u{200C}خواهم", "می*م.txt"] {
+            assert_eq!(run(&root, typed, 100).0, vec!["می\u{200C}خواهم.txt"], "{typed}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn max_results_and_cancel() {
         let root = tree("max");
         let (n, st) = run(&root, "*.txt", 2);
@@ -407,11 +403,131 @@ mod tests {
     }
 
     #[test]
+    fn arabic_and_plain_spellings_match() {
+        assert!(Matcher::new("الكتاب").is_match("ٱلْكِتَاب.pdf"));
+        assert!(Matcher::new("sarki").is_match("Şarkı.mp3"));
+        assert!(Matcher::new("cafe").is_match("cafe\u{0301}.pdf"));
+    }
+
+    #[test]
     fn glob_edge_cases() {
         let g = |p: &str, n: &str| glob_match(&fold(p), &fold(n));
         assert!(g("a*b*c", "aXXbYYc"));
         assert!(!g("a*b*c", "aXXbYY"));
         assert!(g("*", ""));
         assert!(g("?", "x") && !g("?", ""));
+    }
+
+    #[test]
+    fn early_exit_stops_directory_enumeration_on_max_results_and_cancel() {
+        let root = std::env::temp_dir().join(format!("rf-search-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..200 {
+            std::fs::write(root.join(format!("f{i:03}.txt")), b"").unwrap();
+        }
+
+        // `for_each_raw_while` breaks immediately instead of reading the rest of the directory.
+        let mut seen = 0usize;
+        for_each_raw_while(&root, |_| {
+            seen += 1;
+            if seen >= 5 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        })
+        .unwrap();
+        assert_eq!(seen, 5);
+
+        // `max_results = 5` stops on the 6th matching file (5 kept + 1 to mark truncated),
+        // without scanning the remaining 194 files in the folder.
+        let (n, st) = run(&root, "*.txt", 5);
+        assert_eq!(n.len(), 5);
+        assert!(st.truncated);
+        assert_eq!(st.entries_scanned, 6);
+
+        // Exactly `max_results` matches is not truncated.
+        let exact_dir = root.join("exact");
+        std::fs::create_dir_all(&exact_dir).unwrap();
+        for i in 0..5 {
+            std::fs::write(exact_dir.join(format!("e{i}.txt")), b"").unwrap();
+        }
+        let (n, st) = run(&exact_dir, "*.txt", 5);
+        assert_eq!(n.len(), 5);
+        assert!(!st.truncated);
+        assert_eq!(st.entries_scanned, 5);
+
+        // Immediate cancel stops without returning hits.
+        let q = SearchQuery { root: root.clone(), pattern: "*.txt".into(), include_hidden: false, max_results: 1000 };
+        let mut got = 0usize;
+        let st = search(&q, &|| true, &mut |b| got += b.len()).unwrap();
+        assert!(st.cancelled);
+        assert_eq!(got, 0);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn hidden_entries_are_counted_but_skipped_unless_included() {
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+
+        let root = std::env::temp_dir().join(format!("rf-search-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hidden_dir = root.join("hidden_dir");
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+        let visible = root.join("visible.txt");
+        let other = root.join("other.bin");
+        let secret = root.join("secret_visible.txt");
+        let nested = hidden_dir.join("nested_visible.txt");
+        for p in [&visible, &other, &secret, &nested] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        for p in [&secret, &hidden_dir] {
+            let w = crate::wide::wide(p);
+            unsafe {
+                SetFileAttributesW(PCWSTR(w.as_ptr()), FILE_ATTRIBUTE_HIDDEN).unwrap();
+            }
+        }
+
+        let run_hidden = |include_hidden: bool| {
+            let q = SearchQuery { root: root.clone(), pattern: "visible".into(), include_hidden, max_results: 100 };
+            let mut names = Vec::new();
+            let st = search(&q, &|| false, &mut |b| names.extend(b.into_iter().map(|h| h.entry.name.to_string()))).unwrap();
+            names.sort();
+            (names, st)
+        };
+
+        let (names, st) = run_hidden(false);
+        assert_eq!(names, vec!["visible.txt"]);
+        assert_eq!(st.dirs_scanned, 1);
+        assert_eq!(st.entries_scanned, 4);
+
+        let (names, st) = run_hidden(true);
+        assert_eq!(names, vec!["nested_visible.txt", "secret_visible.txt", "visible.txt"]);
+        assert_eq!(st.dirs_scanned, 2);
+        assert_eq!(st.entries_scanned, 5);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dot_dir_and_cloud_tag_helpers_preserve_walk_invariants() {
+        let wide_buf = |s: &str| {
+            let mut buf = [0u16; 260];
+            for (dst, u) in buf.iter_mut().zip(s.encode_utf16()) {
+                *dst = u;
+            }
+            buf
+        };
+        assert!(is_dot_dir(&wide_buf(".")));
+        assert!(is_dot_dir(&wide_buf("..")));
+        assert!(!is_dot_dir(&wide_buf("...")));
+        assert!(!is_dot_dir(&wide_buf(".gitignore")));
+        assert!(!is_dot_dir(&wide_buf("a.")));
+        assert!(!is_dot_dir(&wide_buf("")));
+
+        for tag in [0x9000_001A, 0x9000_401A, 0x9000_601A, 0x9000_F01A] {
+            assert!(is_cloud_tag(tag), "{tag:#x}");
+        }
+        for tag in [0xA000_0003, 0xA000_000C, 0x8000_0013, 0] {
+            assert!(!is_cloud_tag(tag), "{tag:#x}");
+        }
     }
 }

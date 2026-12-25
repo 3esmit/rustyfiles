@@ -42,7 +42,10 @@ pub struct ThemeInfo {
     /// Two or three `#RRGGBB` colours of the theme, drawn as its preview strip.
     #[serde(default)]
     pub colors: Vec<String>,
-    /// The `theme.toml`.
+    /// Optional inline thumbnail; the catalogue never needs a second request per card.
+    #[serde(default)]
+    pub preview: Option<String>,
+    /// A single theme.toml or a complete .zip.
     pub file: FileRef,
 }
 
@@ -59,8 +62,8 @@ pub fn fetch_list() -> Result<ThemeList, String> {
 }
 
 /// Whether an id may become a folder name (it was read from a list on the internet).
-fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+pub(crate) fn valid_id(id: &str) -> bool {
+    id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') && rf_core::rename::validate(id).is_ok()
 }
 
 /// Whether the theme `id` is in the themes folder `root`.
@@ -82,19 +85,23 @@ pub fn install_in(root: &Path, info: &ThemeInfo, cancelled: &dyn Fn() -> bool) -
     std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
     let tmp = root.join(format!(".{}.download", info.id));
     let seen = std::cell::Cell::new(0u64);
-    let got = crate::addons::download(&info.file.url, &tmp, 0, &|n| seen.set(n), &|| cancelled() || seen.get() > MAX_FILE);
+    let bundle = info.file.url.to_ascii_lowercase().split(['?', '#']).next().is_some_and(|s| s.ends_with(".zip"));
+    let limit = if bundle { 64 << 20 } else { MAX_FILE };
+    let got = crate::addons::download(&info.file.url, &tmp, 0, &|n| seen.set(n), &|| cancelled() || seen.get() > limit);
     let result = got.and_then(|sha| {
-        if seen.get() > MAX_FILE {
+        if seen.get() > limit {
             return Err("the file is far larger than a theme file: it was not installed".to_string());
         }
         if !sha.eq_ignore_ascii_case(info.file.sha256.trim()) {
             return Err("the download is not the file the list names (its SHA-256 differs): it was not installed".to_string());
         }
+        if bundle {
+            return crate::theme_bundle::install(&tmp, root, &info.id, cancelled).map_err(|e| e.to_string());
+        }
         let bytes = std::fs::read(&tmp).map_err(|e| e.to_string())?;
         let text = crate::themes::toml_text(&bytes).ok_or("theme.toml is not text")?;
-        let (dark, light) = crate::themes::parse_colors(&text)?;
-        if dark.is_empty() && light.is_empty() {
-            return Err("theme.toml has no colour of the palette".to_string());
+        if !crate::themes::parse(&text)?.has_overrides() {
+            return Err("theme.toml has no valid colour or font setting".to_string());
         }
         let folder = root.join(&info.id);
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
@@ -102,7 +109,7 @@ pub fn install_in(root: &Path, info: &ThemeInfo, cancelled: &dyn Fn() -> bool) -
         Ok(folder)
     });
     let _ = std::fs::remove_file(&tmp);
-    result.map_err(|e| if e == "cancelled" && seen.get() > MAX_FILE { "the file is far larger than a theme file: it was not installed".to_string() } else { e })
+    result.map_err(|e| if e == "cancelled" && seen.get() > limit { "the file is far larger than a theme file: it was not installed".to_string() } else { e })
 }
 
 /// Removes the theme folder `id` from `root`. Blocking.
@@ -150,8 +157,9 @@ mod tests {
         assert_eq!(list.themes[1].colors.len(), 2);
     }
 
-    /// Every theme the list names is in the repository, and the SHA-256 in the list is that file's. The hashes must be written
-    /// again whenever a theme file changes (`Get-FileHash -Algorithm SHA256 themes\<id>\theme.toml`).
+    /// Every theme the list names is in the repository, and the SHA-256 in the list is that file's. A bundle is a `.zip`
+    /// in the theme's folder; it must install and carry both palettes. The hashes must be written again whenever a theme
+    /// file changes (`Get-FileHash -Algorithm SHA256 themes\<id>\theme.toml` or the bundle's `.zip`).
     #[test]
     fn every_listed_theme_is_in_the_repository_with_its_sha256() {
         let bytes = std::fs::read(repo_root().join("themes.json")).unwrap();
@@ -162,12 +170,28 @@ mod tests {
             assert!(valid_id(&t.id), "{}", t.id);
             // (ours sit in themes\<id>, the community's converted ones in themes\zed\<id>)
             let rel = if t.maker() == Maker::Community { format!("zed/{}", t.id) } else { t.id.clone() };
-            assert_eq!(t.file.url, format!("https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/{rel}/theme.toml"));
+            let base = format!("https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/{rel}");
             assert!(t.appearance.as_deref().is_none_or(|a| a == "dark" || a == "light"), "{}: appearance", t.id);
-            let bytes = std::fs::read(repo_root().join("themes").join(&rel).join("theme.toml")).unwrap_or_else(|e| panic!("{}: {e}", t.id));
-            assert_eq!(sha_of(&bytes), t.file.sha256, "{}: the list's SHA-256 is not the file's", t.id);
-            let (dark, light) = crate::themes::parse_colors(&crate::themes::toml_text(&bytes).unwrap()).unwrap();
-            assert!(!dark.is_empty() && !light.is_empty(), "{}: both tables", t.id);
+            let theme = if t.file.url.ends_with(".zip") {
+                let prefix = format!("{base}/");
+                let name = t.file.url.strip_prefix(prefix.as_str()).unwrap_or_else(|| panic!("{}: bundle outside its theme folder", t.id));
+                assert!(!name.contains('/') && name.ends_with(".zip") && name.len() > 4, "{}: bundle name", t.id);
+                let file = repo_root().join("themes").join(&rel).join(name);
+                let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", t.id));
+                assert_eq!(sha_of(&bytes), t.file.sha256, "{}: the list's SHA-256 is not the file's", t.id);
+                let root = scratch(&format!("listed-{}", t.id));
+                let folder = crate::theme_bundle::install(&file, &root, &t.id, &|| false).unwrap_or_else(|e| panic!("{}: the bundle does not install: {e}", t.id));
+                let text = crate::themes::toml_text(&std::fs::read(folder.join("theme.toml")).unwrap()).unwrap();
+                let theme = crate::themes::parse(&text).unwrap();
+                let _ = std::fs::remove_dir_all(&root);
+                theme
+            } else {
+                assert_eq!(t.file.url, format!("{base}/theme.toml"));
+                let bytes = std::fs::read(repo_root().join("themes").join(&rel).join("theme.toml")).unwrap_or_else(|e| panic!("{}: {e}", t.id));
+                assert_eq!(sha_of(&bytes), t.file.sha256, "{}: the list's SHA-256 is not the file's", t.id);
+                crate::themes::parse(&crate::themes::toml_text(&bytes).unwrap()).unwrap()
+            };
+            assert!(theme.has_both_palettes(), "{}: both tables", t.id);
             assert!((2..=3).contains(&t.colors.len()), "{}: the preview strip", t.id);
             assert!(t.colors.iter().all(|c| crate::themes::parse_hex(c).is_some()), "{}", t.id);
         }
@@ -203,6 +227,7 @@ mod tests {
             version: "1".into(),
             description: String::new(),
             colors: vec![],
+            preview: None,
             file: FileRef { url: src.display().to_string(), sha256: "00".repeat(32), size: 0 },
         };
         let err = install_in(&root, &info, &|| false).unwrap_err();
@@ -215,6 +240,13 @@ mod tests {
         assert!(installed_in(&root, "demo"));
         remove_in(&root, "demo").unwrap();
         assert!(!installed_in(&root, "demo"));
+        // Typography alone is enough for a theme.
+        let typography = b"font = 'Inal Sans'\ntext_percent = 112\n";
+        std::fs::write(&src, typography).unwrap();
+        info.file.sha256 = sha_of(typography);
+        let folder = install_in(&root, &info, &|| false).unwrap();
+        assert!(crate::themes::load(&folder, "demo").has_overrides());
+        remove_in(&root, "demo").unwrap();
         // a file that is no theme is refused even when it is the listed one
         std::fs::write(&src, "this is not toml [").unwrap();
         info.file.sha256 = sha_of(&std::fs::read(&src).unwrap());

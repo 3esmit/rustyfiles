@@ -246,6 +246,20 @@ pub fn reply(abd: &[u8]) -> Option<(u32, Rect)> {
     Some((u32_at(abd, 0x0C)?, Rect { left: i32_at(abd, 0x10)?, top: i32_at(abd, 0x14)?, right: i32_at(abd, 0x18)?, bottom: i32_at(abd, 0x1C)? }))
 }
 
+/// Writes an answer into the shared `APPBARDATA` of a request, as the taskbar does ([`reply`] reads it back): the edge and the
+/// rectangle. `false`: fewer than [`ABD_LEN`] bytes, nothing written.
+pub fn write_reply(abd: &mut [u8], edge: u32, rect: Rect) -> bool {
+    if abd.len() < ABD_LEN {
+        return false;
+    }
+    set_u32(abd, 0x0C, edge);
+    set_i32(abd, 0x10, rect.left);
+    set_i32(abd, 0x14, rect.top);
+    set_i32(abd, 0x18, rect.right);
+    set_i32(abd, 0x1C, rect.bottom);
+    true
+}
+
 #[cfg(test)]
 pub(crate) mod tests_support {
     use super::super::notify::tests_support::put32;
@@ -285,6 +299,16 @@ pub(crate) mod tests_support {
 
 #[cfg(test)]
 mod tests {
+    /// The answer a shell-mode tray writes (issue 4468) reads back as the taskbar's own would.
+    #[test]
+    fn a_written_reply_reads_back() {
+        let mut abd = vec![0u8; super::ABD_LEN];
+        let band = super::Rect { left: 0, top: 1032, right: 1920, bottom: 1080 };
+        assert!(super::write_reply(&mut abd, 3, band));
+        assert_eq!(super::reply(&abd), Some((3, band)));
+        assert!(!super::write_reply(&mut [0u8; 8], 3, band), "too short: nothing written");
+    }
+
     use super::tests_support::*;
     use super::*;
 

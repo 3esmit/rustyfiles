@@ -128,8 +128,8 @@ impl BundleZip<'_> {
         let mut archive = self.zip.borrow_mut();
         for i in 0..archive.len() {
             if let Ok(file) = archive.by_index(i) {
-                let name = file.name();
-                if predicate(name) {
+                // (zip 9: a name is an error when it cannot be read; such an entry is passed over, as one that cannot be opened is)
+                if file.name().is_ok_and(|name| predicate(&name)) {
                     return Some(i);
                 }
             }
@@ -232,7 +232,7 @@ impl BundleZip<'_> {
         let mut archive = self.zip.borrow_mut();
         for i in 0..archive.len() {
             let file = archive.by_index(i)?;
-            let key = file.name();
+            let key = file.name()?;
             files.push(key.to_string());
         }
         Ok(files)
@@ -278,7 +278,10 @@ impl BundleZip<'_> {
         let stub_suffix = "_ExecutionStub.exe";
         for i in 0..archive.len() {
             let name = match archive.by_index(i) {
-                Ok(f) => f.name().to_string(),
+                Ok(f) => match f.name() {
+                    Ok(n) => n.to_string(),
+                    Err(_) => continue,
+                },
                 Err(_) => continue,
             };
             let file_name = match name.rsplit(&['/', '\\']).next() {
@@ -655,4 +658,33 @@ Notes with special chars: & < > " '
     assert_eq!(manifest.machine_architecture, "x64");
     assert_eq!(manifest.channel, "stable");
     assert!(manifest.release_notes.contains("& < > \" '"));
+}
+
+/// A real update package is read whole (rustyfiles' own test, for changes of the zip crate): `RF_TEST_NUPKG` names a
+/// `-full.nupkg`; its manifest is read, and every entry is read to its end, which checks each entry's CRC.
+///
+///     RF_TEST_NUPKG=<path> cargo test -p velopack --lib a_release_package_is_read_whole -- --ignored --nocapture
+#[test]
+#[ignore]
+fn a_release_package_is_read_whole() {
+    use std::io::Read;
+    let path = std::env::var("RF_TEST_NUPKG").expect("RF_TEST_NUPKG names a -full.nupkg");
+    let mut bundle = load_bundle_from_file(&path).unwrap();
+    let manifest = bundle.read_manifest().unwrap();
+    let names = bundle.get_file_names().unwrap();
+    let (mut bytes, mut files) = (0u64, 0usize);
+    {
+        let mut archive = bundle.zip.borrow_mut();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let mut sink = Vec::new();
+            entry.read_to_end(&mut sink).unwrap();
+            bytes += sink.len() as u64;
+            files += 1;
+        }
+    }
+    println!("package {} {} main_exe {} entries {} names {} bytes {}", manifest.id, manifest.version, manifest.main_exe, files, names.len(), bytes);
+    assert_eq!(manifest.id, "rustyfiles");
+    assert!(names.iter().any(|n| n.ends_with("rustyfiles.exe")), "the app's own exe is in the package");
+    assert!(bytes > 50 << 20, "the entries were read, not only listed");
 }

@@ -11,8 +11,8 @@
 //!
 //! The pure part (the edit, the tokens) is `rf_core::rename`; this file holds the state of one such rename and its wiring.
 
-use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use gpui::*;
 use rf_core::rename::{self, RenameError};
 
 use crate::folder_view::{FolderView, RenameInput};
@@ -101,16 +101,14 @@ impl FolderView {
         // different lengths
         let e = self.entry(lead);
         let at = if e.is_dir() || self.hidden_extension(lead, cx).is_some() { lead_text.len() } else { e.stem_len().min(lead_text.len()) };
+        // the leading box holds the name in the isolate the row shows it in (issue 3527)
+        let (lead_shown, name_at) = crate::rtl::edit_text(&lead_text);
         let (input, sub) = if self.uses_multiline_rename() {
-            let inp = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(1, crate::folder_view::grid_rename_max_rows())
-                    .submit_on_enter(true)
-                    .default_value(lead_text.clone())
-            });
+            let max_rows = self.grid_rename_max_rows();
+            let inp = cx.new(|cx| crate::text_menu::rename_area(lead_shown.clone(), max_rows, window, cx));
             let sub = cx.subscribe_in(&inp, window, |this, state, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
-                    crate::folder_view::sanitize_textarea_newlines(state, window, cx);
+                    crate::rtl::keep_edit_isolate(state, window, cx);
                     this.multi_sync(cx);
                 }
                 InputEvent::PressEnter { .. } => this.commit_multi_rename(window, cx),
@@ -120,9 +118,12 @@ impl FolderView {
             });
             (RenameInput::Multi(inp), sub)
         } else {
-            let inp = cx.new(|cx| InputState::new(window, cx).default_value(lead_text.clone()));
-            let sub = cx.subscribe_in(&inp, window, |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => this.multi_sync(cx),
+            let inp = cx.new(|cx| InputState::new(window, cx).default_value(lead_shown.clone()));
+            let sub = cx.subscribe_in(&inp, window, |this, state, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    crate::rtl::keep_edit_isolate(state, window, cx);
+                    this.multi_sync(cx);
+                }
                 InputEvent::PressEnter { .. } => this.commit_multi_rename(window, cx),
                 // (the box's own menu takes the focus while it is open: that is no leaving)
                 InputEvent::Blur if !crate::fluent_menu::is_open(cx) => this.commit_multi_rename(window, cx),
@@ -132,7 +133,7 @@ impl FolderView {
         };
         input.set_context_menu_enabled(false, cx);
         input.focus(window, cx);
-        input.set_selected_range(at..at, cx);
+        input.set_selected_range(name_at + at..name_at + at, cx);
         self.set_renaming(Some((lead, input)), Some(sub));
         self.multi = Some(Multi { lead, items, before: lead_text, tokens: false });
         cx.notify();
@@ -141,7 +142,7 @@ impl FolderView {
 
     /// The leading box changed: the same edit is made in the other names.
     fn multi_sync(&mut self, cx: &mut Context<Self>) {
-        let Some(now) = self.renaming.as_ref().map(|(_, i)| crate::folder_view::strip_rename_newlines(&i.value(cx))) else { return };
+        let Some(now) = self.renaming.as_ref().map(|(_, i)| crate::rtl::strip_edit_marks(&crate::folder_view::strip_rename_newlines(&i.value(cx)))) else { return };
         let Some(m) = self.multi.as_mut() else { return };
         if now == m.before {
             return;
@@ -157,7 +158,7 @@ impl FolderView {
     /// A right click in the leading box: what can be inserted at the cursor.
     pub(crate) fn multi_rename_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item as MenuItem, Menu, MenuIcon};
-        use gpui_kit::assets::IconName as L;
+        use rf_ui::IconName as L;
         let me = cx.entity().downgrade();
         let row = |label: &'static str, icon: L, token: Token| {
             let me = me.clone();
@@ -226,7 +227,8 @@ impl FolderView {
         // one name for all of them: numbered as File Explorer numbers them, "name (1)", "name (2)"... (discussion 1214); a number that
         // another item of the folder (not one of these) already has is skipped
         let news: Vec<String> = pairs.iter().map(|(_, n)| n.clone()).collect();
-        if let Some(numbered) = rename::number_same_names(&news, |n| !olds.contains(&lower(n)) && dir.join(n).exists()) {
+        let style = cx.global::<crate::settings::Settings>().same_name_number;
+        if let Some(numbered) = rename::number_same_names(&news, |n| style.text(n), |n| !olds.contains(&lower(n)) && dir.join(n).exists()) {
             problems.clear();
             for ((old, new), n) in pairs.iter_mut().zip(numbered) {
                 *new = n;

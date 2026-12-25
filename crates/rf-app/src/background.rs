@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use gpui_kit::*;
+use gpui::*;
 
 use crate::status_center::{OpPhase, Ops};
 use crate::t;
@@ -163,12 +163,14 @@ fn on_tray(e: rf_win::tray::TrayEvent, cx: &mut App) {
         TrayEvent::Open => {
             // bring an open main window forward (not whichever window comes first: that can be a pop-up), or open one (restoring
             // the last session)
-            let first = crate::workspace::main_windows(cx).into_iter().next();
-            match first {
-                Some(w) => {
-                    let _ = w.update(cx, |_, window, _| window.activate_window());
+            // (restored too if it was minimised, as a second start brings it)
+            if !crate::workspace::bring_forward_open_window(cx) {
+                match crate::workspace::main_windows(cx).into_iter().next() {
+                    Some(w) => {
+                        let _ = w.update(cx, |_, window, _| window.activate_window());
+                    }
+                    None => crate::open_main_window(None, None, None, cx),
                 }
-                None => crate::open_main_window(None, None, None, cx),
             }
         }
         TrayEvent::NewWindow => {
@@ -188,6 +190,8 @@ fn on_tray(e: rf_win::tray::TrayEvent, cx: &mut App) {
 /// continue running"); the next start of rustyfiles brings the Dock back, its switch is left as it is. NOT the Dock while there is no
 /// Explorer: it is the taskbar then, and quitting the file manager must not take the taskbar away.
 pub fn quit_all(cx: &mut App) {
+    #[cfg(windows)]
+    if crate::hyperdrive::mount::defer(crate::hyperdrive::mount::End::Quit, cx) { return; }
     QUITTING.store(true, Ordering::Relaxed);
     if rf_win::engine_guard::shell_present() {
         crate::dock::control::stop_now();
@@ -197,6 +201,9 @@ pub fn quit_all(cx: &mut App) {
     if !crate::look::config::LookSettings::load().stays_alone() {
         rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
     }
+    // Hide first: `remove_window` below bypasses `on_window_should_close`, and the loop's last
+    // `on_window_closed` runs `save_and_quit`'s indexer wait with the windows still up (issue 3699).
+    crate::workspace::hide_all_windows(cx);
     crate::workspace::save_all_sessions(cx);
     let windows = cx.windows();
     if !crate::workspace::any_main_window(cx) {

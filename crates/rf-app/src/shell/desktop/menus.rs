@@ -9,12 +9,12 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use futures::channel::oneshot;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::*;
+use rf_ui::IconName as L;
+use gpui::*;
 use rf_core::desktop::grid::IconSize;
-use rf_core::desktop::items::Origin;
+use rf_core::desktop::items::{ItemId, Origin};
 use rf_core::desktop::store::SortName;
-use rf_win::ctxmenu::{MenuOutcome, ShellItem, ShellTarget};
+use rf_win::ctxmenu::{ExtraItem, MenuOutcome, ShellItem, ShellTarget};
 use rf_win::fileops::Transfer;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -91,6 +91,7 @@ fn item_of(me: &Me, cmd: ItemCmd, paths: &[PathBuf], cx: &App) -> Item {
                 None => Item::sub(t!("Sıkıştır"), icon(L::Archive), sub_items),
             }
         }
+        ItemCmd::Extract => crate::ctx_menu::extract_item(paths, cx),
         ItemCmd::Properties => Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)),
     }
 }
@@ -103,7 +104,41 @@ fn cursor() -> (i32, i32) {
     (pt.x, pt.y)
 }
 
+fn shift_held() -> bool {
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
+        GetKeyState(VK_SHIFT.0 as i32) < 0
+    }
+}
+
+fn should_use_classic(always_classic: bool, shift_classic: bool, shift_held: bool) -> bool {
+    always_classic || (shift_held && shift_classic)
+}
+
+const DESKTOP_MENU_REFRESH: u32 = 1;
+const DESKTOP_MENU_DISPLAY: u32 = 2;
+const DESKTOP_MENU_PERSONALIZE: u32 = 3;
+const DESKTOP_MENU_OPEN_IN_RF: u32 = 4;
+
 impl DesktopView {
+    fn item_shell_target(&self, ids: &[ItemId], user_only: bool, single: bool) -> Option<ShellTarget> {
+        let first = ids.first().and_then(|i| self.item(i)).cloned();
+        // (a scratch desktop's Recycle Bin is the real one: Windows' own menu for it, with its Empty command, is not offered there)
+        match first.filter(|_| !self.read_only()) {
+            Some(it) if it.is_virtual() && self.is_scratch() => None,
+            Some(it) if it.is_virtual() => single.then(|| ShellTarget::One(PathBuf::from(it.id.as_str()))),
+            Some(it) if user_only || ids.iter().all(|i| self.item(i).is_some_and(|x| x.origin == it.origin)) => {
+                let paths = self.paths_of(ids);
+                match paths.len() {
+                    0 => None,
+                    1 => Some(ShellTarget::One(paths[0].clone())),
+                    _ => Some(ShellTarget::Items(paths)),
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// The menu of the selected items, at the pointer. WHICH commands it holds is `menu_plan::item_menu`'s (tested); this draws them.
     pub(super) fn show_item_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ids = self.selection_ids();
@@ -113,6 +148,38 @@ impl DesktopView {
         let me = cx.entity().downgrade();
         let user_only = ids.iter().all(|i| self.item(i).is_some_and(|it| it.origin == Origin::User));
         let single = ids.len() == 1;
+        let shift = shift_held();
+        let menu_set = &cx.global::<crate::settings::Settings>().menu;
+        if should_use_classic(menu_set.always_classic, menu_set.shift_classic, shift) {
+            if let Some(target) = self.item_shell_target(&ids, user_only, single) {
+                let pt = cursor();
+                let (tx, rx) = oneshot::channel();
+                rf_win::sta::run_menu(move |owner| {
+                    let r = match &target {
+                        ShellTarget::One(p) => rf_win::ctxmenu::show_for_one(owner, p, pt, shift, &[]),
+                        ShellTarget::Items(paths) => rf_win::ctxmenu::show_for_items(owner, paths, pt, shift, &[]),
+                        ShellTarget::Background(dir) => rf_win::ctxmenu::show_for_background(owner, dir, pt, shift, &[]),
+                    };
+                    if let Err(e) = &r {
+                        log::warn!("desktop native item menu: {e:#}");
+                    }
+                    let _ = tx.send(r.ok());
+                });
+                cx.spawn(async move |_, cx| {
+                    let outcome = rx.await;
+                    let _ = me.update(cx, |v, cx| match outcome {
+                        Ok(Some(MenuOutcome::Rename)) => v.rename_from_menu(cx),
+                        Ok(Some(MenuOutcome::Invoked(_))) => v.refresh(cx),
+                        Ok(Some(MenuOutcome::OpenLocation(target))) => {
+                            crate::dock::actions::run_rustyfiles(crate::dock::actions::show_in_folder_args(&target));
+                        }
+                        _ => {}
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
         let kinds = self.kinds_of(&ids);
         let bin_full = ids.iter().any(|i| self.item(i).is_some_and(|it| it.recycle_full == Some(true)));
         let dock_pin = single
@@ -122,9 +189,10 @@ impl DesktopView {
                     || it.is_dir
                     || std::path::Path::new(&it.name)
                         .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("exe"))
+                        .is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("url"))
             });
-        let ctx = ItemCtx { read_only: self.read_only(), bin_full, bin_locked: self.is_scratch(), compress: cx.global::<crate::settings::Settings>().menu.compress, dock_pin };
+        let archives = ids.iter().all(|i| self.item(i).is_some_and(|it| rf_archive::is_supported(std::path::Path::new(&it.name))));
+        let ctx = ItemCtx { read_only: self.read_only(), bin_full, bin_locked: self.is_scratch(), compress: cx.global::<crate::settings::Settings>().menu.compress, archives, dock_pin };
         let items: Vec<Item> = item_menu(&kinds, ctx)
             .into_iter()
             .map(|row| match row {
@@ -143,22 +211,7 @@ impl DesktopView {
         let view = fluent_menu::show_on_glass(Menu { quick, items }, window.mouse_position(), window, cx);
 
         // the shell's own commands for the selection: one origin only (they must share a parent folder)
-        let first = ids.first().and_then(|i| self.item(i)).cloned();
-        // (a scratch desktop's Recycle Bin is the real one: Windows' own menu for it, with its Empty command, is not offered there)
-        let target = match first.filter(|_| !self.read_only()) {
-            Some(it) if it.is_virtual() && self.is_scratch() => None,
-            Some(it) if it.is_virtual() => single.then(|| ShellTarget::One(PathBuf::from(it.id.as_str()))),
-            Some(it) if user_only || ids.iter().all(|i| self.item(i).is_some_and(|x| x.origin == it.origin)) => {
-                let paths = self.paths_of(&ids);
-                match paths.len() {
-                    0 => None,
-                    1 => Some(ShellTarget::One(paths[0].clone())),
-                    _ => Some(ShellTarget::Items(paths)),
-                }
-            }
-            _ => None,
-        };
-        match target {
+        match self.item_shell_target(&ids, user_only, single) {
             Some(t) => self.load_shell(view.downgrade(), t, false, Vec::new(), cx),
             None => {
                 let none = self.shell_items_off();
@@ -178,20 +231,58 @@ impl DesktopView {
     /// (tested; it follows Windows 11's own menu); this draws them.
     pub(super) fn show_background_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let me = cx.entity().downgrade();
+        let read_only = self.read_only();
+        let shift = shift_held();
+        let menu_set = &cx.global::<crate::settings::Settings>().menu;
+        if should_use_classic(menu_set.always_classic, menu_set.shift_classic, shift) && !read_only {
+            if let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) {
+                let pt = cursor();
+                let extra = vec![
+                    ExtraItem { id: DESKTOP_MENU_REFRESH, label: t!("Yenile\tCtrl+R").into(), enabled: true },
+                    ExtraItem { id: DESKTOP_MENU_DISPLAY, label: t!("Görüntü ayarları").into(), enabled: true },
+                    ExtraItem { id: DESKTOP_MENU_PERSONALIZE, label: t!("Kişiselleştir").into(), enabled: true },
+                    ExtraItem { id: DESKTOP_MENU_OPEN_IN_RF, label: t!("rustyfiles'ta aç").into(), enabled: true },
+                ];
+                let (tx, rx) = oneshot::channel();
+                rf_win::sta::run_menu(move |owner| {
+                    let r = rf_win::ctxmenu::show_for_background(owner, &dir, pt, shift, &extra);
+                    if let Err(e) = &r {
+                        log::warn!("desktop native background menu: {e:#}");
+                    }
+                    let _ = tx.send(r.ok());
+                });
+                cx.spawn(async move |_, cx| {
+                    let outcome = rx.await;
+                    let _ = me.update(cx, |v, cx| match outcome {
+                        Ok(Some(MenuOutcome::Custom(DESKTOP_MENU_REFRESH))) => v.refresh(cx),
+                        Ok(Some(MenuOutcome::Custom(DESKTOP_MENU_DISPLAY))) => v.open_settings_page("ms-settings:display"),
+                        Ok(Some(MenuOutcome::Custom(DESKTOP_MENU_PERSONALIZE))) => v.open_settings_page("ms-settings:personalization"),
+                        Ok(Some(MenuOutcome::Custom(DESKTOP_MENU_OPEN_IN_RF))) => v.open_desktop_folder(cx),
+                        Ok(Some(MenuOutcome::Invoked(_))) => v.refresh(cx),
+                        _ => {}
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
         let (size, sort, align, auto) = {
             let st = self.store.get();
             (st.icon_size_step(), st.sort, st.align_to_grid, st.auto_arrange)
         };
-        let read_only = self.read_only();
         let (undo, redo) = crate::undo::next_labels();
         let ctx = BgCtx {
             read_only,
-            clipboard_files: rf_win::clipboard::has_files(),
+            // (files with paths, or another program's files with none: a remote desktop session's, which `paste` takes too; issue 4141)
+            clipboard_files: rf_win::clipboard::has_files() || rf_win::vfiles::clipboard_has(),
             undo: undo.map(str::to_string),
             redo: redo.map(str::to_string),
             has_folder: self.backend.as_ref().and_then(|b| b.target_dir()).is_some(),
             icons_forced_hidden: super::choices::hidden_by_settings(),
             slideshow: self.slideshow_running(),
+            hide_refresh: !cx.global::<crate::settings::Settings>().menu.refresh,
+            hide_sort: !cx.global::<crate::settings::Settings>().menu.sort,
+            hide_terminal: !cx.global::<crate::settings::Settings>().menu.terminal,
         };
         let p = crate::theme::Palette::for_window(window);
         // the chosen one of a group is marked with a dot in front (a check mark is for switches)
@@ -248,7 +339,9 @@ impl DesktopView {
                     BgCmd::PasteShortcut => Item::action(t!("Kısayol yapıştır"), icon(L::Link), act(&me, |v, _, cx| v.paste_shortcuts(cx))),
                     BgCmd::Undo(what) => Item::action(format!("{}: {what}", t!("Geri al")), icon(L::Undo2), act(&me, |_, _, cx| crate::undo::undo(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+Z", cx)),
                     BgCmd::Redo(what) => Item::action(format!("{}: {what}", t!("Yinele")), icon(L::Redo2), act(&me, |_, _, cx| crate::undo::redo(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+Y", cx)),
-                    BgCmd::OpenTerminal => Item::action(t!("Terminalde Aç"), icon(L::SquareTerminal), act(&me, |v, _, _| v.open_terminal_here())),
+                    // (named for the terminal chosen, with "as administrator" beside it, as in the file list)
+                    BgCmd::OpenTerminal => Item::action(crate::ctx_menu::terminal_labels().0, icon(L::SquareTerminal), act(&me, |v, _, _| v.open_terminal_here()))
+                        .side(L::ShieldCheck, crate::ctx_menu::terminal_labels().1, true, act(&me, |v, _, _| v.open_terminal_admin_here())),
                     BgCmd::DisplaySettings => Item::action(t!("Görüntü ayarları"), icon(L::Monitor), act(&me, |v, _, _| v.open_settings_page("ms-settings:display"))),
                     BgCmd::NextBackground => Item::action(t!("Sonraki masaüstü arka planı"), icon(L::SkipForward), act(&me, |v, _, _| v.next_background())),
                     BgCmd::Personalize => Item::action(t!("Kişiselleştir"), icon(L::Palette), act(&me, |v, _, _| v.open_settings_page("ms-settings:personalization"))),
@@ -426,7 +519,7 @@ fn to_items(me: &Me, session: u64, items: &[ShellItem], cx: &mut App) -> Vec<Ite
                 return Item::Sub { hint: None, mnemonic: it.mnemonic, label: it.label.clone().into(), icon, items: Sub::Items(Rc::new(to_items(me, session, &tidy(it.children.clone()), cx))), click: None };
             }
             let (id, me) = (it.id, me.clone());
-            let mut item = Item::action(it.label.clone(), icon, move |_, cx| invoke_shell(&me, session, id, cx)).enabled(it.enabled).mnemonic(it.mnemonic);
+            let mut item = Item::action(it.label.clone(), icon, move |_, cx| invoke_shell(&me, session, id, cx)).enabled(it.enabled).checked(it.checked).mnemonic(it.mnemonic);
             if let Some(h) = &it.hint {
                 item = item.hint(h.clone());
             }
@@ -459,4 +552,21 @@ fn invoke_shell(me: &Me, session: u64, id: u32, cx: &mut App) {
         });
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_use_classic;
+
+    #[test]
+    fn classic_menu_setting_matrix() {
+        assert!(!should_use_classic(false, false, false));
+        assert!(!should_use_classic(false, false, true));
+        assert!(!should_use_classic(false, true, false));
+        assert!(should_use_classic(false, true, true));
+        assert!(should_use_classic(true, false, false));
+        assert!(should_use_classic(true, false, true));
+        assert!(should_use_classic(true, true, false));
+        assert!(should_use_classic(true, true, true));
+    }
 }

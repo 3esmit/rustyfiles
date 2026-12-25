@@ -724,6 +724,17 @@ pub fn shell_copy_quiet(sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<
     crate::fileops::shell_copy(sources, dest_dir, FOF_NO_UI.0 as u32 | FOF_NOCONFIRMMKDIR.0 as u32)
 }
 
+/// Deletes with the Windows shell's engine, to the Recycle Bin or for good, without UI: the comparison for our Recycle Bin and
+/// permanent delete. Returns (item, its place in the bin) for what went to the bin.
+pub fn shell_delete_quiet(paths: &[PathBuf], recycle: bool) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+    crate::fileops::shell_delete_quiet(paths, recycle)
+}
+
+/// Moves with the Windows shell's engine, without UI: the comparison for our move.
+pub fn shell_move_quiet(sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<()> {
+    crate::fileops::shell_move_quiet(sources, dest_dir)
+}
+
 #[cfg(test)]
 mod tests {
     /// Issue 1326: with "Catch Explorer windows" on, a test folder opened in rustyfiles itself, its window was titled "rf-bench ..."

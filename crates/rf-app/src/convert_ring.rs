@@ -22,10 +22,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::Icon;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L};
+use gpui::*;
+use rf_ui::FluentBuilder as _;
 
 use crate::fluent_menu::{Item, Run, Sub};
 use crate::theme::Palette;
@@ -86,6 +85,9 @@ pub struct RingState {
     pub paths: Option<(Rc<Vec<PathBuf>>, bool)>,
     /// When a drag event last reached the list.
     pub seen: Option<Instant>,
+    /// When a drag event last landed on a folder or program drop target inside the list
+    /// (where a drop does something, so the convert ring must not open over it — issue 4576).
+    pub over_target: Option<Instant>,
 }
 
 impl RingState {
@@ -94,10 +96,22 @@ impl RingState {
         self.rest = None;
         self.paths = None;
         self.seen = None;
+        self.over_target = None;
         if self.open.is_some() {
             OPEN.store(false, Ordering::Relaxed);
         }
         self.open.take()
+    }
+
+    /// Records that the current drag pointer is over a folder or program drop target in this list.
+    pub fn note_target(&mut self, now: Instant) {
+        self.over_target = Some(now);
+    }
+
+    /// Whether the drag pointer is currently over an item drop target (folder/program) in this list,
+    /// which should receive the drop or spring-open instead of popping up the convert ring.
+    pub fn target_blocks_open(&self, now: Instant) -> bool {
+        self.over_target.is_some_and(|t| now.saturating_duration_since(t) <= QUIET)
     }
 
     /// Escape: puts an open ring away and says so, so the key does nothing else (it must not also clear the selection). With no
@@ -289,7 +303,7 @@ impl Ring {
         let accent = p.accent;
         // the hole hides what is under it, a shade darker than the slices: an empty ring, not a window onto the list
         let hole = p.content_bg;
-        let shadow = gpui_kit::black().opacity(if p.dark { 0.35 } else { 0.14 });
+        let shadow = gpui::black().opacity(if p.dark { 0.35 } else { 0.14 });
 
         let painter = canvas(
             |_, _, _| {},
@@ -462,7 +476,7 @@ mod tests {
 
     #[test]
     fn a_ring_stays_where_it_was_asked_for_unless_the_window_edge_cuts_it() {
-        use gpui_kit::{point, px, size};
+        use gpui::{point, px, size};
         let list = size(px(800.), px(600.));
         let m = outer_radius(12) + 18.0;
         // near the top-left corner of the window: pushed in only as far as the window's edge needs
@@ -479,7 +493,7 @@ mod tests {
     #[test]
     fn escape_puts_an_open_ring_away_and_is_false_when_none_is_open() {
         use super::{Mode, Ring, RingState, is_open};
-        use gpui_kit::{point, px};
+        use gpui::{point, px};
         let mut st = RingState::default();
         assert!(!st.escape(), "no ring: Esc is the list's own");
         for mode in [Mode::Click, Mode::Drag] {
@@ -498,5 +512,29 @@ mod tests {
         assert_eq!(slice_progress(13, 1000.0), 1.0);
         assert!((ease_out_back(1.0) - 1.0).abs() < 1e-5);
         assert!(ease_out_back(0.0).abs() < 1e-5);
+    }
+
+    /// Issue 4576: resting a drag over a subfolder or program drop target must not pop up the
+    /// convert ring; once the pointer leaves the target and rests on empty space for `DWELL`,
+    /// the ring is allowed again.
+    #[test]
+    fn hovering_an_item_drop_target_blocks_the_drag_ring_until_it_leaves() {
+        use super::{DWELL, QUIET, RingState};
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut st = RingState::default();
+        assert!(!st.target_blocks_open(t0));
+
+        st.note_target(t0);
+        assert!(st.target_blocks_open(t0));
+        assert!(st.target_blocks_open(t0 + QUIET));
+        assert!(!st.target_blocks_open(t0 + QUIET + Duration::from_millis(1)));
+        assert!(!st.target_blocks_open(t0 + DWELL), "DWELL exceeds QUIET so resting on empty space opens on time");
+
+        st.note_target(t0 + Duration::from_millis(100));
+        assert!(st.target_blocks_open(t0 + Duration::from_millis(200)));
+        st.end();
+        assert!(!st.target_blocks_open(t0 + Duration::from_millis(200)));
     }
 }

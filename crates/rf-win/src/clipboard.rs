@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
     OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -19,7 +19,7 @@ const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
 const DROPEFFECT_LINK: u32 = 4;
 
-struct Guard;
+pub(crate) struct Guard;
 impl Drop for Guard {
     fn drop(&mut self) {
         unsafe {
@@ -28,7 +28,7 @@ impl Drop for Guard {
     }
 }
 
-fn open(owner: HWND) -> anyhow::Result<Guard> {
+pub(crate) fn open(owner: HWND) -> anyhow::Result<Guard> {
     // The clipboard can be briefly locked by another app; retry a few times.
     for _ in 0..10 {
         if unsafe { OpenClipboard(Some(owner)) }.is_ok() {
@@ -39,7 +39,7 @@ fn open(owner: HWND) -> anyhow::Result<Guard> {
     anyhow::bail!(crate::tr::tr("pano açılamadı"))
 }
 
-unsafe fn alloc(bytes: &[u8]) -> anyhow::Result<HGLOBAL> {
+pub(crate) unsafe fn alloc(bytes: &[u8]) -> anyhow::Result<HGLOBAL> {
     unsafe {
         let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
         let p = GlobalLock(h) as *mut u8;
@@ -51,9 +51,14 @@ unsafe fn alloc(bytes: &[u8]) -> anyhow::Result<HGLOBAL> {
 
 /// Empties the clipboard (so a paste can't pick up what was there before).
 pub fn clear(owner: HWND) -> anyhow::Result<()> {
+    clear_with_sequence(owner).map(|_| ())
+}
+
+/// A private copy needs the sequence before another application can write.
+pub fn clear_with_sequence(owner: HWND) -> anyhow::Result<u32> {
     let _g = open(owner)?;
     unsafe { EmptyClipboard()? };
-    Ok(())
+    Ok(sequence())
 }
 
 /// Changes every time the clipboard's content changes.
@@ -92,6 +97,17 @@ pub fn set_files(owner: HWND, paths: &[PathBuf], kind: Transfer) -> anyhow::Resu
         let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
         let h2 = alloc(&effect.to_le_bytes())?;
         SetClipboardData(fmt, Some(HANDLE(h2.0)))?;
+        // CorelDRAW needs the shell's single-file Unicode name to enable Paste.
+        if kind == Transfer::Copy && paths.len() == 1 {
+            let fmt = RegisterClipboardFormatW(w!("FileNameW"));
+            // Reuse the UTF-16 path, omitting the header and the file list's extra NUL.
+            let filename = &bytes[std::mem::size_of::<DROPFILES>()..bytes.len() - 2];
+            if fmt != 0 && let Ok(name) = alloc(filename)
+                && SetClipboardData(fmt, Some(HANDLE(name.0))).is_err()
+            {
+                let _ = GlobalFree(Some(name));
+            }
+        }
         // Without the item list Explorer's menus only offer a plain Paste: no "Paste shortcut" on the desktop or in a folder.
         // (best effort: a clipboard without it still pastes files)
         if let Some(cida) = shell_id_list(paths) {
@@ -187,7 +203,7 @@ pub enum Content {
     Text(String),
 }
 
-fn png_format() -> u32 {
+pub(crate) fn png_format() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("PNG")) }
 }
 
@@ -321,6 +337,9 @@ pub fn get_files(owner: HWND) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>
                 }
             }
         }
+        // Cloud cuts live only in the application. A CF_HDROP from another
+        // program must never be taken for permission to move a remote file.
+        if out.iter().any(|p| rf_core::hyperdrive::is_cloud(p)) { return Ok(None); }
         Ok(Some((out, kind)))
     }
 }

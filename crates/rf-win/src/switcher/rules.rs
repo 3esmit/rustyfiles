@@ -56,6 +56,27 @@ pub fn is_speck(width: i32, height: i32) -> bool {
     (1..=SPECK).contains(&width) && (1..=SPECK).contains(&height)
 }
 
+/// The windows seen at a real size (larger than [`is_speck`]) since the start, at most [`SEEN_REAL_MAX`] of them.
+static SEEN_REAL: std::sync::Mutex<Option<std::collections::HashSet<isize>>> = std::sync::Mutex::new(None);
+const SEEN_REAL_MAX: usize = 4096;
+
+/// Notes `hwnd`'s size now and says whether it has ever been seen at a real size. WHY (issue 4520): League of Legends in exclusive
+/// full screen does not minimize when it loses focus; it shrinks its window to 1 x 1 and stays shown, so the speck rule took the
+/// game out of the Dock and Alt+Tab while Windows kept it. A window that was a real one is still that window when it shrinks; a
+/// helper such as Raycast's is a speck from the start. Called where the windows are read; the rules themselves stay pure.
+pub fn seen_at_real_size(hwnd: isize, width: i32, height: i32) -> bool {
+    let mut seen = SEEN_REAL.lock().unwrap_or_else(|p| p.into_inner());
+    let set = seen.get_or_insert_with(Default::default);
+    if width > SPECK && height > SPECK {
+        if set.len() >= SEEN_REAL_MAX && !set.contains(&hwnd) {
+            set.clear();
+        }
+        set.insert(hwnd);
+        return true;
+    }
+    set.contains(&hwnd)
+}
+
 /// Window classes that are never switch targets.
 const NEVER_CLASSES: &[&str] = &[
     "Progman",
@@ -71,6 +92,8 @@ const NEVER_CLASSES: &[&str] = &[
 pub struct WindowFacts {
     pub hwnd: isize,
     pub visible: bool,
+    /// A desktop pet or lyrics window can stay visible after DeleteTab (#5642).
+    pub off_taskbar: bool,
     pub ex_style: u32,
     /// `GetAncestor(GA_ROOTOWNER)`; the window itself (or 0) when it has no owner.
     pub root_owner: isize,
@@ -83,10 +106,15 @@ pub struct WindowFacts {
     pub class: String,
     pub width: i32,
     pub height: i32,
+    /// The window has been seen at a real size before ([`seen_at_real_size`]): a speck now is that window shrunk, not a helper.
+    pub seen_real: bool,
     /// The process the window should be attributed to (for a Store app's frame, the app's own process, not the frame host).
     pub pid: u32,
     /// One of our own shell windows.
     pub shell_window: bool,
+    /// The activation record knows this window (`mru::order` sets it): its place in the facts is its last-use place, so an
+    /// always-on-top window among them is not demoted for its style alone (a full-screen game is topmost and was used last).
+    pub last_used: bool,
 }
 
 /// Where a cloaked window is.
@@ -149,7 +177,7 @@ fn is_tool(f: &WindowFacts) -> bool {
 /// Whether the walk counts the window as visible: visible, not a tool window, not hidden by its own app. (A window the shell
 /// cloaked counts as visible: its dialog is still the entry of its app.)
 fn walk_visible(f: &WindowFacts) -> bool {
-    f.visible && !is_tool(f) && f.cloak & CLOAKED_APP == 0
+    f.visible && !f.off_taskbar && !is_tool(f) && f.cloak & CLOAKED_APP == 0
 }
 
 /// Raymond Chen's walk. `index` holds every top-level window (invisible ones too: an invisible owner is a step of the walk).
@@ -189,7 +217,7 @@ pub fn pre(f: &WindowFacts, index: &HashMap<isize, &WindowFacts>) -> Pre {
     if !f.visible {
         return Pre::Skip(Why::NotVisible);
     }
-    if NEVER_CLASSES.iter().any(|c| f.class.eq_ignore_ascii_case(c)) {
+    if f.off_taskbar || NEVER_CLASSES.iter().any(|c| f.class.eq_ignore_ascii_case(c)) {
         return Pre::Skip(Why::NeverListed);
     }
     if f.ex_style & WS_EX_NOACTIVATE != 0 && f.ex_style & WS_EX_APPWINDOW == 0 {
@@ -199,7 +227,7 @@ pub fn pre(f: &WindowFacts, index: &HashMap<isize, &WindowFacts>) -> Pre {
     if !f.minimized && (f.width <= 0 || f.height <= 0) {
         return Pre::Skip(Why::ZeroSize);
     }
-    if !f.minimized && is_speck(f.width, f.height) {
+    if !f.minimized && is_speck(f.width, f.height) && !f.seen_real {
         return Pre::Skip(Why::NeverListed);
     }
     if f.cloak & CLOAKED_APP != 0 {
@@ -287,9 +315,10 @@ pub fn select(facts: &[WindowFacts], desktops: &HashMap<isize, Desktop>, opts: O
             Verdict::Skip(_) => {}
         }
     }
-    // (the z-order puts always-on-top windows first whether or not they were used last: they go after the ordinary ones; the sort is
-    // stable, so each group keeps its z-order)
-    out.sort_by_key(|c| facts[c.index].ex_style & WS_EX_TOPMOST != 0);
+    // (the z-order puts always-on-top windows first whether or not they were used last: one the activation record does not know
+    // goes after the ordinary ones, while a recorded one keeps its last-use place, a full-screen game included; the sort is
+    // stable, so each group keeps its order)
+    out.sort_by_key(|c| facts[c.index].ex_style & WS_EX_TOPMOST != 0 && !facts[c.index].last_used);
     counts.listed = out.len();
     counts.minimized = out.iter().filter(|c| facts[c.index].minimized).count();
     (out, counts)
@@ -367,6 +396,26 @@ mod tests {
         assert_eq!(list(&[speck, win(2, "a")]), vec![2]);
     }
 
+    /// Issue 4520: League of Legends in exclusive full screen shrinks its window to 1 x 1 when it loses focus instead of minimizing
+    /// (shown, not iconic, not cloaked). It was seen at its real size before, so it stays listed; Raycast's speck never was.
+    #[test]
+    fn a_game_that_shrank_to_a_speck_stays_listed() {
+        let mut game = win(1, "League of Legends (TM) Client");
+        game.class = "RiotWindowClass".into();
+        (game.width, game.height, game.seen_real) = (1, 1, true);
+        assert_eq!(list(&[game, win(2, "a")]), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_window_seen_at_its_real_size_is_remembered() {
+        // (handles of its own, far from any real window's)
+        let h = 0x7FFF_0001;
+        assert!(!seen_at_real_size(h, 2, 2), "a speck from the start");
+        assert!(seen_at_real_size(h, 1920, 1080));
+        assert!(seen_at_real_size(h, 1, 1), "the same window shrunk");
+        assert!(!seen_at_real_size(h + 1, 1, 1), "another window");
+    }
+
     #[test]
     fn a_window_that_is_never_activated_is_not_listed() {
         let mut w = win(1, "toast");
@@ -399,6 +448,14 @@ mod tests {
         let mut island = win(1, "island");
         island.shell_window = true;
         assert_eq!(list(&[island, win(2, "files")]), vec![2]);
+    }
+
+    #[test]
+    fn a_popup_taken_off_the_taskbar_does_not_displace_its_owner() {
+        let owner = WindowFacts { last_popup: 11, ..win(10, "Player") };
+        let lyrics = WindowFacts { root_owner: 10, off_taskbar: true, ..win(11, "Lyrics") };
+        let pet = WindowFacts { off_taskbar: true, ex_style: WS_EX_APPWINDOW, ..win(12, "Pet") };
+        assert_eq!(list(&[lyrics, pet, owner, win(20, "Editor")]), vec![10, 20]);
     }
 
     #[test]
@@ -612,6 +669,17 @@ mod tests {
         let facts = [topmost(win(1, "t1")), win(2, "a"), topmost(win(3, "t2")), win(4, "b")];
         let (chosen, _) = select(&facts, &HashMap::new(), Options::default());
         assert_eq!(chosen.iter().map(|c| facts[c.index].hwnd).collect::<Vec<_>>(), vec![2, 4, 1, 3]);
+    }
+
+    #[test]
+    fn a_recorded_always_on_top_window_keeps_its_last_use_place() {
+        // a full-screen game is topmost and was used just before the browser: it stays second, not last
+        let mut game = topmost(win(1, "game"));
+        game.last_used = true;
+        let mut browser = win(2, "browser");
+        browser.last_used = true;
+        let facts = [browser, game, win(3, "chat")];
+        assert_eq!(order_of(&facts, 2), vec![2, 1, 3]);
     }
 
     #[test]

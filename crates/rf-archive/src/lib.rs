@@ -45,7 +45,9 @@
 //! * **Existing files are never overwritten** unless [`Options::taken`] says so: a colliding file is auto-renamed to
 //!   `name (2).ext`, `name (3).ext`, ... Directories merge into existing directories.
 //! * Symbolic / hard links inside archives are skipped (counted in [`ExtractStats::skipped`]).
-//! * File modification times are restored; directory times are not.
+//! * File times are restored from the entry time. Directory times are not. The created time
+//!   takes the entry time too since a plain archive entry carries no true created time and
+//!   Windows would otherwise stamp the extraction moment.
 
 mod names;
 mod timeconv;
@@ -54,6 +56,12 @@ mod edit;
 mod iso;
 mod own;
 pub mod tr;
+
+/// Read individual ZIP members when the caller needs to validate a package before
+/// writing any of it. Keep the ZIP implementation shared with the archive browser.
+pub use zip::ZipArchive;
+/// And for writing one from files whose names in it are the caller's (the settings export with its themes).
+pub use zip::{ZipWriter, write::SimpleFileOptions};
 mod pardeflate;
 mod parwrite;
 mod rar;
@@ -61,7 +69,7 @@ mod volume;
 mod winrar;
 mod zipwrite;
 
-pub use edit::{EditStats, add, create_dir, delete, is_editable, rename};
+pub use edit::{EditStats, add, add_clashes, add_with, create_dir, delete, is_editable, rename};
 pub use volume::volume_set;
 pub use winrar::{compress_rar, rar_exe};
 use volume::{open_source, source_len};
@@ -697,11 +705,13 @@ fn nt_mtime(e: &sevenz_rust2::ArchiveEntry) -> Option<SystemTime> {
         return None;
     }
     let ticks: u64 = e.last_modified_date.into();
-    (ticks > 0).then(|| SystemTime::from(e.last_modified_date))
+    // (from 2^63 on it is no date for Windows, and `SystemTime::from` panics)
+    (1..=i64::MAX as u64).contains(&ticks).then(|| SystemTime::from(e.last_modified_date))
 }
 
 fn tar_mtime(secs: u64) -> Option<SystemTime> {
-    (secs > 0).then(|| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+    // the tar reader gives a date before 1970 as the same 64 bits without their sign
+    (secs != 0).then(|| timeconv::from_unix_secs(secs as i64)).flatten()
 }
 
 fn sz_password(opts: &Options) -> sevenz_rust2::Password {
@@ -1121,6 +1131,7 @@ impl<'a> Extractor<'a> {
             w.flush()?;
             drop(w);
             if let Some(t) = mtime {
+                timeconv::set_created(&file, t);
                 let _ = file.set_modified(t);
             }
             Ok(n)
@@ -2265,9 +2276,38 @@ impl Seek for Part {
     }
 }
 
+/// The archive file under a 7z writer, refusing to be written to once Cancel was pressed. The LZMA2 encoder keeps several
+/// chunks of 32 MB and more in flight on its threads, so all the sources can be read (the card at 100 %) while the last chunks
+/// are still compressed inside `finish`; the readers' cancel check is never reached again then, and Cancel did nothing until
+/// the end (issue 4195). A refused write ends the encoder at its next finished chunk.
+struct CancelOnWrite<'a> {
+    inner: &'a mut Part,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl Write for CancelOnWrite<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if (self.cancelled)() {
+            return Err(io::Error::other("iptal"));
+        }
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Seek for CancelOnWrite<'_> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
 fn write_7z(items: &[Item], part: &mut Part, level: u32, password: Option<&str>, dict: Option<u64>, ctx: &mut CompressCtx) -> Result<()> {
     use sevenz_rust2::{ArchiveEntry, SourceReader};
-    let mut sw = sevenz_rust2::ArchiveWriter::new(part).map_err(|e| anyhow::Error::new(e).context(crate::tr::tr("7z oluşturulamadı")))?;
+    let cancelled = ctx.cancelled;
+    let out = CancelOnWrite { inner: part, cancelled };
+    let mut sw = sevenz_rust2::ArchiveWriter::new(out).map_err(|e| anyhow::Error::new(e).context(crate::tr::tr("7z oluşturulamadı")))?;
     sw.set_content_methods(sz_content_methods_mt(level, password, true, dict));
     // folders and empty files carry no data
     for item in items.iter().filter(|i| i.is_dir || i.size == 0) {
@@ -2300,7 +2340,12 @@ fn write_7z(items: &[Item], part: &mut Part, level: u32, password: Option<&str>,
         r.map_err(|e| anyhow::Error::new(e).context("7z'ye eklenemedi"))?;
         start = end;
     }
-    sw.finish()?.flush()?;
+    let finished = sw.finish();
+    if cancelled() {
+        cell.borrow_mut().was_cancelled = true;
+        bail!("iptal");
+    }
+    finished?.flush()?;
     Ok(())
 }
 
@@ -3097,9 +3142,55 @@ mod tests {
             };
             assert!(fs::read(&got).unwrap() == *data, "{name}");
             assert_eq!(fs::metadata(&got).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_700_000_000, "{name}");
+            // the created time takes the entry time too (issue 4417)
+            #[cfg(windows)]
+            assert_eq!(fs::metadata(&got).unwrap().created().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_700_000_000, "{name}");
         }
         assert_eq!(fs::read(dest.join("d3/f10.txt")).unwrap(), b"was here");
         assert_eq!(fs::read(dest.join("d1/big.bin")).unwrap(), b"was here");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// Issue 4195: Cancel on a 7z of one file. The cancel is asked for after the first megabyte is read; the
+    /// compression has to end soon after, as cancelled, and leave no archive.
+    #[test]
+    fn a_single_file_7z_stops_soon_after_a_cancel() {
+        let out = tmp("7z-cancel-one");
+        let src = out.join("big.bin");
+        // (not all zeros: the encoder must have real work, as a picture or a video gives it)
+        let mut data = vec![0u8; 64 << 20];
+        let mut x: u32 = 2463534242;
+        for b in data.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        fs::write(&src, &data).unwrap();
+        let read = std::cell::Cell::new(0u64);
+        let begun = std::time::Instant::now();
+        let r = compress(&[src.clone()], &out.join("big.7z"), Format::SevenZ, 5, &mut |p| read.set(p.done_bytes), &|| read.get() > 1 << 20);
+        // (only the early cancel is timed: the late one below reads the whole file first, which takes long on a slow runner)
+        let took = begun.elapsed();
+        // and when every byte was read already: the encoder is still at work on its last chunks (the card shows 100 %)
+        // (the first check after the last byte is the readers' own, at the end of the file: Cancel is pressed after it, as on the card)
+        read.set(0);
+        let checks_after_full = std::cell::Cell::new(0u32);
+        let late_cancel = || {
+            if read.get() < 64 << 20 {
+                return false;
+            }
+            checks_after_full.set(checks_after_full.get() + 1);
+            checks_after_full.get() > 1
+        };
+        let r2 = compress(&[src.clone()], &out.join("late.7z"), Format::SevenZ, 5, &mut |p| read.set(p.done_bytes), &late_cancel);
+        let late = r2.expect_err("a cancel after the last read still ends the compression");
+        assert!(late.downcast_ref::<Cancelled>().is_some(), "{late:#}");
+        assert!(!out.join("late.7z").exists(), "no archive is left");
+        let err = r.expect_err("a cancelled compression ends with an error");
+        assert!(err.downcast_ref::<Cancelled>().is_some() || format!("{err:#}").contains("iptal"), "{err:#}");
+        assert!(took < std::time::Duration::from_secs(10), "the cancel took {took:?}");
+        assert!(!out.join("big.7z").exists(), "no archive is left");
         let _ = fs::remove_dir_all(&out);
     }
 
@@ -3330,6 +3421,45 @@ mod tests {
         extract(&tgz, &dest, &mut |_| {}, &|| false).unwrap();
         assert_eq!(fs::read(dest.join("k/x.txt")).unwrap(), b"abc");
         let _ = fs::remove_dir_all(&out);
+    }
+
+    /// A date outside the system's range closed the whole app (issue 5394): the entry is shown and extracted without one. A date
+    /// before 1970, which tar stores as a negative number, is a real one and is kept.
+    #[test]
+    fn dates_out_of_range_do_not_stop_an_archive() {
+        let d = tmp("tardates");
+        let tgz = d.join("a.tar.gz");
+        let enc = flate2::write::GzEncoder::new(File::create(&tgz).unwrap(), flate2::Compression::default());
+        let mut tb = tar::Builder::new(enc);
+        for (name, secs) in [("far.txt", i64::MAX), ("long_ago.txt", i64::MIN), ("1969.txt", -86_400), ("2020.txt", 1_600_000_000)] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(3);
+            h.set_mode(0o644);
+            // GNU tar's binary form, two's complement: twelve bytes, the first with its high bit set
+            h.as_old_mut().mtime[..4].fill(if secs < 0 { 0xff } else { 0 });
+            h.as_old_mut().mtime[0] |= 0x80;
+            h.as_old_mut().mtime[4..].copy_from_slice(&secs.to_be_bytes());
+            tb.append_data(&mut h, name, &b"abc"[..]).unwrap();
+        }
+        tb.into_inner().unwrap().finish().unwrap();
+        let dates: Vec<i64> = list(&tgz).unwrap().iter().map(|e| e.modified_ms).collect();
+        assert_eq!(dates, [0, 0, -86_400_000, 1_600_000_000_000]);
+        let out = d.join("out");
+        extract(&tgz, &out, &mut |_| {}, &|| false).unwrap();
+        for e in list(&tgz).unwrap() {
+            let f = out.join(&e.path);
+            assert_eq!(fs::read(&f).unwrap(), b"abc", "{}", e.path);
+            if e.modified_ms != 0 {
+                assert_eq!(mtime_ms(fs::metadata(&f).unwrap().modified().unwrap()), e.modified_ms, "{}", e.path);
+            }
+        }
+
+        // a 7z stores Windows file times: 64 bits, and only half of them are dates
+        let mut e = sevenz_rust2::ArchiveEntry::new_file("a.txt");
+        e.has_last_modified_date = true;
+        e.last_modified_date = u64::MAX.into();
+        assert_eq!(nt_mtime(&e), None);
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// `tar -cf a.tar ./a.log` stores the names with a leading "./", plus a "./" root entry: the listing must not show a "." folder.
@@ -3993,6 +4123,25 @@ mod tests {
         assert_eq!(fs::read(dest.join("proje/sifir.txt")).unwrap(), b"");
         assert_eq!(fs::read(dest.join("proje/sub/deep/c.txt")).unwrap(), "çğüşiö unicode içerik".as_bytes());
         assert!(dest.join("proje/empty").is_dir());
+
+        // 4b. asked: a replaced file takes the old one's place, a replaced folder takes all of the old one's, a skipped one stays out
+        let clashes = add_clashes(&arch, &[src.join("b.txt"), src.join("ek"), src.join("yok.txt")], "proje/sub", opts).unwrap();
+        let names: Vec<(&str, bool)> = clashes.iter().map(|(n, e)| (n.as_str(), e.is_dir)).collect();
+        assert_eq!(names, [("b.txt", false), ("ek", true)], "{name}");
+        fs::write(src.join("b.txt"), "yerine b").unwrap();
+        fs::remove_file(src.join("ek/a.txt")).unwrap();
+        let count = paths_of(&arch, opts).len();
+        let st = add_with(&arch, &[src.join("b.txt"), src.join("ek")], "proje/sub", opts, &|_| Taken::Replace, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(st.renamed, 0, "{name}: {st:?}");
+        let now = paths_of(&arch, opts);
+        assert!(now.iter().any(|p| p == "proje/sub/ek/x.txt") && !now.iter().any(|p| p == "proje/sub/ek/a.txt"), "{name}: {now:?}");
+        assert_eq!(now.len(), count - 1, "{name}: the old ek/a.txt went, nothing was doubled: {now:?}");
+        let st = add_with(&arch, &[src.join("b.txt")], "proje/sub", opts, &|_| Taken::Skip, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(st.added_files, 0, "{name}");
+        let dest = out.join("d1b");
+        extract_with(&arch, &dest, opts, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(fs::read(dest.join("proje/sub/b.txt")).unwrap(), b"yerine b", "{name}");
+        fs::write(src.join("ek/a.txt"), "yeni a").unwrap();
 
         // 5. delete a folder (everything below) and a file
         let bytes_before = fs::read(&arch).unwrap();

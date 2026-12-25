@@ -101,6 +101,30 @@ pub fn height_from_drag(area_bottom: f32, pointer_y: f32, area_h: f32, stacked: 
     stored_height(area_bottom - pointer_y).min(max)
 }
 
+// ---------------------------------------------------------------- the picture at the right
+
+/// The picture at the right of the list: its height, dragged from the line under it (issue 1133). A picture, video or type icon starts
+/// at `PICTURE_DEFAULT_H`; a Windows preview handler (a document page) starts taller, at `PICTURE_HANDLER_DEFAULT_H`. The stored value
+/// is `None` until the line has been moved, so a default settings file gains no key.
+pub const PICTURE_DEFAULT_H: f32 = 232.;
+pub const PICTURE_HANDLER_DEFAULT_H: f32 = 420.;
+pub const PICTURE_MIN_H: f32 = 120.;
+pub const PICTURE_MAX_H: f32 = 2400.;
+
+/// The picture's height made safe: `None` (never dragged) or a value that is not a number gives `default_h`; anything else is kept
+/// inside [`PICTURE_MIN_H`]..=[`PICTURE_MAX_H`] (a hand-edited file may hold anything).
+pub fn stored_picture_height(stored: Option<f32>, default_h: f32) -> f32 {
+    match stored {
+        Some(h) if h.is_finite() => h.clamp(PICTURE_MIN_H, PICTURE_MAX_H),
+        _ => default_h.clamp(PICTURE_MIN_H, PICTURE_MAX_H),
+    }
+}
+
+/// The picture's height under the pointer at `pointer_y` while its bottom line is dragged, the picture's top being at `top_y`.
+pub fn picture_height_from_drag(pointer_y: f32, top_y: f32) -> f32 {
+    stored_picture_height(Some(pointer_y - top_y), PICTURE_DEFAULT_H)
+}
+
 // ---------------------------------------------------------------- the two heights
 
 /// The splitter is a thin strip that straddles the pane's top edge: half of it lies over the list. It starts a drag.
@@ -712,5 +736,22 @@ mod tests {
         assert_eq!(stored_actions_w(0.), Some(ACTIONS_MIN_W));
         assert_eq!(stored_actions_w(f32::MAX), Some(ACTIONS_MAX_W));
         assert_eq!(stored_actions_w(240.), Some(240.));
+    }
+
+    #[test]
+    fn the_picture_height_is_dragged_inside_its_limits() {
+        // never moved: the kind's own default (a picture/video or a document page)
+        assert_eq!(stored_picture_height(None, PICTURE_DEFAULT_H), PICTURE_DEFAULT_H);
+        assert_eq!(stored_picture_height(None, PICTURE_HANDLER_DEFAULT_H), PICTURE_HANDLER_DEFAULT_H);
+        // a hand-edited or broken file is made safe
+        assert_eq!(stored_picture_height(Some(f32::NAN), PICTURE_DEFAULT_H), PICTURE_DEFAULT_H);
+        assert_eq!(stored_picture_height(Some(0.), PICTURE_DEFAULT_H), PICTURE_MIN_H);
+        assert_eq!(stored_picture_height(Some(f32::MAX), PICTURE_DEFAULT_H), PICTURE_MAX_H);
+        assert_eq!(stored_picture_height(Some(500.), PICTURE_DEFAULT_H), 500.);
+        // dragging the line under the picture: its height is the pointer's distance from the picture's top
+        assert_eq!(picture_height_from_drag(380., 148.), PICTURE_DEFAULT_H);
+        assert_eq!(picture_height_from_drag(600., 148.), 452.);
+        assert_eq!(picture_height_from_drag(0., 148.), PICTURE_MIN_H);
+        assert_eq!(picture_height_from_drag(9000., 148.), PICTURE_MAX_H);
     }
 }

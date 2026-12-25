@@ -255,7 +255,7 @@ pub mod apppkg {
 pub mod apps {
     use std::path::{Path, PathBuf};
 
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct App {
         pub name: String,
         pub id: String,
@@ -537,7 +537,7 @@ pub mod apps {
             let argv = exec_argv(&entry.exec, &entry.icon, &entry.name, "").unwrap();
             spawn(&argv).unwrap();
             for _ in 0..100 {
-                if mark.exists() {
+                if std::fs::read_to_string(&mark).is_ok_and(|contents| contents == "hi\n") {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -549,6 +549,13 @@ pub mod apps {
 }
 
 
+/// The emoji panel asks which emojis Windows' emoji font draws; Linux has no such check yet, so every emoji is kept.
+pub mod emoji {
+    pub fn mapped(_characters: impl Iterator<Item = char>) -> Option<std::collections::HashSet<char>> {
+        None
+    }
+}
+
 pub mod clipboard {
     use std::path::PathBuf;
     use crate::fileops::Transfer;
@@ -559,14 +566,50 @@ pub mod clipboard {
         Text(String),
     }
 
-    pub fn clear(_owner: isize) -> anyhow::Result<()> { Ok(()) }
-    pub fn sequence() -> u32 { 0 }
-    pub fn set_files(_owner: isize, _paths: &[PathBuf], _kind: Transfer) -> anyhow::Result<()> { Ok(()) }
-    pub fn has_files() -> bool { false }
-    pub fn can_paste() -> bool { false }
-    pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> { Ok(None) }
+    // The files copied or cut are kept in this process, so Copy, Cut and Paste work between rustyfiles' own folders, tabs and
+    // windows. They are not on the desktop's clipboard yet: rf-gpui's Linux clipboard holds text and pictures only (no
+    // text/uri-list), so another program does not see them, nor do they see its files.
+    static FILES: std::sync::Mutex<Option<(Vec<PathBuf>, Transfer)>> = std::sync::Mutex::new(None);
+    static SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+    fn files() -> std::sync::MutexGuard<'static, Option<(Vec<PathBuf>, Transfer)>> {
+        FILES.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn clear(_owner: isize) -> anyhow::Result<()> {
+        *files() = None;
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+    pub fn sequence() -> u32 { SEQUENCE.load(std::sync::atomic::Ordering::Relaxed) }
+    pub fn set_files(_owner: isize, paths: &[PathBuf], kind: Transfer) -> anyhow::Result<()> {
+        *files() = (!paths.is_empty()).then(|| (paths.to_vec(), kind));
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+    pub fn has_files() -> bool { files().is_some() }
+    pub fn can_paste() -> bool { has_files() }
+    pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> { Ok(files().clone()) }
     pub fn get_content(_owner: isize) -> anyhow::Result<Option<Content>> { Ok(None) }
     pub fn set_image(_owner: isize, _w: u32, _h: u32, _rgba: &[u8], _png: &[u8]) -> anyhow::Result<()> { Ok(()) }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn files_put_on_the_clipboard_come_back_with_how_they_go() {
+            let before = sequence();
+            set_files(0, &[PathBuf::from("/a"), PathBuf::from("/b c")], Transfer::Move).unwrap();
+            assert!(sequence() != before && has_files() && can_paste());
+            assert_eq!(get_files(0).unwrap(), Some((vec![PathBuf::from("/a"), PathBuf::from("/b c")], Transfer::Move)));
+            set_files(0, &[], Transfer::Copy).unwrap();
+            assert!(!has_files(), "nothing copied is an empty clipboard");
+            set_files(0, &[PathBuf::from("/a")], Transfer::Copy).unwrap();
+            clear(0).unwrap();
+            assert_eq!(get_files(0).unwrap(), None);
+        }
+    }
 }
 
 pub mod complete {
@@ -692,13 +735,124 @@ pub mod complete {
 }
 
 pub mod datefmt {
+    //! The "System" date style: the short date and time of the user's locale (LC_ALL, LC_TIME or LANG), as `date +%x` writes
+    //! them. It was ISO 8601 for everyone, the same as the "Universal" style. With no usable locale (the C locale, a locale that
+    //! is not installed, a format chrono cannot write) it stays ISO 8601.
+    use chrono::format::{Item, StrftimeItems};
     use chrono::{DateTime, Local};
+    use std::sync::OnceLock;
+
+    struct Formats {
+        date: String,
+        time: String,
+    }
 
     pub fn short_date_time(dt: &DateTime<Local>) -> Option<String> {
-        Some(dt.format("%Y-%m-%d %H:%M").to_string())
+        Some(match formats() {
+            Some(f) => format!("{} {}", dt.format(&f.date), dt.format(&f.time)),
+            None => dt.format("%Y-%m-%d %H:%M").to_string(),
+        })
     }
     pub fn short_date(dt: &DateTime<Local>) -> Option<String> {
-        Some(dt.format("%Y-%m-%d").to_string())
+        Some(match formats() {
+            Some(f) => dt.format(&f.date).to_string(),
+            None => dt.format("%Y-%m-%d").to_string(),
+        })
+    }
+
+    /// The locale's formats, read once (the locale of a running program does not change).
+    fn formats() -> Option<&'static Formats> {
+        static FORMATS: OnceLock<Option<Formats>> = OnceLock::new();
+        FORMATS.get_or_init(|| locale_formats().and_then(|(d, t)| usable(&d, &t))).as_ref()
+    }
+
+    /// D_FMT and T_FMT of the locale the environment names for LC_TIME. Read through a locale object of its own: `setlocale`
+    /// would change the whole process, under threads that are already running.
+    fn locale_formats() -> Option<(String, String)> {
+        // SAFETY: `newlocale` gets a valid C string and no base locale. `nl_langinfo_l` is given the locale it returned, which
+        // is freed only after both strings it points into were copied out.
+        unsafe {
+            let loc = libc::newlocale(libc::LC_TIME_MASK, c"".as_ptr(), std::ptr::null_mut());
+            if loc.is_null() {
+                return None;
+            }
+            let item = |what| {
+                let p = libc::nl_langinfo_l(what, loc);
+                (!p.is_null()).then(|| std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
+            };
+            let formats = item(libc::D_FMT).zip(item(libc::T_FMT));
+            libc::freelocale(loc);
+            formats
+        }
+    }
+
+    /// The date format and the time format without seconds, when the locale is not the C one and chrono can write the date (a
+    /// format chrono does not know would fail at the first date shown). A time chrono cannot write is "13:45".
+    fn usable(date: &str, time: &str) -> Option<Formats> {
+        // (the C and POSIX locale, also what glibc gives for C.UTF-8: no regional format chosen)
+        if date == "%m/%d/%y" && time == "%H:%M:%S" {
+            return None;
+        }
+        let writable = |f: &str| !f.trim().is_empty() && StrftimeItems::new(f).all(|i| !matches!(i, Item::Error));
+        // Day and month names: chrono writes them in English only, and in full ("Thursday 05 November 2026" for en_IN), too
+        // long for a column, so such a locale keeps ISO 8601.
+        let names = ["%a", "%A", "%b", "%B", "%h"].iter().any(|n| date.contains(n));
+        if names || !writable(date) {
+            return None;
+        }
+        let time = without_seconds(time);
+        let time = if writable(&time) { time } else { "%H:%M".into() };
+        Some(Formats { date: date.to_string(), time })
+    }
+
+    /// "13:45" as the file list shows it, from a locale time format that has seconds (and sometimes the zone, "%Z").
+    fn without_seconds(time: &str) -> String {
+        let mut t = time.replace("%T", "%H:%M").replace("%r", "%I:%M %p").replace(" %Z", "").replace("%Z", "");
+        // the seconds with the mark before them (":", ".") or the word after them (ja_JP "%S秒", ko_KR " %S초")
+        for s in [":%S", ".%S", " %S초", "%S秒", "%S초", "%S"] {
+            t = t.replace(s, "");
+        }
+        t.trim().to_string()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn written(date: &str, time: &str) -> Option<(String, String)> {
+            let f = usable(date, time)?;
+            let dt = chrono::NaiveDate::from_ymd_opt(2026, 11, 5).unwrap().and_hms_opt(13, 45, 9).unwrap();
+            Some((dt.format(&f.date).to_string(), dt.format(&f.time).to_string()))
+        }
+
+        #[test]
+        fn locale_formats_are_written_without_seconds() {
+            // glibc's ru_RU, de_DE, en_US, en_GB and tr_TR
+            assert_eq!(written("%d.%m.%Y", "%H:%M:%S"), Some(("05.11.2026".into(), "13:45".into())));
+            assert_eq!(written("%m/%d/%Y", "%r"), Some(("11/05/2026".into(), "01:45 PM".into())));
+            assert_eq!(written("%d/%m/%y", "%T"), Some(("05/11/26".into(), "13:45".into())));
+            assert_eq!(written("%d-%m-%Y", "%H:%M:%S"), Some(("05-11-2026".into(), "13:45".into())));
+        }
+
+        #[test]
+        fn seconds_and_zones_are_dropped_in_other_forms_too() {
+            // ja_JP, ko_KR, a %T or %r inside a longer format, and the zone of en_IN's "%I:%M:%S %p %Z"
+            assert_eq!(without_seconds("%H時%M分%S秒"), "%H時%M分");
+            assert_eq!(without_seconds("%p %I시 %M분 %S초"), "%p %I시 %M분");
+            assert_eq!(without_seconds("%T %Z"), "%H:%M");
+            assert_eq!(without_seconds("%I:%M:%S %p %Z"), "%I:%M %p");
+            assert_eq!(without_seconds("%H.%M.%S"), "%H.%M");
+        }
+
+        #[test]
+        fn the_c_locale_names_and_unknown_dates_stay_iso() {
+            assert!(usable("%m/%d/%y", "%H:%M:%S").is_none());
+            assert!(usable("", "%H:%M:%S").is_none());
+            assert!(usable("%Ey", "%H:%M:%S").is_none());
+            assert!(usable("%A %d %B %Y", "%I:%M:%S %p %Z").is_none());
+            // a time chrono cannot write leaves the locale's date
+            assert_eq!(written("%d.%m.%Y", "%OH:%OM:%OS"), Some(("05.11.2026".into(), "13:45".into())));
+        }
     }
 }
 
@@ -767,100 +921,107 @@ pub mod dialogs {
     fn filters_are_written_the_zenity_way() {
         assert_eq!(zenity_filters(&[("Pictures", "*.png;*.jpg")]), vec!["--file-filter=Pictures | *.png *.jpg".to_string()]);
     }
-    pub fn starts_with_windows() -> bool { false }
+    // Starting at sign-in: an XDG autostart entry in ~/.config/autostart ("Desktop Application Autostart Specification"), which
+    // GNOME, KDE Plasma, Xfce, Cinnamon, MATE and LXQt read at sign-in. It opens a window: with no tray icon on Linux yet, a start
+    // in the background (`--background`, Windows') would leave nothing to see.
+    const AUTOSTART_FILE: &str = "com.rustyfiles.linux.desktop";
+
+    fn autostart_path() -> Option<PathBuf> {
+        dirs::config_dir().map(|d| d.join("autostart").join(AUTOSTART_FILE))
+    }
+
+    /// Whether the entry starts the app: present, and not turned off (`Hidden=true`, or GNOME's `X-GNOME-Autostart-enabled=false`
+    /// that its Startup Applications writes).
+    fn autostart_is_on(text: &str) -> bool {
+        // (the spec allows spaces around `=`)
+        let value = |key: &str| {
+            text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_ascii_lowercase()))
+        };
+        value("Hidden").as_deref() != Some("true") && value("X-GNOME-Autostart-enabled").as_deref() != Some("false")
+    }
+
+    /// `path` as one argument of an `Exec` key (Desktop Entry Specification, "The Exec key"): in double quotes with `"`, `` ` ``, `$`
+    /// and `\` escaped by a backslash, then every backslash doubled as a string value asks, and `%` doubled. None for a path that
+    /// is not UTF-8 or holds a control character, which the key cannot carry.
+    fn exec_arg(path: &Path) -> Option<String> {
+        let s = path.to_str().filter(|s| !s.chars().any(char::is_control))?;
+        let mut quoted = String::from("\"");
+        for c in s.chars() {
+            if matches!(c, '"' | '`' | '$' | '\\') {
+                quoted.push('\\');
+            }
+            quoted.push(c);
+        }
+        quoted.push('"');
+        Some(quoted.replace('\\', "\\\\").replace('%', "%%"))
+    }
+
+    fn autostart_entry(exe: &Path) -> anyhow::Result<String> {
+        let exec = exec_arg(exe).ok_or_else(|| anyhow::anyhow!("the program's path cannot go in an autostart entry: {}", exe.display()))?;
+        Ok(format!(
+            "[Desktop Entry]\nType=Application\nName=rustyfiles\nExec={exec}\nIcon=rustyfiles\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        ))
+    }
+
+    pub fn starts_with_windows() -> bool {
+        autostart_path().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|t| autostart_is_on(&t))
+    }
     pub fn starts_with_windows_as(_name: &str) -> bool { false }
-    pub fn set_start_with_windows(_exe: &Path, _on: bool) -> anyhow::Result<()> { Ok(()) }
+    pub fn set_start_with_windows(exe: &Path, on: bool) -> anyhow::Result<()> {
+        let path = autostart_path().ok_or_else(|| anyhow::anyhow!("no configuration folder"))?;
+        if !on {
+            return match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(anyhow::anyhow!("{}: {e}", path.display())),
+                _ => Ok(()),
+            };
+        }
+        let text = autostart_entry(exe)?;
+        let dir = path.parent().ok_or_else(|| anyhow::anyhow!("no autostart folder"))?;
+        std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
+        // (written beside it and renamed: a sign-in never reads half an entry)
+        let part = dir.join(format!(".{AUTOSTART_FILE}.part"));
+        std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &path)).map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            anyhow::anyhow!("{}: {e}", path.display())
+        })
+    }
+
+    #[cfg(test)]
+    mod autostart_tests {
+        use super::*;
+
+        #[test]
+        fn a_path_goes_in_exec_quoted_and_escaped() {
+            assert_eq!(exec_arg(Path::new("/usr/bin/rustyfiles")).unwrap(), "\"/usr/bin/rustyfiles\"");
+            assert_eq!(exec_arg(Path::new("/home/u/My Apps/rusty files.AppImage")).unwrap(), "\"/home/u/My Apps/rusty files.AppImage\"");
+            // `"`, `$` and `\` take a backslash, which is doubled again; `%` is doubled
+            assert_eq!(exec_arg(Path::new("/a\"b$c\\d%e")).unwrap(), "\"/a\\\\\"b\\\\$c\\\\\\\\d%%e\"");
+            assert_eq!(exec_arg(Path::new("/a\nb")), None);
+        }
+
+        #[test]
+        fn the_entry_says_whether_it_starts_the_app() {
+            let entry = autostart_entry(Path::new("/opt/rustyfiles/rustyfiles")).unwrap();
+            assert!(entry.starts_with("[Desktop Entry]\n") && entry.contains("\nExec=\"/opt/rustyfiles/rustyfiles\"\n"));
+            assert!(autostart_is_on(&entry));
+            assert!(!autostart_is_on(&entry.replace("X-GNOME-Autostart-enabled=true", "X-GNOME-Autostart-enabled=false")));
+            assert!(!autostart_is_on(&format!("{entry}Hidden=true\n")));
+            assert!(!autostart_is_on(&format!("{entry}Hidden = true\n")));
+        }
+    }
     pub fn set_sign_in_task(_exe: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn set_start_with_windows_as(_name: &str, _exe: &Path, _args: &[&str], _on: bool) -> anyhow::Result<()> { Ok(()) }
 }
 
-pub mod diskusage {
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+pub mod diskusage;
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Metric { Logical, OnDisk }
+pub mod duplicates;
 
-    #[derive(Default)]
-    pub struct Progress {
-        pub entries: AtomicU64,
-        pub bytes: AtomicU64,
-    }
-
-    #[derive(Clone)]
-    pub struct DiskTree {
-        root: PathBuf,
-    }
-
-    impl DiskTree {
-        pub fn build(root: &Path, _cancel: &AtomicBool, _progress: &Progress) -> DiskTree {
-            DiskTree { root: root.to_path_buf() }
-        }
-        pub fn root_path(&self) -> &Path { &self.root }
-        pub fn len(&self) -> usize { 0 }
-        pub fn is_empty(&self) -> bool { true }
-        pub fn cancelled(&self) -> bool { false }
-        pub fn skipped(&self) -> u32 { 0 }
-        pub fn memory(&self) -> usize { 0 }
-        pub fn name(&self, _i: u32) -> &str { "" }
-        pub fn is_dir(&self, _i: u32) -> bool { false }
-        pub fn parent(&self, _i: u32) -> Option<u32> { None }
-        pub fn size(&self, _i: u32) -> u64 { 0 }
-        pub fn allocated(&self, _i: u32) -> u64 { 0 }
-        pub fn weight(&self, _i: u32, _m: Metric) -> u64 { 0 }
-        pub fn files(&self, _i: u32) -> u32 { 0 }
-        pub fn children(&self, _i: u32) -> impl Iterator<Item = u32> + '_ { 0..0 }
-        pub fn remove(&mut self, _i: u32) {}
-        pub fn lies_in(&self, _i: u32, _dir: u32) -> bool { false }
-        pub fn sorted_children(&self, _i: u32, _m: Metric) -> Vec<u32> { Vec::new() }
-        pub fn path(&self, _i: u32) -> PathBuf { self.root.clone() }
-        pub fn find(&self, _path: &Path) -> Option<u32> { None }
-    }
-
-    pub struct DiskScan {
-        root: PathBuf,
-        done: std::sync::atomic::AtomicBool,
-    }
-
-    impl DiskScan {
-        pub fn start(root: PathBuf) -> DiskScan {
-            DiskScan { root, done: std::sync::atomic::AtomicBool::new(false) }
-        }
-        pub fn start_with(root: PathBuf, _fast: impl FnOnce(&Path, &std::sync::atomic::AtomicBool, &Progress) -> Option<DiskTree> + Send + 'static) -> DiskScan {
-            Self::start(root)
-        }
-        pub fn progress(&self) -> (u64, u64) { (0, 0) }
-        pub fn take(&self) -> Option<DiskTree> {
-            if !self.done.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                Some(DiskTree { root: self.root.clone() })
-            } else {
-                None
-            }
-        }
-        pub fn cancel(&self) {}
-    }
-}
-
-pub mod docs {
-    use std::path::Path;
-
-    pub mod binary {}
-
-    pub enum Doc {
-        Markdown(String),
-        Html(String),
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Kind { Docx, Xlsx, Pptx, Odf, Rtf, Html, Sqlite, Minidump, Prefetch }
-
-    pub type Tr<'a> = &'a dyn Fn(&'static str) -> String;
-
-    pub fn kind_of(_ext: &str, _head: &[u8]) -> Option<Kind> { None }
-    pub fn read(_path: &Path, _kind: Kind, _tr: Tr) -> anyhow::Result<Doc> {
-        anyhow::bail!("document preview not implemented on Linux yet")
-    }
-}
+/// The document previews (Word, Excel, PowerPoint, OpenDocument, RTF, HTML, SQLite, crash dumps,
+/// prefetch files) are pure parsing with no Windows call in them: the very same source as rf-win's,
+/// so that the two cannot drift apart.
+#[path = "../../rf-win/src/docs/mod.rs"]
+pub mod docs;
 
 pub mod drives {
     use std::path::{Path, PathBuf};
@@ -930,10 +1091,11 @@ pub mod drives {
         // the volume whose mount point is the longest prefix of the path
         crate::devices::scan().into_iter().filter(|v| v.mount.as_ref().is_some_and(|m| p.starts_with(m))).max_by_key(|v| v.mount.as_ref().map_or(0, |m| m.as_os_str().len()))
     }
-    pub fn is_network_path(p: &Path) -> bool { volume_of(p).is_some_and(|v| v.network) }
+    // (GVfs's folders too: one FUSE mount holds every place it connected, so its file system type says nothing)
+    pub fn is_network_path(p: &Path) -> bool { crate::gvfs::is_mounted_path(p) || volume_of(p).is_some_and(|v| v.network) }
     pub fn external_bus(letter: char) -> bool { list_drives().iter().any(|d| d.letter.eq_ignore_ascii_case(&letter) && d.external) }
     pub fn is_removable(path: &Path) -> bool { volume_of(path).is_some_and(|v| v.removable) }
-    pub fn slow_to_read(path: &Path) -> bool { volume_of(path).is_some_and(|v| v.network || v.rotational) }
+    pub fn slow_to_read(path: &Path) -> bool { crate::gvfs::is_mounted_path(path) || volume_of(path).is_some_and(|v| v.network || v.rotational) }
     pub fn drive_mask() -> u32 { crate::devices::mask() }
     pub fn seek_penalty(path: &Path) -> Option<bool> { volume_of(path).filter(|v| !v.network).map(|v| v.rotational) }
 
@@ -979,6 +1141,18 @@ pub mod drives {
             (Some(_), Some(false)) => DiskKind::SataSsd,
             _ => DiskKind::Unknown,
         }
+    }
+    pub fn space_of(root: &Path) -> Option<(u64, u64)> {
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let c = std::ffi::CString::new(root.as_os_str().as_encoded_bytes()).ok()?;
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        let unit = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+        Some((st.f_bavail as u64 * unit, st.f_blocks as u64 * unit))
+    }
+    pub fn label_and_fs_of(_root: &Path) -> Option<(String, String)> {
+        None
     }
 }
 
@@ -1153,6 +1327,8 @@ pub mod fileactions {
         p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("iso"))
     }
     pub fn has_verb(_p: &Path, _verb: &str) -> bool { false }
+    pub fn can_print(_p: &Path) -> bool { false }
+    pub fn print(_owner: isize, _files: Vec<PathBuf>, _screen: (i32, i32)) -> anyhow::Result<()> { Ok(()) }
     pub fn has_drop_handler(_p: &Path) -> bool { false }
 
     /// One program that puts a picture on the background, with its arguments.
@@ -1284,7 +1460,70 @@ pub mod fileactions {
         if worked { Ok(()) } else { Err(first_error.unwrap_or_else(|| anyhow::anyhow!("the wallpaper was not set"))) }
     }
 
-    pub fn install_font_for_user(_path: &Path) -> anyhow::Result<PathBuf> { anyhow::bail!("not implemented on Linux yet") }
+    /// Installs a font for this user, as Windows' "Install" does without administrator rights: a copy in the user's font folder
+    /// (`$XDG_DATA_HOME/fonts`, else `~/.local/share/fonts`), where fontconfig looks. [`fonts_changed`] builds the font cache
+    /// again, once after the last font. A font of that name already there is kept. The menu entry used to end in "not implemented".
+    pub fn install_font_for_user(path: &Path) -> anyhow::Result<PathBuf> {
+        let dir = dirs::font_dir().ok_or_else(|| anyhow::anyhow!("no font folder for this user"))?;
+        install_font_into(path, &dir)
+    }
+
+    /// Builds the font cache again so programs started from now on see the new fonts.
+    pub fn fonts_changed() {
+        let Some(dir) = dirs::font_dir() else { return };
+        // (without fc-cache the font is found at the next cache refresh; nothing is lost when the program is missing)
+        match std::process::Command::new("fc-cache").arg(&dir).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status() {
+            Ok(s) if !s.success() => log::warn!("fc-cache {}: {s}", dir.display()),
+            Err(e) => log::warn!("fc-cache: {e}"),
+            Ok(_) => {}
+        }
+    }
+
+    /// Copies the font file into `dir` under its own name, unless a file of that name is there; the path it has there.
+    fn install_font_into(path: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
+        let name = path.file_name().ok_or_else(|| anyhow::anyhow!("{}: no file name", path.display()))?;
+        std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
+        let dest = dir.join(name);
+        // (create_new: an existing font, or a link someone left at that name, is never written through)
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(mut out) => {
+                let copied = std::fs::File::open(path).and_then(|mut src| std::io::copy(&mut src, &mut out));
+                if let Err(e) = copied {
+                    drop(out);
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(anyhow::anyhow!("{}: {e}", path.display()));
+                }
+                Ok(dest)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(dest),
+            Err(e) => Err(anyhow::anyhow!("{}: {e}", dest.display())),
+        }
+    }
+
+    #[cfg(test)]
+    mod font_tests {
+        use super::*;
+
+        #[test]
+        fn a_font_is_copied_once_and_an_existing_one_is_kept() {
+            let tmp = std::env::temp_dir().join(format!("rf-font-test-{}", std::process::id()));
+            let src_dir = tmp.join("src");
+            let fonts = tmp.join("fonts");
+            std::fs::create_dir_all(&src_dir).unwrap();
+            let font = src_dir.join("Some Font.ttf");
+            std::fs::write(&font, b"first").unwrap();
+            install_font_into(&font, &fonts).unwrap();
+            assert_eq!(std::fs::read(fonts.join("Some Font.ttf")).unwrap(), b"first");
+            // a second install of another file with that name leaves the installed one alone
+            std::fs::write(&font, b"second").unwrap();
+            install_font_into(&font, &fonts).unwrap();
+            assert_eq!(std::fs::read(fonts.join("Some Font.ttf")).unwrap(), b"first");
+            // a font that cannot be read leaves no empty file behind
+            assert!(install_font_into(&src_dir.join("missing.otf"), &fonts).is_err());
+            assert!(!fonts.join("missing.otf").exists());
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
 
     #[cfg(test)]
     mod wallpaper_tests {
@@ -1353,6 +1592,8 @@ pub mod fileactions {
             assert!(wallpaper_commands(p, &["unknown-desktop".into()], &tools(&[])).is_empty());
         }
     }
+
+    pub fn is_inf(_p: &Path) -> bool { false }
 }
 
 pub mod fileinfo {
@@ -1377,12 +1618,35 @@ pub mod fileinfo {
     }
 
     pub fn info(path: &Path) -> std::io::Result<Info> {
-        let meta = std::fs::symlink_metadata(path)?;
+        use std::os::unix::fs::MetadataExt;
+        // Follow symlinks so a symlink to a folder reports `is_dir: true`, falling back to `symlink_metadata` for broken links.
+        let meta = std::fs::metadata(path).or_else(|_| std::fs::symlink_metadata(path))?;
+        let is_dir = meta.is_dir();
         Ok(Info {
-            is_dir: meta.is_dir(),
-            size: if meta.is_dir() { 0 } else { meta.len() },
+            is_dir,
+            size: if is_dir { 0 } else { meta.len() },
+            // (st_blocks counts 512-byte units whatever the file system's block size: what the file really holds, less for a
+            // sparse file)
+            size_on_disk: (!is_dir).then(|| meta.blocks().saturating_mul(512)),
+            // The three times were left at 0 and Properties showed them empty. The creation time comes from statx and is not
+            // kept by every file system (then 0, and Properties leaves the row out).
+            created_ms: ms(meta.created()),
+            modified_ms: ms(meta.modified()),
+            accessed_ms: ms(meta.accessed()),
             ..Default::default()
         })
+    }
+
+    /// Milliseconds since 1970 (negative before it), 0 for a time the file system does not keep.
+    fn ms(t: std::io::Result<std::time::SystemTime>) -> i64 {
+        // (a time too far off for i64 milliseconds, which a FUSE file system can report, is no time)
+        match t {
+            Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => i64::try_from(d.as_millis()).unwrap_or(0),
+                Err(e) => i64::try_from(e.duration().as_millis()).map_or(0, |v| -v),
+            },
+            Err(_) => 0,
+        }
     }
     pub fn size_on_disk(_path: &Path) -> Option<u64> { None }
     pub fn opens_with(_path: &Path) -> Option<String> { None }
@@ -1398,6 +1662,8 @@ pub mod fileinfo {
     pub fn set_encrypted(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn volume_caps(_path: &Path) -> (bool, bool) { (false, false) }
     pub fn share_of(_dir: &Path) -> Option<String> { None }
+    pub fn keeping_access_time<T>(_path: &Path, read: impl FnOnce() -> T) -> T { read() }
+    pub fn info_for_totals(path: &Path) -> std::io::Result<Info> { info(path) }
 }
 
 pub mod fileops {
@@ -1427,6 +1693,8 @@ pub mod fileops {
     pub struct ByteProgress {
         done: AtomicU64,
         total: AtomicU64,
+        speed: AtomicU64,
+        speed_reported: AtomicBool,
     }
 
     impl ByteProgress {
@@ -1440,7 +1708,17 @@ pub mod fileops {
             let total = self.total.load(Ordering::Relaxed);
             (done.min(total), total)
         }
+        pub fn report_speed(&self, speed: u64) {
+            self.speed.store(speed, Ordering::Relaxed);
+            self.speed_reported.store(true, Ordering::Relaxed);
+        }
+        pub fn reported_speed(&self) -> Option<u64> {
+            self.speed_reported.load(Ordering::Relaxed).then(|| self.speed.load(Ordering::Relaxed))
+        }
     }
+
+    /// New names for some items of a transfer, by their path before it (see [`Tracker::names`]).
+    pub type Names = std::collections::HashMap<PathBuf, std::ffi::OsString>;
 
     pub struct Tracker {
         pub bytes: Arc<ByteProgress>,
@@ -1455,6 +1733,9 @@ pub mod fileops {
         pub in_use: Option<Box<dyn Fn(&[PathBuf], Held) -> bool + Send + Sync>>,
         pub no_room: Option<Box<dyn Fn(&Path, u64, u64) -> NoRoom + Send + Sync>>,
         pub retitle: Option<Box<dyn Fn(String) + Send + Sync>>,
+        /// The names items arrive under when that is not the name they have now, by where they are now (issue 5266: Undo of a move that
+        /// kept both). A name that is taken is a conflict like any other.
+        pub names: Mutex<Names>,
     }
 
     impl Tracker {
@@ -1473,6 +1754,11 @@ pub mod fileops {
                 _ => crate::fastcopy::Verify::Off,
             }
         }
+        /// The name `src` arrives under: the one asked for, else its own.
+        pub fn arriving_name(&self, src: &Path) -> Option<std::ffi::OsString> {
+            self.names.lock().unwrap().get(src).cloned().or_else(|| src.file_name().map(Into::into))
+        }
+
         pub fn new(on_progress: Box<dyn Fn(u32, u32, Option<String>) + Send + Sync>, cancel: Arc<AtomicBool>) -> Self {
             Self {
                 bytes: Arc::new(ByteProgress::default()),
@@ -1487,6 +1773,7 @@ pub mod fileops {
                 in_use: None,
                 no_room: None,
                 retitle: None,
+                names: Default::default(),
             }
         }
     }
@@ -1510,8 +1797,45 @@ pub mod fileops {
     }
     /// (Windows only: there a name such as `nul` is a device's; here it is a file like any other)
     pub fn device_named(_p: &Path) -> bool { false }
-    pub fn rename(_path: &Path, _new_name: &str) -> anyhow::Result<bool> {
-        anyhow::bail!("not implemented on Linux yet")
+    /// Gives `path` the name `new_name` in its own folder, as Windows' rename does without a shell window: an item that already
+    /// has the name is not replaced (the app asks before; on Linux a change of case only is another name), and a name that would
+    /// put the item into another folder is refused. Renaming in a folder, Undo of a rename and the desktop's rename all come here.
+    pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            !new_name.is_empty() && new_name != "." && new_name != ".." && !new_name.contains(['/', '\0']),
+            "invalid name: {new_name:?}"
+        );
+        let to = path.with_file_name(new_name);
+        match rename_no_replace(path, &to) {
+            Ok(()) => {}
+            // a file system without RENAME_NOREPLACE (some FUSE ones): the plain rename, when nothing has that name yet
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) => {
+                if std::fs::symlink_metadata(&to).is_ok() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+                }
+                std::fs::rename(path, &to)?;
+            }
+            // FAT and exFAT (USB sticks) take a.txt and A.txt for the same name: a change of case only finds "itself" there, and
+            // goes through a passing name
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && same_file(path, &to) => {
+                let passing = unique_name(path.parent().unwrap_or(Path::new(".")), &format!(".rf-rename-{}", std::process::id()), "");
+                std::fs::rename(path, &passing)?;
+                if let Err(e) = std::fs::rename(&passing, &to) {
+                    let _ = std::fs::rename(&passing, path);
+                    return Err(e.into());
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(true)
+    }
+    /// Whether two paths name the very same item (the same device and inode).
+    fn same_file(a: &Path, b: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
+        }
     }
     pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
         use std::ffi::CString;
@@ -1564,7 +1888,53 @@ pub mod fileops {
 
     #[cfg(test)]
     mod tests {
-        use super::ByteProgress;
+        use super::{ByteProgress, rename};
+
+        fn folder(tag: &str) -> std::path::PathBuf {
+            let d = std::env::temp_dir().join(format!("rf-rename-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        #[test]
+        fn a_file_and_a_folder_take_the_new_name_in_their_own_folder() {
+            let d = folder("plain");
+            std::fs::write(d.join("a.txt"), b"x").unwrap();
+            std::fs::create_dir(d.join("sub")).unwrap();
+            assert!(rename(&d.join("a.txt"), "b.txt").unwrap());
+            assert!(rename(&d.join("sub"), "Sub 2").unwrap());
+            assert!(!d.join("a.txt").exists() && std::fs::read(d.join("b.txt")).unwrap() == b"x");
+            assert!(d.join("Sub 2").is_dir());
+            // a change of case only is another name on Linux
+            assert!(rename(&d.join("b.txt"), "B.txt").unwrap());
+            assert!(d.join("B.txt").exists());
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        #[test]
+        fn an_item_with_the_new_name_is_not_replaced() {
+            let d = folder("clash");
+            std::fs::write(d.join("a.txt"), b"a").unwrap();
+            std::fs::write(d.join("b.txt"), b"b").unwrap();
+            let e = rename(&d.join("a.txt"), "b.txt").unwrap_err();
+            assert_eq!(e.downcast_ref::<std::io::Error>().map(|e| e.kind()), Some(std::io::ErrorKind::AlreadyExists));
+            assert_eq!(std::fs::read(d.join("b.txt")).unwrap(), b"b");
+            assert!(d.join("a.txt").exists());
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        #[test]
+        fn a_name_that_leads_into_another_folder_is_refused() {
+            let d = folder("bad");
+            std::fs::write(d.join("a.txt"), b"a").unwrap();
+            std::fs::create_dir(d.join("sub")).unwrap();
+            for bad in ["", ".", "..", "sub/a.txt", "../a.txt", "a\0b"] {
+                assert!(rename(&d.join("a.txt"), bad).is_err(), "{bad:?}");
+            }
+            assert!(d.join("a.txt").exists() && !d.join("sub/a.txt").exists());
+            std::fs::remove_dir_all(&d).unwrap();
+        }
 
         /// The interface reads the counters while the copy thread writes them. A `done` read
         /// beside an older, smaller `total` must not read as past the end, or the bar shows the
@@ -1691,8 +2061,21 @@ pub mod foldersize {
     impl SizeBatch {
         /// Starts at once and returns immediately: nothing touches the disk on the calling thread.
         pub fn start(dirs: Vec<PathBuf>) -> Arc<Self> {
+            let slots: Vec<Slot> = dirs
+                .iter()
+                .map(|d| {
+                    if let Some(hit) = shared_cache().get(d) {
+                        let s = Slot::default();
+                        s.fill(hit);
+                        s.done.store(true, Ordering::Release);
+                        s
+                    } else {
+                        Slot { seed: shared_cache().provisional(d), ..Default::default() }
+                    }
+                })
+                .collect();
             let b = Arc::new(SizeBatch {
-                slots: dirs.iter().map(|d| Slot { seed: shared_cache().provisional(d), ..Default::default() }).collect(),
+                slots,
                 roots: dirs,
                 next: AtomicUsize::new(0),
                 stop: AtomicBool::new(false),
@@ -1705,9 +2088,18 @@ pub mod foldersize {
                         let i = b.next.fetch_add(1, Ordering::Relaxed);
                         let Some(root) = b.roots.get(i) else { break };
                         let slot = &b.slots[i];
+                        if slot.done.load(Ordering::Acquire) {
+                            continue;
+                        }
                         let stop = || b.stop.load(Ordering::Relaxed);
-                        slot.fill(walk(root, &stop, &mut |_| {}));
-                        slot.done.store(true, Ordering::Release);
+                        let total = walk(root, &stop, &mut |s| {
+                            slot.bytes.store(s.bytes, Ordering::Relaxed);
+                        });
+                        if !stop() {
+                            slot.fill(total);
+                            shared_cache().insert(root, total);
+                            slot.done.store(true, Ordering::Release);
+                        }
                     }
                 });
             }
@@ -1784,11 +2176,25 @@ pub mod foldersize {
     pub struct FolderSizeCache {
         capacity: usize,
         inner: Mutex<Inner>,
+        dirty: Mutex<bool>,
+        dirty_cv: std::sync::Condvar,
     }
 
     impl FolderSizeCache {
         pub fn new(capacity: usize) -> Self {
-            Self { capacity: capacity.max(1), inner: Mutex::new(Inner::default()) }
+            Self {
+                capacity: capacity.max(1),
+                inner: Mutex::new(Inner::default()),
+                dirty: Mutex::new(false),
+                dirty_cv: std::sync::Condvar::new(),
+            }
+        }
+
+        fn mark_dirty(&self) {
+            if let Ok(mut d) = self.dirty.lock() {
+                *d = true;
+                self.dirty_cv.notify_one();
+            }
         }
 
         fn trim(g: &mut Inner, capacity: usize) {
@@ -1814,25 +2220,39 @@ pub mod foldersize {
             let seq = g.seq;
             g.map.insert(dir.to_path_buf(), CacheEntry { size, seq, provisional: false });
             Self::trim(&mut g, self.capacity);
+            drop(g);
+            self.mark_dirty();
         }
 
         pub fn invalidate(&self, dir: &Path) {
-            if let Ok(mut g) = self.inner.lock() {
-                g.map.remove(dir);
+            let removed = self.inner.lock().ok().and_then(|mut g| g.map.remove(dir)).is_some();
+            if removed {
+                self.mark_dirty();
             }
         }
 
         /// Forgets `dir` and every folder above it (a change inside one moves all their sizes), not the ones beside them.
         pub fn invalidate_up(&self, dir: &Path) {
-            let Ok(mut g) = self.inner.lock() else { return };
-            for a in dir.ancestors() {
-                g.map.remove(a);
+            let mut removed = false;
+            if let Ok(mut g) = self.inner.lock() {
+                for a in dir.ancestors() {
+                    if g.map.remove(a).is_some() {
+                        removed = true;
+                    }
+                }
+            }
+            if removed {
+                self.mark_dirty();
             }
         }
 
         pub fn clear(&self) {
             if let Ok(mut g) = self.inner.lock() {
-                g.map.clear();
+                if !g.map.is_empty() {
+                    g.map.clear();
+                    drop(g);
+                    self.mark_dirty();
+                }
             }
         }
 
@@ -1867,7 +2287,9 @@ pub mod foldersize {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            std::fs::write(path, out)
+            let tmp = path.with_extension("bin.tmp");
+            std::fs::write(&tmp, out)?;
+            std::fs::rename(&tmp, path)
         }
 
         pub fn load_from(&self, path: &Path) -> usize {
@@ -1915,10 +2337,28 @@ pub mod foldersize {
             loaded
         }
 
-        /// Writes the cache in the background (called when the app ends).
+        /// Keeps this cache in `path`: loads remembered sizes immediately on a background thread,
+        /// then writes updated entries a few seconds after each change (matching `rf-win`).
         pub fn persist(&'static self, path: PathBuf) {
-            std::thread::spawn(move || {
-                let _ = self.save_to(&path, PERSIST_LIMIT);
+            let _ = std::thread::Builder::new().name("rf-dirsize-save".into()).spawn(move || {
+                let n = self.load_from(&path);
+                log::debug!("foldersize: {n} remembered sizes from {}", path.display());
+                loop {
+                    {
+                        let Ok(mut d) = self.dirty.lock() else { return };
+                        while !*d {
+                            let Ok(guard) = self.dirty_cv.wait(d) else { return };
+                            d = guard;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(3));
+                    if let Ok(mut d) = self.dirty.lock() {
+                        *d = false;
+                    }
+                    if let Err(e) = self.save_to(&path, PERSIST_LIMIT) {
+                        log::debug!("foldersize: could not write {}: {e}", path.display());
+                    }
+                }
             });
         }
     }
@@ -1948,7 +2388,14 @@ pub mod foldersize {
             let root = tree("sum");
             let s = folder_size(&root, &|| false, &mut |_| {}).unwrap();
             assert_eq!((s.bytes, s.files, s.dirs), (76_000, 3, 3));
-            assert!(s.allocated.is_some_and(|a| a >= s.bytes), "block sizes: {s:?}");
+            // Issue 3919: a compressed filesystem reports fewer allocated bytes than the
+            // files hold. Compare with the blocks the files themselves report.
+            use std::os::unix::fs::MetadataExt as _;
+            let blocks: u64 = ["x.bin", "a/y.bin", "a/b/z.bin"]
+                .iter()
+                .map(|rel| std::fs::metadata(root.join(rel)).unwrap().blocks().saturating_mul(512))
+                .sum();
+            assert_eq!(s.allocated, Some(blocks), "block sizes: {s:?}");
             std::fs::remove_dir_all(&root).unwrap();
         }
 
@@ -2012,18 +2459,46 @@ pub mod foldersize {
             assert_eq!(d.provisional(&root), Some(s));
             std::fs::remove_dir_all(&root).unwrap();
         }
+
+        #[test]
+        fn a_batch_populates_and_reuses_shared_cache() {
+            let root = tree("batch_cache");
+            shared_cache().invalidate(&root);
+            let b1 = SizeBatch::start(vec![root.clone()]);
+            wait(&b1);
+            assert_eq!(shared_cache().get(&root).map(|s| s.bytes), Some(76_000));
+            // Second batch resolves immediately from shared_cache without re-walking.
+            let b2 = SizeBatch::start(vec![root.clone()]);
+            assert!(b2.finished());
+            assert!(matches!(b2.state(0), SizeState::Done(s) if s.bytes == 76_000));
+            shared_cache().invalidate(&root);
+            std::fs::remove_dir_all(&root).unwrap();
+        }
     }
 }
 
 pub mod git {
     use std::collections::HashMap;
+    use std::io::Read;
     use std::path::{Path, PathBuf};
-    use anyhow::Result;
+    use std::process::{Command, Output, Stdio};
+
+    use anyhow::{Result, bail};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub enum FileState { Modified, Added, Deleted, Renamed, Untracked, Ignored, Conflicted }
 
     impl FileState {
+        /// Priority when folding several descendants into one folder state.
+        fn rank(self) -> u8 {
+            match self {
+                FileState::Conflicted => 4,
+                FileState::Modified | FileState::Added | FileState::Deleted | FileState::Renamed => 3,
+                FileState::Untracked => 2,
+                FileState::Ignored => 1,
+            }
+        }
+
         pub fn label(self) -> &'static str {
             match self {
                 Self::Modified => "M",
@@ -2048,9 +2523,306 @@ pub mod git {
     }
 
     impl GitStatus {
-        pub fn reindex(&mut self) {}
-        pub fn is_clean(&self) -> bool { self.files.is_empty() }
+        /// Rebuilds `dirs` from `files`: a folder takes the strongest state of what is under it, ignored files not counting.
+        pub fn reindex(&mut self) {
+            let mut dirs: HashMap<PathBuf, FileState> = HashMap::new();
+            for (p, &st) in &self.files {
+                if st == FileState::Ignored {
+                    continue;
+                }
+                let folded = match st {
+                    FileState::Conflicted => FileState::Conflicted,
+                    FileState::Untracked => FileState::Untracked,
+                    _ => FileState::Modified,
+                };
+                for a in p.ancestors().skip(1) {
+                    if a.as_os_str().is_empty() {
+                        break;
+                    }
+                    dirs.entry(a.to_path_buf())
+                        .and_modify(|cur| {
+                            if folded.rank() > cur.rank() || (folded.rank() == cur.rank() && folded == FileState::Modified) {
+                                *cur = folded;
+                            }
+                        })
+                        .or_insert(folded);
+                }
+            }
+            self.dirs = dirs;
+        }
+
+        pub fn is_clean(&self) -> bool { self.files.values().all(|&s| s == FileState::Ignored) }
     }
+
+    /// Walks up from `dir` looking for a `.git` entry (directory, or file for worktrees and submodules).
+    pub fn repo_root(dir: &Path) -> Option<PathBuf> {
+        dir.ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf)
+    }
+
+    // --------------------------------------------------------------------------------------------------------------
+    // Running git
+    // --------------------------------------------------------------------------------------------------------------
+
+    /// A git command in `root`, without the file monitor or the untracked cache a repository may name, and with no
+    /// terminal to ask a password on.
+    fn git_base(root: &Path) -> std::io::Result<Command> {
+        // (the program Settings > Developer > Git names, else `git` from the PATH; one that is not Git is not run)
+        let program = crate::git_program::program();
+        crate::git_program::check(&program)?;
+        let mut c = Command::new(program);
+        c.args(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "--no-optional-locks"])
+            .args(["-c", "status.submoduleSummary=false", "-c", "submodule.recurse=false", "-c", "diff.ignoreSubmodules=all"])
+            .current_dir(root)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("GIT_CONFIG")
+            .stdin(Stdio::null());
+        Ok(c)
+    }
+
+    fn output(c: &mut Command) -> std::io::Result<Output> { c.output() }
+
+    fn spawn_err(e: std::io::Error) -> anyhow::Error { anyhow::Error::new(e).context("git could not be started") }
+
+    /// [`git_base`] for reading while browsing: a partial clone is not fetched from, and no commit signature is checked
+    /// (that would run the repository's gpg program).
+    fn git_read(root: &Path) -> std::io::Result<Command> {
+        let mut c = git_base(root)?;
+        c.args(["-c", "log.showSignature=false", "-c", "protocol.allow=never"]);
+        for p in ["file", "ssh", "git", "http", "https", "ext", "fd"] {
+            c.args(["-c", &format!("protocol.{p}.allow=never")]);
+        }
+        c.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "none");
+        Ok(c)
+    }
+
+    /// The `-c` arguments that switch off the filters the repository itself defines. A clean / smudge / process filter
+    /// is a program, and git runs it to compare files: a downloaded project could start anything just by being browsed.
+    /// The user's own filters (the global ones, such as Git LFS) stay.
+    fn repo_filter_args(root: &Path) -> Result<Vec<String>> {
+        let scoped = git_base(root).map_err(spawn_err)?.args(["config", "--list", "-z", "--name-only", "--show-scope"]).output().map_err(spawn_err)?;
+        let (out, scoped) = if scoped.status.success() {
+            (scoped, true)
+        } else {
+            // git before 2.26 has no --show-scope
+            (git_base(root).map_err(spawn_err)?.args(["config", "--list", "-z", "--name-only"]).output().map_err(spawn_err)?, false)
+        };
+        if !out.status.success() {
+            // not a repository (yet): there is nothing of the repository's to switch off
+            return Ok(Vec::new());
+        }
+        if out.stdout.last() != Some(&0) {
+            bail!("git config output was incomplete");
+        }
+        let mut fields: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
+        fields.pop();
+        if scoped && fields.len() % 2 != 0 {
+            bail!("git config output was not understood");
+        }
+        let entries: Vec<(bool, &[u8])> = if scoped {
+            fields.chunks_exact(2).map(|e| (!matches!(e[0], b"system" | b"global" | b"command"), e[1])).collect()
+        } else {
+            fields.into_iter().map(|k| (true, k)).collect()
+        };
+        let mut names = std::collections::BTreeSet::new();
+        for (repo, key) in entries {
+            if !repo {
+                continue;
+            }
+            let Some(rest) = key.strip_prefix(b"filter.") else { continue };
+            let Some(dot) = rest.iter().rposition(|&b| b == b'.') else { continue };
+            let name = &rest[..dot];
+            if !name.iter().all(|b| b.is_ascii_alphanumeric() || b"-_. ".contains(b)) {
+                bail!("a filter in the repository settings cannot be switched off safely: {}", String::from_utf8_lossy(name));
+            }
+            names.insert(String::from_utf8_lossy(name).into_owned());
+        }
+        let mut args = Vec::new();
+        for n in names {
+            for s in ["clean=", "smudge=", "process=", "required=false"] {
+                args.push("-c".to_string());
+                args.push(format!("filter.{n}.{s}"));
+            }
+        }
+        Ok(args)
+    }
+
+    fn git_cmd(root: &Path) -> Result<Command> {
+        let mut c = git_base(root).map_err(spawn_err)?;
+        c.args(repo_filter_args(root)?);
+        Ok(c)
+    }
+
+    fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
+        let mut c = git_base(root).map_err(spawn_err)?;
+        c.args(args);
+        output(&mut c).map_err(spawn_err)
+    }
+
+    fn text_of(out: Output, what: &str) -> Result<String> {
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let err = if err.trim().is_empty() { String::from_utf8_lossy(&out.stdout).into_owned() } else { err.into_owned() };
+            bail!("{what}: {}", err.trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn git_text(root: &Path, args: &[&str], what: &str) -> Result<String> { text_of(run_git(root, args)?, what) }
+
+    // --------------------------------------------------------------------------------------------------------------
+    // Status
+    // --------------------------------------------------------------------------------------------------------------
+
+    const STATUS: [&str; 7] =
+        ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=dirty"];
+
+    pub fn status(repo_root: &Path) -> Result<GitStatus> {
+        let overrides = repo_filter_args(repo_root)?;
+        let mut c = git_read(repo_root).map_err(spawn_err)?;
+        c.args(overrides).args(STATUS);
+        let out = output(&mut c).map_err(spawn_err)?;
+        if !out.status.success() {
+            bail!("git status failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(parse_porcelain_v2(repo_root, &out.stdout))
+    }
+
+    fn map_xy(kind: char, x: char, y: char) -> FileState {
+        if kind == '2' {
+            FileState::Renamed
+        } else if x == 'D' || y == 'D' {
+            FileState::Deleted
+        } else if x == 'A' || y == 'A' {
+            FileState::Added
+        } else {
+            FileState::Modified
+        }
+    }
+
+    /// Parses `git status --porcelain=v2 --branch -z`. Tolerant: unknown or malformed records are skipped.
+    pub fn parse_porcelain_v2(root: &Path, raw: &[u8]) -> GitStatus {
+        let text = String::from_utf8_lossy(raw);
+        let mut st = GitStatus { root: root.to_path_buf(), ..Default::default() };
+        let mut oid = String::new();
+        let mut recs = text.split('\0');
+        while let Some(rec) = recs.next() {
+            if rec.is_empty() {
+                continue;
+            }
+            if let Some(h) = rec.strip_prefix("# ") {
+                if let Some(v) = h.strip_prefix("branch.oid ") {
+                    oid = v.to_string();
+                } else if let Some(v) = h.strip_prefix("branch.head ") {
+                    st.branch = v.to_string();
+                } else if let Some(v) = h.strip_prefix("branch.ab ") {
+                    for tok in v.split_whitespace() {
+                        if let Some(n) = tok.strip_prefix('+') {
+                            st.ahead = n.parse().unwrap_or(0);
+                        } else if let Some(n) = tok.strip_prefix('-') {
+                            st.behind = n.parse().unwrap_or(0);
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut chars = rec.chars();
+            let kind = chars.next().unwrap_or(' ');
+            let (state, path) = match kind {
+                '1' => {
+                    // 1 XY sub mH mI mW hH hI path  (the path may contain spaces)
+                    let f: Vec<&str> = rec.splitn(9, ' ').collect();
+                    if f.len() < 9 {
+                        continue;
+                    }
+                    let mut xy = f[1].chars();
+                    (map_xy('1', xy.next().unwrap_or('.'), xy.next().unwrap_or('.')), f[8])
+                }
+                '2' => {
+                    // 2 XY sub mH mI mW hH hI Xscore path \0 origPath
+                    let f: Vec<&str> = rec.splitn(10, ' ').collect();
+                    let _orig = recs.next(); // the old path is not a record of its own
+                    if f.len() < 10 {
+                        continue;
+                    }
+                    (FileState::Renamed, f[9])
+                }
+                'u' => {
+                    // u XY sub m1 m2 m3 mW h1 h2 h3 path
+                    let f: Vec<&str> = rec.splitn(11, ' ').collect();
+                    if f.len() < 11 {
+                        continue;
+                    }
+                    (FileState::Conflicted, f[10])
+                }
+                '?' => match rec.get(2..) {
+                    Some(p) => (FileState::Untracked, p),
+                    None => continue,
+                },
+                '!' => match rec.get(2..) {
+                    Some(p) => (FileState::Ignored, p),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            let p = path.trim_end_matches('/');
+            if !p.is_empty() {
+                st.files.insert(PathBuf::from(p), state);
+            }
+        }
+        if st.branch == "(detached)" {
+            let short: String = oid.chars().take(7).collect();
+            st.branch = if short.is_empty() { "HEAD".into() } else { format!("HEAD ({short})") };
+        }
+        st.reindex();
+        st
+    }
+
+    /// `path` relative to `root` (Linux paths are compared exactly).
+    fn rel_to(root: &Path, path: &Path) -> Option<PathBuf> { path.strip_prefix(root).ok().map(Path::to_path_buf) }
+
+    /// State of the entry `name` inside `dir`: a file its own, a folder the aggregate of its descendants.
+    pub fn state_for_child(status: &GitStatus, dir: &Path, name: &str) -> Option<FileState> {
+        let child = rel_to(&status.root, dir)?.join(name);
+        if let Some(&s) = status.files.get(&child) {
+            return Some(s);
+        }
+        for a in child.ancestors().skip(1) {
+            if a.as_os_str().is_empty() {
+                break;
+            }
+            if let Some(&s @ (FileState::Untracked | FileState::Ignored)) = status.files.get(a) {
+                return Some(s);
+            }
+        }
+        status.dirs.get(&child).copied()
+    }
+
+    /// The different states the direct children of `dir` show, found from the status alone.
+    pub fn states_in(status: &GitStatus, dir: &Path) -> Vec<FileState> {
+        let Some(rel) = rel_to(&status.root, dir) else { return Vec::new() };
+        let mut out: Vec<FileState> = Vec::new();
+        let mut add = |s: FileState| {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        };
+        for a in rel.ancestors().take_while(|a| !a.as_os_str().is_empty()) {
+            if let Some(&s @ (FileState::Untracked | FileState::Ignored)) = status.files.get(a) {
+                add(s);
+            }
+        }
+        for (p, s) in status.files.iter().chain(status.dirs.iter()) {
+            if p.parent() == Some(rel.as_path()) {
+                add(*s);
+            }
+        }
+        out
+    }
+
+    // --------------------------------------------------------------------------------------------------------------
+    // Branches
+    // --------------------------------------------------------------------------------------------------------------
 
     #[derive(Debug, Clone)]
     pub struct Branch {
@@ -2062,10 +2834,399 @@ pub mod git {
         pub behind: u32,
     }
 
+    pub fn branches(root: &Path) -> Result<Vec<Branch>> {
+        let text = git_text(
+            root,
+            &[
+                "for-each-ref",
+                "--format=%(HEAD)%00%(refname)%00%(upstream:short)%00%(upstream:track,nobracket)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+            "branches could not be listed",
+        )?;
+        let mut local = Vec::new();
+        let mut remote = Vec::new();
+        for line in text.lines() {
+            let f: Vec<&str> = line.split('\0').collect();
+            if f.len() < 4 {
+                continue;
+            }
+            let (is_head, refname, upstream, track) = (f[0].trim() == "*", f[1], f[2], f[3]);
+            if let Some(n) = refname.strip_prefix("refs/heads/") {
+                let (mut ahead, mut behind) = (0, 0);
+                for part in track.split(',') {
+                    let part = part.trim();
+                    if let Some(v) = part.strip_prefix("ahead ") {
+                        ahead = v.trim().parse().unwrap_or(0);
+                    } else if let Some(v) = part.strip_prefix("behind ") {
+                        behind = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                local.push(Branch {
+                    name: n.to_string(),
+                    is_remote: false,
+                    is_head,
+                    upstream: (!upstream.is_empty()).then(|| upstream.to_string()),
+                    ahead,
+                    behind,
+                });
+            } else if let Some(n) = refname.strip_prefix("refs/remotes/") {
+                if n.ends_with("/HEAD") || !n.contains('/') {
+                    continue;
+                }
+                remote.push(Branch { name: n.to_string(), is_remote: true, is_head: false, upstream: None, ahead: 0, behind: 0 });
+            }
+        }
+        local.sort_by(|a, b| b.is_head.cmp(&a.is_head).then_with(|| a.name.cmp(&b.name)));
+        remote.sort_by(|a, b| a.name.cmp(&b.name));
+        local.extend(remote);
+        Ok(local)
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum CheckoutMode { Normal, Stash, Discard }
 
-    #[derive(Debug, Clone)]
+    enum Target {
+        Local(String),
+        Track(String),
+    }
+
+    fn ref_exists(root: &Path, full_ref: &str) -> bool {
+        run_git(root, &["show-ref", "--verify", "--quiet", full_ref]).map(|o| o.status.success()).unwrap_or(false)
+    }
+
+    fn resolve_target(root: &Path, branch: &str) -> Result<Target> {
+        if branch.starts_with('-') || branch.is_empty() {
+            bail!("invalid branch name: {branch}");
+        }
+        if ref_exists(root, &format!("refs/heads/{branch}")) {
+            return Ok(Target::Local(branch.to_string()));
+        }
+        if ref_exists(root, &format!("refs/remotes/{branch}")) {
+            let local = branch.split_once('/').map(|(_, n)| n).unwrap_or(branch);
+            if ref_exists(root, &format!("refs/heads/{local}")) {
+                return Ok(Target::Local(local.to_string()));
+            }
+            return Ok(Target::Track(branch.to_string()));
+        }
+        bail!("branch not found: {branch}")
+    }
+
+    fn switch_to(root: &Path, target: &Target, force: bool) -> Result<()> {
+        let mut args: Vec<&str> = vec!["switch"];
+        if force {
+            args.push("--force");
+        }
+        match target {
+            Target::Local(n) => args.push(n),
+            Target::Track(r) => {
+                args.push("--track");
+                args.push(r);
+            }
+        }
+        let out = run_git(root, &args)?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err.trim();
+        if err.contains("overwritten") || err.contains("would be lost") {
+            bail!("could not switch branch: local changes conflict. Stash or discard them.\n{err}");
+        }
+        bail!("could not switch branch: {err}")
+    }
+
+    /// Switches to `branch`. A remote-tracking name (`origin/foo`) creates and tracks local `foo` (or switches to it
+    /// when it already exists).
+    pub fn checkout(root: &Path, branch: &str, mode: CheckoutMode) -> Result<()> {
+        let target = resolve_target(root, branch)?;
+        match mode {
+            CheckoutMode::Normal => switch_to(root, &target, false),
+            CheckoutMode::Discard => switch_to(root, &target, true),
+            CheckoutMode::Stash => {
+                let dirty = !git_text(root, &["status", "--porcelain"], "git status failed")?.trim().is_empty();
+                if dirty {
+                    git_text(root, &["stash", "push", "--include-untracked", "-m", "rustyfiles checkout"], "changes could not be stashed")?;
+                }
+                if let Err(e) = switch_to(root, &target, false) {
+                    if dirty {
+                        let _ = run_git(root, &["stash", "pop"]);
+                    }
+                    return Err(e);
+                }
+                if dirty {
+                    git_text(root, &["stash", "pop"], "the branch switched but the stashed changes could not be put back (they are in the stash list)")?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Local check mirroring `git check-ref-format --branch` (without starting git).
+    pub fn is_valid_branch_name(name: &str) -> bool {
+        if name.is_empty() || name == "@" || name.starts_with('-') || name.starts_with('/') {
+            return false;
+        }
+        if name.ends_with('/') || name.ends_with(".lock") || name.ends_with('.') {
+            return false;
+        }
+        if name.contains("..") || name.contains("@{") || name.contains("//") {
+            return false;
+        }
+        if name.chars().any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c)) {
+            return false;
+        }
+        name.split('/').all(|c| !c.starts_with('.') && !c.ends_with(".lock"))
+    }
+
+    /// Creates branch `name` (from `from`, default HEAD); optionally switches to it.
+    pub fn create_branch(root: &Path, name: &str, from: Option<&str>, checkout: bool) -> Result<()> {
+        if !is_valid_branch_name(name) {
+            bail!("invalid branch name: {name}");
+        }
+        if let Some(f) = from
+            && (f.is_empty() || f.starts_with('-'))
+        {
+            bail!("invalid starting point: {f}");
+        }
+        let mut args: Vec<&str> = if checkout { vec!["switch", "-c", name] } else { vec!["branch", name] };
+        if let Some(f) = from {
+            args.push(f);
+        }
+        git_text(root, &args, "the branch could not be created").map(|_| ())
+    }
+
+    /// Deletes a local branch (`force` allows unmerged branches).
+    pub fn delete_branch(root: &Path, name: &str, force: bool) -> Result<()> {
+        if name.is_empty() || name.starts_with('-') {
+            bail!("invalid branch name: {name}");
+        }
+        let flag = if force { "-D" } else { "-d" };
+        git_text(root, &["branch", flag, name], "the branch could not be deleted").map(|_| ())
+    }
+
+    // --------------------------------------------------------------------------------------------------------------
+    // Remotes and the operations the menu runs
+    // --------------------------------------------------------------------------------------------------------------
+
+    fn flush_line(cur: &mut Vec<u8>, kept: &mut Vec<String>, cb: &mut dyn FnMut(&str)) {
+        if cur.is_empty() {
+            return;
+        }
+        let line = String::from_utf8_lossy(cur).trim().to_string();
+        cur.clear();
+        if line.is_empty() {
+            return;
+        }
+        cb(&line);
+        if !is_progress_line(&line) {
+            kept.push(line);
+        }
+    }
+
+    fn is_progress_line(line: &str) -> bool {
+        let l = line.strip_prefix("remote: ").unwrap_or(line);
+        l.contains('%')
+            && ["Receiving objects", "Resolving deltas", "Counting objects", "Compressing objects", "Writing objects", "Enumerating objects", "Updating files"]
+                .iter()
+                .any(|p| l.starts_with(p))
+    }
+
+    /// Runs `cmd`, feeding every stderr line (split on `\r` and `\n`, so progress arrives live) to `on_progress`.
+    fn run_streaming(mut cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(spawn_err)?;
+        let mut stdout = child.stdout.take().expect("stdout piped");
+        let out_thread = std::thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = stdout.read_to_end(&mut v);
+            v
+        });
+        let mut stderr = child.stderr.take().expect("stderr piped");
+        let mut kept: Vec<String> = Vec::new();
+        let mut cur: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    for &b in &buf[..n] {
+                        if b == b'\r' || b == b'\n' {
+                            flush_line(&mut cur, &mut kept, on_progress);
+                        } else {
+                            cur.push(b);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        flush_line(&mut cur, &mut kept, on_progress);
+        let status = child.wait().map_err(spawn_err)?;
+        let out_bytes = out_thread.join().unwrap_or_default();
+        if status.success() {
+            return Ok(());
+        }
+        let tail = |lines: Vec<String>| -> String {
+            let skip = lines.len().saturating_sub(6);
+            lines[skip..].join("\n")
+        };
+        let mut msg = tail(kept);
+        if msg.is_empty() {
+            let stdout_lines: Vec<String> =
+                String::from_utf8_lossy(&out_bytes).lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+            msg = tail(stdout_lines);
+        }
+        if msg.is_empty() {
+            msg = format!("exit code {}", status.code().unwrap_or(-1));
+        }
+        bail!("{what} failed: {msg}")
+    }
+
+    fn remotes(root: &Path) -> Result<Vec<String>> {
+        let t = git_text(root, &["remote"], "the remotes could not be read")?;
+        Ok(t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+    }
+
+    fn require_remote(root: &Path) -> Result<Vec<String>> {
+        let r = remotes(root)?;
+        if r.is_empty() {
+            bail!("no remote is set");
+        }
+        Ok(r)
+    }
+
+    fn current_branch(root: &Path) -> Option<String> {
+        let out = run_git(root, &["symbolic-ref", "--short", "-q", "HEAD"]).ok()?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (out.status.success() && !s.is_empty()).then_some(s)
+    }
+
+    fn upstream_of(root: &Path, branch: &str) -> Option<String> {
+        let out = run_git(root, &["for-each-ref", "--format=%(upstream:short)", &format!("refs/heads/{branch}")]).ok()?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+
+    /// `git fetch --all --prune` with live progress lines.
+    pub fn fetch(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+        require_remote(root)?;
+        let mut c = git_cmd(root)?;
+        c.args(["fetch", "--all", "--prune", "--progress"]);
+        run_streaming(c, "git fetch", on_progress)
+    }
+
+    /// `git pull --no-edit` (the user's `pull.rebase` is kept).
+    pub fn pull(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+        require_remote(root)?;
+        let Some(branch) = current_branch(root) else { bail!("cannot pull on a detached HEAD") };
+        if upstream_of(root, &branch).is_none() {
+            bail!("branch '{branch}' has no upstream");
+        }
+        let mut c = git_cmd(root)?;
+        let has_rebase_cfg = run_git(root, &["config", "--get", "pull.rebase"]).map(|o| o.status.success()).unwrap_or(false);
+        if !has_rebase_cfg {
+            c.args(["-c", "pull.rebase=false"]);
+        }
+        c.args(["pull", "--no-edit", "--progress"]);
+        run_streaming(c, "git pull", on_progress)
+    }
+
+    /// `git push`; a branch without an upstream is pushed with `-u <remote> <branch>`.
+    pub fn push(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+        let remotes = require_remote(root)?;
+        let Some(branch) = current_branch(root) else { bail!("cannot push on a detached HEAD") };
+        let mut c = git_cmd(root)?;
+        c.args(["push", "--progress"]);
+        if upstream_of(root, &branch).is_none() {
+            let remote = remotes.iter().find(|r| *r == "origin").unwrap_or(&remotes[0]);
+            c.args(["-u", remote, &branch]);
+        }
+        run_streaming(c, "git push", on_progress)
+    }
+
+    /// Pull (when the branch has an upstream) then push.
+    pub fn sync(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+        require_remote(root)?;
+        if let Some(b) = current_branch(root)
+            && upstream_of(root, &b).is_some()
+        {
+            pull(root, on_progress)?;
+        }
+        push(root, on_progress)
+    }
+
+    /// URL of `origin` (or the first remote); `None` when there is no remote.
+    pub fn remote_url(root: &Path) -> Option<String> {
+        let r = remotes(root).ok()?;
+        let name = r.iter().find(|n| *n == "origin").or_else(|| r.first())?;
+        let out = run_git(root, &["remote", "get-url", name]).ok()?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (out.status.success() && !s.is_empty()).then_some(s)
+    }
+
+    /// Points `origin` at `url` (adds it, or changes its address).
+    pub fn connect_remote(root: &Path, url: &str) -> Result<()> {
+        let url = url.trim();
+        if url.is_empty() {
+            bail!("the repository address is empty");
+        }
+        if url.starts_with('-') {
+            bail!("the repository address is invalid");
+        }
+        let verb = if remotes(root)?.iter().any(|r| r == "origin") { "set-url" } else { "add" };
+        git_text(root, &["remote", verb, "--", "origin", url], "the remote could not be connected").map(|_| ())
+    }
+
+    /// Whether there is anything to commit (changed, added, deleted or untracked files).
+    pub fn has_changes(root: &Path) -> bool {
+        let Ok(mut c) = git_cmd(root) else { return false };
+        c.args(["status", "--porcelain"]);
+        output(&mut c).is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+    }
+
+    /// Stages everything and commits it with `message`.
+    pub fn commit_all(root: &Path, message: &str) -> Result<()> {
+        let message = message.trim();
+        if message.is_empty() {
+            bail!("the commit message is empty");
+        }
+        if !has_changes(root) {
+            bail!("there is nothing to commit");
+        }
+        let mut c = git_cmd(root)?;
+        c.args(["add", "-A"]);
+        text_of(output(&mut c).map_err(spawn_err)?, "the changes could not be staged")?;
+        let mut c = git_cmd(root)?;
+        c.args(["commit", "-q", "-m", message]);
+        text_of(output(&mut c).map_err(spawn_err)?, "the commit failed").map(|_| ())
+    }
+
+    /// `git init` in `dir` (created when missing).
+    pub fn init(dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(dir).map_err(|e| anyhow::Error::new(e).context("the folder could not be created"))?;
+        text_of(git_base(dir).map_err(spawn_err)?.args(["init", "-q"]).output().map_err(spawn_err)?, "the repository could not be started").map(|_| ())
+    }
+
+    /// Clones `url` into a new folder under `dest_parent` (named after the repository) and returns that folder.
+    pub fn clone(url: &str, dest_parent: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<PathBuf> {
+        let url = url.trim();
+        if url.is_empty() {
+            bail!("the repository address is empty");
+        }
+        let last = url.trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next().unwrap_or("");
+        let name = last.strip_suffix(".git").unwrap_or(last);
+        let name = if name.is_empty() { "repo" } else { name };
+        std::fs::create_dir_all(dest_parent).map_err(|e| anyhow::Error::new(e).context("the destination folder could not be created"))?;
+        let mut c = git_base(dest_parent).map_err(spawn_err)?;
+        c.args(["clone", "--progress", "--", url, name]);
+        run_streaming(c, "git clone", on_progress)?;
+        Ok(dest_parent.join(name))
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Commit {
         pub sha: String,
         pub message: String,
@@ -2073,39 +3234,392 @@ pub mod git {
         pub time_ms: i64,
     }
 
-    pub fn repo_root(_dir: &Path) -> Option<PathBuf> { None }
-    pub fn status(_repo_root: &Path) -> Result<GitStatus> { anyhow::bail!("git not wired on Linux yet") }
-    pub fn parse_porcelain_v2(root: &Path, _raw: &[u8]) -> GitStatus {
-        GitStatus { root: root.to_path_buf(), ..Default::default() }
+    /// `git log -1` for `path` (or HEAD when `None`). `None` when there is no such commit.
+    pub fn last_commit(root: &Path, path: Option<&Path>) -> Option<Commit> {
+        let mut c = git_read(root).ok()?;
+        c.args(["log", "-1", "--format=%h%x00%s%x00%an%x00%ct"]);
+        if let Some(p) = path {
+            c.arg("--").arg(p);
+        }
+        let out = output(&mut c).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let f: Vec<&str> = text.trim_end_matches(['\r', '\n']).split('\0').collect();
+        if f.len() < 4 || f[0].is_empty() {
+            return None;
+        }
+        Some(Commit { sha: f[0].into(), message: f[1].into(), author: f[2].into(), time_ms: f[3].trim().parse::<i64>().ok()?.saturating_mul(1000) })
     }
-    pub fn state_for_child(_status: &GitStatus, _dir: &Path, _name: &str) -> Option<FileState> { None }
-    pub fn states_in(_status: &GitStatus, _dir: &Path) -> Vec<FileState> { Vec::new() }
-    pub fn branches(_root: &Path) -> Result<Vec<Branch>> { Ok(Vec::new()) }
-    pub fn checkout(_root: &Path, _branch: &str, _mode: CheckoutMode) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn is_valid_branch_name(name: &str) -> bool { !name.is_empty() && !name.contains(' ') }
-    pub fn create_branch(_root: &Path, _name: &str, _from: Option<&str>, _checkout: bool) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn delete_branch(_root: &Path, _name: &str, _force: bool) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn fetch(_root: &Path, _on_progress: &mut dyn FnMut(&str)) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn pull(_root: &Path, _on_progress: &mut dyn FnMut(&str)) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn push(_root: &Path, _on_progress: &mut dyn FnMut(&str)) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn sync(_root: &Path, _on_progress: &mut dyn FnMut(&str)) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn remote_url(_root: &Path) -> Option<String> { None }
-    pub fn connect_remote(_root: &Path, _url: &str) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn has_changes(_root: &Path) -> bool { false }
-    pub fn commit_all(_root: &Path, _message: &str) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn init(_dir: &Path) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn clone(_url: &str, _dest_parent: &Path, _on_progress: &mut dyn FnMut(&str)) -> Result<PathBuf> { anyhow::bail!("not implemented") }
-    pub fn last_commit(_root: &Path, _path: Option<&Path>) -> Option<Commit> { None }
-    pub fn last_commits_of_children(_root: &Path, _dir: &Path, _names: &[String], _max_commits: usize) -> HashMap<String, Commit> {
-        HashMap::new()
+
+    /// `dir` relative to `root` with `/` separators ("" for the root itself); `None` outside it.
+    fn rel_inside(root: &Path, dir: &Path) -> Option<String> {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let rel = dir.strip_prefix(&root).ok()?;
+        let mut s = String::new();
+        for c in rel.components() {
+            if !s.is_empty() {
+                s.push('/');
+            }
+            s.push_str(&c.as_os_str().to_string_lossy());
+        }
+        Some(s)
+    }
+
+    /// The latest commit touching each of `names` (children of `dir`), newest first and stopped once every name is found.
+    pub fn last_commits_of_children(root: &Path, dir: &Path, names: &[String], max_commits: usize) -> HashMap<String, Commit> {
+        use std::io::BufRead;
+        let mut out = HashMap::new();
+        let Some(rel) = rel_inside(root, dir) else { return out };
+        let prefix = if rel.is_empty() { String::new() } else { format!("{rel}/") };
+        let wanted: HashMap<String, &String> = names.iter().map(|n| (n.clone(), n)).collect();
+        if wanted.is_empty() {
+            return out;
+        }
+        let Ok(mut c) = git_read(root) else { return out };
+        c.args(["-c", "core.quotepath=false", "log", "--no-renames", "--name-only", "--format=%x01%h%x1f%s%x1f%an%x1f%ct", "--"])
+            .arg(if rel.is_empty() { ".".to_string() } else { rel.clone() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let Ok(mut child) = c.spawn() else { return out };
+        let Some(stdout) = child.stdout.take() else { return out };
+        let mut current: Option<Commit> = None;
+        let mut commits = 0usize;
+        for line in std::io::BufReader::new(stdout).split(b'\n') {
+            let Ok(line) = line else { break };
+            let line = String::from_utf8_lossy(&line);
+            let line = line.trim_end_matches('\r');
+            if let Some(h) = line.strip_prefix('\u{1}') {
+                commits += 1;
+                if commits > max_commits {
+                    break;
+                }
+                let f: Vec<&str> = h.split('\u{1f}').collect();
+                current = (f.len() >= 4).then(|| Commit {
+                    sha: f[0].into(),
+                    message: f[1].into(),
+                    author: f[2].into(),
+                    time_ms: f[3].trim().parse::<i64>().unwrap_or(0).saturating_mul(1000),
+                });
+                continue;
+            }
+            let (Some(cm), Some(rest)) = (&current, line.strip_prefix(prefix.as_str())) else { continue };
+            let first = rest.split('/').next().unwrap_or("");
+            if first.is_empty() {
+                continue;
+            }
+            if let Some(name) = wanted.get(first) {
+                out.entry((*name).clone()).or_insert_with(|| cm.clone());
+                if out.len() == wanted.len() {
+                    break;
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::process::Command;
+
+        fn tmp(tag: &str) -> PathBuf {
+            let p = std::env::temp_dir().join(format!("rf-linux-git-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        }
+
+        fn sh(dir: &Path, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+
+        fn repo(tag: &str) -> PathBuf {
+            let d = tmp(tag);
+            sh(&d, &["init", "-q"]);
+            sh(&d, &["config", "user.email", "test@example.com"]);
+            sh(&d, &["config", "user.name", "Test"]);
+            d
+        }
+
+        #[test]
+        fn a_branch_name_is_checked() {
+            for ok in ["main", "feature/x", "a-b_c", "v1.0"] {
+                assert!(is_valid_branch_name(ok), "{ok}");
+            }
+            for bad in ["", "-x", "a b", "a..b", "a.lock", "a/", "/a", "a@{b", "a~b", "a^b", "a:b", "a?b", "a*b", "a[b", "a\\b", "a//b", ".a", "a/.b", "@"] {
+                assert!(!is_valid_branch_name(bad), "{bad}");
+            }
+        }
+
+        #[test]
+        fn porcelain_v2_becomes_files_and_folders() {
+            let raw = b"# branch.oid abc123\0# branch.head main\0# branch.ab +2 -1\0\
+1 .M N... 100644 100644 100644 abc abc src/a.txt\0\
+1 A. N... 100644 000000 100644 abc abc new.txt\0\
+2 R. N... 100644 100644 100644 abc abc R100 renamed.txt\0old.txt\0\
+? untracked/\0\
+! ignored.log\0\
+u UU N... 100644 100644 100644 100644 a b c conflict.txt\0";
+            let st = parse_porcelain_v2(Path::new("/repo"), raw);
+            assert_eq!(st.branch, "main");
+            assert_eq!((st.ahead, st.behind), (2, 1));
+            assert_eq!(st.files.get(Path::new("src/a.txt")), Some(&FileState::Modified));
+            assert_eq!(st.files.get(Path::new("new.txt")), Some(&FileState::Added));
+            assert_eq!(st.files.get(Path::new("renamed.txt")), Some(&FileState::Renamed));
+            assert_eq!(st.files.get(Path::new("untracked")), Some(&FileState::Untracked));
+            assert_eq!(st.files.get(Path::new("ignored.log")), Some(&FileState::Ignored));
+            assert_eq!(st.files.get(Path::new("conflict.txt")), Some(&FileState::Conflicted));
+            assert_eq!(st.dirs.get(Path::new("src")), Some(&FileState::Modified));
+            assert!(!st.is_clean());
+        }
+
+        #[test]
+        fn a_new_repository_is_committed_and_read() {
+            let d = tmp("commit");
+            init(&d).unwrap();
+            sh(&d, &["config", "user.email", "test@example.com"]);
+            sh(&d, &["config", "user.name", "Test"]);
+            assert_eq!(repo_root(&d), Some(d.clone()));
+            std::fs::write(d.join("a.txt"), b"a").unwrap();
+            assert!(has_changes(&d));
+            commit_all(&d, "first commit").unwrap();
+            assert!(!has_changes(&d));
+            let st = status(&d).unwrap();
+            assert!(st.is_clean(), "{st:?}");
+            assert_eq!(last_commit(&d, None).map(|c| c.message), Some("first commit".into()));
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        #[test]
+        fn branches_are_listed_created_switched_and_deleted() {
+            let d = repo("branches");
+            std::fs::write(d.join("a"), b"a").unwrap();
+            commit_all(&d, "first").unwrap();
+            let head = branches(&d).unwrap().into_iter().find(|b| b.is_head).expect("a head branch").name;
+            create_branch(&d, "feature/x", None, false).unwrap();
+            let list = branches(&d).unwrap();
+            assert!(list.iter().any(|b| b.name == "feature/x" && !b.is_head), "{list:?}");
+            checkout(&d, "feature/x", CheckoutMode::Normal).unwrap();
+            assert!(branches(&d).unwrap().iter().any(|b| b.name == "feature/x" && b.is_head));
+            checkout(&d, &head, CheckoutMode::Normal).unwrap();
+            delete_branch(&d, "feature/x", false).unwrap();
+            assert!(!branches(&d).unwrap().iter().any(|b| b.name == "feature/x"));
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        #[test]
+        fn a_remote_is_connected_and_a_repository_cloned() {
+            let d = repo("remote");
+            std::fs::write(d.join("a"), b"a").unwrap();
+            commit_all(&d, "first").unwrap();
+            let head = branches(&d).unwrap().into_iter().find(|b| b.is_head).expect("a head branch").name;
+            let bare = tmp("origin.git");
+            sh(&bare, &["init", "--bare", "-q"]);
+            let url = bare.to_string_lossy().into_owned();
+            connect_remote(&d, &url).unwrap();
+            assert_eq!(remote_url(&d), Some(url.clone()));
+            push(&d, &mut |_| {}).unwrap();
+            sh(&bare, &["symbolic-ref", "HEAD", &format!("refs/heads/{head}")]);
+            let parent = tmp("clone-parent");
+            let c = clone(&url, &parent, &mut |_| {}).unwrap();
+            assert_eq!(repo_root(&c), Some(c.clone()));
+            assert!(c.join("a").exists(), "the cloned file is there");
+            std::fs::remove_dir_all(&d).unwrap();
+            std::fs::remove_dir_all(&bare).unwrap();
+            std::fs::remove_dir_all(&parent).unwrap();
+        }
     }
 }
 
+/// The Git program the Git commands run (Settings > Developer > "Git"): `git` from the PATH, or a program the user chose, and the
+/// version it answers with. As stubs, Settings always said "Git not found" and a chosen program was not used. Linux starts the
+/// program itself, with no shell between it and its arguments (rf-win's wslgit checks have nothing to guard here).
 pub mod git_program {
-    pub fn set(_program: &str) {}
-    pub fn peek(_setting: &str) -> (Option<Option<String>>, bool) { (Some(None), true) }
-    pub fn refresh(_setting: &str) -> bool { false }
-    pub fn forget(_setting: &str) {}
+    use std::collections::HashMap;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
+
+    /// What runs when no program is chosen: looked for on the PATH.
+    const AUTOMATIC: &str = "git";
+    /// What was seen is taken as it is for this long before the interface has it looked at again.
+    const FRESH: Duration = Duration::from_secs(15);
+    /// A program that has not answered by then is not Git.
+    const LONGEST: Duration = Duration::from_secs(10);
+
+    static CHOSEN: Mutex<String> = Mutex::new(String::new());
+
+    /// Sets the program Git commands run: a path or a name, or empty for `git` from the PATH.
+    pub fn set(program: &str) {
+        *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = program.trim().trim_matches('"').to_string();
+    }
+
+    /// The program Git commands run now. A relative path with a folder in it is not taken: Git runs inside the repository, so it
+    /// would name a program out of the repository being browsed.
+    pub(crate) fn program() -> String {
+        usable(&CHOSEN.lock().unwrap_or_else(|e| e.into_inner())).to_string()
+    }
+
+    fn usable(chosen: &str) -> &str {
+        if chosen.is_empty() || (chosen.contains('/') && !chosen.starts_with('/')) { AUTOMATIC } else { chosen }
+    }
+
+    /// To be asked before a Git command runs: an error when the chosen program is not Git (it did not answer `--version` as Git
+    /// does), so that a program picked by mistake (gitk, an editor) is not started for every folder browsed. Always fine for `git`
+    /// from the PATH. Blocking the first time a program is seen.
+    pub(crate) fn check(program: &str) -> std::io::Result<()> {
+        if program == AUTOMATIC || known(program).version.is_some() {
+            return Ok(());
+        }
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+
+    /// What `program` is, looked at now unless it was a moment ago (or it did not answer: that is not tried again by itself).
+    fn known(program: &str) -> Seen {
+        let before = seen().get(program).cloned();
+        match before {
+            Some(s) if s.version.is_some() || s.hung || s.at.elapsed() < FRESH => s,
+            _ => look(program),
+        }
+    }
+
+    #[derive(Clone)]
+    struct Seen {
+        /// The version it answered with; `None`: it is not there, or it is not Git.
+        version: Option<String>,
+        /// It was started and did not answer: not tried again by itself.
+        hung: bool,
+        at: Instant,
+    }
+
+    fn seen() -> MutexGuard<'static, HashMap<String, Seen>> {
+        static SEEN: std::sync::LazyLock<Mutex<HashMap<String, Seen>>> = std::sync::LazyLock::new(Default::default);
+        SEEN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The program a setting's text names.
+    fn named(setting: &str) -> &str {
+        let program = setting.trim().trim_matches('"');
+        if program.is_empty() { AUTOMATIC } else { program }
+    }
+
+    /// The version out of what `git --version` prints ("git version 2.48.1").
+    fn version_in(text: &str) -> Option<String> {
+        text.lines().find_map(|l| l.trim().strip_prefix("git version ")?.split_whitespace().next().map(str::to_string))
+    }
+
+    /// Runs `program --version`: the version, and whether it had to be stopped.
+    fn ask(program: &str) -> (Option<String>, bool) {
+        let spawned = Command::new(program)
+            .arg("--version")
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(e) => {
+                log::info!("git: {program}: {e}");
+                return (None, false);
+            }
+        };
+        let Some(out) = child.stdout.take() else { return (None, false) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        // (a thread of its own, left behind when the program does not end: something it started may keep the pipe open)
+        std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = out.take(16 * 1024).read_to_end(&mut text);
+            let _ = tx.send(text);
+        });
+        let text = rx.recv_timeout(LONGEST);
+        let _ = child.kill();
+        let _ = child.wait();
+        match text {
+            Ok(text) => (version_in(&String::from_utf8_lossy(&text)), false),
+            Err(_) => (None, true),
+        }
+    }
+
+    fn look(program: &str) -> Seen {
+        let (version, hung) = ask(program);
+        let now = Seen { version, hung, at: Instant::now() };
+        seen().insert(program.to_string(), now.clone());
+        now
+    }
+
+    /// The version of the program `setting` names, as last seen (`None`: not looked at yet; `Some(None)`: no Git there), and whether
+    /// that is recent enough to leave it.
+    pub fn peek(setting: &str) -> (Option<Option<String>>, bool) {
+        match seen().get(named(setting)) {
+            Some(s) => (Some(s.version.clone()), s.hung || s.at.elapsed() < FRESH),
+            None => (None, false),
+        }
+    }
+
+    /// Looks at the program `setting` names; says whether its version is another than before. Blocking.
+    pub fn refresh(setting: &str) -> bool {
+        let program = named(setting);
+        let before = seen().get(program).map(|s| s.version.clone());
+        before != Some(look(program).version)
+    }
+
+    /// Forgets what was seen of the program `setting` names (it was chosen again: one that did not answer gets another try).
+    pub fn forget(setting: &str) {
+        seen().remove(named(setting));
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_version_is_read_from_what_git_prints() {
+            assert_eq!(version_in("git version 2.48.1\n").as_deref(), Some("2.48.1"));
+            assert_eq!(version_in("hello\ngit version 2.43.0").as_deref(), Some("2.43.0"));
+            assert_eq!(version_in("usage: something"), None);
+            assert_eq!(named(""), "git");
+            assert_eq!(named(" \"/opt/git/bin/git\" "), "/opt/git/bin/git");
+        }
+
+        #[test]
+        fn a_program_that_is_not_there_is_no_git() {
+            let missing = std::env::temp_dir().join(format!("rf-no-git-{}", std::process::id())).display().to_string();
+            assert!(refresh(&missing) || peek(&missing).0 == Some(None));
+            assert_eq!(peek(&missing).0, Some(None));
+            forget(&missing);
+            assert_eq!(peek(&missing).0, None);
+            // (a chosen program that is not Git is not run)
+            assert_eq!(check(&missing).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+            assert!(check("git").is_ok());
+        }
+
+        #[test]
+        fn a_relative_program_path_is_not_taken() {
+            assert_eq!(usable("bin/git"), "git");
+            assert_eq!(usable("./git"), "git");
+            assert_eq!(usable("/opt/git/bin/git"), "/opt/git/bin/git");
+            assert_eq!(usable("git2"), "git2");
+            assert_eq!(usable(""), "git");
+        }
+    }
 }
 
 pub mod handover {
@@ -2529,10 +4043,17 @@ pub mod listing {
         AccessDenied,
         InvalidName,
         NotReady,
+        NoMedia,
         NetworkPath,
         ServerSilent,
         Os(u32),
         Cancelled,
+    }
+
+    impl ListError {
+        pub fn is_no_media_text(text: &str) -> bool {
+            text == "no media in drive"
+        }
     }
 
     impl std::fmt::Display for ListError {
@@ -2542,6 +4063,7 @@ pub mod listing {
                 Self::AccessDenied => f.write_str("access denied"),
                 Self::InvalidName => f.write_str("invalid name"),
                 Self::NotReady => f.write_str("not ready"),
+                Self::NoMedia => f.write_str("no media in drive"),
                 Self::NetworkPath => f.write_str("network path"),
                 Self::ServerSilent => f.write_str("server did not answer"),
                 Self::Os(code) => write!(f, "OS error {code}"),
@@ -2559,7 +4081,7 @@ pub mod listing {
         }
     }
 
-    fn entry_from(name: &str, meta: &std::fs::Metadata, link: bool) -> Entry {
+    pub(crate) fn entry_from(name: &str, meta: &std::fs::Metadata, link: bool) -> Entry {
         let is_dir = meta.is_dir();
         let kind = if is_dir { EntryKind::Dir } else { EntryKind::File };
         let to_ms = |t: std::io::Result<std::time::SystemTime>| -> i64 {
@@ -2615,7 +4137,10 @@ pub mod listing {
             let Ok(de) = item else { continue };
             let name = de.file_name().to_string_lossy().into_owned();
             let link = de.file_type().map_or(false, |ft| ft.is_symlink());
-            let Ok(meta) = de.metadata().or_else(|_| std::fs::symlink_metadata(de.path())) else { continue };
+            // On Unix `DirEntry::metadata()` calls `lstat` and never follows symlinks, so a symlink to a folder
+            // had `is_dir() == false` and opened via `xdg-open` instead of navigating inside rustyfiles. Follow
+            // symlinks via `fs::metadata` (matching `stat_entry`) and fall back to `de.metadata()` for broken links.
+            let Ok(meta) = (if link { std::fs::metadata(de.path()).or_else(|_| de.metadata()) } else { de.metadata() }) else { continue };
             batch.push(entry_from(&name, &meta, link));
             total += 1;
             if batch.len() >= cap {
@@ -2690,6 +4215,7 @@ pub mod look {
         pub fn classify(_class: &str, _title: &str, _has_shell_view: bool, _has_dui_view: bool) -> TargetKind {
             TargetKind::None
         }
+        pub fn open_explorer_folders() -> Vec<PathBuf> { Vec::new() }
         pub fn foreground_target() -> (TargetKind, isize) { (TargetKind::None, 0) }
         pub fn is_typing(_hwnd: isize) -> bool { false }
         pub fn selected_path(_kind: TargetKind, _hwnd: isize) -> Option<PathBuf> { None }
@@ -2755,11 +4281,48 @@ pub mod look {
         pub fn is_raw(_ext: &str) -> bool { false }
         pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
         pub fn dimensions(_path: &Path) -> Option<(u32, u32)> { None }
-        pub fn decode_full(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
-            anyhow::bail!("image decode not implemented on Linux yet")
+        pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            decode(path, max_side)
         }
-        pub fn decode_picture(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
-            anyhow::bail!("image decode not implemented on Linux yet")
+        pub fn decode_picture(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            decode(path, max_side)
+        }
+        /// The picture itself on Linux (issue 5784). DirectLook shows a small thumbnail first and then asks here for
+        /// the full picture. This was a stub that always failed, so the thumbnail stayed on screen stretched over
+        /// the window. The decoders are the ones Linux thumbnails already use, with the EXIF turn applied.
+        fn decode(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            if crate::thumbnails::decodable(path) {
+                let img = crate::thumbnails::open_oriented(path)?;
+                let (width, height) = img.dimensions();
+                let frame = crate::thumbnails::to_bgra(&crate::thumbnails::fit(img, max_side.max(16)));
+                return Ok(Decoded { source: DecodedSource::Image, frames: vec![(frame, 0)], orientation: 1, exif: Vec::new(), width, height });
+            }
+            // A type our decoders do not read still gets its largest thumbnail here rather than the small one
+            // DirectLook shows first: a camera RAW preview or a system thumbnailer picture at up to 1024 px.
+            let t = crate::thumbnails::thumbnail(path, max_side.min(1024))
+                .ok_or_else(|| anyhow::anyhow!("no picture could be made for {}", path.display()))?;
+            let (width, height) = (t.width, t.height);
+            Ok(Decoded { source: DecodedSource::ShellThumbnail, frames: vec![(t, 0)], orientation: 1, exif: Vec::new(), width, height })
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn a_linux_picture_decodes_at_its_own_size_not_the_thumbnail_size() {
+                let dir = std::env::temp_dir().join(format!("rf-look-decode-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let p = dir.join("pic.png");
+                image::RgbaImage::from_pixel(800, 400, image::Rgba([10, 20, 30, 255])).save(&p).unwrap();
+                let d = decode_full(&p, 8192).unwrap();
+                assert_eq!((d.width, d.height), (800, 400));
+                assert_eq!((d.frames[0].0.width, d.frames[0].0.height), (800, 400), "the picture itself, not a 256 px thumbnail");
+                let small = decode_full(&p, 256).unwrap();
+                assert_eq!((small.frames[0].0.width, small.frames[0].0.height), (256, 128), "still fitted to the size asked for");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
         pub fn decode_raw_detail(
             _path: &Path,
@@ -2772,30 +4335,82 @@ pub mod look {
         pub fn same_raw_aspect(_a: (u32, u32), _b: (u32, u32)) -> bool { true }
     }
 
+    /// The pages of a PDF for DirectLook and the preview pane, as `rf_win::look::pdf` gives them from Windows' own engine: here
+    /// poppler draws them (`pdfinfo` for the pages and their sizes, `pdftoppm` for a page), the way the pictures made from a PDF's
+    /// pages are drawn (convert_documents.rs). Without poppler's programs a PDF does not open and the log says which package is missing.
     pub mod pdf {
-        use std::path::Path;
+        use std::path::{Path, PathBuf};
         use crate::thumbs::Bgra;
 
         pub const MAX_WIDTH: u32 = 4096;
+
+        /// The tallest page picture drawn: a page far narrower than it is tall would be 4096 px wide and enormous.
+        const MAX_HEIGHT: u32 = 16_384;
 
         #[derive(Debug, PartialEq, Eq)]
         pub enum PdfError { Password, Unreadable }
         impl std::fmt::Display for PdfError {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("PDF password error")
+                f.write_str(match self {
+                    PdfError::Password => "PDF password error",
+                    PdfError::Unreadable => "PDF cannot be read",
+                })
             }
         }
         impl std::error::Error for PdfError {}
 
-        pub struct Pdf;
+        pub fn end_process_after_use(_code: i32) {}
+
+        pub struct Pdf {
+            path: PathBuf,
+            info: crate::convert_documents::PdfInfo,
+        }
+
         impl Pdf {
-            pub fn open(_path: &Path, _password: Option<&str>) -> anyhow::Result<Pdf> {
-                anyhow::bail!("PDF preview not implemented on Linux yet")
+            pub fn open(path: &Path, password: Option<&str>) -> anyhow::Result<Pdf> {
+                // poppler takes a password only on its command line, where every user of the computer can read it (`ps`): it is
+                // never sent. Nothing asks for one yet (DirectLook says the PDF has a password and stops).
+                if password.is_some() {
+                    return Err(PdfError::Password.into());
+                }
+                if let Err(e) = crate::convert_documents::need_poppler() {
+                    log::warn!("pdf: {e}");
+                    return Err(PdfError::Unreadable.into());
+                }
+                match crate::convert_documents::pdf_info(path) {
+                    Ok(info) => Ok(Pdf { path: path.to_path_buf(), info }),
+                    Err(e) => {
+                        let said = format!("{e:#}");
+                        log::warn!("pdf: {}: {said}", path.display());
+                        Err(if said.to_lowercase().contains("password") { PdfError::Password } else { PdfError::Unreadable }.into())
+                    }
+                }
             }
-            pub fn page_count(&self) -> u32 { 0 }
-            pub fn page_size(&self, _index: u32) -> anyhow::Result<(f32, f32)> { Ok((0.0, 0.0)) }
-            pub fn render(&self, _index: u32, _width: u32) -> anyhow::Result<Bgra> {
-                anyhow::bail!("PDF preview not implemented on Linux yet")
+
+            pub fn page_count(&self) -> u32 {
+                self.info.pages
+            }
+
+            /// The page's size in DIPs (96 to the inch), as Windows' engine says it: poppler says it in points (72 to the inch).
+            pub fn page_size(&self, index: u32) -> anyhow::Result<(f32, f32)> {
+                let (w, h) = *self.info.sizes.get(index as usize).ok_or_else(|| anyhow::anyhow!("page {index} is not in the PDF"))?;
+                Ok(((w * 96.0 / 72.0) as f32, (h * 96.0 / 72.0) as f32))
+            }
+
+            /// Page `index` (0-based) exactly `width` pixels wide (16 to [`MAX_WIDTH`]), on white.
+            pub fn render(&self, index: u32, width: u32) -> anyhow::Result<Bgra> {
+                anyhow::ensure!(index < self.info.pages, "page {index} is not in the PDF");
+                let want = width.clamp(16, MAX_WIDTH);
+                if let Some(&(w, h)) = self.info.sizes.get(index as usize) {
+                    let want_h = (f64::from(want) * h / w.max(1.0)).round();
+                    anyhow::ensure!(want_h <= f64::from(MAX_HEIGHT), "page {index} is too tall to draw {want} px wide");
+                }
+                let mut img = crate::convert_documents::render_page(&self.path, index + 1, want)?;
+                if img.width() != want {
+                    let h = (f64::from(want) * f64::from(img.height()) / f64::from(img.width().max(1))).round().max(1.0) as u32;
+                    img = image::imageops::resize(&img, want, h, image::imageops::FilterType::Triangle);
+                }
+                Ok(crate::thumbnails::to_bgra(&img))
             }
         }
     }
@@ -2803,6 +4418,14 @@ pub mod look {
 
 pub mod memory {
     pub fn trim_working_set() {}
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct GpuMemory {
+        pub dedicated: u64,
+        pub shared: u64,
+    }
+
+    pub fn gpu_memory() -> Option<GpuMemory> { None }
 }
 
 pub mod openrules {
@@ -2820,7 +4443,7 @@ pub mod openrules {
     pub fn set_open_alone(_on: bool) {}
     pub fn rules() -> Arc<Vec<OpenRule>> { store().read().clone() }
     pub fn programs_for(_path: &Path) -> Vec<String> { Vec::new() }
-    pub fn open_many(files: Vec<std::path::PathBuf>) {
+    pub fn open_many(files: Vec<std::path::PathBuf>, _sort: rf_core::SortSpec) {
         for f in files {
             let _ = open(&f);
         }
@@ -2837,8 +4460,10 @@ pub mod openrules {
     pub fn open_in_order(path: &Path, _key: rf_core::sort::SortKey, _ascending: bool) -> anyhow::Result<Opened> {
         open(path)
     }
-    pub fn open_in(_program: &str, _file: &Path) -> anyhow::Result<()> {
-        anyhow::bail!("open_in not implemented on Linux yet")
+    /// Starts `program` with the file as its argument, in the file's folder (what "Open with" does for a program the user chose).
+    /// The file goes over as one argument of its own, not through a quoted command line: a name may hold a quote.
+    pub fn open_in(program: &str, file: &Path) -> anyhow::Result<()> {
+        crate::shell::spawn_detached(Path::new(program), [file.as_os_str()], file.parent())
     }
 }
 
@@ -2932,6 +4557,7 @@ pub mod organize {
 pub mod osver {
     pub const SYSTEM_BACKDROP_BUILD: u32 = 22621;
     pub fn build() -> u32 { 0 }
+    pub fn is_win11() -> bool { false }
     pub fn system_backdrops() -> bool { false }
     pub fn has_system_backdrops(_build: u32) -> bool { false }
 }
@@ -2986,6 +4612,8 @@ pub mod portable {
     pub fn mark_window(_hwnd: isize, _app_id: &str) {}
 }
 
+pub mod props;
+
 pub mod psd_thumb {
     use std::path::Path;
     use crate::thumbs::Bgra;
@@ -2996,6 +4624,8 @@ pub mod psd_thumb {
 
 pub mod recycle {
     use std::path::{Path, PathBuf};
+
+    use rf_core::freedesktop_trash::{Trash, TrashItem};
 
     #[derive(Debug, Clone)]
     pub struct RecycleItem {
@@ -3009,12 +4639,63 @@ pub mod recycle {
 
     #[derive(Debug, Clone, Default)]
     pub struct Restored {
-        pub done: usize,
+        pub done: Vec<(PathBuf, PathBuf)>,
         pub gone: usize,
         pub taken: Vec<(PathBuf, PathBuf)>,
     }
 
+    /// The trash the bin works with: the home trash (`$XDG_DATA_HOME/Trash`, else
+    /// `~/.local/share/Trash`). `None` when neither variable names a folder: listing and emptying
+    /// then find an empty bin, and a delete of items says there is nothing to delete.
+    fn trash() -> Option<Trash> {
+        Trash::from_env()
+    }
+
+    /// The key a trash item is told apart by: where the trash keeps it (`<trash>/files/<name>`),
+    /// as text. A path that is text already is itself. One that is not UTF-8 (a name with bytes
+    /// no text holds) is written percent-encoded behind a NUL, which no real path can contain:
+    /// `to_string_lossy` would give two names that differ only in those bytes the same key, so
+    /// restoring or deleting the one would act on the other. Commands compare keys exactly
+    /// (see `delete_by_keys_in`), never lower-cased: Linux tells `Report.txt` from `report.txt`.
+    fn parsing_key(path: &Path) -> String {
+        if let Some(text) = path.to_str() {
+            return text.to_string();
+        }
+        let mut out = String::from("\0");
+        for &b in path.as_os_str().as_encoded_bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => out.push(b as char),
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+        out
+    }
+
+    /// One trash record in the shape the bin's page shows, the same as `rf_win::recycle::RecycleItem`.
+    /// `parsing_path` is the item's key ([`parsing_key`]), as the `$R` path is on Windows.
+    fn item_of(t: TrashItem) -> RecycleItem {
+        // (the name the user knows: a trash entry of a name that was taken reads "report 1.txt", the original is "report.txt")
+        let name = t.original_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| t.name.clone());
+        RecycleItem {
+            original_location: t.original_location(),
+            name,
+            deleted_ms: t.deleted_ms,
+            size: t.size,
+            parsing_path: parsing_key(&t.trashed_path),
+            is_dir: t.is_dir,
+        }
+    }
+
+    /// Whether `path` is one of the trash's own items (or its record): what `in_bin` asks.
+    fn in_bin_into(trash: Option<&Trash>, path: &Path) -> bool {
+        let Some(t) = trash else { return false };
+        path.starts_with(t.files_dir()) || path.starts_with(t.info_dir())
+    }
+
     pub struct ShellBin;
+    impl ShellBin {
+        pub fn new(_keys: &[String]) -> Self { Self }
+    }
     impl crate::organize::Recycler for ShellBin {
         fn can_recycle(&self, _path: &Path) -> bool { false }
         fn recycle(&self, _paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
@@ -3022,14 +4703,127 @@ pub mod recycle {
         }
     }
     impl rf_core::recycle_bin::BinBackend for ShellBin {
-        fn list_keys(&self) -> anyhow::Result<Vec<String>> { Ok(Vec::new()) }
-        fn delete_keys(&self, _keys: &[String]) -> anyhow::Result<()> { Ok(()) }
+        // (exact, not lower-cased: this file system tells case variants apart, and they are
+        // different items in the trash)
+        fn key(&self, parsing_path: &str) -> String { parsing_path.to_string() }
+        fn list_keys(&self) -> anyhow::Result<Vec<String>> { list_keys_only() }
+        fn delete_keys(&self, keys: &[String]) -> anyhow::Result<()> { delete_by_keys(keys) }
     }
 
-    pub fn attribute_survey() -> anyhow::Result<(usize, usize, usize, usize, usize)> { Ok((0, 0, 0, 0, 0)) }
-    pub fn list_keys_only() -> anyhow::Result<Vec<String>> { Ok(Vec::new()) }
-    pub fn list() -> anyhow::Result<Vec<RecycleItem>> { Ok(Vec::new()) }
-    pub fn restore(_items: &[RecycleItem]) -> anyhow::Result<()> { Ok(()) }
+    fn list_in(trash: Option<&Trash>) -> anyhow::Result<Vec<RecycleItem>> {
+        let Some(t) = trash else { return Ok(Vec::new()) };
+        Ok(t.list()?.into_iter().map(item_of).collect())
+    }
+
+    pub fn list() -> anyhow::Result<Vec<RecycleItem>> {
+        list_in(trash().as_ref())
+    }
+
+    fn list_keys_only_in(trash: Option<&Trash>) -> anyhow::Result<Vec<String>> {
+        Ok(list_in(trash)?.into_iter().map(|i| i.parsing_path).collect())
+    }
+
+    pub fn list_keys_only() -> anyhow::Result<Vec<String>> {
+        list_keys_only_in(trash().as_ref())
+    }
+
+    fn attribute_survey_in(trash: Option<&Trash>) -> anyhow::Result<(usize, usize, usize, usize, usize)> {
+        let items = list_in(trash)?;
+        let folders = items.iter().filter(|i| i.is_dir).count();
+        // (what the trash says an item is comes from the item itself: there is no shell attribute that could disagree)
+        Ok((items.len(), folders, 0, folders, 0))
+    }
+
+    pub fn attribute_survey() -> anyhow::Result<(usize, usize, usize, usize, usize)> {
+        attribute_survey_in(trash().as_ref())
+    }
+
+    fn restore_in(trash: Option<&Trash>, items: &[RecycleItem]) -> anyhow::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let Some(t) = trash else { anyhow::bail!("no trash folder") };
+        let known = t.list()?;
+        let wanted: Vec<TrashItem> = items
+            .iter()
+            .map(|i| {
+                known
+                    .iter()
+                    .find(|k| parsing_key(&k.trashed_path) == i.parsing_path)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("{} is not in the bin", i.parsing_path))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        for (_, r) in t.restore(&wanted) {
+            if let Err(e) = r {
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn restore(items: &[RecycleItem]) -> anyhow::Result<()> {
+        restore_in(trash().as_ref(), items)
+    }
+
+    fn delete_by_keys_in(trash: Option<&Trash>, keys: &[String]) -> anyhow::Result<()> {
+        anyhow::ensure!(!keys.is_empty(), "no items to delete");
+        let Some(t) = trash else { anyhow::bail!("no trash folder") };
+        let wanted: Vec<TrashItem> = t
+            .list()?
+            .into_iter()
+            .filter(|k| keys.iter().any(|key| parsing_key(&k.trashed_path) == *key))
+            .collect();
+        anyhow::ensure!(!wanted.is_empty(), "no item of the bin has that key");
+        t.delete(&wanted)?;
+        Ok(())
+    }
+
+    pub fn delete_by_keys(keys: &[String]) -> anyhow::Result<()> {
+        delete_by_keys_in(trash().as_ref(), keys)
+    }
+
+    fn empty_in(trash: Option<&Trash>) -> anyhow::Result<()> {
+        match trash {
+            Some(t) => {
+                t.empty()?;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    pub fn empty(_confirm: bool) -> anyhow::Result<()> {
+        empty_in(trash().as_ref())
+    }
+
+    /// Empties the trash and says what was left, as the Windows side does (issue 5160's checked emptying): the count before and
+    /// after comes from the same listing the Recycle Bin view shows.
+    pub fn empty_verified(_confirm: bool) -> rf_core::recycle_bin::EmptyReport {
+        struct LinuxTrash;
+        impl rf_core::recycle_bin::EmptyBackend for LinuxTrash {
+            fn count(&self) -> anyhow::Result<u64> {
+                Ok(info_in(trash().as_ref())?.0)
+            }
+            fn empty(&self) -> anyhow::Result<()> {
+                empty_in(trash().as_ref())
+            }
+        }
+        rf_core::recycle_bin::empty_through(&LinuxTrash)
+    }
+
+    fn info_in(trash: Option<&Trash>) -> anyhow::Result<(u64, u64)> {
+        let items = list_in(trash)?;
+        Ok((items.len() as u64, items.iter().map(|i| i.size).sum()))
+    }
+
+    pub fn info() -> anyhow::Result<(u64, u64)> {
+        info_in(trash().as_ref())
+    }
+
+    pub fn in_bin(path: &Path) -> bool {
+        in_bin_into(trash().as_ref(), path)
+    }
 
     /// Puts back what a delete moved to the trash (the undo of a delete): each pair is (where it
     /// was, where the trash keeps it now). A file whose old place is taken again is left in the
@@ -3071,7 +4865,7 @@ pub mod recycle {
                 None => crate::fileops::rename_no_replace(bin, orig).map(|()| orig.clone()),
             };
             match r {
-                Ok(_) => out.done += 1,
+                Ok(dest) => out.done.push((dest, bin.clone())),
                 Err(e) => {
                     log::warn!("restore {}: {e}", orig.display());
                     out.taken.push((orig.clone(), bin.clone()));
@@ -3082,10 +4876,6 @@ pub mod recycle {
     }
 
     pub fn cut(_items: &[RecycleItem]) -> anyhow::Result<()> { Ok(()) }
-    pub fn in_bin(_path: &Path) -> bool { false }
-    pub fn delete_by_keys(_keys: &[String]) -> anyhow::Result<()> { Ok(()) }
-    pub fn empty(_confirm: bool) -> anyhow::Result<()> { Ok(()) }
-    pub fn info() -> anyhow::Result<(u64, u64)> { Ok((0, 0)) }
     pub fn drag_out(_owner: isize, _ui_thread: u32, _keys: &[String]) -> anyhow::Result<crate::dnd::DropEffect> {
         Ok(crate::dnd::DropEffect(0))
     }
@@ -3102,6 +4892,112 @@ pub mod recycle {
             d
         }
 
+        /// Issue 3183: the bin's page listed nothing and its delete did nothing on Linux, although
+        /// the freedesktop trash was already there. The page now lists, deletes and empties it.
+        #[test]
+        fn the_bin_lists_deletes_and_empties_what_the_trash_holds() {
+            let d = scratch("bin-page");
+            let trash = Trash::new(d.join("Trash"));
+            let (a, b) = (d.join("a.txt"), d.join("b.txt"));
+            std::fs::write(&a, b"aaa").unwrap();
+            std::fs::write(&b, b"bb").unwrap();
+            let ad = trash.trash(std::slice::from_ref(&a)).pop().unwrap().1.unwrap();
+            let bd = trash.trash(std::slice::from_ref(&b)).pop().unwrap().1.unwrap();
+
+            let listed = list_in(Some(&trash)).unwrap();
+            assert_eq!(listed.len(), 2);
+            assert!(listed.iter().any(|i| i.parsing_path == ad.to_string_lossy()), "the trash path is the item's key");
+            let a_row = listed.iter().find(|i| i.parsing_path == ad.to_string_lossy()).unwrap();
+            assert_eq!(a_row.original_location, d.to_string_lossy());
+            assert_eq!(a_row.name, "a.txt", "the name shown is the original one, not the trash entry's");
+            assert_eq!(list_keys_only_in(Some(&trash)).unwrap().len(), 2);
+            assert_eq!(attribute_survey_in(Some(&trash)).unwrap(), (2, 0, 0, 0, 0));
+            assert_eq!(info_in(Some(&trash)).unwrap(), (2, 5));
+            assert!(in_bin_into(Some(&trash), &ad));
+            assert!(!in_bin_into(Some(&trash), &d));
+
+            delete_by_keys_in(Some(&trash), &[ad.to_string_lossy().into_owned()]).unwrap();
+            assert!(!ad.exists(), "the deleted item is gone from the trash");
+            assert_eq!(list_in(Some(&trash)).unwrap().len(), 1);
+
+            empty_in(Some(&trash)).unwrap();
+            assert!(list_in(Some(&trash)).unwrap().is_empty());
+            assert!(!bd.exists());
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// The page's Restore puts the item back where it came from and drops its record.
+        #[test]
+        fn restoring_from_the_bin_puts_the_item_back() {
+            let d = scratch("bin-restore");
+            let trash = Trash::new(d.join("Trash"));
+            let f = d.join("notes.txt");
+            std::fs::write(&f, b"hello").unwrap();
+            trash.trash(std::slice::from_ref(&f)).pop().unwrap().1.unwrap();
+            let listed = list_in(Some(&trash)).unwrap();
+            restore_in(Some(&trash), &listed).unwrap();
+            assert_eq!(std::fs::read(&f).unwrap(), b"hello");
+            assert!(trash.list().unwrap().is_empty(), "the record goes with it");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// `Report.txt` and `report.txt` in the trash are two items on Linux. Their keys used
+        /// to be lower-cased into one, so deleting the one for good deleted both.
+        #[test]
+        fn deleting_one_case_variant_leaves_the_other() {
+            let d = scratch("bin-case");
+            let trash = Trash::new(d.join("Trash"));
+            let (upper, lower) = (d.join("Report.txt"), d.join("report.txt"));
+            std::fs::write(&upper, b"upper").unwrap();
+            std::fs::write(&lower, b"lower").unwrap();
+            trash.trash(std::slice::from_ref(&upper)).pop().unwrap().1.unwrap();
+            trash.trash(std::slice::from_ref(&lower)).pop().unwrap().1.unwrap();
+
+            let listed = list_in(Some(&trash)).unwrap();
+            assert_eq!(listed.len(), 2);
+            assert_ne!(listed[0].parsing_path, listed[1].parsing_path, "case variants keep different keys");
+            let keys = list_keys_only_in(Some(&trash)).unwrap();
+            assert_ne!(keys[0], keys[1]);
+            let upper_row = listed.iter().find(|i| i.name == "Report.txt").unwrap().clone();
+            delete_by_keys_in(Some(&trash), std::slice::from_ref(&upper_row.parsing_path)).unwrap();
+            let left = list_in(Some(&trash)).unwrap();
+            assert_eq!(left.len(), 1, "only the asked item went");
+            assert_eq!(left[0].name, "report.txt");
+            restore_in(Some(&trash), &left).unwrap();
+            assert_eq!(std::fs::read(&lower).unwrap(), b"lower");
+            assert!(!upper.exists());
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn a_name_that_is_not_utf8_keeps_a_key_of_its_own() {
+            use std::os::unix::ffi::OsStrExt;
+            let a = Path::new(std::ffi::OsStr::from_bytes(b"/Trash/files/a\xff.txt"));
+            let b = Path::new(std::ffi::OsStr::from_bytes(b"/Trash/files/a\xfe.txt"));
+            assert_eq!(a.to_string_lossy(), b.to_string_lossy(), "lossy text cannot tell them apart");
+            assert_ne!(parsing_key(a), parsing_key(b));
+            assert_eq!(parsing_key(Path::new("/Trash/files/Report.txt")), "/Trash/files/Report.txt", "a text path is its own key");
+        }
+
+        #[test]
+        fn a_key_that_is_not_in_the_bin_is_an_error() {
+            let d = scratch("bin-missing");
+            let trash = Trash::new(d.join("Trash"));
+            assert!(delete_by_keys_in(Some(&trash), &["/no/such/item".into()]).is_err());
+            assert!(delete_by_keys_in(Some(&trash), &[]).is_err(), "nothing to delete is not a silent success");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn no_trash_folder_is_a_quiet_empty_bin() {
+            assert!(list_in(None).unwrap().is_empty());
+            assert_eq!(info_in(None).unwrap(), (0, 0));
+            assert_eq!(attribute_survey_in(None).unwrap(), (0, 0, 0, 0, 0));
+            assert!(!in_bin_into(None, Path::new("/x")));
+            empty_in(None).unwrap();
+            restore_in(None, &[]).unwrap();
+        }
+
         #[test]
         fn undoing_a_delete_puts_the_file_back_and_clears_its_trash_record() {
             let d = scratch("undo");
@@ -3111,7 +5007,7 @@ pub mod recycle {
             let dest = trash.trash(std::slice::from_ref(&f)).pop().unwrap().1.unwrap();
             assert!(!f.exists() && dest.exists());
             let r = restore_moved_into(Some(&trash), &[(f.clone(), dest.clone())], &|| false);
-            assert_eq!((r.done, r.gone, r.taken.len()), (1, 0, 0));
+            assert_eq!((r.done.len(), r.gone, r.taken.len()), (1, 0, 0));
             assert_eq!(std::fs::read(&f).unwrap(), b"hello");
             assert!(!dest.exists());
             assert!(trash.list().unwrap().is_empty(), "the .trashinfo record goes too");
@@ -3127,7 +5023,7 @@ pub mod recycle {
             let dest = trash.trash(std::slice::from_ref(&f)).pop().unwrap().1.unwrap();
             std::fs::write(&f, b"new").unwrap();
             let r = restore_moved_into(Some(&trash), &[(f.clone(), dest.clone())], &|| false);
-            assert_eq!((r.done, r.taken.len()), (0, 1));
+            assert_eq!((r.done.len(), r.taken.len()), (0, 1));
             assert_eq!(std::fs::read(&f).unwrap(), b"new", "the file there is not written over");
             assert_eq!(std::fs::read(&dest).unwrap(), b"old");
             let _ = std::fs::remove_dir_all(&d);
@@ -3138,9 +5034,45 @@ pub mod recycle {
             let d = scratch("undo-gone");
             let gone = d.join("Trash/files/notes.txt");
             let r = restore_moved_into(None, &[(d.join("notes.txt"), gone)], &|| false);
-            assert_eq!((r.done, r.gone, r.taken.len()), (0, 1, 0));
+            assert_eq!((r.done.len(), r.gone, r.taken.len()), (0, 1, 0));
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct Listing {
+        pub skipped: usize,
+        pub errors: usize,
+    }
+
+    pub fn items_by_keys(keys: &[String]) -> anyhow::Result<Vec<RecycleItem>> {
+        let items = list()?;
+        Ok(items.into_iter().filter(|i| keys.iter().any(|k| k == &i.parsing_path)).collect())
+    }
+
+    pub fn latest_item() -> anyhow::Result<Option<RecycleItem>> {
+        let items = list()?;
+        Ok(items.into_iter().max_by_key(|i| i.deleted_ms))
+    }
+
+    pub fn is_full() -> Option<bool> {
+        list().ok().map(|v| !v.is_empty())
+    }
+
+    pub fn load_records(
+        batch: usize,
+        cancel: &dyn Fn() -> bool,
+        on_batch: &mut dyn FnMut(Vec<RecycleItem>),
+    ) -> anyhow::Result<Listing> {
+        let items = list()?;
+        let step = batch.max(1);
+        for chunk in items.chunks(step) {
+            if cancel() {
+                break;
+            }
+            on_batch(chunk.to_vec());
+        }
+        Ok(Listing::default())
     }
 }
 
@@ -3378,62 +5310,86 @@ pub mod runfind {
     pub use crate::runcmd::{Found, find, is_program_file, search_dirs};
 }
 
-pub mod search {
-    use std::path::PathBuf;
-    use rf_core::Entry;
-
-    #[derive(Debug, Clone)]
-    pub struct SearchQuery {
-        pub root: PathBuf,
-        pub pattern: String,
-        pub include_hidden: bool,
-        pub max_results: usize,
-    }
-
-    #[derive(Debug, Clone)]
-    pub struct SearchHit {
-        pub path: PathBuf,
-        pub entry: Entry,
-    }
-
-    #[derive(Debug, Clone, Default)]
-    pub struct SearchStats {
-        pub dirs_scanned: usize,
-        pub entries_scanned: usize,
-        pub hits: usize,
-        pub skipped_dirs: usize,
-        pub truncated: bool,
-        pub cancelled: bool,
-    }
-
-    pub fn search(
-        _query: &SearchQuery,
-        _cancel: &dyn Fn() -> bool,
-        _on_batch: &mut dyn FnMut(Vec<SearchHit>),
-    ) -> anyhow::Result<SearchStats> {
-        Ok(SearchStats::default())
-    }
-}
-
 pub mod shell {
     use std::path::{Path, PathBuf};
 
     pub fn ensure_com() {}
     pub fn mark_ui_thread() {}
+    pub fn own_foreground_window() -> isize { 0 }
+    pub fn set_open_owner(_hwnd: isize) {}
     pub fn suppress_critical_error_dialogs() {}
     pub fn notify_updated(_dir: &Path) {}
     pub fn note_recent(_path: &Path) {}
     pub fn records_recent(_path: &Path) -> bool { false }
-    pub fn set_terminal(_program: &str, _profile: &str) {}
+    pub fn set_terminal(_program: &str, _profile: &str, _args: Vec<String>) {}
+    pub fn wt_arguments_for(_profile: &str) -> String { String::new() }
+    pub fn wt_folder_misplaced(_args: &[String]) -> bool { false }
     pub fn is_windows_terminal(_program: &str) -> bool { false }
-    pub fn open(_path: &Path) -> anyhow::Result<()> { anyhow::bail!("open not implemented on Linux yet") }
+    /// The commands that hand a file, a folder or an address to the program the desktop chose for it, in the order tried:
+    /// xdg-open on every desktop (it asks GNOME, KDE, Xfce and the others in their own way), GNOME's gio when xdg-utils is missing.
+    const OPENERS: &[&[&str]] = &[&["xdg-open"], &["gio", "open"]];
+
+    /// Opens a file, a folder or an address with what the desktop opens it with, as a double click in its own file manager does.
+    /// Answers at once (many callers are on the interface thread): the opener runs on its own, and a failure it reports goes to the log.
+    pub fn open(path: &Path) -> anyhow::Result<()> {
+        let opener = OPENERS
+            .iter()
+            .find(|o| crate::on_path(o[0]))
+            .ok_or_else(|| anyhow::anyhow!("nothing opens files here: neither xdg-open nor gio is installed (install xdg-utils)"))?;
+        // a video's `.ts` is told by its content, on a thread of its own: the read can wait on a slow mount (#5961)
+        if crate::mpegts::has_shared_extension(path) {
+            let (opener, path) = (*opener, path.to_path_buf());
+            std::thread::spawn(move || {
+                if crate::mpegts::is_transport_stream_file(&path) && crate::openwith::open_as("video/mp2t", &path) {
+                    return;
+                }
+                if let Err(e) = open_by(opener, &path) {
+                    log::warn!("open {}: {e}", path.display());
+                }
+            });
+            return Ok(());
+        }
+        open_by(opener, path)
+    }
+    fn open_by(opener: &[&str], path: &Path) -> anyhow::Result<()> {
+        let args = opener[1..].iter().map(std::ffi::OsStr::new).chain(std::iter::once(path.as_os_str()));
+        spawn_detached(Path::new(opener[0]), args, None)
+    }
     pub fn open_with(_path: &Path) -> anyhow::Result<()> { anyhow::bail!("open_with not implemented on Linux yet") }
     pub fn open_with_dialog(_owner: isize, _path: &Path) -> anyhow::Result<()> {
         anyhow::bail!("open_with_dialog not implemented on Linux yet")
     }
     pub fn properties(_path: &Path) -> anyhow::Result<()> { Ok(()) }
-    pub fn run_program(_program: &Path, _args: &str, _dir: Option<&Path>) -> anyhow::Result<()> {
-        anyhow::bail!("run_program not implemented on Linux yet")
+    /// Starts a program with a command line of its own (split as a shell would, quotes kept together) in `dir`.
+    pub fn run_program(program: &Path, args: &str, dir: Option<&Path>) -> anyhow::Result<()> {
+        spawn_detached(program, crate::thumbnails::split_args(args), dir)
+    }
+
+    /// Starts `program` with `args` and answers at once. The child gets a process group of its own, so a Ctrl+C in the terminal
+    /// rustyfiles was started from does not close what it opened, and no handle to our terminal; a thread waits for it, so an
+    /// ended program is no zombie, and logs an exit that says it failed.
+    pub(crate) fn spawn_detached<I, S>(program: &Path, args: I, dir: Option<&Path>) -> anyhow::Result<()>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Stdio;
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+        if let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
+            cmd.current_dir(d);
+        }
+        let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("{}: {e}", program.display()))?;
+        let name = program.display().to_string();
+        std::thread::spawn(move || {
+            if let Ok(status) = child.wait()
+                && !status.success()
+            {
+                log::warn!("{name} ended with {status}");
+            }
+        });
+        Ok(())
     }
     /// The terminal programs tried when `$TERMINAL` names none, in the order they are preferred: the desktop's own first,
     /// then the common ones.
@@ -3502,6 +5458,61 @@ pub mod shell {
             d
         }
 
+        /// A script that writes its arguments, one per line, and the folder it runs in to `out`.
+        fn recorder(dir: &Path, out: &Path) -> PathBuf {
+            let p = dir.join("recorder");
+            std::fs::write(&p, format!("#!/bin/sh\npwd > '{}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\n", out.display(), out.display())).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        }
+
+        fn wait_for(p: &Path) -> String {
+            for _ in 0..250 {
+                if let Ok(s) = std::fs::read_to_string(p)
+                    && s.lines().count() > 1
+                {
+                    return s;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("{} was not written", p.display());
+        }
+
+        #[test]
+        fn a_program_runs_with_its_quoted_arguments_in_the_folder() {
+            let d = scratch("run");
+            let out = d.join("out.txt");
+            let prog = recorder(&d, &out);
+            let work = d.join("work dir");
+            std::fs::create_dir_all(&work).unwrap();
+            run_program(&prog, r#"one "two words" 'three'"#, Some(&work)).unwrap();
+            let got = wait_for(&out);
+            let lines: Vec<&str> = got.lines().collect();
+            assert_eq!(lines, [work.to_str().unwrap(), "one", "two words", "three"]);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn a_file_with_quotes_in_its_name_reaches_the_program_whole() {
+            let d = scratch("openin");
+            let out = d.join("out.txt");
+            let prog = recorder(&d, &out);
+            let file = d.join(r#"a "quoted" name's.txt"#);
+            std::fs::write(&file, b"x").unwrap();
+            crate::openrules::open_in(prog.to_str().unwrap(), &file).unwrap();
+            let got = wait_for(&out);
+            let lines: Vec<&str> = got.lines().collect();
+            assert_eq!(lines, [d.to_str().unwrap(), file.to_str().unwrap()]);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn a_missing_program_is_an_error_at_once() {
+            let err = run_program(Path::new("/nonexistent/rf-no-such-program"), "", None).unwrap_err();
+            assert!(err.to_string().contains("rf-no-such-program"), "{err}");
+        }
+
+
         #[test]
         fn the_users_terminal_wins_and_then_the_desktops() {
             let there = |p: &str| ["my-term", "konsole", "xterm"].contains(&p);
@@ -3558,6 +5569,12 @@ pub mod shell {
             assert_eq!(args, format!("--working-directory {}", dir.display()));
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    pub fn is_inalterm(_program: &str) -> bool { false }
+    pub fn is_inalterm_selected() -> bool { false }
+    pub fn run_elevated(_program: &std::path::Path, _args: &[String], _dir: &std::path::Path) -> anyhow::Result<()> {
+        anyhow::bail!("starting a program as administrator is not supported on Linux")
     }
 }
 
@@ -3625,6 +5642,42 @@ pub mod single_instance {
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "second");
             crate::handover::unbind(&app);
         }
+
+        #[test]
+        fn waiting_for_a_process_lasts_until_it_ends() {
+            let mut child = std::process::Command::new("sleep").arg("0.3").spawn().unwrap();
+            let began = std::time::Instant::now();
+            assert!(wait_for_process(child.id()));
+            assert!(began.elapsed() >= Duration::from_millis(250), "returned after {:?}", began.elapsed());
+            let _ = child.wait();
+            // (reaped now: nothing is left to wait for)
+            assert!(!wait_for_process(child.id()));
+        }
+    }
+
+    /// Blocks until the process `pid` has ended. `false` at once when it cannot be watched (already gone, or not ours to wait for).
+    /// DirectLook waits here for the rustyfiles that started it (`look::app::watch_parent`). As a stub that returned `false` at
+    /// once, DirectLook took every start as "rustyfiles has ended": the one started in the background left right away, so the
+    /// first Space never found it ready, and it stayed behind as a zombie of rustyfiles.
+    pub fn wait_for_process(pid: u32) -> bool {
+        let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+        // A pidfd (Linux 5.3) becomes readable when the process ends, with no polling and no risk of a reused pid.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd >= 0 {
+            let fd = fd as libc::c_int;
+            let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            while unsafe { libc::poll(&mut p, 1, -1) } < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {}
+            unsafe { libc::close(fd) };
+            return true;
+        }
+        // (an older kernel: look twice a second)
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        true
     }
 }
 
@@ -3632,6 +5685,8 @@ pub mod sta {
     pub fn run(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
     pub fn run_drag(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
     pub fn run_preview(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
+    pub fn run_clipboard(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
+    pub fn run_menu(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
     pub fn call<R: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(f()); });
@@ -3652,11 +5707,55 @@ pub mod thumbs {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Kind { Icon, Thumbnail, ThumbnailOnly }
+    // (Cloud: rf-win's picture of a cloud placeholder, issue 1745. There are no placeholders on Linux: `get_image` makes it as a Thumbnail)
+    pub enum Kind { Icon, Thumbnail, ThumbnailOnly, Cloud }
 
     pub fn has_provider(ext: &str) -> bool { crate::thumbnails::has_provider(ext) }
+    pub fn is_transport_stream_file(path: &Path) -> bool { crate::mpegts::is_transport_stream_file(path) }
     pub fn stand_in(_is_dir: bool, _ext: &str) -> PathBuf { PathBuf::new() }
     pub fn keep_gdiplus_alive() {}
+    static REFRESHED: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, u32>>> = std::sync::Mutex::new(None);
+    static REFRESH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    thread_local! {
+        static REFRESH_GEN_CACHE: std::cell::RefCell<(u64, PathBuf, u32)> = const { std::cell::RefCell::new((0, PathBuf::new(), 0)) };
+    }
+
+    /// F5 in `dir`: bumps the per-folder refresh generation so cached thumbnails and previews reload from disk (issue #4192).
+    pub fn refresh_pictures_of(dir: &Path) {
+        let mut map = REFRESHED.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get_or_insert_with(std::collections::HashMap::new).entry(dir.to_path_buf()).or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+        REFRESH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Manual-refresh (F5) generation for `dir` (`0` until [`refresh_pictures_of`] is called on `dir`).
+    pub fn refresh_generation(dir: &Path) -> u32 {
+        let epoch = REFRESH_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if epoch == 0 {
+            return 0;
+        }
+        if let Ok(Some(cached)) = REFRESH_GEN_CACHE.try_with(|cell| {
+            let c = cell.borrow();
+            (c.0 == epoch && c.1.as_path() == dir).then_some(c.2)
+        }) {
+            return cached;
+        }
+        let (generation, snap_epoch) = {
+            let map = REFRESHED.lock().unwrap_or_else(|e| e.into_inner());
+            let snap = REFRESH_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+            let generation = map.as_ref().and_then(|m| m.get(dir).copied()).unwrap_or(0);
+            (generation, snap)
+        };
+        let _ = REFRESH_GEN_CACHE.try_with(|cell| {
+            let mut c = cell.borrow_mut();
+            c.0 = snap_epoch;
+            c.1.clear();
+            c.1.push(dir);
+            c.2 = generation;
+        });
+        generation
+    }
+    pub fn has_own_picture(_name: &str) -> bool { false }
     pub fn folder_has_own_icon(_attrs: u32) -> bool { false }
     pub fn has_unique_icon(_ext: &str) -> bool { false }
     pub fn picture_only(path: &Path, size: u32) -> Option<Bgra> { crate::thumbnails::thumbnail(path, size) }
@@ -3677,11 +5776,13 @@ pub mod thumbs {
         pub urgent: bool,
         pub fit: Option<u32>,
         pub keep_icon: bool,
+        /// (a folder has no picture of its own here: nothing to leave out)
+        pub plain_folder: bool,
     }
 
     impl Request {
         pub fn new(key: u64, path: PathBuf, size: u32, kind: Kind) -> Self {
-            Self { key, path, size, kind, urgent: false, fit: None, keep_icon: false }
+            Self { key, path, size, kind, urgent: false, fit: None, keep_icon: false, plain_folder: false }
         }
     }
 
@@ -3948,6 +6049,10 @@ pub mod wide {
     pub fn wide<S: AsRef<OsStr>>(s: S) -> Vec<u16> {
         s.as_ref().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect()
     }
+    /// Only Windows has short names.
+    pub fn long_names(paths: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+        paths.to_vec()
+    }
     pub fn from_wide(buf: &[u16]) -> String {
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..end])
@@ -3957,6 +6062,9 @@ pub mod wide {
 }
 
 pub mod window {
+    pub fn hide(_hwnd: isize) {}
+    // (no window queue to look into: a close is never seen as pending, PR 3709)
+    pub fn close_pending(_hwnd: isize) -> bool { false }
     pub fn set_topmost(_hwnd: isize, _on: bool) -> anyhow::Result<()> { Ok(()) }
     pub fn is_topmost(_hwnd: isize) -> bool { false }
     pub fn app_in_front() -> bool { true }
@@ -3970,8 +6078,11 @@ pub mod window {
     pub fn set_min_size(_hwnd: isize, _size: Option<(u16, u16)>) {}
     pub fn set_app_id(_id: &str) {}
     pub fn set_rounded_no_border(_hwnd: isize) {}
+    pub fn set_no_transitions(_hwnd: isize) {}
     pub fn set_border_color(_hwnd: isize, _colorref: u32) {}
     pub fn set_dark_mode(_hwnd: isize, _dark: bool) {}
+    // Linux stub for the Windows-only no-activate click handling; there is no activation to suppress here.
+    pub fn answer_no_activate(_hwnd: isize) {}
     pub fn set_system_corners(_hwnd: isize) {}
     pub fn set_small_corners(_hwnd: isize) {}
     pub fn set_round_corners(_hwnd: isize) {}
@@ -3992,4 +6103,9 @@ pub mod window {
     pub fn set_cloaked(_hwnd: isize, _cloaked: bool) {}
     pub fn set_click_through(_hwnd: isize) {}
     pub fn rect_of(_hwnd: isize) -> Option<[i32; 4]> { None }
+    pub fn look_active(_hwnd: isize) {}
+    pub fn reveal_workspace(_hwnd: isize) {}
+    pub fn scale_at_screen(_x: i32, _y: i32) -> f32 { 1.0 }
+    pub fn raise_no_activate(_hwnd: isize) {}
+    pub fn root_window_at_screen_excluding(_x: i32, _y: i32, _skip: isize) -> isize { 0 }
 }

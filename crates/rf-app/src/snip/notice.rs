@@ -8,10 +8,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use super::finish::{self, Made};
 use super::plan::{self, Headline, Outcome, TextRead};
@@ -110,8 +109,15 @@ impl NoticeView {
         let timer = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(200)).await;
-                // (a reading holds the notice like a save: its answer is shown on it)
-                let Ok(over) = this.update(cx, |t, _| plan::notice_expired(t.started.elapsed().as_millis() as u64, t.hovered, t.saving || t.reading())) else { break };
+                // (a reading holds the notice like a save: its answer is shown on it. The toolkit's hover can stay on when the notice
+                // comes up under a pointer that then leaves without a move over it, and the notice then stayed for good: Discord,
+                // 2026-12-19/20, the fix hypersnip 0.1.3 got; so the pointer's place is asked as well)
+                let Ok(over) = this.update(cx, |t, _| {
+                    let hovered = t.hovered && rf_win::snip::place::cursor_over(t.hwnd);
+                    plan::notice_expired(t.started.elapsed().as_millis() as u64, hovered, t.saving || t.reading())
+                }) else {
+                    break;
+                };
                 if over {
                     cx.update(super::close_notice);
                     break;
@@ -249,7 +255,7 @@ impl Render for NoticeView {
                     .justify_center()
                     .rounded_full()
                     .bg(if good { look.accent } else { look.pal.field_fill().hsla() })
-                    .child(Icon::new(mark).size(px(16.)).text_color(if good { look.on_accent } else { look.pal.text().hsla() })),
+                    .child(Icon::new(mark).size(icon::MD).text_color(if good { look.on_accent } else { look.pal.text().hsla() })),
             )
             .child(
                 v_flex()
@@ -307,7 +313,7 @@ impl Render for NoticeView {
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .active(move |s| s.bg(pressed))
-                    .child(Icon::new(L::X).size(px(14.)).text_color(look.pal.text_secondary().hsla()))
+                    .child(Icon::new(L::X).size(icon::SM).text_color(look.pal.text_secondary().hsla()))
                     .on_click(cx.listener(|_, _, _, cx| cx.defer(super::close_notice))),
             )
     }

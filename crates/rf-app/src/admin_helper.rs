@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui_kit::{App, AppContext, SharedString};
+use gpui::{App, AppContext, SharedString};
 use parking_lot::Mutex;
 
 use crate::t;
@@ -159,6 +159,7 @@ pub fn fast_tree(root: &std::path::Path, cancel: &AtomicBool, progress: &rf_win:
                 dir: l.dir,
                 names: vec![Name { parent: l.parent as u64, name: l.name.to_string() }],
                 size: l.size,
+                alloc: l.alloc,
                 has_size: !l.dir,
                 attrs: if l.dir { 0x10 } else { 0x20 },
                 ..Default::default()
@@ -262,7 +263,7 @@ pub(crate) fn eject_fake() -> bool {
     std::env::var_os("RUSTYFILES_EJECT_FAKE").is_some()
 }
 
-/// Force-stops the USB device behind drive `letter` through the administrator helper (#3065): the helper disables the disk's
+/// Force-stops the USB device behind drive `letter` through the administrator helper (#3065): the helper asks the user, then disables the disk's
 /// USB parent node, only after checking that its id starts with `USB\`. Returns that parent's device id, which
 /// [`usb_resume`] later enables again. Blocking: not on the interface's thread.
 pub fn usb_stop(letter: char) -> Result<String, String> {
@@ -277,6 +278,8 @@ pub fn usb_stop(letter: char) -> Result<String, String> {
     match rf_elevate::win::call(&req) {
         Ok(ans) => match ans.strip_prefix("ok ") {
             Some(id) if !id.is_empty() => Ok(id.to_string()),
+            // (the user said no to the helper's own question: nothing failed, nothing to tell; an empty error is not shown)
+            _ if ans == "declined" => Err(String::new()),
             _ => {
                 log::warn!("admin helper: usb stop failed: {ans}");
                 Err(t!("Aygıt zorla durdurulamadı").to_string())
@@ -302,6 +305,7 @@ pub fn usb_resume(device_id: &str) -> Result<(), String> {
     let req = rf_elevate::Request::UsbResume(device_id.to_string());
     match rf_elevate::win::call(&req) {
         Ok(ans) if ans == "ok" => Ok(()),
+        Ok(ans) if ans == "declined" => Err(String::new()),
         Ok(ans) => {
             log::warn!("admin helper: usb resume failed: {ans}");
             Err(t!("Aygıt yeniden bağlanamadı").to_string())

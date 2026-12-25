@@ -56,21 +56,33 @@ fn with_stuck<R>(f: impl FnOnce(&mut HashMap<PathBuf, usize>) -> R) -> R {
     f(stuck.get_or_insert_with(HashMap::new))
 }
 
-/// The root a path belongs to: its drive or share (`C:\`, `\\server\share\`).
+/// The root a path belongs to: its drive or share (`C:\`, `\\server\share\`), or for a portable device's item the device (see
+/// `shellfolder::device_of`). Such an item is no path, and every name of the shell's (a phone's photo, This PC, the Recycle Bin, an
+/// app) had the same empty root: a phone that did not answer left all of them without their pictures.
 fn root_of(path: &Path) -> PathBuf {
+    if let Some(device) = path.to_str().and_then(crate::shellfolder::device_of) {
+        return PathBuf::from(device);
+    }
     path.ancestors().last().unwrap_or(path).to_path_buf()
+}
+
+/// What stuck calls are counted against: the root and the file type. A provider answers for one type, so two files of a type that
+/// never came back do not stop the pictures of every other type on the drive.
+fn key_of(path: &Path) -> PathBuf {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    root_of(path).join(ext)
 }
 
 /// Runs `job` (`path`'s shell call) on a thread of its own and waits [`LIMIT`] for it: its answer when it came back in time,
 /// [`NoAnswer::TooSlow`] when it did not, [`NoAnswer::RootLeft`] when `path`'s root already has [`STUCK_LIMIT`] calls given up on
 /// and still out (then `job` is not run at all).
 pub fn run<T: Send + 'static>(path: &Path, job: impl FnOnce() -> T + Send + 'static) -> Result<T, NoAnswer> {
-    run_with(LIMIT, &root_of(path), job)
+    run_with(LIMIT, &key_of(path), job)
 }
 
 /// [`run`] with a wait of the caller's own.
 pub fn run_within<T: Send + 'static>(wait: Duration, path: &Path, job: impl FnOnce() -> T + Send + 'static) -> Result<T, NoAnswer> {
-    run_with(wait, &root_of(path), job)
+    run_with(wait, &key_of(path), job)
 }
 
 fn run_with<T: Send + 'static>(wait: Duration, root: &Path, job: impl FnOnce() -> T + Send + 'static) -> Result<T, NoAnswer> {
@@ -136,6 +148,23 @@ mod tests {
         PathBuf::from(format!("{}-{name}", std::process::id()))
     }
 
+    #[test]
+    fn a_stuck_type_leaves_the_other_types_of_its_drive_alone() {
+        let release = Arc::new(AtomicBool::new(false));
+        for name in [r"Q:\a.jxr", r"Q:\b.JXR"] {
+            let release = release.clone();
+            let stuck = run_within(Duration::from_millis(20), Path::new(name), move || {
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            assert_eq!(stuck, Err(NoAnswer::TooSlow));
+        }
+        assert_eq!(run_within(Duration::from_secs(5), Path::new(r"Q:\c.jxr"), || 1), Err(NoAnswer::RootLeft));
+        assert_eq!(run_within(Duration::from_secs(5), Path::new(r"Q:\c.png"), || 1), Ok(1));
+        release.store(true, Ordering::SeqCst);
+    }
+
     /// A provider that never answers must not hold the caller for good, and another root is still answered while it is out
     /// (issue 2193).
     #[test]
@@ -146,6 +175,17 @@ mod tests {
         assert_eq!(answer, Err(NoAnswer::TooSlow), "the call was given up on");
         assert!(started.elapsed() < Duration::from_secs(2), "and not waited out: {:?}", started.elapsed());
         assert_eq!(run_with(Duration::from_millis(100), &root("other"), || 7), Ok(7), "another root is still asked");
+    }
+
+    /// A phone's items have the phone as their root, so a phone that does not answer leaves the shell's other places alone; a file's
+    /// root is still its drive.
+    #[test]
+    fn a_phones_items_have_the_phone_as_their_root() {
+        let phone = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\?\usb#vid_04e8&pid_6860#{6ac27878-a6fa-4155-ba85-f98f491d4f33}";
+        let photo = format!(r"{phone}\SID-{{10001,,1}}\{{88C035FA-0000-0000-0000-000000000000}}");
+        assert_eq!(root_of(Path::new(&photo)), PathBuf::from(phone));
+        assert_ne!(root_of(Path::new(r"::{645FF040-5081-101B-9F08-00AA002F954E}")), PathBuf::from(phone), "the Recycle Bin is not the phone");
+        assert_eq!(root_of(Path::new(r"C:\DCIM\a.jpg")), PathBuf::from(r"C:\"));
     }
 
     /// Two calls under one root that never came back: the root is not asked again (each would hold a thread for good).
