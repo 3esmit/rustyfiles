@@ -4221,8 +4221,6 @@ pub const EN: &[(&str, &str)] = &[
     ("Bulut hesapları sürücü olarak", "Cloud accounts as drives"),
     ("hypersnip'in kendi ayarları", "hypersnip's own settings"),
     ("hypersnip'in diğer ayarları kendi penceresindedir.", "hypersnip's other settings are in its own window."),
-    ("Dock'un yeri", "Dock position"),
-    ("Sağda Dock ekranın sağ kenarı boyunca dik durur.", "On the right, the Dock stands upright along the screen's right edge."),
     ("Saatin altında tarih", "Date under the clock"),
     ("Kapalıyken Dock'un saati tek satırdır; tarih, saatin üzerine gelince ve takvimde görünür.", "Off, the Dock's clock is one line; the date shows when the pointer is on the clock and in the calendar."),
     ("Dock'ta arama", "Search on the Dock"),
