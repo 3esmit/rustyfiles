@@ -3435,7 +3435,8 @@ impl FolderView {
                     .on_mouse_up(MouseButton::Left, cx.listener(move |this, ev: &MouseUpEvent, _, cx| this.on_row_mouse_up(vi, ev, cx)))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| this.on_row_right_down(vi, None, window, cx)),
+                        // (the menu waits for the release, as in the other layouts, so that the right button can drag too: issue 4254)
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_right_down(vi, ev.position, window, cx)),
                     )
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers.shift, ev.position, cx)))
                     .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, is_dir, &p, Some(cx.entity().downgrade())))
@@ -7985,7 +7986,7 @@ impl FolderView {
             .on_mouse_up(MouseButton::Left, cx.listener(move |this, ev: &MouseUpEvent, _, cx| this.on_row_mouse_up(vi, ev, cx)))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_right_down(vi, Some(ev.position), window, cx)),
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_right_down(vi, ev.position, window, cx)),
             )
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers.shift, ev.position, cx)))
             .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p, Some(cx.entity().downgrade())))
@@ -10131,8 +10132,8 @@ impl FolderView {
         self.show_context_menu(true, window, cx);
     }
 
-    /// `at`: where the press was, when the list follows the button (a drag, or the menu on the release); `None` opens the menu now.
-    fn on_row_right_down(&mut self, vi: usize, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+    /// `at`: where the press was. The list follows the button from there: a drag, or the menu on the release.
+    fn on_row_right_down(&mut self, vi: usize, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         crate::hover_tip::press(cx);
         self.hover_pick = None;
@@ -10151,10 +10152,7 @@ impl FolderView {
             }
         }
         cx.notify();
-        match at {
-            Some(at) => self.right_press = on.map(|ei| (at, ei)),
-            None => self.show_context_menu(false, window, cx),
-        }
+        self.right_press = on.map(|ei| (at, ei));
     }
 
     // ---------- opening ----------
@@ -11632,7 +11630,7 @@ impl FolderView {
                     MouseButton::Right,
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                         if details_right_click_hits_item(names_only, renaming_row, this.hits_name(ei, ev.position)) {
-                            this.on_row_right_down(vi, Some(ev.position), window, cx);
+                            this.on_row_right_down(vi, ev.position, window, cx);
                         }
                     }),
                 )
