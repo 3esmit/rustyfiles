@@ -919,6 +919,14 @@ pub fn has_own_picture(name: &str) -> bool {
 // Pictures kept under 4 and 5 had the colours of straight-alpha icons divided by their alpha a second time.
 const KEPT_ICON: u8 = 6;
 const KEPT_FOLDER: u8 = 7;
+// Videos kept under 1 that start black had Windows' choice: the player's icon, or the same intro on every episode (issue 5878).
+const KEPT_VIDEO: u8 = 8;
+
+/// Whether `path` has the name of a video our own engine makes the picture of (`rustdecoder::container::EXTENSIONS`).
+fn is_video_name(path: &Path) -> bool {
+    const EXTS: [&str; 16] = ["mp4", "m4v", "mov", "3gp", "3g2", "mkv", "webm", "ts", "m2ts", "mts", "avi", "mpg", "mpeg", "m2v", "vob", "mxf"];
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
 
 /// The picture of a refreshed program or shortcut: Windows is told the file changed, and a program's icon is read from the
 /// file itself.
@@ -967,6 +975,7 @@ fn make_or_read_with_cache(
         return remade(req);
     }
     let kind = match req.kind {
+        Kind::Thumbnail if is_video_name(&req.path) => KEPT_VIDEO,
         Kind::Thumbnail => 1,
         Kind::ThumbnailOnly => 2,
         // Windows already keeps these pictures. Do not query file metadata or write another disk-cache entry.

@@ -36,6 +36,10 @@ const HELD: Duration = Duration::from_secs(2);
 const SEEK_LIMIT: Duration = Duration::from_millis(200);
 /// A thumbnail whose mean brightness (0-255) is below this is a black frame.
 const BLACK: f64 = 10.0;
+/// Where a video that starts black is looked at instead (0 the start, 1 the end), the first that is not black.
+const FURTHER_IN: [f64; 3] = [0.1, 0.25, 0.5];
+/// No further place is tried after this long: the file manager waits for one answer 5 s at most, then ends the helper.
+const FURTHER_LIMIT: Duration = Duration::from_millis(1500);
 
 pub fn is_arg(first: Option<&str>) -> bool {
     first == Some(ARG)
@@ -100,13 +104,63 @@ fn allowed(path: &Path) -> bool {
         && std::fs::metadata(path).is_ok_and(|m| m.is_file())
 }
 
-/// Opens the file, decodes its first picture and makes the thumbnail on the GPU.
+/// Opens the file, decodes its first picture and makes the thumbnail on the GPU. A video that starts black (a fade, a film's or an
+/// episode's titles) gives a picture from further in: left to Windows, a folder of episodes showed the streaming service's intro on
+/// every one, or only the player's icon where Windows has no decoder for the codec.
 fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> Option<Bgra> {
     // (only the start of a Matroska file is indexed: its whole table of a long film took over 5 s, issue 2116)
     let mut dec = rustdecoder::mkv::with_head_only(|| rustdecoder::VideoDecoder::open(path)).ok()?;
     let frame = dec.next_frame().ok()??;
     let pic = shrink(converters, &dec, &frame, size)?;
-    (!is_black(&pic.data) && !is_empty_green(&pic.data)).then_some(pic)
+    if is_empty_green(&pic.data) {
+        return None;
+    }
+    if !is_black(&pic.data) {
+        return Some(pic);
+    }
+    let until = Instant::now() + FURTHER_LIMIT;
+    // (a Matroska file's table is only its start here: it is opened again at each place, the others have their whole table)
+    let mut whole = (!is_matroska(path)).then_some(dec);
+    for place in FURTHER_IN {
+        if Instant::now() >= until {
+            break;
+        }
+        let pic = match &mut whole {
+            Some(dec) => key_picture(converters, dec, size, |s| {
+                let (first, last) = (s.iter().map(|s| s.pts).min()?, s.iter().map(|s| s.pts).max()?);
+                Some(seek_point(s.iter().map(|s| (s.key, s.pts)), first + ((last - first) as f64 * place) as i64).0)
+            }),
+            None => rustdecoder::mkv::with_part_at(place, || VideoDecoder::open(path))
+                .ok()
+                .and_then(|mut dec| key_picture(converters, &mut dec, size, part_key)),
+        };
+        if let Some(pic) = pic.filter(|p| !is_black(&p.data) && !is_empty_green(&p.data)) {
+            return Some(pic);
+        }
+    }
+    None
+}
+
+/// The picture at the sync sample `pick` chooses.
+fn key_picture(converters: &mut HashMap<usize, Converter>, dec: &mut VideoDecoder, size: u32, pick: impl FnOnce(&[rustdecoder::mp4::Sample]) -> Option<usize>) -> Option<Bgra> {
+    let key = pick(&dec.track().samples)?;
+    dec.seek_to_sample(key);
+    let frame = dec.next_frame().ok()??;
+    shrink(converters, dec, &frame, size)
+}
+
+/// The sync sample to show from the part of a Matroska file that was read: its first, or its last when the file has no index and the
+/// part is the file's start, whose first picture is known to be black.
+fn part_key(samples: &[rustdecoder::mp4::Sample]) -> Option<usize> {
+    let first = samples.iter().position(|s| s.key)?;
+    if samples[first].pts > 0 { Some(first) } else { samples.iter().rposition(|s| s.key) }
+}
+
+/// Whether the file is Matroska / WebM by its first bytes (its name can say something else).
+fn is_matroska(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(path).and_then(|f| f.take(1024).read_to_end(&mut head)).is_ok() && rustdecoder::mkv::is_ebml(&head)
 }
 
 /// A video opened for its pictures, and the last one shown.
@@ -257,6 +311,15 @@ mod tests {
         assert!(!is_black(&[30u8, 30, 30, 255].repeat(64)));
         assert!(!is_black(&[200u8, 200, 200, 255].repeat(64)));
         assert!(!is_black(&[]), "nothing to look at is not black");
+    }
+
+    /// The part of a film further in shows its first sync sample; the start of one without an index, its last.
+    #[test]
+    fn a_part_of_a_film_shows_a_sync_sample_that_is_not_the_first_picture() {
+        let of = |v: &[(bool, i64)]| v.iter().map(|&(key, pts)| rustdecoder::mp4::Sample { offset: 0, size: 1, dts: pts, pts, key }).collect::<Vec<_>>();
+        assert_eq!(part_key(&of(&[(false, 90), (true, 100), (false, 110), (true, 120)])), Some(1));
+        assert_eq!(part_key(&of(&[(true, 0), (false, 10), (true, 20), (false, 30)])), Some(2));
+        assert_eq!(part_key(&of(&[(false, 5)])), None);
     }
 
     /// An empty green picture is not a thumbnail; a green scene with blue and red in it is.
