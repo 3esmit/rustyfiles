@@ -148,8 +148,13 @@ input (not built).
 A click in the very bottom-left corner of a screen does what the Start button does, one in the very bottom-right corner shows the
 desktop (and the next brings the windows back), as with Windows' taskbar (issue 313). On every monitor that has a Dock, also while the
 Dock is auto-hidden (it comes up for Start). Only while the Dock has hidden Windows' taskbar, whose own corners are there otherwise,
-and not under a full-screen program. No setting; the "Show desktop strip" switch does not matter. A right click in a corner does
-nothing.
+and not under a full-screen program. No setting. A right click in a corner does nothing.
+
+With the "Show desktop strip" on, the bottom-right corner is larger (issue 3286): all the room from the end of the right island's glass,
+where the strip is, to the screen's edge, as high as the glass and down to the bottom edge (`corners::beside_strip`; on a Dock at the
+right, the room under the island). Only on the monitor with the strip, and only while the Dock is on show and "Reserve room" is on:
+with it off a maximized window lies there for good, and its scroll bar would lose its clicks. An auto-hidden Dock keeps no room, but
+has the larger corner while it is out, since it is over the window then anyway. Else it is the small square.
 
 The side islands stand in from the edges and their windows are clipped to the glass, so each corner is a window of its own: a square of
 6 logical px (the monitor's scale, not the Dock's size), topmost, never activated, a tool window, layered with alpha 1 (alpha 0 or
