@@ -94,6 +94,14 @@ pub fn init(cx: &mut App) {
             window.refresh();
             return;
         }
+        // Del gives a command its own Del back (issue 6080)
+        let own = cx.global::<crate::settings::Settings>().keybindings.keys_of(&action).is_some();
+        if ev.keystroke.key == "delete" && !ev.keystroke.modifiers.modified() && del_comes_back(&action, own) {
+            cx.global_mut::<KeyCapture>().0 = None;
+            reset(&action, cx);
+            window.refresh();
+            return;
+        }
         // Delete or Backspace alone: the command keeps no shortcut at all (not for a global hotkey's)
         let clear = !quick_search && !usb_stop && matches!(ev.keystroke.key.as_str(), "delete" | "backspace") && !ev.keystroke.modifiers.modified();
         let Some(keys) = (if clear { Some(cleared_key(&action)) } else { keys_of(&ev.keystroke) }) else { return };
@@ -120,6 +128,13 @@ pub fn init(cx: &mut App) {
         window.refresh();
     })
     .detach();
+}
+
+/// Whether Delete, pressed while `action` is recorded, sets its built-in Del again instead of taking the shortcut away: only for a
+/// command that has Del of its own (Move to Recycle Bin), and only once it was changed or cleared (`own`). On an unchanged one
+/// Delete still clears, and Backspace always does.
+fn del_comes_back(action: &str, own: bool) -> bool {
+    own && crate::command_palette::shortcut_entries().iter().any(|(_, built_in, a)| a == action && *built_in == "Del")
 }
 
 pub fn start(action: String, cx: &mut App) {
@@ -335,6 +350,8 @@ fn conflicts_on(entries: &[(&'static str, &'static str, String)], custom: &dyn F
     let keys: Vec<Option<String>> = entries
         .iter()
         .map(|(_, built_in, action)| match custom(action) {
+            // no keys at all: two of these are not the same shortcut (issue 6080)
+            Some(k) if is_cleared(&k) => None,
             Some(k) => Some(typed_form(&canon(&pretty(&k)), shifted)),
             None if built_in.is_empty() => None,
             None => Some(typed_form(&canon(built_in), shifted)),
@@ -401,6 +418,22 @@ mod tests {
             _ => None,
         };
         assert!(super::conflicts(&entries, &moved).is_empty());
+    }
+
+    /// Issue 6080: New tab and New window, both without a shortcut, were marked as having the same one.
+    #[test]
+    fn commands_without_a_shortcut_do_not_clash() {
+        let entries = [("Yeni sekme", "Ctrl+T", "NewTab".to_string()), ("Yeni pencere", "Ctrl+N", "NewWindow".to_string())];
+        let cleared = |a: &str| Some(super::cleared_key(a));
+        assert!(super::conflicts(&entries, &cleared).is_empty());
+    }
+
+    /// Issue 6080: once taken away, Del could not be recorded for Move to Recycle Bin again.
+    #[test]
+    fn del_can_be_given_back_to_the_command_that_has_it() {
+        assert!(super::del_comes_back("DeleteItems", true));
+        assert!(!super::del_comes_back("DeleteItems", false), "unchanged: Delete takes it away");
+        assert!(!super::del_comes_back("NewTab", true));
     }
 
     /// (a Discord report, 2026-12-04: Ctrl+Shift+2 recorded for another command was written "Ctrl+@" and nothing said that the
