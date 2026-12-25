@@ -7129,6 +7129,8 @@ fn shortcut_grid(p: &Palette, entries: Vec<(&'static str, &'static str, String)>
                         .when_some(clash.filter(|_| !waiting), |d, tip| {
                             d.tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
                         })
+                        // (its room is kept on every row, so the keys end on one line: issue 6081)
+                        .when(custom.is_none() || waiting, |d| d.child(div().px_1().text_xs().invisible().child("↺")))
                         .when(custom.is_some() && !waiting, |d| {
                             d.child(
                                 div()
