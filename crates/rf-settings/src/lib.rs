@@ -1829,6 +1829,9 @@ pub struct Settings {
     /// The groups folded in a folder are kept for it (`layouts::set_folds`) and folded again whenever it is opened, after a restart
     /// too (issue 3909). Off: Back and Up fold them again within a tab, any other visit opens every group.
     pub remember_folded_groups: bool,
+    /// In the Details view the Name column takes all the width the other columns leave, also after a divider was dragged, so those
+    /// stand at the right edge and a wider window gives longer names (issue 5977). Off.
+    pub name_column_fills: bool,
     pub folders_first: bool,
     /// Folders first (or files first) only in a list sorted by name: by date, size, type or another column the two are mixed. Off
     /// by default (issue 5641).
@@ -3014,6 +3017,7 @@ impl Default for Settings {
             default_sort_then: Vec::new(),
             default_group: "none".into(),
             remember_folded_groups: false,
+            name_column_fills: false,
             folders_first: true,
             folders_first_by_name_only: false,
             files_first: false,

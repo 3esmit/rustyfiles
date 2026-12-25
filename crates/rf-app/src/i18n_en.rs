@@ -1484,6 +1484,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Azalan sırada", "Descending order"),
     ("Ayrıntılar görünümü", "Details view"),
     ("Ad sütunu her zaman görünür", "Name column is always visible"),
+    ("Boş kalan genişliği Ad sütunu alsın", "The Name column takes the spare width"),
+    ("Diğer sütunlar sağ kenarda durur; pencere genişleyince adlara daha çok yer kalır, daralınca önce Ad sütunu daralır.", "The other columns stand at the right edge: a wider window leaves more room for the names, and in a narrower one the Name column gives way first."),
     ("Gizli öğeler", "Hidden items"),
     ("Korunan işletim sistemi dosyaları da", "Protected operating system files too"),
     ("desktop.ini, thumbs.db gibi sistem dosyaları", "System files such as desktop.ini and thumbs.db"),

@@ -10473,16 +10473,8 @@ impl FolderView {
 
     /// The Name column is about a third of the list by default in the Explorer look; otherwise the other columns leave the spare room.
     fn name_fixed(&self, cx: &App) -> Option<f32> {
-        let w = self.name_live.or_else(|| {
-            let w = self.col_prefs(cx).name_width;
-            if w > 0 {
-                Some(f32::from(w))
-            } else if cx.global::<crate::settings::Settings>().windows_file_explorer_theme {
-                Some((f32::from(self.content_width) * 0.33).clamp(180., 480.))
-            } else {
-                None
-            }
-        })?;
+        let s = cx.global::<crate::settings::Settings>();
+        let w = name_own_width(self.name_live, s.name_column_fills, self.col_prefs(cx).name_width, s.windows_file_explorer_theme, f32::from(self.content_width))?;
         // A width saved in a wider pane is capped to this one, as the drag and the fit cap it.
         let most = f32::from(self.content_width) - 20. - self.gutter() - 60.;
         Some(if self.content_width > px(0.) { w.min(most.max(120.)) } else { w })
@@ -10775,7 +10767,8 @@ impl FolderView {
                         // from the first drag on, the Name column keeps its width and the columns stand from the left: a column that
                         // grows then pushes the ones after it instead of eating into the names
                         let name = this.name_now(cx).round();
-                        if this.name_fixed(cx).is_none() {
+                        // (a Name column that takes the spare room is held for the drag alone, from its first move on)
+                        if this.name_fixed(cx).is_none() && !cx.global::<crate::settings::Settings>().name_column_fills {
                             this.name_live = Some(name);
                         }
                         let cur = if ix == NAME_COL {
@@ -10848,6 +10841,10 @@ impl FolderView {
                     return;
                 }
                 let dx = crate::rtl::widened(sx, f32::from(e.event.position.x), gpui::layout_rtl());
+                // the edge stays under the pointer while it moves; let go, the Name column takes the spare room again (issue 5977)
+                if ix != NAME_COL && this.name_live.is_none() && cx.global::<crate::settings::Settings>().name_column_fills {
+                    this.name_live = Some(this.drag_room.0);
+                }
                 // The columns after Name scroll sideways (issues 342, 372): a column may grow past the pane's edge, and the Name column
                 // may take the pane up to a strip of the others. Nothing is hidden any more for being too wide.
                 if ix == NAME_COL {
@@ -10872,7 +10869,12 @@ impl FolderView {
                     .when(self.name_fixed(cx).is_none(), |d| d.min_w(px(180.)))
                     .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(38.)))
                     .relative()
-                    .child(handle(NAME_COL, cx))
+                    // (nothing to drag where the Name column takes what the others leave: only the line, issue 5977)
+                    .child(if cx.global::<crate::settings::Settings>().name_column_fills {
+                        crate::rtl::at_trailing_edge(div(), gpui::layout_rtl()).absolute().top_0().h_full().w(px(1.)).bg(p.divider).into_any_element()
+                    } else {
+                        handle(NAME_COL, cx).into_any_element()
+                    })
                     // with the check boxes on, one in the header ticks or unticks everything, as Explorer's does
                     .when(cx.global::<crate::settings::Settings>().show_checkboxes, |d| {
                         let explorer = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
@@ -11019,6 +11021,10 @@ impl FolderView {
     /// room there is; the other columns keep their widths.
     fn fit_name_col(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.col_drag = None;
+        // (it has no width of its own then: "Size all columns to fit" sizes the others)
+        if cx.global::<crate::settings::Settings>().name_column_fills {
+            return;
+        }
         let style = window.text_style();
         let size = style.font_size.to_pixels(window.rem_size());
         // (the longest names by their letters: measuring every one of 100 000 would hold the frame)
@@ -11131,8 +11137,16 @@ impl FolderView {
                 if v.col_save_gen != generation {
                     return;
                 }
+                // (a Name column that takes the spare room would take it during a pause, from under the held edge: it waits for the
+                // button, issue 5977)
+                if v.name_live.is_some() && cx.has_active_drag() && cx.global::<crate::settings::Settings>().name_column_fills {
+                    v.schedule_col_save(cx);
+                    return;
+                }
                 if let Some(n) = v.name_live.take() {
-                    v.update_cols(cx, |c| c.name_width = n.round().clamp(120., 4000.) as u16);
+                    if !cx.global::<crate::settings::Settings>().name_column_fills {
+                        v.update_cols(cx, |c| c.name_width = n.round().clamp(120., 4000.) as u16);
+                    }
                 }
                 if let Some(n) = v.location_live.take() {
                     v.col_dragged &= !(1 << LOCATION_COL);
@@ -14822,6 +14836,18 @@ fn folders_follow(spec: SortSpec, s: &crate::settings::Settings) -> SortSpec {
     SortSpec { dirs_first, files_first, ..spec }
 }
 
+/// The Name column's own width in Details, `None` where it takes whatever the other columns leave: during a drag the `live` one; with
+/// "the Name column takes the spare width" (`fills`, issue 5977) none; else the `saved` one of an earlier drag, or a third of the
+/// list (`content` wide) in the Explorer look.
+fn name_own_width(live: Option<f32>, fills: bool, saved: u16, explorer: bool, content: f32) -> Option<f32> {
+    match live {
+        Some(w) => Some(w),
+        None if fills => None,
+        None if saved > 0 => Some(f32::from(saved)),
+        None => explorer.then(|| (content * 0.33).clamp(180., 480.)),
+    }
+}
+
 /// How wide the column of an item being renamed stands: its own width, or the typed name with what a cell adds to
 /// it, within the column limits every other column keeps (issue 4639).
 fn rename_column_width(base: f32, typed: f32, chrome: f32) -> f32 {
@@ -16004,6 +16030,23 @@ mod row_press_tests {
     }
 
     use super::{ViewMode, row_press_band};
+
+    /// Issue 5977: the Name column takes the width the other columns leave.
+    #[test]
+    fn the_name_column_has_no_width_of_its_own_while_it_takes_the_spare_room() {
+        use super::name_own_width;
+        assert!(!crate::settings::Settings::default().name_column_fills, "off by default");
+        // off: a dragged width stays, the Explorer look has a third of the list, otherwise the column is as wide as there is room
+        assert_eq!(name_own_width(None, false, 300, true, 1000.), Some(300.));
+        assert_eq!(name_own_width(None, false, 0, true, 1000.), Some(330.));
+        assert_eq!(name_own_width(None, false, 0, false, 1000.), None);
+        // on: neither an earlier drag nor the look gives it one
+        assert_eq!(name_own_width(None, true, 300, true, 1000.), None);
+        // while an edge is dragged the columns stand still under the pointer either way
+        for fills in [false, true] {
+            assert_eq!(name_own_width(Some(250.), fills, 300, true, 1000.), Some(250.));
+        }
+    }
 
     /// Issue 5929: a box that starts only inside the columns of the Details view.
     #[test]
