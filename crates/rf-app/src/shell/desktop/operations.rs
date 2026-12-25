@@ -784,6 +784,13 @@ impl DesktopView {
         self.refresh_peers(cx);
     }
 
+    pub(super) fn set_room(&mut self, room: rf_core::desktop::grid::Room, cx: &mut Context<Self>) {
+        self.touch_layout();
+        self.store.edit().set_room(room);
+        self.recompute(cx);
+        self.refresh_peers(cx);
+    }
+
     pub(super) fn set_align(&mut self, on: bool, cx: &mut Context<Self>) {
         self.touch_layout();
         self.store.edit().set_align_to_grid(on);
