@@ -45,6 +45,7 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "session_tabs",
     "session_panes",
     "session_tab_marks",
+    "session_tab_used",
     "session_active",
     "saved_sessions",
     "dialog_folders",
@@ -166,6 +167,7 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 s.session_tabs = old.session_tabs.clone();
                 s.session_panes = old.session_panes.clone();
                 s.session_tab_marks = old.session_tab_marks.clone();
+                s.session_tab_used = old.session_tab_used.clone();
                 s.session_active = old.session_active;
                 s.saved_sessions = old.saved_sessions.clone();
                 s.search_history = old.search_history.clone();

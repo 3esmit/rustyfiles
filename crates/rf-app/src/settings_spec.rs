@@ -642,6 +642,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("session_active", Some(TabsOpening), State),
     p("session_panes", Some(TabsOpening), State),
     p("session_tab_marks", Some(TabsOpening), State),
+    p("session_tab_used", Some(TabsOpening), State),
     p("saved_sessions", Some(TabsOpening), State),
     // 1.5 tabs/tabs
     p("new_tab_opens", Some(Tabs), Top),
@@ -652,6 +653,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("focus_new_tab", Some(Tabs), Top),
     p("last_tab_close", Some(Tabs), Top),
     p("double_click_closes_tab", Some(Tabs), Top),
+    p("close_unused_tabs_hours", Some(Tabs), Top),
     p("tab_close_buttons", Some(Tabs), Top),
     p("tab_title_centered", Some(Tabs), Top),
     p("tabs_fit_names", Some(Tabs), Top),
@@ -1263,6 +1265,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("ctrl_number_tabs", "Ctrl+1–9 ile sekmeler arasında geç", Shown::Switch),
     ("focus_new_tab", "Yeni sekmede açılan klasöre her zaman geç", Shown::Switch),
     ("last_tab_close", "Son sekme kapatılınca", Shown::Name),
+    ("close_unused_tabs_hours", "Kullanılmayan sekmeleri kapat", Shown::Name),
     ("launch_in_new_window", "Başka programlardan açılan klasörler şurada açılsın", Shown::Name),
     ("reuse_window_on_launch", "rustyfiles'ı yeniden başlatmak açık pencereyi öne getirsin", Shown::Switch),
     ("new_tab_address", "Yeni sekmede adres çubuğuna yaz", Shown::Switch),

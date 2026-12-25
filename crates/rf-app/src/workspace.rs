@@ -834,6 +834,8 @@ struct Tab {
     /// Recycle Bin open in a new tab"): closing this one brings that one back to the front (design 4.15, D1532, I1286: the folder tab
     /// was kept, but the close put whatever tab was next in front).
     back_to: Option<EntityId>,
+    /// When the tab was last in front, in seconds since 1970 (issue 4045). The tab in front now is stamped once a minute.
+    last_front: u64,
     /// When it was last used, for "Next / Previous tab in recently used order".
     used: TabUse,
 }
@@ -849,7 +851,17 @@ struct TabUse {
 
 impl Tab {
     fn new(left: Entity<FolderView>) -> Self {
-        Self { left, right: None, right_active: false, pinned: false, name: None, opener: None, back_to: None, used: TabUse::default() }
+        Self {
+            left,
+            right: None,
+            right_active: false,
+            pinned: false,
+            name: None,
+            opener: None,
+            back_to: None,
+            last_front: now_secs(),
+            used: TabUse::default(),
+        }
     }
 
     /// The pane that has focus (toolbar, sidebar and status bar act on it).
@@ -1802,6 +1814,21 @@ fn others_to_close(pinned: &[bool], keep: usize) -> Vec<usize> {
 fn side_to_close(pinned: &[bool], ix: usize, right: bool) -> Vec<usize> {
     let range = if right { ix + 1..pinned.len() } else { 0..ix.min(pinned.len()) };
     range.filter(|i| !pinned[*i]).collect()
+}
+
+/// Seconds since 1970. The clock and not `Instant`: a tab's age goes on over a restart.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The tabs, given as (pinned, last in front), that were not in front for `hours` (issue 4045): never the one in front, never a pinned
+/// one, and none when `hours` is 0.
+fn unused_to_close(tabs: &[(bool, u64)], active: usize, now: u64, hours: u32) -> Vec<usize> {
+    if hours == 0 {
+        return Vec::new();
+    }
+    let most = u64::from(hours) * 3600;
+    tabs.iter().enumerate().filter(|(i, (pinned, used))| *i != active && !pinned && now.saturating_sub(*used) >= most).map(|(i, _)| i).collect()
 }
 
 /// What tells that the session has to be written again: the places of all panes (not which pane has the focus: a click from one
@@ -3245,6 +3272,17 @@ impl Workspace {
             }
         }));
 
+        // Settings › "Close unused tabs" (issue 4045)
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(60)).await;
+                if this.update(cx, |ws, cx| ws.close_unused_tabs(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         // Repaint the status-bar renderer badge when the hybrid renderer switches devices.
         cx.spawn(async move |this, cx| {
             let mut last = (gpui_platform_windows::hybrid::switch_count(), gpui_platform_windows::hybrid::mode());
@@ -3530,6 +3568,12 @@ impl Workspace {
             (None, None) if prefs.startup == crate::settings::StartupPref::Continue && !prefs.session_tabs.is_empty() => {
                 this.append_session_tabs(&prefs.session_tabs, &prefs.session_panes, window, cx);
                 this.apply_marks(0, &prefs.session_tab_marks);
+                // (a list of another length belongs to other tabs: these count from now)
+                if prefs.session_tab_used.len() == this.tabs.len() {
+                    for (t, used) in this.tabs.iter_mut().zip(&prefs.session_tab_used) {
+                        t.last_front = *used;
+                    }
+                }
                 let a = prefs.session_active.min(this.tabs.len() - 1);
                 this.activate(a, window, cx);
             }
@@ -3813,11 +3857,13 @@ impl Workspace {
             cx.default_global::<MainPlacements>().0.insert(window.window_handle().window_id(), placement.clone());
         }
         let (tabs, panes, marks) = self.session_now(cx);
+        let used = self.tabs_used(cx);
         let active = self.active;
         cx.update_global::<crate::settings::Settings, _>(|s, _| {
             s.session_tabs = tabs;
             s.session_panes = panes;
             s.session_tab_marks = marks;
+            s.session_tab_used = used;
             s.session_active = active;
             if let Some(placement) = placement {
                 placement.apply(s);
@@ -3834,6 +3880,15 @@ impl Workspace {
             self.tabs.iter().map(|t| (t.left.read(cx).location().clone(), t.right.as_ref().map(|r| (r.read(cx).location().clone(), t.right_active)))).collect();
         let (left, panes) = session_record(&tabs);
         (left, panes, marks)
+    }
+
+    /// When each tab was last in front, for the session; nothing while unused tabs are kept.
+    fn tabs_used(&self, cx: &App) -> Vec<u64> {
+        if cx.global::<crate::settings::Settings>().close_unused_tabs_hours == 0 {
+            return Vec::new();
+        }
+        let now = now_secs();
+        self.tabs.iter().enumerate().map(|(i, t)| if i == self.active { now } else { t.last_front }).collect()
     }
 
     fn append_session_tabs(
@@ -4606,6 +4661,7 @@ impl Workspace {
         self.filter_arrow_used = false;
         self.active = ix;
         self.tabs[ix].opener = None;
+        self.tabs[ix].last_front = now_secs();
         if other {
             // a bin shown in the tab that comes to the front is read again (issue 609)
             self.active_tab().update(cx, |v, cx| v.reload_bin(cx));
@@ -4742,6 +4798,32 @@ impl Workspace {
         // (the pinned tabs that stay are in front of it)
         let ix = self.tabs.iter().position(|t| t.left == keep_left).unwrap_or(0);
         self.activate(ix, window, cx);
+    }
+
+    /// Closes the tabs nobody came back to for as long as Settings says (issue 4045). They can be reopened as any closed tab.
+    fn close_unused_tabs(&mut self, cx: &mut Context<Self>) {
+        let now = now_secs();
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.last_front = now;
+        }
+        // (a drag, an open tab menu and the tab search hold the tabs by their numbers: the next minute will do)
+        if self.picker.is_some() || self.palette.is_some() || cx.has_active_drag() || crate::fluent_menu::is_open(cx) {
+            return;
+        }
+        let hours = cx.global::<crate::settings::Settings>().close_unused_tabs_hours;
+        let ages: Vec<(bool, u64)> = self.tabs.iter().map(|t| (t.pinned, t.last_front)).collect();
+        let gone = unused_to_close(&ages, self.active, now, hours);
+        if gone.is_empty() {
+            return;
+        }
+        // not `activate`: the tab in front stays the same, and what is being typed in it must keep the keyboard
+        self.active -= gone.iter().filter(|i| **i < self.active).count();
+        for i in gone.into_iter().rev() {
+            let tab = self.tabs.remove(i);
+            self.closed.push(tab.view().read(cx).location().clone());
+        }
+        self.tab_scrolled_to = None;
+        cx.notify();
     }
 
     /// Each tab's pinned flag, in order.
@@ -13663,12 +13745,14 @@ impl Render for Workspace {
         let key = session_key(&session, &panes, &marks);
         if key != self.last_session && self.picker.is_none() {
             self.last_session = key;
+            let used = self.tabs_used(cx);
             let active = self.active;
             cx.defer(move |cx| {
                 cx.update_global::<crate::settings::Settings, _>(|s, _| {
                     s.session_tabs = session;
                     s.session_panes = panes;
                     s.session_tab_marks = marks;
+                    s.session_tab_used = used;
                     s.session_active = active;
                 });
                 let snapshot = cx.global::<crate::settings::Settings>().clone();
@@ -15739,7 +15823,7 @@ mod recent_tab_tests {
 
 #[cfg(test)]
 mod pinned_tab_tests {
-    use super::{beside_slot, drag_destination, marks_to_restore, others_to_close, pin_destination, side_to_close, tab_after_close, tab_marks};
+    use super::{beside_slot, drag_destination, marks_to_restore, others_to_close, pin_destination, side_to_close, tab_after_close, tab_marks, unused_to_close};
     use crate::settings::{SessionTabMark, Settings};
 
     /// Applies what `set_tab_pinned` does to a list of flags (the tab at `ix` moves to its destination with the flag flipped).
@@ -15800,6 +15884,16 @@ mod pinned_tab_tests {
         assert_eq!(tab_after_close(4, 4, 4, Some(0)), 0);
         assert_eq!(tab_after_close(2, 2, 4, Some(1)), 1);
         assert_eq!(tab_after_close(1, 1, 1, Some(5)), 0, "a tab that is gone is not asked for");
+    }
+
+    /// Issue 4045: the tab in front and the pinned ones stay however old they are.
+    #[test]
+    fn tabs_not_used_for_the_chosen_time_are_closed() {
+        let now = 1_000_000;
+        let tabs = [(true, 0), (false, 0), (false, now - 3599), (false, now - 3600), (false, 0), (false, now + 50)];
+        assert_eq!(unused_to_close(&tabs, 4, now, 1), vec![1, 3]);
+        assert_eq!(unused_to_close(&tabs, 1, now, 24), vec![4]);
+        assert!(unused_to_close(&tabs, 4, now, 0).is_empty(), "off");
     }
 
     #[test]
