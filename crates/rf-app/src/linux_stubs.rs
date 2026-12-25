@@ -187,7 +187,10 @@ pub mod shell {
 pub mod snip {
     use gpui::*;
     pub fn active(_cx: &App) -> bool { false }
+    pub fn going_on(_cx: &App) -> bool { false }
+    pub fn start(_cx: &mut App) {}
     pub fn is_arg(_arg: Option<&str>) -> bool { false }
+    pub fn hand_over() -> bool { false }
     pub fn run_standalone(cx: &mut App) { cx.quit(); }
     pub fn settings_cards(_p: &crate::theme::Palette, _s: &crate::settings::Settings) -> Vec<AnyElement> { Vec::new() }
 }

@@ -2558,6 +2558,11 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
         let start = untargeted_launch_tab(cx.global::<crate::settings::Settings>());
         return RouteStep::Done(crate::open_main_window_made(Some(start), None, None, cx));
     }
+    // `rustyfiles --snip` while this one runs and no dock does (issue 2810): no window of ours comes forward for it
+    if crate::snip::is_arg(Some(msg.trim())) {
+        crate::snip::start(cx);
+        return RouteStep::Done(true);
+    }
     if msg.trim() == crate::downloads_view::LAUNCH_ARG {
         if !cx.global::<crate::settings::Settings>().hd_downloads_in_tab && crate::hyperdownload::open_window(Vec::new(), cx) {
             return RouteStep::Done(true);
