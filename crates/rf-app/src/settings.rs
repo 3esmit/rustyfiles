@@ -787,6 +787,21 @@ mod tests {
         assert!(!only_dl.dock_hide_recycle_bin && only_dl.dock_hide_downloads);
     }
 
+    /// Issue 4976: the devices got a switch of their own; an update shows them to nobody who had hidden them with the drives.
+    #[test]
+    fn devices_hidden_with_the_drives_stay_hidden_once() {
+        let mut s = Settings::parse_migrated("sidebar_hidden = [\"drives\", \"cloud\"]\n").unwrap();
+        assert_eq!(s.sidebar_hidden, ["drives", "cloud", "devices"]);
+        // shown again in Settings: they stay shown after a restart, with the drives still hidden
+        s.sidebar_hidden.retain(|h| h != "devices");
+        let back = Settings::parse_migrated(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.sidebar_hidden, ["drives", "cloud"]);
+        // nothing is hidden where the drives were not, or twice
+        assert!(Settings::parse_migrated("").unwrap().sidebar_hidden.is_empty());
+        assert_eq!(Settings::parse_migrated("sidebar_hidden = [\"network\"]\n").unwrap().sidebar_hidden, ["network"]);
+        assert_eq!(Settings::parse_migrated("sidebar_hidden = [\"devices\", \"drives\"]\n").unwrap().sidebar_hidden, ["devices", "drives"]);
+    }
+
     #[test]
     fn recycle_bin_placement_defaults_migrates_and_roundtrips() {
         let old: Settings = Settings::parse_migrated("sidebar_hidden = [\"recycle\"]\n").unwrap();
