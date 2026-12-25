@@ -2024,7 +2024,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 }
                 // (the page's own "Changed N", design 4.2, M29: the Changed view of this page)
                 if sub != Sub::Overview {
-                    body.extend(crate::settings_changed::page_chip(p, &s, sub));
+                    body.extend(crate::settings_changed::page_chip(p, &s, &crate::look::config::get(cx).clone(), sub));
                 }
                 if sub == Sub::Overview {
                     // (no setting of its own: nothing to relate or to reset, design 4.10)
@@ -2052,7 +2052,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         }
         rows.extend(if !searchable && filter == Some(crate::settings_changed::Filter::Changed) {
             // (the Changed view, design 4.6: each row with its value, its default and its own reset)
-            crate::settings_changed::view(p, &s, filter_page)
+            crate::settings_changed::view(p, &s, &crate::look::config::get(cx).clone(), filter_page)
         } else if !searchable && filter.is_none() {
             Vec::new()
         } else if found.is_empty() && searchable {
