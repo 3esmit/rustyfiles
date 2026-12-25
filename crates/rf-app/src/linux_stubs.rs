@@ -372,7 +372,7 @@ pub mod picker {
     pub fn begin(pipe: String, _cx: &mut App) {
         log::warn!("picker request: the picker does not run on Linux yet, ignored: {pipe:?}");
     }
-    pub(crate) fn mirror_windows_apps(_apps: Vec<String>) {}
+    pub(crate) fn mirror_windows_apps(_apps: Vec<String>, _off: Vec<String>) {}
     pub(crate) fn renamed_for_type(_name: &str, _old: &str, _new: &str) -> Option<String> { None }
     pub(crate) fn cancel(_ws: &mut Workspace, _window: &mut Window) {}
     pub(crate) fn answer_cancel(_ws: &mut Workspace) {}

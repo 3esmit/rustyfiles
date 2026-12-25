@@ -46,6 +46,10 @@ impl SettingsExt for Settings {
         crate::background::sync_tray(self.run_in_background, self.hide_tray_icon);
         crate::background::sync_explorer_catch(self.catch_explorer_windows);
         crate::cursor_blur::sync(self);
+        // (the file the dialog DLL reads is written at the start too: the built-ins live in rustyfiles, not in the DLL, so a fresh install keeps its defaults before any switch is changed: issue 3325)
+        if !crate::background::DOCK_PROCESS.load(Ordering::Relaxed) {
+            crate::picker::mirror_windows_apps(self.dialog_windows_apps.clone(), self.dialog_windows_off.clone());
+        }
         crate::themes::set(&self.theme_folder);
         rf_win::thumb_disk::configure(
             local_data_dir().map(|d| d.join("thumbcache")),
