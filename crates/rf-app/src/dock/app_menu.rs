@@ -653,11 +653,7 @@ impl MenuView {
             RowId::Fixed(Fixed::EndTask) => {
                 // The user chose "end task": the app's processes are ended without being asked (off the UI thread; the windows are
                 // checked again there, so a handle that went to another program meanwhile ends nothing).
-                let (windows, name) = (a.windows.clone(), a.app.name.clone());
-                std::thread::spawn(move || {
-                    let (ended, refused) = winops::end_task(&windows);
-                    log::info!("dock: end task for {name:?}: {ended} process(es) ended, {refused} refused");
-                });
+                super::actions::end_task_app(a.windows.clone(), a.app.name.clone());
             }
         }
         self.closing = true;

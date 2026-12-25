@@ -17,7 +17,8 @@
 //! At rest there are no timers and no frames. While the pointer moves over the dock: one layout, one shape for the engine, one region
 //! for the system per frame; the icons are never loaded again for it.
 //!
-//! Left click: start the app / bring its last used window forward / minimise it when it is in front. Middle click: another instance.
+//! Left click: start the app / bring its last used window forward / minimise it when it is in front. Middle click: another instance
+//! (with `dock_middle_click_end_task` on, a running app's task ends instead, issue 4209).
 //! A click is answered by the icon (`feedback.rs`): a start bounces it and shows a pulsing mark under it until the app has a window, a
 //! window brought forward gives it a pulse, a minimise a dip, a failed start a shake. Pressing an icon and moving sideways picks it up
 //! (`reorder.rs`): it follows the pointer, the others make room, and on release the pin list (a pinned app) or the island's remembered
@@ -124,6 +125,27 @@ fn wheel_target(s: Option<&Settings>, running: bool) -> WheelTarget {
         WheelTarget::App
     } else {
         WheelTarget::None
+    }
+}
+
+/// What a middle click on an app's icon does (issue 4209).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MiddleClick {
+    /// Another instance, whether or not one is running: the middle click as it always was.
+    AnotherInstance,
+    /// The app's task ends without being asked, as the app menu's "End task" row ends it.
+    EndTask,
+}
+
+/// What a middle click on an app's icon does with these settings: with `dock_middle_click_end_task` off another instance, as it
+/// always was, and with it on the task of a running app ends — the same processes the app menu's "End task" row ends. A pinned app
+/// with no window yet has nothing to end and still opens another instance. Without a Settings global another instance, as before.
+fn middle_click_job(s: Option<&Settings>, running: bool) -> MiddleClick {
+    let end_task = s.is_some_and(|s| s.dock_middle_click_end_task);
+    if end_task && running {
+        MiddleClick::EndTask
+    } else {
+        MiddleClick::AnotherInstance
     }
 }
 
@@ -1501,8 +1523,14 @@ impl MiddleIsland {
         }
     }
 
+    /// A middle click on item `ix`: another instance, or with `dock_middle_click_end_task` on, the end of a running app's task
+    /// (issue 4209); otherwise with `dock_middle_click_close` on, the close of its last-used window, as main's middle click does.
     fn middle_click(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(DockItem::App(app)) = self.items.get(ix) else { return };
+        if middle_click_job(cx.try_global::<Settings>(), app.running()) == MiddleClick::EndTask {
+            super::actions::end_task_app(rf_win::dock::winops::refs(&app.windows), app.name.clone());
+            return;
+        }
         let close = cx.global::<Settings>().dock_middle_click_close;
         match model::icon_middle_click(!app.windows.is_empty(), close) {
             model::IconMiddleClick::CloseLast => super::actions::close_last_window(app),
@@ -2717,6 +2745,22 @@ mod tests {
         assert_eq!(wheel_target(Some(&s(false, false)), true), WheelTarget::None, "both off: nothing turns");
         assert_eq!(wheel_target(Some(&s(false, false)), false), WheelTarget::None);
         assert_eq!(Settings::default().dock_scroll_volume_overall, false, "the new switch is off until asked for");
+    }
+
+    /// What a middle click on an app's icon does: another instance as always, unless `dock_middle_click_end_task` is on and the app
+    /// is running — then its task ends, as the app menu's "End task" row ends it (issue 4209).
+    #[test]
+    fn a_middle_click_ends_the_task_only_with_its_switch_on_and_a_running_app() {
+        use super::{MiddleClick, middle_click_job};
+        use crate::settings::Settings;
+        let s = |end_task: bool| Settings { dock_middle_click_end_task: end_task, ..Default::default() };
+        assert_eq!(middle_click_job(None, true), MiddleClick::AnotherInstance, "without settings the middle click is another instance, as it always was");
+        assert_eq!(middle_click_job(None, false), MiddleClick::AnotherInstance);
+        assert_eq!(middle_click_job(Some(&s(false)), true), MiddleClick::AnotherInstance, "the switch off keeps the middle click as it was");
+        assert_eq!(middle_click_job(Some(&s(false)), false), MiddleClick::AnotherInstance);
+        assert_eq!(middle_click_job(Some(&s(true)), true), MiddleClick::EndTask, "on, a running app's task ends");
+        assert_eq!(middle_click_job(Some(&s(true)), false), MiddleClick::AnotherInstance, "a pinned app that is not running has no task to end: another instance");
+        assert_eq!(Settings::default().dock_middle_click_end_task, false, "the new switch is off until asked for");
     }
 
     #[test]
