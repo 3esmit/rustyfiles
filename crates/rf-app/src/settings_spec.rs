@@ -1216,9 +1216,10 @@ pub(crate) enum Shown {
 /// The label of each setting a page's reset puts back, outside the Dock's pages (their entries hold their own titles): the Turkish
 /// title of the row that writes the field, as the pages draw it today, and how its change is said. Read from the page code on
 /// cd69626c6 and held against it by `every_label_is_drawn_with_its_field`, so a title that changes on the page fails there. Rows
-/// whose title the code could not tie to one field are left out (the sidebar's and the toolbar's lists, the context menu's group,
-/// the startup page list...): the dialog counts them in "and N more" instead of naming them wrong. The registry (design 4.1) takes
-/// this over: once a page is drawn from its specs, its labels come from there and its lines here go.
+/// whose title the code could not tie to one field are left out (the sidebar's and the toolbar's lists...): the dialog counts them
+/// in "and N more" instead of naming them wrong. `every_label_is_drawn_with_its_field` accepts a title tied forward within the
+/// row or through a knob enum's variant matches. The registry (design 4.1) takes this over: once a page is drawn from its specs,
+/// its labels come from there and its lines here go.
 pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("binary_prefixes", "Boyut biçimi", Shown::Name),
     ("date_format", "Tarih biçimi", Shown::Name),
@@ -1234,9 +1235,18 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("transfer_progress", "İlerleme nerede görünsün", Shown::Name),
     ("seasonal_decor", "Yılbaşı süsleri", Shown::Switch),
     ("seasonal_decor_no_dock", "Dock'ta süs olmasın", Shown::Switch),
+    ("seasonal_snow_amount", "Kar tanesi sayısı", Shown::Name),
+    ("seasonal_snow_size", "Kar tanesi boyutu", Shown::Name),
+    ("seasonal_snow_speed", "Düşme hızı", Shown::Name),
+    ("seasonal_snow_sway", "Yana salınım", Shown::Name),
     ("background_image", "Arka plan resmi", Shown::Name),
     ("background_opacity", "Resmin belirginliği", Shown::Name),
     ("font", "Yazı tipi", Shown::Name),
+    ("hg_frost", "Bulanıklık", Shown::Name),
+    ("hg_tint", "Ton", Shown::Name),
+    ("hg_refraction", "Kenar kırılması", Shown::Name),
+    ("hg_saturation", "Renk doygunluğu", Shown::Name),
+    ("hg_surface", "Yüzey örtüsü", Shown::Name),
     ("hg_flat_maximized", "Ekranı kaplayan pencerelerde kenar kırılmasını kapat", Shown::Switch),
     ("hg_freeze_behind", "Odakta değilken camı dondur", Shown::Switch),
     ("menu_material", "Menü arka planı", Shown::Name),
@@ -1429,6 +1439,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("preview_open", "Önizleme paneli", Shown::Switch),
     ("preview_position", "Önizleme paneli yeri", Shown::Name),
     ("open_packaged_alone", "Windows'un kendi uygulamaları klasörü değil, yalnızca dosyayı açsın", Shown::Switch),
+    ("menu", "Menüdeki komutlar", Shown::Name),
     ("menu_show_all", "Tüm komutları göster", Shown::Switch),
     ("menu_side_buttons", "Benzer komutlar satırın yanında düğme olarak", Shown::Switch),
     ("menu_windows_icons", "Windows'un simgeleri: menülerde", Shown::Switch),
@@ -1441,6 +1452,9 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("usb_stop_hotkey", "USB sürücüyü zorla durdurma ya da yeniden bağlama kısayolu", Shown::Switch),
     ("smooth_scroll", "Akıcı kaydırma", Shown::Switch),
     ("cursor_blur", "İmleç hareket bulanıklığı", Shown::Switch),
+    ("cursor_blur_opacity", "Opaklık", Shown::Name),
+    ("cursor_blur_length", "İz uzunluğu", Shown::Name),
+    ("cursor_blur_speed", "Başlangıç hızı", Shown::Name),
     ("cursor_blur_hide", "Hızlıyken gerçek imleci gizle", Shown::Switch),
     ("cursor_shake", "Sallayınca imleci büyüt", Shown::Switch),
     ("quick_search", "HyperSearch: tek kısayolla her şeyi ara", Shown::Switch),
@@ -1722,9 +1736,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The page code the labels were read from (`LABELS`).
-    fn page_sources() -> String {
-        [include_str!("settings_view.rs"), include_str!("open_rules_page.rs"), include_str!("addons_page.rs")].concat()
+    /// The page code the labels were read from (`LABELS`), kept per file so tie rules never cross between pages.
+    fn page_sources() -> [&'static str; 3] {
+        [include_str!("settings_view.rs"), include_str!("open_rules_page.rs"), include_str!("addons_page.rs")]
     }
 
     /// Whether `window` writes `field` of the settings (`s.field = …`, its setter, or a change of a list in it).
@@ -1748,11 +1762,37 @@ pub(crate) mod tests {
         }) || window.contains(&format!("s.set_{field}("))
     }
 
+    /// Knob tie (issue 6082): slider groups like `Hg`, `SnowKnob` and `BlurKnob` keep their titles and setters in separate matches
+    /// over the same enum variant (`Variant => t!("title")` and `Variant => s.field = ...`), so no row call sits beside the write.
+    fn knob_ties_title(src: &str, lit: &str, field: &str) -> bool {
+        let is_var_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':';
+        src.match_indices(lit).any(|(i, _)| {
+            let Some(before_arrow) = src[..i].trim_end().strip_suffix("=>") else { return false };
+            let after_lit = src[i + lit.len()..].trim_start();
+            if !after_lit.is_empty() && !after_lit.starts_with([',', '}']) {
+                return false;
+            }
+            let variant = before_arrow.trim_end().rsplit(|c: char| !is_var_char(c)).next().unwrap_or("");
+            let mut parts = variant.split("::");
+            let (Some(ty), Some(arm_name), None) = (parts.next(), parts.next(), parts.next()) else { return false };
+            if !ty.chars().next().is_some_and(|c| c.is_ascii_uppercase()) || !arm_name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                return false;
+            }
+            src.match_indices(variant).any(|(vi, _)| {
+                let left_ok = src[..vi].chars().next_back().is_none_or(|c| !is_var_char(c));
+                let Some(arm) = src[vi + variant.len()..].trim_start().strip_prefix("=>") else { return false };
+                let end = arm.find([',', '}', '\n']).unwrap_or(arm.len());
+                left_ok && writes(&arm[..end], field)
+            })
+        })
+    }
+
     /// Every label of the reset's list is the title of a row that writes its field (read from the page code), so a title changed
-    /// or moved on a page fails here instead of the dialog naming the wrong setting; and every label has its English.
+    /// or moved on a page fails here instead of the dialog naming the wrong setting; and every label has its English. Matches a
+    /// title via the forward window or a knob enum's variant matches (issue 6082).
     #[test]
     fn every_label_is_drawn_with_its_field() {
-        let src = page_sources();
+        let sources = page_sources();
         let en: HashSet<&str> = crate::i18n_en::EN.iter().map(|(k, _)| *k).collect();
         let mut seen = HashSet::new();
         for (field, title, _) in LABELS {
@@ -1760,13 +1800,41 @@ pub(crate) mod tests {
             assert!(crate::settings_reset::sub_of_field(field).is_some(), "{field} is reset by no page: it never shows in a page reset's list");
             assert!(en.contains(title), "no English for the label {title:?}");
             let lit = format!("t!(\"{}\")", title.replace('"', "\\\""));
-            let near = src.match_indices(&lit).any(|(i, _)| {
-                let end = (i + lit.len() + 1300).min(src.len());
-                let end = (end..src.len()).find(|e| src.is_char_boundary(*e)).unwrap_or(src.len());
-                writes(&src[i..end], field)
+            let tied = sources.iter().any(|src| {
+                src.match_indices(&lit).any(|(i, _)| {
+                    let end = (i + lit.len() + 1300).min(src.len());
+                    let end = (end..src.len()).find(|e| src.is_char_boundary(*e)).unwrap_or(src.len());
+                    writes(&src[i..end], field)
+                }) || knob_ties_title(src, &lit, field)
             });
-            assert!(near, "no row titled {title:?} writes {field}");
+            assert!(tied, "no row titled {title:?} writes {field}");
         }
+    }
+
+    /// Positive and negative checks for `knob_ties_title` (issue 6082).
+    #[test]
+    fn knob_tie_matches_same_variant_only() {
+        let src = r#"
+impl Knob {
+    fn set(self, s: &mut Settings, v: u8) {
+        match self {
+            Knob::Frost => s.hg_frost = v,
+            Knob::Tint => s.hg_tint = v,
+            OtherKnob::Frost => s.hg_refraction = v,
+        }
+    }
+    fn title(self) -> &'static str {
+        match self {
+            Knob::Frost => t!("Bulanıklık"),
+            Knob::Tint => t!("Ton").into(),
+        }
+    }
+}
+"#;
+        assert!(knob_ties_title(src, "t!(\"Bulanıklık\")", "hg_frost"));
+        assert!(!knob_ties_title(src, "t!(\"Bulanıklık\")", "hg_tint"));
+        assert!(!knob_ties_title(src, "t!(\"Bulanıklık\")", "hg_refraction"), "different enum with same variant must not match");
+        assert!(!knob_ties_title(src, "t!(\"Ton\")", "hg_tint"), "trailing .into() is not a bare title arm");
     }
 
     /// The page reset's list names the changed rows by their labels with "now → default", one line for a row of two fields, the
