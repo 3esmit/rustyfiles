@@ -234,6 +234,8 @@ impl AudioReader {
         // the first sound: its size says the channels and the rate
         let first = reader.decode_next()?.context("the file has no sound")?;
         ensure!(reader.channels > 0 && reader.sample_rate > 0, "the file's sound has no channels or no sample rate");
+        // (the rate decides how much memory changing it takes: one of thousands of millions, which a header can say, took all there is)
+        ensure!(reader.sample_rate <= RATE_MAX, "the file's sample rate of {} Hz is not one of sound", reader.sample_rate);
         reader.first = Some(first);
         Ok(reader)
     }
@@ -308,6 +310,7 @@ impl AudioReader {
                             self.channels = planar.len() as u16;
                             self.sample_rate = decoder.sample_rate();
                         }
+                        ensure!(planar.len() == self.channels as usize && planar.iter().all(|ch| ch.len() >= frames), "the sound changes its channels in the middle");
                         let mut out = Vec::with_capacity(frames * planar.len());
                         for i in 0..frames {
                             for ch in &planar {
@@ -376,6 +379,8 @@ pub struct Resampler {
 }
 
 const PHASES: usize = 512;
+/// The highest sample rate taken (twice the highest any sound card records in).
+const RATE_MAX: u32 = 1_536_000;
 const ZERO_CROSSINGS: f64 = 12.0;
 
 impl Resampler {
