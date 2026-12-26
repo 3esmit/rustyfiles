@@ -2066,6 +2066,14 @@ fn home_tile_opens_on_single_click(pref: crate::settings::ClickPref) -> bool {
     !matches!(pref, crate::settings::ClickPref::Never)
 }
 
+/// Where a folder's list stood ([`FolderView::kept_place`]): the pixels, and in Details the row that stood there.
+#[derive(Clone)]
+pub(crate) struct KeptPlace {
+    path: PathBuf,
+    y: Pixels,
+    row: Option<(String, Pixels)>,
+}
+
 pub struct FolderView {
     pub history: History,
     /// Set by the workspace while this view is one of two panes.
@@ -3269,6 +3277,36 @@ impl FolderView {
                 self.row_memory.remove(0);
             }
         }
+    }
+
+    /// Where this list stands, for a window that opens with the same tabs again (issue 6233). `None` at the top, and in the columns
+    /// layout, which keeps each column's own place.
+    pub(crate) fn kept_place(&mut self) -> Option<KeptPlace> {
+        let path = self.location().path()?.to_path_buf();
+        if self.view_mode == ViewMode::Columns {
+            return None;
+        }
+        // (a tab that has not been listed since its window opened still waits with the place it was given)
+        if let Some((_, y)) = self.place_back.as_ref().filter(|(p, _)| *p == path) {
+            return Some(KeptPlace { path, y: *y, row: self.place_row.clone() });
+        }
+        self.remember_scroll();
+        let y = self.scroll.0.borrow().base_handle.offset().y;
+        let row = self.row_memory.iter().rev().find(|(p, ..)| *p == path).map(|(_, name, at)| (name.clone(), *at));
+        (y < px(-0.5)).then_some(KeptPlace { path, y, row })
+    }
+
+    /// Gives a new view of the same folder that place, applied once it is listed as after a Back.
+    pub(crate) fn put_at_place(&mut self, place: &KeptPlace) {
+        let here = self.location().clone();
+        if here.path() != Some(place.path.as_path()) {
+            return;
+        }
+        self.scroll_memory.push((place.path.clone(), place.y));
+        if let Some((name, at)) = &place.row {
+            self.row_memory.push((place.path.clone(), name.clone(), *at));
+        }
+        self.return_to_place(&here);
     }
 
     /// The folder being returned to (Back, Up, Forward) gets its remembered place, and the folder one came out of (`reselect`) is brought to

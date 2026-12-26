@@ -1200,6 +1200,13 @@ impl MainPlacement {
     }
 }
 
+/// Where the lists of the session's tabs stood when their window closed. rustyfiles goes on in the background then, and the window
+/// that opens with the same tabs again starts where one was (issue 6233: it started at the top). Only for this run: after a start of
+/// the program the lists begin at the top.
+#[derive(Default)]
+struct SessionScrolls(Vec<crate::folder_view::KeptPlace>);
+impl Global for SessionScrolls {}
+
 #[derive(Default)]
 struct MainPlacements(std::collections::HashMap<WindowId, MainPlacement>);
 impl Global for MainPlacements {}
@@ -3924,6 +3931,9 @@ impl Workspace {
         let (tabs, panes, marks) = self.session_now(cx);
         let used = self.tabs_used(cx);
         let active = self.active;
+        let views: Vec<_> = self.tabs.iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref())).cloned().collect();
+        let places = views.iter().filter_map(|v| v.update(cx, |v, _| v.kept_place())).collect();
+        cx.set_global(SessionScrolls(places));
         cx.update_global::<crate::settings::Settings, _>(|s, _| {
             s.session_tabs = tabs;
             s.session_panes = panes;
@@ -3971,6 +3981,12 @@ impl Workspace {
         }
         for (ix, loc, active) in panes_to_restore(panes, self.tabs.len() - start) {
             self.open_second_pane(start + ix, loc, active, window, cx);
+        }
+        let places = cx.try_global::<SessionScrolls>().map(|s| s.0.clone()).unwrap_or_default();
+        for v in self.tabs[start..].iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref())) {
+            for place in &places {
+                v.update(cx, |v, _| v.put_at_place(place));
+            }
         }
     }
 
