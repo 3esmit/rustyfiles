@@ -1437,6 +1437,9 @@ fn run_ui(interface: rf_ui::Interface, launch: impl FnOnce(&mut App) + 'static) 
         start_mark("app running");
         settings::follow_system_motion(cx);
         rf_ui::init(cx, interface);
+        // The pointer hides while text is typed into a field and at no other key: Space, a letter or a shortcut pressed over a file
+        // list took it away until the mouse moved, with nothing typed anywhere (issue 6179).
+        cx.set_cursor_hide_mode(gpui::CursorHideMode::OnTextInput);
         launch(cx);
     });
 }

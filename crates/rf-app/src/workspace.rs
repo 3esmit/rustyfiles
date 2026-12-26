@@ -1925,8 +1925,19 @@ fn step_quick_look(forward: bool, cx: &mut App) {
     let Some((handle, view)) = look_owner(showing.as_deref(), cx) else { return };
     let done = handle
         .update(cx, |_, _, cx| {
+            // (over the files whose type DirectLook does not preview: landing on one would close the preview, issue 6176)
+            let filter = crate::look::system::LookFilter::from_settings(crate::look::config::get(cx));
             view.update(cx, |v, cx| {
-                v.step_selection(forward, cx);
+                let mut at = v.cursor_entry();
+                loop {
+                    v.step_selection(forward, cx);
+                    let now = v.cursor_entry();
+                    let shown = v.preview_target().is_none_or(|(p, _)| filter.allows(&p.to_string_lossy()));
+                    if shown || now == at {
+                        break;
+                    }
+                    at = now;
+                }
                 #[cfg(windows)]
                 if v.cloud_file().is_some() { cx.emit(FolderEvent::CloudFollow); }
             });
@@ -2260,10 +2271,13 @@ pub(crate) fn opens_in_look(path: &std::path::Path, cx: &App) -> bool {
     let s = cx.global::<crate::settings::Settings>();
     // a picture the preview filter leaves out (issue 5793) goes to its own app as any other file: sent to
     // DirectLook it was dropped by `show_filtered`, and Enter and the double click did nothing at all
-    let allowed = cx
-        .try_global::<crate::look::config::LookSettings>()
-        .is_none_or(|l| crate::look::system::LookFilter::from_settings(l).allows(&path.to_string_lossy()));
-    picture_opens_in_look(path, s.look_pictures_open, s.directlook_enabled, allowed)
+    // (the settings are in memory only once something asked for them: read here when nothing did yet)
+    let allowed = || {
+        use crate::look::{config::LookSettings, system::LookFilter};
+        let filter = cx.try_global::<LookSettings>().map_or_else(|| LookFilter::from_settings(&LookSettings::load()), LookFilter::from_settings);
+        filter.allows(&path.to_string_lossy())
+    };
+    picture_opens_in_look(path, s.look_pictures_open, s.directlook_enabled, true) && allowed()
 }
 
 /// `opens_in_look` without the settings around it. Pure.
@@ -5486,6 +5500,8 @@ impl Workspace {
         let target = self.active_tab().read(cx).preview_target().map(|(p, e)| (p, e.size));
         match (open, target) {
             (true, None) => return self.close_direct_look(cx),
+            // (a type the user left out of DirectLook: Space does nothing, issue 6179)
+            (false, Some((path, _))) if !crate::look::system::LookFilter::from_settings(crate::look::config::get(cx)).allows(&path.to_string_lossy()) => return,
             (_, Some((path, size))) => {
                 *LOOK_FOLLOWED.lock().unwrap() = Some(path.clone());
                 // an item inside an archive is extracted first; DirectLook decides whether to
