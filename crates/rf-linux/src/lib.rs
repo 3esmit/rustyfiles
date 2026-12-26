@@ -11,6 +11,7 @@ pub mod collate;
 pub mod convert_documents;
 pub mod dbus;
 mod devices;
+pub mod rotate_image;
 pub mod ffmpeg_audio;
 pub mod ffmpeg_video;
 mod inotify;
