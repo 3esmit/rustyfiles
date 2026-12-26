@@ -487,6 +487,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_own_notifications", Some(DockTray), Top),
     p("dock_battery_level", Some(DockTray), Top),
     p("dock_battery_block", Some(DockTray), Child),
+    p("dock_network_speed", Some(DockTray), Top),
     p("dock_language_hint", Some(DockTray), Top),
     // 1.3 dock/alttab
     p("shell_own_switcher", Some(DockAltTab), Hero),

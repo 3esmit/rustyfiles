@@ -2983,9 +2983,12 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
             right.update(cx, |v, cx| v.drives_changed(cx));
         }
     }
-    // the clock's seconds (each island looks at the setting itself and does nothing when it is as before)
+    // the clock's seconds and the network's speed (each island looks at the setting itself and does nothing when it is as before)
     for right in right_islands(cx) {
-        right.update(cx, |v, cx| v.clock_setting_changed(cx));
+        right.update(cx, |v, cx| {
+            v.clock_setting_changed(cx);
+            v.network_speed_changed(cx);
+        });
     }
     // The parts follow the one dock switch and their own values (`parts.rs`). The same order as at start-up, and its mirror on the way
     // out: Explorer's taskbar is hidden LAST (after the tray window and the keyboard hook that make up for it exist) and given back

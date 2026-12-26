@@ -2387,6 +2387,9 @@ pub const EN: &[(&str, &str)] = &[
     ("Daha yuvarlak Başlat logosu", "Rounder Start logo"),
     ("Başlat düğmesindeki logonun dış köşeleri belirgin biçimde yuvarlatılır.", "The outer corners of the Start button's logo are clearly rounded."),
     ("Prize takılı", "Plugged in"),
+    ("Ağ hızını göster", "Show the network speed"),
+    ("Ağ simgesinin yanında indirme ve yükleme hızını yazar. Dock ekranın yan kenarındayken hız simgenin ipucunda görünür.", "Shows the download and upload speed beside the network symbol. With the Dock at the side of the screen, the speed is in the symbol's tooltip."),
+    ("İndirme {down}, yükleme {up}", "Download {down}, upload {up}"),
     // (written in English in both places, the Turkish is the maintainer's to give)
     ("Pil dolu bir blok olarak", "Battery as a filled block"),
     ("Pil düğmesi, doluluğu kadar dolan yuvarlak bir bloktur: içinde sayı, şarj olurken bir şimşek, bitmek üzereyken bir ünlem, pil tasarrufunda bir yaprak. Yalnızca pili olan bilgisayarlarda.", "The battery button is a rounded block filled as far as the level, with the number in it and a bolt while charging, an exclamation mark when it is nearly empty, a leaf with battery saver. Only on computers with a battery."),
