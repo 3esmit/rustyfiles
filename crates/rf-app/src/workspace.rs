@@ -5451,7 +5451,7 @@ impl Workspace {
                     // (a pane the user has moved on since stays where it is)
                     if *v.location() == Location::Home {
                         log::info!("{letter}: stayed; a pane returns to it");
-                        v.navigate(to, cx);
+                        v.replace_location(to, cx);
                     }
                 });
             }
