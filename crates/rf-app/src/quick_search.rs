@@ -885,6 +885,27 @@ pub(crate) fn score_folded(n: &str, q: &str, initials: bool) -> Option<i32> {
     None
 }
 
+/// [`score`] for a file's name: a query of several words that is nowhere in the name as it was typed also finds the names that hold
+/// every one of its words, in any order. "26h2 .iso" found nothing beside "Windows11 26H2.iso", as the space was looked for too.
+/// Such a name stays below every other match.
+pub(crate) fn file_score(name: &str, q: &str) -> Option<i32> {
+    score(name, q).or_else(|| {
+        let n = fold(name);
+        let mut words = q.split_whitespace();
+        (q.contains(char::is_whitespace) && words.all(|w| n.contains(w))).then(|| 100 + (40 - n.chars().count() as i32).max(0) / 2)
+    })
+}
+
+/// What the file index is asked for: it looks for one text, so of several words it gets the longest and [`file_score`] picks from
+/// what comes back. A pattern goes to it as it is, and so do `ext:` words.
+fn index_query(query: &str) -> &str {
+    let query = query.trim();
+    if query.contains(['*', '?']) || rf_core::namefilter::has_ext_word(query) {
+        return query;
+    }
+    query.split_whitespace().rev().max_by_key(|w| w.chars().count()).unwrap_or(query)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Target {
@@ -1254,7 +1275,7 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
         if !seen.insert(p.clone()) {
             return;
         }
-        let s = if glob { Some(500) } else { score(&file_name(&p), &q) };
+        let s = if glob { Some(500) } else { file_score(&file_name(&p), &q) };
         if let Some(s) = s {
             // a shallower path is likelier what is meant
             let depth = p.components().count() as i32;
@@ -1272,9 +1293,9 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
         }
         // the best names first, whatever their place in the index (a common fragment matches
         // tens of thousands of files)
-        let rank = |name: &str| if glob { Some(500) } else { score(name, &q) };
+        let rank = |name: &str| if glob { Some(500) } else { file_score(name, &q) };
         let hidden = INCLUDE_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
-        if let Some(found) = rf_win::indexer::search_ranked(query.trim(), &root, hidden, MAX_FILE_RESULT_LIMIT, &rank) {
+        if let Some(found) = rf_win::indexer::search_ranked(index_query(query), &root, hidden, MAX_FILE_RESULT_LIMIT, &rank) {
             for (_, p) in found {
                 add(p, &mut hits);
             }
@@ -1310,7 +1331,7 @@ fn matching_history<'a>(used: &'a HashMap<String, Use>, query: &str) -> impl Ite
     used.values().filter_map(move |u| match &u.target {
         Target::Path { path, .. } => {
             let name = file_name(path);
-            glob.as_ref().map_or_else(|| score(&name, &q).is_some(), |matches| matches(&name)).then_some(path)
+            glob.as_ref().map_or_else(|| file_score(&name, &q).is_some(), |matches| matches(&name)).then_some(path)
         }
         _ => None,
     })
@@ -2677,7 +2698,7 @@ mod tests {
     }
 
     // (not `super::*`: gpui's own `test` attribute would come with it)
-    use super::{Bookmark, Section, Target, WebSearch, app_score, direct_web_url, drag_path, fold, parse_bookmarks, recycle_bin_item, score, score_with, search, web_url};
+    use super::{Bookmark, Section, Target, WebSearch, app_score, direct_web_url, drag_path, file_score, fold, index_query, parse_bookmarks, recycle_bin_item, score, score_with, search, web_url};
 
     #[test]
     fn the_saved_list_of_apps_comes_back_as_it_was_and_a_broken_or_empty_one_is_no_list() {
@@ -2748,6 +2769,21 @@ mod tests {
         assert!(score("Notepad", "note pad").is_some());
         // the match must start at a word of the name
         assert_eq!(score("PhoneNotes", "one note"), None);
+        // a file is found by its words too, wherever they are in the name, below what holds the text as it was typed
+        assert_eq!(score("Windows11 26H2.iso", "26h2 .iso"), None);
+        let words = file_score("Windows11 26H2.iso", "26h2 .iso").unwrap();
+        assert!(file_score("Windows11 26H2.iso", "iso windows").is_some());
+        assert!(file_score("Şarkı listesi 2026.txt", &fold("2026 şarkı")).is_some());
+        assert_eq!(file_score("Windows11 26H2.iso", "26h2 .zip"), None);
+        assert_eq!(file_score("Windows11 26H2.iso", "zip"), None);
+        assert!(words < file_score("one note.txt", "one note").unwrap());
+        assert!(words < score("OneNote", "one note").unwrap());
+        // the index is asked for the longest word; one word, a pattern and `ext:` go to it as they were typed
+        assert_eq!(index_query(" 26h2 .iso "), "26h2");
+        assert_eq!(index_query("a windows b"), "windows");
+        assert_eq!(index_query("report"), "report");
+        assert_eq!(index_query("26h2 *.iso"), "26h2 *.iso");
+        assert_eq!(index_query("ext:pdf my report"), "ext:pdf my report");
     }
 
     #[test]
