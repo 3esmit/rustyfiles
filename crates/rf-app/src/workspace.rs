@@ -1211,7 +1211,9 @@ pub(crate) fn save_closed_placement(id: WindowId, cx: &mut App) {
 /// and bring that window up; with no window left, open a new one.
 /// Asks for the name a pinned folder has in the sidebar (issue 3382: Rename there renames the folder itself). Empty: the folder's own.
 fn name_pin(path: PathBuf, window: &mut Window, cx: &mut Context<Workspace>) {
-    let own = rf_core::history::pin_name(&path);
+    // Compare against the shown default name (localized when Windows has one), not the on-disk folder name,
+    // so a localized system folder like "Pobrane" can be renamed to "Downloads" (issue 6140).
+    let own = crate::places::pin_default_name(&path);
     let now = cx.global::<crate::settings::Settings>().pinned_names.iter().find(|(p, _)| *p == path).map(|(_, n)| n.clone());
     crate::prompt::show(
         t!("Kenar çubuğundaki adı"),
@@ -1219,9 +1221,9 @@ fn name_pin(path: PathBuf, window: &mut Window, cx: &mut Context<Workspace>) {
         Some((now.unwrap_or_else(|| own.clone()), own.clone())),
         vec![
             crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, move |text, _, cx| {
-                // (the folder's own name typed again is no name of its own: the pin goes on following the folder's)
-                let name = text.filter(|n| n.trim() != own).unwrap_or_default();
-                let next = crate::places::with_pin_name(&cx.global::<crate::settings::Settings>().pinned_names, &path, &name);
+                // (the folder's shown default name typed again is no name of its own: the pin goes on following it)
+                let name = text.as_deref().map(|n| crate::places::typed_pin_name(n, &own)).unwrap_or_default();
+                let next = crate::places::with_pin_name(&cx.global::<crate::settings::Settings>().pinned_names, &path, name);
                 crate::settings::update(cx, move |s| s.pinned_names = next);
                 Ok(())
             }),
