@@ -1637,6 +1637,8 @@ pub mod fileinfo {
             created_ms: ms(meta.created()),
             modified_ms: ms(meta.modified()),
             accessed_ms: ms(meta.accessed()),
+            // (Properties reads the program from here, as on Windows; a folder has none)
+            opens_with: if is_dir { None } else { opens_with(path) },
             ..Default::default()
         })
     }
@@ -1653,7 +1655,8 @@ pub mod fileinfo {
         }
     }
     pub fn size_on_disk(_path: &Path) -> Option<u64> { None }
-    pub fn opens_with(_path: &Path) -> Option<String> { None }
+    /// The program a double-click opens `path` with, by name (the desktop's default for its type).
+    pub fn opens_with(path: &Path) -> Option<String> { crate::openwith::default_app_name(path) }
     pub fn type_name(_path: &Path) -> Option<String> { None }
     pub fn zone_blocked(_path: &Path) -> bool { false }
     pub fn streams(_path: &Path) -> Vec<(String, u64)> { Vec::new() }

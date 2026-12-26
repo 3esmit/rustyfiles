@@ -37,6 +37,17 @@ pub fn handlers(ext: &str) -> Vec<App> {
         .collect()
 }
 
+/// The name of the program that opens `path` when it is double-clicked: the first of the programs offered for its
+/// extension (the desktop's default). `None` for a file with no extension or no program (Properties shows "Not selected").
+pub fn default_app_name(path: &Path) -> Option<String> {
+    default_app_in(path, &Dirs::from_env())
+}
+
+fn default_app_in(path: &Path, dirs: &Dirs) -> Option<String> {
+    let ext = path.extension()?.to_str()?;
+    apps_for(ext, dirs).into_iter().next().map(|e| e.name)
+}
+
 /// "Choose another app": every program that opens files and is shown in the desktop's app list, by name, but the ones
 /// `handlers(ext)` offers already. Linux has no chooser of its own to hand this to (the portal's needs a window of the
 /// desktop's toolkit to sit on), so the menu lists them.
@@ -622,6 +633,28 @@ mod tests {
         assert!(apps_for(".unknown", &dirs).is_empty());
         // (F4's text editor is plain text's first program: here the one the user added)
         assert_eq!(text_editor_in(&dirs).map(|e| e.name).as_deref(), Some("Pad"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_default_app_of_a_path_is_the_first_one_offered_for_its_extension() {
+        let root = scratch("default-app");
+        let (cfg, data) = (root.join("config"), root.join("data"));
+        let apps = data.join("applications");
+        std::fs::create_dir_all(data.join("mime")).unwrap();
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(data.join("mime/globs2"), "50:text/plain:*.txt\n").unwrap();
+        for (id, name) in [("a.desktop", "Alpha"), ("b.desktop", "Beta")] {
+            std::fs::write(apps.join(id), format!("[Desktop Entry]\nType=Application\nName={name}\nExec={id} %f\n")).unwrap();
+        }
+        std::fs::write(apps.join("mimeinfo.cache"), "[MIME Cache]\ntext/plain=a.desktop;b.desktop;\n").unwrap();
+        let dirs = Dirs { config: vec![cfg.clone()], data: vec![data] };
+        assert_eq!(default_app_in(Path::new("/x/note.txt"), &dirs).as_deref(), Some("Alpha"));
+        std::fs::write(cfg.join("mimeapps.list"), "[Default Applications]\ntext/plain=b.desktop\n").unwrap();
+        assert_eq!(default_app_in(Path::new("/x/NOTE.TXT"), &dirs).as_deref(), Some("Beta"));
+        assert_eq!(default_app_in(Path::new("/x/noext"), &dirs), None);
+        assert_eq!(default_app_in(Path::new("/x/file.unknown"), &dirs), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
