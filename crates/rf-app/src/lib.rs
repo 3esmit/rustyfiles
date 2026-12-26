@@ -1468,6 +1468,7 @@ pub fn main() {
     }
     // `--release-taskbar-autohide`: started by the beside-guard after the Dock dies (issue 4697), puts the user's own
     // taskbar auto-hide value back and exits before the single-instance wait or any window is opened.
+    #[cfg(windows)]
     if std::env::args().nth(1).as_deref() == Some(rf_win::taskbar_autohide::RELEASE_ARG) {
         if let Some(dir) = settings::app_dir() {
             rf_win::taskbar_autohide::release(&dir);
