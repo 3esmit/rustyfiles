@@ -4809,6 +4809,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         )),
         (ag(AppearanceGroup::Window), card(
             p,
+            L::Layers,
+            t!("Sekme değiştirirken de geçiş oynat"),
+            Some(t!("Kapalıyken klasör geçişleri yalnızca klasör değiştirirken oynar, açık sekmeler arasında geçerken oynamaz.")),
+            sw("folder-animations-on-tabs", p, s.folder_animations_on_tabs, |s, v| s.folder_animations_on_tabs = v),
+        )),
+        (ag(AppearanceGroup::Window), card(
+            p,
             L::Folder,
             t!("Windows Dosya Gezgini gibi görünsün"),
             None,

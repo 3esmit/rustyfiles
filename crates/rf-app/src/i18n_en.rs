@@ -4005,6 +4005,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Windows'ta {ext} dosyaları için bir önizleme işleyicisi kaydı var ama içi boş. Bu dosyaları önizleyen programı onarmak veya yeniden yüklemek genellikle sorunu çözer.", "Windows has a preview handler entry for {ext} files, but it is empty. Repairing or reinstalling the program that previews these files usually fixes it."),
     ("Windows'ta {ext} dosyaları için bir önizleme işleyicisi kaydı var ama yüklü olmayan bir işleyiciyi gösteriyor. Bu dosyaları önizleyen programı onarmak veya yeniden yüklemek genellikle sorunu çözer.", "Windows has a preview handler entry for {ext} files, but it points to a handler that isn't installed. Repairing or reinstalling the program that previews these files usually fixes it."),
     ("Klasör geçişleri", "Folder transitions"),
+    ("Sekme değiştirirken de geçiş oynat", "Play the transition when switching tabs too"),
+    ("Kapalıyken klasör geçişleri yalnızca klasör değiştirirken oynar, açık sekmeler arasında geçerken oynamaz.", "When off, folder transitions play only when you change folders, not when you switch between open tabs."),
     ("Klasörler ve sekmeler arasında geçerken WinUI benzeri kısa kayma ve belirme animasyonu. Hiçbir işi geciktirmez.", "Brief WinUI-style slide and fade transitions when navigating folders or switching tabs. Never delays any work."),
     ("Otomatik (WinUI)", "Auto (WinUI)"),
     ("Alttan üste", "Bottom to top"),

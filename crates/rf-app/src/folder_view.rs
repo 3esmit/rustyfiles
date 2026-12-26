@@ -3020,6 +3020,10 @@ impl FolderView {
 
     /// Plays a brief WinUI-style content transition when switching to an already-loaded tab.
     pub fn play_tab_entrance(&mut self, cx: &mut Context<Self>) {
+        if !cx.global::<crate::settings::Settings>().folder_animations_on_tabs {
+            self.nav_anim = None;
+            return;
+        }
         let Some(kind) = crate::nav_anim::NavTransition::BottomToTop.apply_pref(crate::settings::folder_animations()) else {
             self.nav_anim = None;
             return;

@@ -1675,6 +1675,8 @@ pub struct Settings {
     pub selection_fade_ms: u16,
     /// Brief WinUI-style slide and fade transitions when navigating folders or switching tabs (off by default).
     pub folder_animations: FolderAnimPref,
+    /// Those transitions also play on a switch to a tab that is already open (on, as it always was; issue 6109).
+    pub folder_animations_on_tabs: bool,
     /// Extend the Windows File Explorer look to the navigation, toolbar, and file-list appearance.
     pub windows_file_explorer_theme: bool,
     pub menu_material: MenuMaterial,
@@ -3025,6 +3027,7 @@ impl Default for Settings {
             animations: AnimPref::System,
             selection_fade_ms: default_selection_fade_ms(),
             folder_animations: FolderAnimPref::Off,
+            folder_animations_on_tabs: true,
             windows_file_explorer_theme: false,
             menu_material: MenuMaterial::default(),
             compact_window: false,
