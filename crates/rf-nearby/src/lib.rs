@@ -39,6 +39,10 @@ const MAX_WAITING_OFFERS: usize = 4;
 /// Pairings other devices started that wait for the user at once (anyone on the network can ask; reported privately).
 const MAX_WAITING_PAIRINGS: usize = 4;
 
+/// How many devices of the network are kept at most: anyone on it can announce as many as they like (reported privately). A trusted
+/// device is always taken.
+const MAX_PEERS: usize = 256;
+
 /// What the app tells the crate once, at start.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -639,11 +643,17 @@ impl Inner {
     }
 
     pub(crate) fn track(&self, tid: u64, conn: quinn::Connection) {
-        self.conns.lock().unwrap_or_else(|e| e.into_inner()).insert(tid, conn);
+        self.conns.lock().unwrap_or_else(|e| e.into_inner()).insert(tid, conn.clone());
+        // (cancelled while it was still connecting: there was no connection to close then)
+        if self.was_cancelled(tid) {
+            conn.close(3u32.into(), b"cancelled");
+        }
     }
 
+    /// The end of a transfer, once its result was made ([`Self::was_cancelled`] is asked for that).
     pub(crate) fn forget_transfer(&self, tid: u64) {
         self.conns.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
+        self.cancelled.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
     }
 
     pub(crate) fn was_cancelled(&self, tid: u64) -> bool {
@@ -661,7 +671,14 @@ impl Inner {
         if seen.id == self.me.id || seen.proto != proto::PROTOCOL {
             return;
         }
-        self.peers.lock().unwrap_or_else(|e| e.into_inner()).insert(seen.id.clone(), seen);
+        let trusted = self.trust.lock().unwrap_or_else(|e| e.into_inner()).is_trusted_id(&seen.id);
+        {
+            let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            if !trusted && peers.len() >= MAX_PEERS && !peers.contains_key(&seen.id) {
+                return;
+            }
+            peers.insert(seen.id.clone(), seen);
+        }
         self.notify_peers();
     }
 

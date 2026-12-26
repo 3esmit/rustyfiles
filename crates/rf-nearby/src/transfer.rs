@@ -13,6 +13,9 @@ use crate::{EstimateSource, Inner, Offer, SpeedResult, TransferResult, Visibilit
 
 /// Files sent at once, each on its own stream.
 const PARALLEL: usize = 4;
+/// How many files are taken in at once, whatever the other side opens: each holds a thread and what the disk has not taken yet (many
+/// small files to a slow disk held all of them in memory; reported privately).
+const RECEIVING: usize = 16;
 const CHUNK: usize = 1 << 20;
 /// What the sender reads and the receiver writes at a time.
 const BLOCK: usize = 4 << 20;
@@ -109,8 +112,9 @@ pub async fn connect(inner: &Inner, addrs: &[SocketAddr], peer_id: &str) -> anyh
 
 pub async fn send(inner: Arc<Inner>, tid: u64, addrs: Vec<SocketAddr>, peer_id: String, paths: Vec<PathBuf>) -> TransferResult {
     let r = send_inner(&inner, tid, &addrs, &peer_id, paths).await;
+    let result = result_of(&inner, tid, r.map(|_| Vec::new()));
     inner.forget_transfer(tid);
-    result_of(&inner, tid, r.map(|_| Vec::new()))
+    result
 }
 
 async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id: &str, paths: Vec<PathBuf>) -> anyhow::Result<()> {
@@ -282,10 +286,11 @@ pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming, before_hello
             let tid = inner.next_id();
             inner.track(tid, conn.clone());
             let r = receive(&inner, tid, &conn, &mut ctl_send, &mut ctl_recv, &hello, &fp, items).await;
-            inner.forget_transfer(tid);
             let declined = matches!(&r, Err(e) if e.downcast_ref::<Declined>().is_some());
-            if !declined {
-                inner.listener.finished(tid, result_of(&inner, tid, r));
+            let result = (!declined).then(|| result_of(&inner, tid, r));
+            inner.forget_transfer(tid);
+            if let Some(result) = result {
+                inner.listener.finished(tid, result);
             }
             Ok(())
         }
@@ -383,6 +388,11 @@ async fn receive(
     let targets = targets(&dest, &items);
     // everything is written at its staging path and takes its real name only once the whole transfer checks out
     let stages: Vec<PathBuf> = targets.iter().map(|t| staging(&dest, t)).collect();
+    // (what an earlier attempt left there is a file or a folder of ours; a link in its place would be written through)
+    for t in &targets {
+        let top = staging(&dest, &top_of(&dest, t));
+        anyhow::ensure!(!std::fs::symlink_metadata(&top).is_ok_and(|m| m.is_symlink()), "{} is a link", top.display());
+    }
     let resume: Vec<u64> = items
         .iter()
         .zip(&stages)
@@ -397,13 +407,19 @@ async fn receive(
     let stages = Arc::new(stages);
     let sizes: Arc<Vec<u64>> = Arc::new(items.iter().map(|i| i.size).collect());
     let resume = Arc::new(resume);
+    let is_file: Arc<Vec<bool>> = Arc::new(items.iter().map(|i| i.is_file()).collect());
+    let room = Arc::new(tokio::sync::Semaphore::new(RECEIVING));
     let mut tasks = Vec::new();
     for _ in 0..files {
+        let place = room.clone().acquire_owned().await?;
         let mut stream = conn.accept_uni().await?;
+        let is_file = is_file.clone();
         let (stages, sizes, resume, done) = (stages.clone(), sizes.clone(), resume.clone(), done.clone());
         tasks.push(tokio::spawn(async move {
+            let _place = place;
             let header: FileHeader = proto::read_frame(&mut stream).await?;
             let index = header.index as usize;
+            anyhow::ensure!(is_file.get(index) == Some(&true), "item {index} is no file");
             let stage = stages.get(index).ok_or_else(|| anyhow!("no item {index}"))?;
             // (a stream may start no later than what this side said it already has: a later start made the file that long
             // without its bytes being sent, and the sender can hash zeros as easily as anything; reported privately)
