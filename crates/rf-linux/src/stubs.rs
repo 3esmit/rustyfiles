@@ -1804,19 +1804,8 @@ pub mod convert {
 }
 
 pub mod convert_audio {
-    use std::path::{Path, PathBuf};
-    use rf_convert::{AudioFormat, AudioOptions};
-
-    pub fn convert_file(
-        _source: &Path,
-        _format: AudioFormat,
-        _options: &AudioOptions,
-        _on_dest: &dyn Fn(&Path),
-        _progress: &mut dyn FnMut(f32),
-        _cancel: &dyn Fn() -> bool,
-    ) -> anyhow::Result<Option<PathBuf>> {
-        anyhow::bail!("audio conversion is not implemented on Linux yet")
-    }
+    // The conversion itself is ffmpeg's (ffmpeg_audio.rs).
+    pub use crate::ffmpeg_audio::convert_file;
 }
 
 pub mod convert_video {
