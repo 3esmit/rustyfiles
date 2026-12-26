@@ -1,0 +1,424 @@
+//! Finds the shell extension that keeps a right-click menu waiting, and leaves that one out.
+//!
+//! WHY (issue 6238): Windows asks every installed menu extension one after another inside ONE call (`GetUIObjectOf` and
+//! `QueryContextMenu`). When one of them never answers, the call never returns: the commands of all the others were missing too, the
+//! classic menu did not open at all, and the log only said that the menu thread was busy. The reporter found theirs by switching
+//! extensions off one at a time (Adobe Acrobat's `ContextMenuShim64.dll`).
+//!
+//! So a menu that is still being built after [`SLOW`] has its extensions asked one by one, each on a thread of its own. The one that
+//! does not answer within [`ANSWER`] is named in the log and left out of the menus from then on, until it answers after all or
+//! rustyfiles is started again (nothing is kept on disk: a slow disk once must not hide a program's commands for good). Leaving one
+//! out takes no setting of Windows and touches no other program: a thread of ours that builds menus registers a class object of its
+//! own for that extension (`CoRegisterClassObject`), COM gives the shell that one, it makes nothing, and the shell goes on with the
+//! next extension.
+//!
+//! Windows' own extensions are not asked, and nothing is left out when Windows' own does not answer either: then it is not one
+//! extension that hangs.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use windows::Win32::Foundation::CLASS_E_CLASSNOTAVAILABLE;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoRegisterClassObject, CoRevokeClassObject, IClassFactory, IClassFactory_Impl, REGCLS_MULTIPLEUSE};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::UI::Shell::{CMF_NORMAL, IContextMenu, IShellExtInit};
+use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu};
+use windows::core::{BOOL, GUID, IUnknown, Interface, Ref, implement};
+
+use crate::ctxmenu::ShellTarget;
+
+/// A menu still being built after this long has its extensions asked one by one.
+const SLOW: Duration = Duration::from_secs(2);
+/// An extension asked alone that has not answered after this long is left out.
+const ANSWER: Duration = Duration::from_secs(4);
+/// The extensions are not asked again sooner than this after the last time.
+const AGAIN: Duration = Duration::from_secs(60);
+/// "Copy as path", Windows' own: asked first, to tell one hanging extension from a shell that answers nobody.
+const WINDOWS_OWN: GUID = GUID::from_u128(0xf3d06e7c_1e45_4a26_847e_f9fcdee59be0);
+
+/// One menu extension, as the registry has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Extension {
+    clsid: GUID,
+    /// What it is registered as ("Adobe.Acrobat.ContextMenu"), for the log.
+    name: String,
+    dll: String,
+}
+
+/// The extensions left out of the menus now.
+static LEFT_OUT: Mutex<Vec<GUID>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// The class objects this thread registered in place of the ones left out: (extension, COM's cookie).
+    static STAND_INS: std::cell::RefCell<Vec<(GUID, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Stands in for an extension that is left out: it makes no object.
+#[implement(IClassFactory)]
+struct Nothing;
+
+impl IClassFactory_Impl for Nothing_Impl {
+    fn CreateInstance(&self, _outer: Ref<'_, IUnknown>, _iid: *const GUID, object: *mut *mut core::ffi::c_void) -> windows::core::Result<()> {
+        #[cfg(test)]
+        tests::hang_if_asked();
+        if !object.is_null() {
+            unsafe { *object = std::ptr::null_mut() };
+        }
+        Err(CLASS_E_CLASSNOTAVAILABLE.into())
+    }
+
+    fn LockServer(&self, _lock: BOOL) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+fn stand_in(clsid: &GUID) -> windows::core::Result<u32> {
+    let factory: IClassFactory = Nothing.into();
+    unsafe { CoRegisterClassObject(clsid, &factory, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE) }
+}
+
+/// Brings this thread's stand-ins in line with [`LEFT_OUT`]. A class object counts on the thread that registered it only, so every
+/// thread that builds a menu does this first.
+fn leave_out() {
+    let wanted = LEFT_OUT.lock().clone();
+    STAND_INS.with(|s| {
+        let mut s = s.borrow_mut();
+        s.retain(|(clsid, cookie)| {
+            let keep = wanted.contains(clsid);
+            if !keep {
+                let _ = unsafe { CoRevokeClassObject(*cookie) };
+            }
+            keep
+        });
+        for clsid in wanted {
+            if !s.iter().any(|(c, _)| *c == clsid) {
+                match stand_in(&clsid) {
+                    Ok(cookie) => s.push((clsid, cookie)),
+                    Err(e) => log::warn!("menus: {{{clsid:?}}} cannot be left out: {e}"),
+                }
+            }
+        }
+    });
+}
+
+enum Say {
+    Begin(u64, ShellTarget),
+    End(u64),
+}
+
+/// A menu being built; dropped when Windows has answered.
+pub struct Watch(u64);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = watcher().send(Say::End(self.0));
+    }
+}
+
+/// Call on the thread that builds the menu, right before Windows is asked for it.
+pub fn watch(target: &ShellTarget) -> Watch {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    leave_out();
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let _ = watcher().send(Say::Begin(id, target.clone()));
+    Watch(id)
+}
+
+/// The one thread that times the menus.
+fn watcher() -> Sender<Say> {
+    static WATCHER: OnceLock<Sender<Say>> = OnceLock::new();
+    WATCHER
+        .get_or_init(|| {
+            let (tx, rx) = channel::<Say>();
+            let started = std::thread::Builder::new().name("rf-menu-watch".into()).spawn(move || {
+                let mut open: Vec<(u64, Instant, ShellTarget)> = Vec::new();
+                let mut last: Option<Instant> = None;
+                loop {
+                    let next = match open.first() {
+                        Some((_, since, _)) => rx.recv_timeout(SLOW.saturating_sub(since.elapsed())),
+                        None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    };
+                    match next {
+                        Ok(Say::Begin(id, target)) => open.push((id, Instant::now(), target)),
+                        Ok(Say::End(id)) => open.retain(|(i, ..)| *i != id),
+                        Err(RecvTimeoutError::Timeout) => {
+                            let (_, _, target) = open.remove(0);
+                            if last.is_none_or(|t| t.elapsed() >= AGAIN) {
+                                look_for_the_one(&target);
+                                last = Some(Instant::now());
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            });
+            if let Err(e) = started {
+                log::warn!("menus: no thread to time them: {e}");
+            }
+            tx
+        })
+        .clone()
+}
+
+/// Asks the extensions of `target`'s menu one by one and leaves out those that do not answer.
+fn look_for_the_one(target: &ShellTarget) {
+    let left_out = LEFT_OUT.lock().clone();
+    let asked: Vec<Extension> = extensions(target).into_iter().filter(|x| !left_out.contains(&x.clsid)).collect();
+    if asked.is_empty() {
+        return;
+    }
+    log::warn!("menus: Windows has been building a menu for over {} s; asking its {} extensions one by one", SLOW.as_secs(), asked.len());
+    let target = target.clone();
+    let hung = silent(&asked, ANSWER, move |clsid| ask(clsid, &target));
+    if hung.is_empty() {
+        log::warn!("menus: every extension answered when asked alone");
+    }
+}
+
+/// Those of `asked` that do not answer within `limit`. Each is left out from that moment, and back in if it answers later.
+fn silent(asked: &[Extension], limit: Duration, ask: impl Fn(&GUID) + Send + Sync + 'static) -> Vec<Extension> {
+    let ask = Arc::new(ask);
+    let answers = |clsid: GUID, late: Arc<AtomicBool>, name: String| {
+        let (tx, rx) = channel();
+        let ask = ask.clone();
+        let started = std::thread::Builder::new().name("rf-menu-ask".into()).spawn(move || {
+            ask(&clsid);
+            let _ = tx.send(());
+            if late.load(Ordering::SeqCst) {
+                LEFT_OUT.lock().retain(|c| *c != clsid);
+                log::warn!("menus: {name} answered after all and is back in the menus");
+            }
+        });
+        // (no thread to ask on: not the extension's fault)
+        started.is_err() || rx.recv_timeout(limit).is_ok()
+    };
+    if !answers(WINDOWS_OWN, Arc::default(), String::new()) {
+        log::warn!("menus: Windows' own extension does not answer either; none is left out");
+        return Vec::new();
+    }
+    let mut hung = Vec::new();
+    for x in asked {
+        let late = Arc::new(AtomicBool::new(false));
+        if answers(x.clsid, late.clone(), x.name.clone()) {
+            continue;
+        }
+        log::warn!("menus: {} ({}, {{{:?}}}) does not answer and is left out of the menus until rustyfiles is started again", x.name, x.dll, x.clsid);
+        LEFT_OUT.lock().push(x.clsid);
+        late.store(true, Ordering::SeqCst);
+        hung.push(x.clone());
+    }
+    hung
+}
+
+/// Does with one extension what the shell does for a menu: makes it, tells it the items, asks for its commands.
+fn ask(clsid: &GUID, target: &ShellTarget) {
+    unsafe {
+        if OleInitialize(None).is_err() {
+            return;
+        }
+        #[cfg(test)]
+        tests::stand_in_that_hangs();
+        let run = || -> anyhow::Result<()> {
+            let made: IUnknown = CoCreateInstance(clsid, None, CLSCTX_INPROC_SERVER)?;
+            if let Ok(init) = made.cast::<IShellExtInit>() {
+                match target {
+                    ShellTarget::Items(items) => init.Initialize(None, &crate::ctxmenu::data_object_for(items)?, None)?,
+                    ShellTarget::One(item) => init.Initialize(None, &crate::ctxmenu::data_object_for(std::slice::from_ref(item))?, None)?,
+                    ShellTarget::Background(dir) => init.Initialize(Some(crate::ctxmenu::parse(dir)?.0), None, None)?,
+                }
+            }
+            let menu: IContextMenu = made.cast()?;
+            let hmenu = CreatePopupMenu()?;
+            let _ = menu.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL);
+            let _ = DestroyMenu(hmenu);
+            Ok(())
+        };
+        if let Err(e) = run() {
+            log::debug!("menus: asking {{{clsid:?}}}: {e:#}");
+        }
+        // (as after every menu: a handler unloaded under its own objects ends the process, issue 605)
+        crate::extpin::pin_loaded();
+        OleUninitialize();
+    }
+}
+
+/// The registry keys under which Windows looks for the menu extensions of `target`.
+fn classes(target: &ShellTarget) -> Vec<String> {
+    let item = match target {
+        ShellTarget::Background(_) => return vec![r"Directory\Background".into()],
+        ShellTarget::Items(items) => items.first().cloned().unwrap_or_default(),
+        ShellTarget::One(item) => item.clone(),
+    };
+    let mut keys: Vec<String> = vec!["AllFilesystemObjects".into()];
+    if item.parent().is_none() {
+        keys.extend(["Drive".into(), "Folder".into()]);
+    } else if item.is_dir() {
+        keys.extend(["Directory".into(), "Folder".into()]);
+    } else {
+        keys.push("*".into());
+        if let Some(ext) = item.extension().map(|e| format!(".{}", e.to_string_lossy())) {
+            let root = windows_registry::CLASSES_ROOT;
+            if let Ok(key) = root.open(&ext) {
+                keys.extend(key.get_string("").ok().filter(|p| !p.is_empty()));
+                keys.extend(key.get_string("PerceivedType").ok().map(|t| format!(r"SystemFileAssociations\{t}")));
+            }
+            keys.push(format!(r"SystemFileAssociations\{ext}"));
+            keys.push(ext);
+        }
+    }
+    keys
+}
+
+/// A class id as the registry writes it: "{F3D06E7C-…}".
+fn class_id(s: &str) -> Option<GUID> {
+    GUID::try_from(s.trim().strip_prefix('{')?.strip_suffix('}')?).ok()
+}
+
+/// The menu extensions of `target` that are not Windows' own.
+fn extensions(target: &ShellTarget) -> Vec<Extension> {
+    let root = windows_registry::CLASSES_ROOT;
+    let windows = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
+    let mut out: Vec<Extension> = Vec::new();
+    for class in classes(target) {
+        let Ok(handlers) = root.open(format!(r"{class}\shellex\ContextMenuHandlers")) else { continue };
+        let Ok(names) = handlers.keys() else { continue };
+        for name in names {
+            // the id is the key's value, or the key's own name
+            let value = handlers.open(&name).and_then(|k| k.get_string("")).unwrap_or_default();
+            let Some(clsid) = class_id(&value).or_else(|| class_id(&name)) else { continue };
+            if out.iter().any(|x| x.clsid == clsid) {
+                continue;
+            }
+            let id = format!("{{{clsid:?}}}");
+            let Ok(dll) = root.open(format!(r"CLSID\{id}\InprocServer32")).and_then(|k| k.get_string("")) else { continue };
+            let dll = crate::localized::expand_env(dll.trim().trim_matches('"'));
+            if is_windows_own(Path::new(&dll), &windows) {
+                continue;
+            }
+            // a key that is named by its id says nothing: the class's own name
+            let name = if class_id(&name).is_some() {
+                root.open(format!(r"CLSID\{id}")).and_then(|k| k.get_string("")).ok().filter(|n| !n.trim().is_empty()).unwrap_or(name)
+            } else {
+                name
+            };
+            out.push(Extension { clsid, name: name.trim().to_string(), dll });
+        }
+    }
+    out
+}
+
+/// Whether the extension's file is one of Windows' own: in the Windows folder, or named without one.
+fn is_windows_own(dll: &Path, windows: &Path) -> bool {
+    let lower = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    dll.parent().is_none_or(|p| p.as_os_str().is_empty()) || lower(dll).starts_with(&format!("{}\\", lower(windows)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The extension that plays the hanging one in the live test.
+    static HANGS: Mutex<Option<GUID>> = Mutex::new(None);
+    thread_local! {
+        static PLAYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Registers, on this thread, a class object for [`HANGS`] that never answers in time.
+    pub(super) fn stand_in_that_hangs() {
+        let Some(clsid) = *HANGS.lock() else { return };
+        if !LEFT_OUT.lock().contains(&clsid) {
+            PLAYS.set(true);
+            stand_in(&clsid).unwrap();
+        }
+    }
+
+    pub(super) fn hang_if_asked() {
+        if PLAYS.get() {
+            std::thread::sleep(Duration::from_secs(25));
+        }
+    }
+
+    fn named(n: u128) -> Extension {
+        Extension { clsid: GUID::from_u128(n), name: format!("x{n}"), dll: String::new() }
+    }
+
+    #[test]
+    fn the_one_that_does_not_answer_is_left_out_until_it_does() {
+        let (slow, quick) = (named(0x6238_0001), named(0x6238_0002));
+        let id = slow.clsid;
+        let hung = silent(&[quick.clone(), slow.clone()], Duration::from_millis(300), move |c| {
+            if *c == id {
+                std::thread::sleep(Duration::from_millis(900));
+            }
+        });
+        assert_eq!(hung, [slow.clone()]);
+        assert!(LEFT_OUT.lock().contains(&slow.clsid) && !LEFT_OUT.lock().contains(&quick.clsid));
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!LEFT_OUT.lock().contains(&slow.clsid), "it answered late: back in");
+    }
+
+    #[test]
+    fn nothing_is_left_out_when_windows_own_does_not_answer() {
+        let one = named(0x6238_0003);
+        let hung = silent(std::slice::from_ref(&one), Duration::from_millis(100), |_| std::thread::sleep(Duration::from_millis(400)));
+        assert!(hung.is_empty() && !LEFT_OUT.lock().contains(&one.clsid));
+    }
+
+    #[test]
+    fn class_ids_and_windows_own_files() {
+        assert_eq!(class_id("{A6595CD1-BF77-430A-A452-18696685F7C7}"), Some(GUID::from_u128(0xa6595cd1_bf77_430a_a452_18696685f7c7)));
+        assert_eq!(class_id("Open With"), None);
+        assert_eq!(class_id("{A6595CD1}"), None);
+        let win = Path::new(r"C:\Windows");
+        assert!(is_windows_own(Path::new(r"c:\WINDOWS\system32\shell32.dll"), win));
+        assert!(is_windows_own(Path::new("shell32.dll"), win));
+        assert!(!is_windows_own(Path::new(r"C:\Windows Tools\menu.dll"), win));
+        assert!(!is_windows_own(Path::new(r"C:\Program Files\Adobe\ContextMenuShim64.dll"), win));
+    }
+
+    /// Live: an extension of this PC (Microsoft Defender's, whose file is not in the Windows folder) is made to hang. The first menu
+    /// stands; a few seconds later the next one comes without that extension's row and with the others.
+    #[test]
+    #[ignore = "asks this PC's shell extensions for menus, about 15 s"]
+    fn live_a_hanging_extension_does_not_take_the_others_with_it() {
+        let target = || ShellTarget::One(r"C:\Windows\Media".into());
+        let labels = |hang: bool, wait: u64| {
+            let (tx, rx) = channel();
+            crate::sta::run_menu(move |owner| {
+                if hang {
+                    stand_in_that_hangs();
+                }
+                let built = crate::ctxmenu::build(owner, &target(), false);
+                PLAYS.set(false);
+                let (id, items) = built.unwrap();
+                crate::ctxmenu::release(id);
+                let _ = tx.send(items.into_iter().filter(|i| !i.separator).map(|i| i.label).collect::<Vec<_>>());
+            });
+            rx.recv_timeout(Duration::from_secs(wait))
+        };
+        let _ = labels(false, 20).expect("a menu");
+        let all = labels(false, 20).expect("a menu");
+        let found = extensions(&target());
+        eprintln!("{found:#?}\n{all:?}");
+        let defender = GUID::from_u128(0x09a47860_11b0_4da5_afa5_26d86198a780);
+        assert!(found.iter().any(|x| x.clsid == defender), "this PC has Defender's extension");
+        *HANGS.lock() = Some(defender);
+        assert!(labels(true, 3).is_err(), "the menu with the hanging one stands");
+        let t = Instant::now();
+        while !LEFT_OUT.lock().contains(&defender) {
+            assert!(t.elapsed() < Duration::from_secs(15), "found");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        eprintln!("found after {:?}", t.elapsed());
+        let t = Instant::now();
+        let some = labels(false, 5).expect("the next menu comes");
+        eprintln!("the next menu after {:?}: {some:?}", t.elapsed());
+        let gone: Vec<_> = all.iter().filter(|l| !some.contains(l)).collect();
+        assert_eq!(gone.len(), 1, "one row less: {gone:?}");
+        assert_eq!(*LEFT_OUT.lock(), [defender], "only that one");
+    }
+}

@@ -58,7 +58,7 @@ pub struct ExtraItem {
 
 const EXTRA_BASE: u32 = 0x9000;
 
-struct Pidl(*mut ITEMIDLIST);
+pub(crate) struct Pidl(pub(crate) *mut ITEMIDLIST);
 impl Drop for Pidl {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -67,7 +67,7 @@ impl Drop for Pidl {
     }
 }
 
-fn parse(path: &Path) -> anyhow::Result<Pidl> {
+pub(crate) fn parse(path: &Path) -> anyhow::Result<Pidl> {
     let w = crate::wide::shell_name(path);
     let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
     match unsafe { SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None) } {
@@ -419,8 +419,10 @@ pub fn show_for_items(
     extended: bool,
     extra: &[ExtraItem],
 ) -> anyhow::Result<MenuOutcome> {
+    let target = ShellTarget::Items(items.to_vec());
+    let watch = crate::menuskip::watch(&target);
     let cm = menu_for_items(owner, items)?;
-    run_menu(owner, &cm, working_dir(&ShellTarget::Items(items.to_vec())).as_deref(), items, screen, extended, true, extra)
+    run_menu(owner, &cm, watch, working_dir(&target).as_deref(), items, screen, extended, true, extra)
 }
 
 /// Menu for one item (used by the sidebar).
@@ -431,9 +433,11 @@ pub fn show_for_one(
     extended: bool,
     extra: &[ExtraItem],
 ) -> anyhow::Result<MenuOutcome> {
+    let target = ShellTarget::One(item.to_path_buf());
+    let watch = crate::menuskip::watch(&target);
     let cm = menu_for_one(owner, item)?;
     // no inline rename from the sidebar
-    run_menu(owner, &cm, working_dir(&ShellTarget::One(item.to_path_buf())).as_deref(), &[item.to_path_buf()], screen, extended, false, extra)
+    run_menu(owner, &cm, watch, working_dir(&target).as_deref(), &[item.to_path_buf()], screen, extended, false, extra)
 }
 
 /// Background (empty space) menu of a folder.
@@ -444,8 +448,9 @@ pub fn show_for_background(
     extended: bool,
     extra: &[ExtraItem],
 ) -> anyhow::Result<MenuOutcome> {
+    let watch = crate::menuskip::watch(&ShellTarget::Background(dir.to_path_buf()));
     let (cm, _site) = menu_for_background(owner, dir)?;
-    run_menu(owner, &cm, Some(dir), &[], screen, extended, false, extra)
+    run_menu(owner, &cm, watch, Some(dir), &[], screen, extended, false, extra)
 }
 
 // ---------- the shell menu as data (rendered by the app's own Fluent menu) ----------
@@ -826,6 +831,7 @@ fn query_flags(can_rename: bool, extended: bool, is_win11: bool) -> u32 {
 }
 
 fn build_ex(owner: HWND, target: &ShellTarget, extended: bool, defer: bool) -> anyhow::Result<(u64, Vec<ShellItem>)> {
+    let _watch = crate::menuskip::watch(target);
     let (cm, can_rename, site) = context_menu_for(owner, target)?;
     unsafe {
         let hmenu = CreatePopupMenu()?;
@@ -1360,6 +1366,7 @@ unsafe fn bitmap_bgra(hbm: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<She
 fn run_menu(
     owner: HWND,
     cm: &IContextMenu,
+    watch: crate::menuskip::Watch,
     dir: Option<&Path>,
     items: &[PathBuf],
     (x, y): (i32, i32),
@@ -1374,6 +1381,8 @@ fn run_menu(
             let _ = DestroyMenu(hmenu);
             return Err(e.into());
         }
+        // (Windows has answered: from here the menu waits for the user)
+        drop(watch);
         insert_extras(hmenu, extra);
         // inalterm chosen as rustyfiles' terminal: Windows Terminal's own "Open in Terminal" goes, our row (named inalterm) stays
         // (user, 2026-12-23: "the old context menu should not show Terminal when inalterm is the default, inalterm instead")
