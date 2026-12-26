@@ -5,7 +5,8 @@
 //! "Changed N" chip opens it for that page alone. The other chips narrow the search's results (or, with an empty box, list every
 //! setting) to the new, the experimental and the ones that ask for administrator rights. Private and bookkeeping fields never
 //! count: the list is `settings_reset::changed_all`, the reset-all's own list, plus DirectLook's own file
-//! (`settings_reset::look_changed_on` for its two pages, issue 6082: its settings were counted nowhere here).
+//! (`settings_reset::look_changed_on` for its two pages, issue 6082: its settings were counted nowhere here) and each
+//! changed shortcut by its command (issue 6082: all of them together were one unnamed field).
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -85,6 +86,9 @@ pub(crate) struct Changed {
     /// Its value now and its default in words, where a short word says them.
     pub now: Option<String>,
     pub default: Option<String>,
+    /// The command whose shortcut this row is (issue 6082): its reset takes only that command's entry out of
+    /// `keybindings`, so the other changed shortcuts stay. `None` for a plain field row.
+    pub action: Option<String>,
 }
 
 /// Every setting that differs from its default, one row per row of a page, in the left list's order of pages.
@@ -93,6 +97,10 @@ pub(crate) fn changed(s: &Settings) -> Vec<Changed> {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut out: Vec<Changed> = Vec::new();
     for f in crate::settings_reset::changed_all(s) {
+        // (the shortcuts stand by command below, not as the one unnamed `keybindings` field)
+        if f == "keybindings" {
+            continue;
+        }
         let (key, fields) = crate::dock_page::merged_row_of(f).unwrap_or((f, vec![f]));
         if !seen.insert(key) {
             continue;
@@ -100,10 +108,37 @@ pub(crate) fn changed(s: &Settings) -> Vec<Changed> {
         let Some((sub, title)) = crate::settings_view::row_of_id(key).or_else(|| crate::settings_reset::sub_of_field(key).map(|sub| (sub, None))) else {
             continue;
         };
-        out.push(Changed { sub, title, fields, now: crate::settings_spec::value_words(key, s), default: crate::settings_spec::value_words(key, &d) });
+        out.push(Changed { sub, title, fields, now: crate::settings_spec::value_words(key, s), default: crate::settings_spec::value_words(key, &d), action: None });
     }
+    out.extend(shortcut_rows(s));
     let order = |sub: Sub| crate::settings_nav::SUBS.iter().position(|i| i.sub == sub).unwrap_or(usize::MAX);
     out.sort_by_key(|c| order(c.sub));
+    out
+}
+
+/// Each shortcut the user changed or cleared as its own row by command (issue 6082: `keybindings` is one field with no
+/// title, so four changed shortcuts counted as one unnamed change and none of them was listed). The row shows the keys
+/// now and the built in keys they replaced; a command with no built in keys shows only its keys now. A name no command
+/// has still counts, under that name, and its reset takes the entry away.
+fn shortcut_rows(s: &Settings) -> Vec<Changed> {
+    let entries = crate::command_palette::shortcut_entries();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<Changed> = Vec::new();
+    for (keys, action) in s.keybindings.pairs() {
+        let short = action.strip_prefix("rustyfiles::").unwrap_or(action);
+        if !seen.insert(short.to_string()) {
+            continue;
+        }
+        let found = entries.iter().find(|(_, _, a)| a == short);
+        out.push(Changed {
+            sub: Sub::Shortcuts,
+            title: Some(found.map(|(label, _, _)| label.to_string()).unwrap_or_else(|| short.to_string())),
+            fields: vec!["keybindings"],
+            now: Some(crate::keymap_editor::pretty(keys)),
+            default: found.and_then(|(_, built_in, _)| (!built_in.is_empty()).then(|| built_in.to_string())),
+            action: Some(short.to_string()),
+        });
+    }
     out
 }
 
@@ -131,7 +166,7 @@ pub(crate) fn changed_now(s: &Settings) -> Vec<Changed> {
 pub(crate) fn look_changed(look: &LookSettings) -> Vec<Changed> {
     [Sub::LookWindow, Sub::LookContent]
         .into_iter()
-        .flat_map(|sub| crate::settings_reset::look_changed_on(look, sub).into_iter().map(move |f| Changed { sub, title: None, fields: vec![f], now: None, default: None }))
+        .flat_map(|sub| crate::settings_reset::look_changed_on(look, sub).into_iter().map(move |f| Changed { sub, title: None, fields: vec![f], now: None, default: None, action: None }))
         .collect()
 }
 
@@ -164,6 +199,13 @@ pub(crate) fn reset_row(s: &Settings, fields: &[&'static str]) -> Option<Setting
         }
     }
     Settings::parse_lenient_pub(&toml::to_string(&table).ok()?).ok()
+}
+
+/// `s` with one command's shortcut back at its built in keys: only its entry goes, the other changed shortcuts stay.
+pub(crate) fn reset_shortcut(s: &Settings, action: &str) -> Settings {
+    let mut back = s.clone();
+    back.keybindings.remove(action);
+    back
 }
 
 /// The pages and titles a chip keeps among the settings found (`None`: the chip keeps by a mark of the row, not by a list).
@@ -269,14 +311,24 @@ pub(crate) fn view(p: &Palette, s: &Settings, look: &LookSettings, page: Option<
             let title = c.title.clone().unwrap_or_default();
             let line = match (&c.now, &c.default) {
                 (Some(now), Some(d)) => format!("{now} → {d}"),
+                (Some(now), None) => now.clone(),
                 (_, Some(d)) => format!("{} {d}", t!("varsayılan:")),
                 _ => String::new(),
             };
             let fields = c.fields.clone();
+            let action = c.action.clone();
             let reset = crate::settings_view::button(("set-changed-reset", i), p, t!("Varsayılana döndür"), move |window, cx| {
                 let was = crate::settings_risky::win_key_on(cx);
-                if let Some(back) = reset_row(cx.global::<Settings>(), &fields) {
+                let back = match &action {
+                    Some(a) => Some(reset_shortcut(cx.global::<Settings>(), a)),
+                    None => reset_row(cx.global::<Settings>(), &fields),
+                };
+                if let Some(back) = back {
                     settings::update(cx, move |s| *s = back);
+                }
+                // (a shortcut put back is bound anew at once, as its own row's reset in Settings does)
+                if action.is_some() {
+                    crate::actions::rebind(cx);
                 }
                 // (the Windows key's default is on: a reset that brings it back asks as its switch does, design 4.9)
                 crate::settings_risky::ask_if_win_key_turned_on(was, window, cx);
@@ -330,7 +382,7 @@ pub(crate) fn view(p: &Palette, s: &Settings, look: &LookSettings, page: Option<
 
 #[cfg(test)]
 mod tests {
-    use super::{Filter, changed, keeps, look_changed, reset_row};
+    use super::{Filter, changed, keeps, look_changed, reset_row, reset_shortcut};
     use crate::look::config::LookSettings;
     use crate::settings::Settings;
     use crate::settings_nav::Sub;
@@ -371,6 +423,28 @@ mod tests {
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert!(rows.iter().any(|c| c.sub == Sub::LookContent && c.fields == ["look_loop"]), "{rows:?}");
         assert!(rows.iter().any(|c| c.sub == Sub::LookWindow && c.fields == ["look_topmost"]), "{rows:?}");
+    }
+
+    /// Issue 6082: each changed shortcut stands by its command, shared keys and a cleared one included, and one
+    /// row's reset puts only that command back.
+    #[test]
+    fn changed_shortcuts_stand_by_command() {
+        let mut s = Settings::default();
+        s.keybindings.record("f8", "CloseOtherTabs");
+        s.keybindings.record("f8", "CloseAllTabs");
+        s.keybindings.record("none:DeleteItems", "DeleteItems");
+        s.keybindings.record("f9", "NoSuchCommand");
+        let rows = changed(&s);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows.iter().all(|c| c.sub == Sub::Shortcuts && c.title.is_some() && c.action.is_some()), "{rows:?}");
+        let other = rows.iter().find(|c| c.action.as_deref() == Some("CloseOtherTabs")).expect("the shared keys row");
+        assert_eq!((other.now.as_deref(), other.default.as_deref()), (Some("F8"), None), "{other:?}");
+        let cleared = rows.iter().find(|c| c.action.as_deref() == Some("DeleteItems")).expect("the cleared row");
+        assert_eq!((cleared.now.as_deref(), cleared.default.as_deref()), (Some("—"), Some("Del")), "{cleared:?}");
+        let back = reset_shortcut(&s, "CloseOtherTabs");
+        let rows = changed(&back);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows.iter().any(|c| c.action.as_deref() == Some("CloseAllTabs")), "the other command on F8 stays: {rows:?}");
     }
 
     #[test]
