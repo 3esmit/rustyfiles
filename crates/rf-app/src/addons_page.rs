@@ -1333,7 +1333,7 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                 p,
                 L::Scissors,
                 t!("Ekran alıntısını hypersnip alsın"),
-                Some(t!("Win+Shift+S, kontrol merkezindeki Ekran alıntısı düğmesi ve rustyfiles --snip, rustyfiles'ın kendi alıntısı yerine hypersnip'i açar. hypersnip açılamazsa rustyfiles'ın kendi alıntısı çalışır.")),
+                Some(t!("Kontrol merkezindeki Ekran alıntısı düğmesi, rustyfiles --snip ve rustyfiles Explorer'ın yerine çalışırken Win+Shift+S, rustyfiles'ın kendi alıntısı yerine hypersnip'i açar. Explorer çalışırken Win+Shift+S Windows'undur; hypersnip'in kendi ayarlarından başka bir kısayol seçebilirsiniz.")),
                 crate::settings_view::switch("addon-hypersnip-snip", p, snip, move |_, cx| crate::settings::update(cx, |s| s.hypersnip_snip = !snip)),
             ));
             // (the same switch as the pen button on hypersnip's toolbar: its setting "Copy as soon as a region is drawn", turned around)
@@ -1350,7 +1350,7 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                 p,
                 L::Settings,
                 t!("hypersnip'in kendi ayarları"),
-                Some(t!("hypersnip'in diğer ayarları kendi penceresindedir.")),
+                Some(t!("Kısayol tuşu, kayıt klasörü ve hypersnip'in diğer ayarları kendi penceresindedir.")),
                 button("addon-hypersnip-own-settings", p, t!("Aç"), |_, cx| {
                     if let Some(exe) = addons::program("hypersnip") {
                         start_program(exe, Some("--settings"), cx);
