@@ -524,12 +524,10 @@ pub fn newer(a: &str, b: &str) -> bool {
 /// again for the rest when it runs out ([`download`]).
 const BODY_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-fn agent() -> ureq::Agent {
-    agent_with(BODY_LIMIT)
-}
-
-fn agent_with(body_limit: std::time::Duration) -> ureq::Agent {
+/// The agent for a request to `url`. One that begins with https stays with it: a redirect to plain http is refused.
+fn agent_with(body_limit: std::time::Duration, url: &str) -> ureq::Agent {
     let mut config = ureq::Agent::config_builder()
+        .https_only(url.starts_with("https://"))
         .timeout_connect(Some(std::time::Duration::from_secs(15)))
         .timeout_recv_body(Some(body_limit))
         .http_status_as_error(false)
@@ -606,7 +604,7 @@ pub(crate) fn read_source(from: &str) -> Result<Vec<u8>, String> {
 /// and the store's theme list (1.17 MB) came out as "EOF while parsing a string".
 pub(crate) fn read_source_max(from: &str, max: u64) -> Result<Vec<u8>, String> {
     if from.starts_with("http://") || from.starts_with("https://") {
-        let resp = agent().get(from).call().map_err(|e| e.to_string())?;
+        let resp = agent_with(BODY_LIMIT, from).get(from).call().map_err(|e| e.to_string())?;
         if resp.status().as_u16() != 200 {
             return Err(format!("HTTP {}", resp.status().as_u16()));
         }
@@ -656,7 +654,7 @@ fn downloads_in(releases: &serde_json::Value) -> Option<u64> {
 
 /// One answer of GitHub's API, at most 8 MB (a page of a hundred releases with their files is about 1 MB).
 fn github_json(path: &str) -> Result<serde_json::Value, String> {
-    let resp = agent_with(std::time::Duration::from_secs(20))
+    let resp = agent_with(std::time::Duration::from_secs(20), "https://api.github.com/")
         .get(format!("https://api.github.com/{path}"))
         .header("User-Agent", concat!("rustyfiles/", env!("CARGO_PKG_VERSION")))
         .header("Accept", "application/vnd.github+json")
@@ -716,6 +714,9 @@ struct Sink<'a> {
 
 impl Sink<'_> {
     fn take(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.done + bytes.len() as u64 > DOWNLOAD_MAX {
+            return Err("the file is too large".into());
+        }
         std::io::Write::write_all(&mut self.out, bytes).map_err(|e| e.to_string())?;
         self.hash.update(bytes);
         self.done += bytes.len() as u64;
@@ -741,11 +742,19 @@ enum Got {
     Cut(String),
 }
 
+/// The most an add-on's download may write. (The list's own size of a file is only what the progress shows.)
+const DOWNLOAD_MAX: u64 = 2 << 30;
+
+/// Whether a `Content-Range` value ("bytes 100-199/200") starts at the byte `from`.
+fn starts_at(range: &str, from: u64) -> bool {
+    range.trim().strip_prefix("bytes ").and_then(|r| r.trim_start().split('-').next()?.parse::<u64>().ok()) == Some(from)
+}
+
 /// One request for `url` from the byte the sink stands at. A transfer that breaks off is not an error here: the caller asks again
 /// from where it stopped.
 fn fetch(url: &str, sink: &mut Sink, body_limit: std::time::Duration, cancelled: &dyn Fn() -> bool) -> Result<Got, String> {
     let from = sink.done;
-    let mut req = agent_with(body_limit).get(url);
+    let mut req = agent_with(body_limit, url).get(url);
     if from > 0 {
         req = req.header("Range", format!("bytes={from}-"));
     }
@@ -754,7 +763,13 @@ fn fetch(url: &str, sink: &mut Sink, body_limit: std::time::Duration, cancelled:
         Err(e) => return Ok(Got::Cut(e.to_string())),
     };
     match (resp.status().as_u16(), from) {
-        (200, 0) | (206, _) => {}
+        (200, 0) => {}
+        (206, _) if resp.headers().get("Content-Range").and_then(|v| v.to_str().ok()).is_none_or(|v| starts_at(v, from)) => {}
+        // (another part than the one asked for: all of it again)
+        (206, _) => {
+            sink.restart()?;
+            return Ok(Got::Cut("the server sent another part of the file".into()));
+        }
         (200, _) => sink.restart()?,
         (status, _) => return Err(format!("HTTP {status}")),
     }
@@ -1002,10 +1017,31 @@ mod hypersnip_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The real list and one real release file (GitHub sends that one on to another host). Needs the network.
+    #[test]
+    #[ignore = "downloads from the network"]
+    fn the_real_list_and_a_release_file_arrive() {
+        let list = super::fetch_manifest().unwrap();
+        let file = list.addons.iter().filter_map(|a| a.file()).filter(|f| f.size > 0).min_by_key(|f| f.size).unwrap();
+        let to = std::env::temp_dir().join(format!("rf-addon-live-{}.zip", std::process::id()));
+        let sha = super::download(&file.url, &to, file.size, &|_| {}, &|| false).unwrap();
+        let _ = std::fs::remove_file(&to);
+        assert!(sha.eq_ignore_ascii_case(&file.sha256), "{}", file.url);
+    }
+
+    #[test]
+    fn a_part_of_a_file_is_taken_only_where_it_was_asked_for() {
+        assert!(super::starts_at("bytes 100-199/200", 100));
+        assert!(super::starts_at("bytes 0-9/*", 0));
+        for bad in ["bytes 0-199/200", "bytes */200", "100-199/200", ""] {
+            assert!(!super::starts_at(bad, 100), "{bad}");
+        }
+    }
+
     #[test]
     fn the_addons_agent_builds_with_platform_certificates() {
         // Without ureq's platform-verifier feature this panics: Linux opened Add-ons with no response.
-        drop(super::agent_with(std::time::Duration::from_secs(1)));
+        drop(super::agent_with(std::time::Duration::from_secs(1), "https://"));
     }
 
     #[test]
