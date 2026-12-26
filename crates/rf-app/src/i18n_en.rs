@@ -384,6 +384,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Eklenti güncelleniyor:", "Updating add-on:"),
     ("Eşler aranıyor…", "Looking for peers…"),
     ("Eklentileri kendiliğinden güncelle", "Update add-ons automatically"),
+    ("Eklentiler Başlat menüsünde", "Add-ons in the Start menu"),
+    ("Kendi penceresi olan eklentilerin Başlat menüsünde bir kısayolu olur ve güncellemeden sonra yeni sürümü açar. Kapatınca rustyfiles'ın oraya koyduğu kısayollar kaldırılır; kendi yaptıkların kalır.", "Add-ons with a window of their own get a shortcut in the Start menu, and it opens the new version after an update. When you turn this off, the shortcuts rustyfiles put there are removed; the ones you made yourself stay."),
     ("Yeni sürüm çıkınca kendiliğinden kurulur; hyperdownload bir şey indiriyorsa indirme bitene kadar bekler. Kapalıyken yeni sürüm durum çubuğunda haber verilir.", "A new version is installed by itself; while hyperdownload is downloading something, it waits until the download ends. When off, the status bar tells you a new version is there."),
     ("Eklentinin yeni sürümünü kur", "Install the add-on's new version"),
     ("En altta, Ayarlar'ın üstünde durmak yerine Etiketler'in altında, listeyle birlikte kayar", "Under the tags, scrolling with the list, instead of at the bottom above Settings"),

@@ -2132,6 +2132,9 @@ pub struct Settings {
     /// A newer version of an installed add-on is installed by itself, once HyperDownload is not downloading anything (the user,
     /// 2026-12-08). Off: the status bar says it is there and one click installs it.
     pub addons_auto_update: bool,
+    /// The add-ons with a window of their own get a shortcut in the Start menu, kept on the installed version (hypertask issue 42 asks
+    /// for a way to turn it off). Off: the ones rustyfiles made there are taken out; the user's own stay.
+    pub addons_in_start: bool,
     /// Each drive in the sidebar says how much of it is used, in numbers ("238 GB / 500 GB"), under its bar. Issue 167.
     pub sidebar_drive_space: bool,
     /// Each drive in the sidebar has its capacity bar under its name (on; discussion 830 asked for a switch to hide them).
@@ -3218,6 +3221,7 @@ impl Default for Settings {
             sidebar_recycle_place: SidebarRecyclePlace::Bottom,
             recycle_pin_position: None,
             addons_auto_update: false,
+            addons_in_start: true,
             sidebar_drive_space: false,
             sidebar_drive_bars: true,
             sidebar_drive_free: false,

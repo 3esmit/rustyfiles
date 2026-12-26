@@ -201,6 +201,41 @@ fn old_root() -> Option<PathBuf> {
 /// The file in an add-on's folder that names its installed version.
 const INSTALLED: &str = "installed.json";
 
+/// The name beside the version folders that always leads to the installed one (a junction): a shortcut or a script of the user's
+/// own that points in there keeps working after an update (hypertask issue 42).
+const CURRENT: &str = "current";
+
+/// Turns [`CURRENT`] in the add-on's folder `dir` to `version`. Nothing goes wrong without it (a disk that knows no junctions).
+fn point_current(dir: &Path, version: &str) {
+    let (link, target) = (dir.join(CURRENT), dir.join(version));
+    if version.eq_ignore_ascii_case(CURRENT) || std::fs::read_link(&link).is_ok_and(|t| t == target) {
+        return;
+    }
+    #[cfg(windows)]
+    if let Err(e) = rf_win::junction::point(&link, &target) {
+        log::warn!("add-ons: {} does not lead to {version}: {e}", link.display());
+    }
+}
+
+/// [`CURRENT`] of every installed add-on. Blocking, small reads: off the interface thread. The portable copy has none: a junction
+/// holds a full path, and that folder travels.
+pub fn sync_current() {
+    if keeps_own_folder() {
+        return;
+    }
+    let Some(entries) = root().and_then(|r| std::fs::read_dir(r).ok()) else { return };
+    for id in entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()) {
+        if let (Some(i), Some(dir)) = (installed(&id), dir_of(&id)) {
+            point_current(&dir, &i.version);
+        }
+    }
+}
+
+/// The installed program of `id` by the path that stays the same: through [`CURRENT`].
+fn steady_program(id: &str) -> Option<PathBuf> {
+    Some(dir_of(id)?.join(CURRENT).join(installed(id)?.exe))
+}
+
 /// The add-ons that are programs of their own, with a window, and the name of their Start menu entry. Without one they were not
 /// found by a search in Start (Windows' or the Dock's), which reads the Start menu's shortcuts (2026-12-16). HyperDownload is not
 /// here: started on its own it has no window, its downloads show in rustyfiles.
@@ -257,16 +292,31 @@ pub fn add_desktop_link(id: &str) -> Result<(), String> {
 /// shortcuts where the user made one. Blocking (COM, a few small files): off the interface thread. A test copy and the portable
 /// copy leave the Start menu and the desktop alone.
 pub fn sync_start_entries() {
+    // (read without touching what the running copy compares its saves with; a file that cannot be read now: the entries wait)
+    if let Some(s) = crate::settings::Settings::load_readonly() {
+        sync_start_entries_with(s.addons_in_start);
+    }
+}
+
+/// [`sync_start_entries`] with the setting's value given (the switch turns it before the file is written): with `in_start` off the
+/// Start menu entries we made are taken out. The desktop's shortcuts, made only when asked for, are kept up either way.
+pub fn sync_start_entries_with(in_start: bool) {
     if keeps_own_folder() {
         return;
     }
     let start = start_menu_dir();
     for (id, name) in IN_START {
         let program = program(id);
+        let steady = steady_program(id);
         let places = [start.as_ref().map(|d| (d.join(format!("{name}.lnk")), true)), desktop_link(id).map(|l| (l, false))];
         for (link, create) in places.into_iter().flatten() {
             let existing = link.is_file().then(|| rf_win::shortcut::resolve(&link).map(|i| i.target).unwrap_or_default());
-            match start_entry_action(existing.as_deref(), program.as_deref(), create, in_our_folders) {
+            // (one that goes through `current` is right after every update: the user's own)
+            if existing.is_some() && existing == steady {
+                continue;
+            }
+            let wanted = program.as_deref().filter(|_| in_start || !create);
+            match start_entry_action(existing.as_deref(), wanted, create, in_our_folders) {
                 Some(true) => {
                     if let Some(p) = &program
                         && let Err(e) = rf_win::shortcut::create(&link, p)
@@ -909,12 +959,15 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
     }
     let now = Installed { version: info.version.clone(), exe };
     std::fs::write(dir.join(INSTALLED), serde_json::to_vec_pretty(&now).unwrap_or_default()).map_err(|e| e.to_string())?;
+    if !keeps_own_folder() {
+        point_current(&dir, &now.version);
+    }
     // the older versions (one still running keeps its files until it ends: what cannot be removed now is left)
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
-            // (the browser extension's folder is no version: it stays where the browser knows it)
-            if e.path().is_dir() && n != info.version && n != EXTENSION_DIR && !n.starts_with('.') {
+            // (the browser extension's folder is no version: it stays where the browser knows it, and so does `current`)
+            if e.path().is_dir() && n != info.version && n != EXTENSION_DIR && n != CURRENT && !n.starts_with('.') {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
@@ -1098,6 +1151,36 @@ mod tests {
                 "two add-ons would rewrite one shortcut: {name}"
             );
         }
+    }
+
+    /// hypertask issue 42: a shortcut of the user's own through `current` opens the new version after an update, and removing the
+    /// add-on's folder does not reach through the link.
+    #[cfg(windows)]
+    #[test]
+    fn current_leads_to_the_installed_version_and_goes_with_the_folder() {
+        let root = std::env::temp_dir().join(format!("rf-addons-current-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("hypertask");
+        for v in ["2.0.0", "2.1.0"] {
+            std::fs::create_dir_all(dir.join(v)).unwrap();
+            std::fs::write(dir.join(v).join("hypertask.exe"), v).unwrap();
+        }
+        let steady = dir.join(super::CURRENT).join("hypertask.exe");
+        for v in ["2.0.0", "2.1.0", "2.1.0"] {
+            super::point_current(&dir, v);
+            assert_eq!(std::fs::read_to_string(&steady).unwrap(), v);
+        }
+        // (an update removes the older version's folder; the link stays right)
+        std::fs::remove_dir_all(dir.join("2.0.0")).unwrap();
+        assert_eq!(std::fs::read_to_string(&steady).unwrap(), "2.1.0");
+        // a link out of the folder is removed as a link
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("a.txt"), "a").unwrap();
+        rf_win::junction::point(&dir.join(super::CURRENT), &outside).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!dir.exists() && outside.join("a.txt").is_file());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -2174,11 +2174,26 @@ fn auto_update_card(p: &Palette, cx: &mut App) -> AnyElement {
     )
 }
 
+/// Whether the windowed add-ons are in the Start menu. Turning it brings the shortcuts there in line at once, in the background.
+fn start_menu_card(p: &Palette, cx: &mut App) -> AnyElement {
+    let on = cx.global::<crate::settings::Settings>().addons_in_start;
+    card(
+        p,
+        L::Menu,
+        t!("Eklentiler Başlat menüsünde"),
+        Some(t!("Kendi penceresi olan eklentilerin Başlat menüsünde bir kısayolu olur ve güncellemeden sonra yeni sürümü açar. Kapatınca rustyfiles'ın oraya koyduğu kısayollar kaldırılır; kendi yaptıkların kalır.")),
+        crate::settings_view::switch("addons-in-start", p, on, move |_, cx| {
+            crate::settings::update(cx, |s| s.addons_in_start = !on);
+            cx.background_spawn(async move { addons::sync_start_entries_with(!on) }).detach();
+        }),
+    )
+}
+
 /// The store and, after it, each installed add-on's settings, each marked as its own page (design 1.10, M23).
 pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let collecting = crate::settings_view::collecting();
     // Settings' search reads every page: the installed add-ons' settings are found by name, the list from the web or not
-    let mut out = if collecting { vec![auto_update_card(p, cx)] } else { store(p, cx) };
+    let mut out = if collecting { vec![auto_update_card(p, cx), start_menu_card(p, cx)] } else { store(p, cx) };
     let manifest = state(cx).manifest.clone().and_then(Result::ok);
     for (id, sub) in PAGES {
         // (hypersnip's drawing tools are read from its own file: not for every search)
@@ -2204,6 +2219,7 @@ fn store(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             .child(div().max_w(px(640.)).text_sm().text_color(p.text_secondary).child(t!("Eklentiler rustyfiles'a ayrı programlar olarak eklenir: yalnızca siz kurunca indirilir, rustyfiles'ın listesindeki parmak iziyle (SHA-256) denetlenir ve istediğiniz zaman kaldırılır.")))
             .into_any_element(),
         auto_update_card(p, cx),
+        start_menu_card(p, cx),
     ];
     let st = state(cx);
     let manifest = match &st.manifest {

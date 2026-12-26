@@ -134,6 +134,7 @@ pub mod stdhandles;
 pub mod shell;
 pub mod shellfolder;
 pub mod sysstatus;
+pub mod junction;
 pub mod shortcut;
 pub mod internet_shortcut;
 pub mod app_icon;

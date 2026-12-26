@@ -2236,6 +2236,8 @@ pub fn main() {
                 } else {
                     hyperdownload::refresh_host_if_stale();
                 }
+                // (each add-on's `current` folder; installs from before had none)
+                addons::sync_current();
                 // (the windowed add-ons in Start, where a search finds them; installs from before had none)
                 addons::sync_start_entries();
             });
