@@ -1276,6 +1276,11 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
     let Some(dock) = host.dock(mon) else { return };
     let visible = !dock.fullscreen && !dock.tucked;
     let for_fullscreen = dock.fullscreen;
+    // (with the info level on in log-filter.txt: which window sent the dock away, issue 6110)
+    if log::log_enabled!(log::Level::Info) {
+        let seen = if for_fullscreen { rf_win::dock::fullscreen::seen_on(dock.monitor.rect) } else { String::new() };
+        log::info!("dock: {} on {}: full screen {for_fullscreen}, auto-hidden {} {seen}", if visible { "shown" } else { "hidden" }, dock.name.as_deref().unwrap_or("the main monitor"), dock.tucked);
+    }
     // (a slide left to run hides and puts back the islands itself)
     let hwnds: Vec<isize> = if leaving { Vec::new() } else { dock.placed.iter().map(|p| p.hwnd).collect() };
     let home: Vec<(isize, Rect)> = if stopped == Some(true) { island_windows(dock) } else { Vec::new() };
