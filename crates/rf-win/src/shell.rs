@@ -834,6 +834,10 @@ fn chosen_admin_terminal(chosen: &str, dir: &Path) -> Option<(String, String)> {
     let args = match name.as_str() {
         "powershell.exe" | "pwsh.exe" => vec!["-NoExit".into(), "-Command".into(), ps_go_to(&d)],
         // (always in quotes: cmd reads its line itself, and an `&` in a folder's name without a space ended the `cd` and began a command)
+        // cmd puts a variable's value in for `%NAME%` even between quotes, and a value can bring quotes of its own (`%CMDCMDLINE%`): a
+        // folder so named could run a command as administrator. There is no way to write the sign there, so such a folder opens in
+        // Windows Terminal or PowerShell (reported privately).
+        "cmd.exe" if d.contains('%') => return None,
         "cmd.exe" => return Some((chosen.to_string(), format!("/K cd /d \"{d}\""))),
         _ => terminal_dir_args(&name, &d, false),
     };
@@ -1528,6 +1532,8 @@ mod terminal_tests {
         );
         assert_eq!(super::chosen_admin_terminal("cmd.exe", dir).map(|(_, a)| a), Some(r#"/K cd /d "C:\work dir""#.into()));
         assert_eq!(super::chosen_admin_terminal("cmd", std::path::Path::new(r"C:\a&calc")).map(|(_, a)| a), Some(r#"/K cd /d "C:\a&calc""#.into()), "a name is never a command");
+        assert!(super::chosen_admin_terminal("cmd.exe", std::path::Path::new(r"C:\%CMDCMDLINE%&calc&")).is_none(), "nor is a variable in it");
+        assert!(super::chosen_admin_terminal("pwsh.exe", std::path::Path::new(r"C:\100%")).is_some());
         assert!(super::chosen_admin_terminal("", dir).is_none());
         assert!(super::chosen_admin_terminal("wt.exe", dir).is_none());
     }
