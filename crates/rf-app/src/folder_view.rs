@@ -2231,6 +2231,8 @@ pub struct FolderView {
     /// Ranks for a sort by tag or path (see `sort_ext`); empty and idle for every other key.
     sortx: sort_ext::SortxState,
     sync_ext: sync_ext::SyncExt,
+    /// The same for the folders in the columns beside the current one.
+    side_sync: HashMap<PathBuf, sync_ext::SyncExt>,
     cursor: Option<usize>,
     anchor: Option<usize>,
     /// The cursor was moved with Ctrl+arrows and no selection change has happened since: the focus outline may rest on an
@@ -2859,6 +2861,7 @@ impl FolderView {
             sel_dur: sel_duration::SelDurationState::default(),
             sortx: Default::default(),
             sync_ext: Default::default(),
+            side_sync: Default::default(),
             cursor: None,
             anchor: None,
             focus_walk: false,
@@ -3498,6 +3501,7 @@ impl FolderView {
             let v = work.await;
             let _ = this.update(cx, |t, cx| {
                 if t.column_reads.finish(&dir, generation) {
+                    t.side_sync_refresh(&dir);
                     t.column_cache.insert(dir, Arc::new(v));
                     cx.notify();
                 }
@@ -3706,6 +3710,7 @@ impl FolderView {
         if let Some(n) = &next_dir {
             self.ensure_column(n.clone(), cx);
         }
+        self.keep_side_sync(|dir| next_dir.as_deref() == Some(dir) || ancestors.iter().any(|(d, _)| d == dir));
         let key = (cur.clone().unwrap_or_default(), next_dir.clone());
         if self.col_key.as_ref() != Some(&key) {
             self.col_key = Some(key);
@@ -4354,6 +4359,10 @@ impl FolderView {
                 self.folder_size(d, cx);
             }
             cx.notify();
+        }
+        // (the folders in a column show the sync state of what is inside them)
+        if self.side_sync.keys().any(|d| touched.inside(d)) {
+            self.sync_refresh_soon(cx);
         }
         let columns = self.column_cache.len();
         self.column_cache.retain(|dir, _| touched.changed(dir).is_none());
@@ -12239,6 +12248,9 @@ impl FolderView {
         let mut side_bar = false;
         // Details and Grid get a scrollbar over the list (Columns has one list per column).
         let mut list_body = false;
+        if self.view_mode != ViewMode::Columns {
+            self.side_sync.clear();
+        }
         let body: AnyElement = if let Some(err) = &self.error {
             if self.location().cloud_address().is_some() {
                 #[cfg(windows)]
@@ -15168,6 +15180,7 @@ fn static_column(
                             .when(!on && alternating && i % 2 == 1, |d| d.bg(pal.stripe()))
                             .when(!on, |d| d.hover(|s| s.bg(hover)).text_color(pal.text_secondary))
                             .child(row_icons.render(&images, Some(&dir), e, None, cx))
+                            .children(view.update(cx, |v, cx| v.side_sync_icon(&dir, e, &pal, cx)))
                             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().when_some(name_colors.as_ref().and_then(|c| c.of(e)), |d, c| d.text_color(c)).child(crate::rtl::display_text(&shown_name(e, ext))))
                             .when(is_dir, |d| d.child(Icon::new(L::ChevronRight).size(icon::XS).text_color(pal.text_tertiary)))
                             // the press is the row's: the list's background under the columns took it as a click on nothing and
