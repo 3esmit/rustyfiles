@@ -60,6 +60,7 @@ mod names;
 mod timeconv;
 mod convert;
 mod collision;
+mod direct;
 mod edit;
 mod iso;
 mod links;
@@ -1061,6 +1062,8 @@ struct Extractor<'a> {
     links: links::Links,
     /// Members left out by the collision choice made before extraction (issue 5103).
     collision: collision::CollisionFilter,
+    /// Big files go past the file cache (see `direct`).
+    direct: bool,
 }
 
 impl<'a> Extractor<'a> {
@@ -1089,6 +1092,7 @@ impl<'a> Extractor<'a> {
             relinked: std::collections::HashMap::new(),
             links: links::Links::default(),
             collision: collision::CollisionFilter::default(),
+            direct: direct::wanted(dest),
         }
     }
 
@@ -1166,11 +1170,13 @@ impl<'a> Extractor<'a> {
         Ok(self.stats)
     }
 
+    /// `size`: the member's size as the archive states it (`u64::MAX` when unknown).
     fn file(
         &mut self,
         rel: &Path,
         display: &str,
         r: &mut dyn Read,
+        size: u64,
         mtime: Option<SystemTime>,
         order: Option<usize>,
         mode: Option<u32>,
@@ -1199,8 +1205,8 @@ impl<'a> Extractor<'a> {
         let yields_name = self.collision.file_yields_name(rel);
         let next_free = |p: &Path| if yields_name { numbered_path(p, true) } else { unique_path(p, true) };
         let mut target = next_free(&wanted);
-        let mut file = loop {
-            match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+        let mut out = loop {
+            match direct::Out::create_new(&target, size, self.direct, CHUNK) {
                 Ok(f) => break f,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     // (every free name taken: the same one again would loop for ever, a private security report)
@@ -1213,14 +1219,14 @@ impl<'a> Extractor<'a> {
                 Err(e) => return Err(e).with_context(|| crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string())),
             }
         };
-        let mode = quarantine::file(&self.mark, &file, mode);
+        let mode = quarantine::file(&self.mark, out.file(), mode);
         let over = over && target != wanted;
         if target != wanted && !over {
             self.stats.renamed += 1;
         }
         self.emit(display, true);
         let res = (|| -> Result<u64> {
-            let mut w = BufWriter::with_capacity(CHUNK, &mut file);
+            let w = &mut out;
             let mut n = 0u64;
             loop {
                 self.check_cancel()?;
@@ -1242,8 +1248,7 @@ impl<'a> Extractor<'a> {
                 }
                 self.emit(display, false);
             }
-            w.flush()?;
-            drop(w);
+            let file = out.finish().with_context(|| crate::tr::tr("Yazılamadı: {path}").replace("{path}", &target.display().to_string()))?;
             zone::put(&self.mark, &target);
             if let Some(t) = mtime {
                 timeconv::set_created(&file, t);
@@ -1252,7 +1257,6 @@ impl<'a> Extractor<'a> {
             links::set_mode(&file, mode);
             Ok(n)
         })();
-        drop(file);
         match res.and_then(|n| if over { put_over(&target, &wanted).map(|_| n) } else { Ok(n) }) {
             Ok(n) => {
                 self.written_all = self.written_all.saturating_add(n);
@@ -1781,7 +1785,8 @@ fn extract_zip(
             ex.dir(&rel, &name, Some(i), mode)
         } else {
             let mt = zip_mtime(f.last_modified());
-            ex.file(&rel, &name, &mut f, mt, Some(i), mode)
+            let size = f.size();
+            ex.file(&rel, &name, &mut f, size, mt, Some(i), mode)
         };
         if let Err(e) = r {
             // ZipCrypto's check byte lets 1 in 256 wrong passwords through: the CRC then fails.
@@ -1898,7 +1903,7 @@ fn extract_7z(
             } else if e.is_directory {
                 ex.dir(&rel, &e.name, order, mode)?;
             } else {
-                ex.file(&rel, &e.name, r, nt_mtime(e), order, mode)?;
+                ex.file(&rel, &e.name, r, e.size, nt_mtime(e), order, mode)?;
             }
             Ok(())
         };
@@ -1930,7 +1935,7 @@ fn extract_tar(
     let mut ex = Extractor::new(dest, total, Some(counter.clone()), progress, cancelled).only(Only::new(opts));
     let mut ar = tar::Archive::new(open_stream(kind, archive, counter)?);
     // small files are written by a pool while the stream keeps decoding (see parwrite)
-    let pw = parwrite::ParWriter::new(parwrite::threads());
+    let pw = parwrite::ParWriter::new(parwrite::threads(), direct::wanted(dest));
     let res = (|| -> Result<()> {
         for e in ar.entries().context(crate::tr::tr("Tar okunamadı"))? {
             let mut e = e.context(crate::tr::tr("Tar girdisi okunamadı"))?;
@@ -1968,7 +1973,7 @@ fn extract_tar(
                     ex.emit(&name, false);
                     pw.submit(dest.join(ex.unlinked(&rel, false)?), data, mt, mode)?;
                 } else {
-                    ex.file(&rel, &name, &mut e, mt, None, mode)?;
+                    ex.file(&rel, &name, &mut e, size, mt, None, mode)?;
                 }
             } else if t.is_symlink() || t.is_hard_link() {
                 let Some(rel) = sanitize(&name)? else { continue };
@@ -2005,7 +2010,7 @@ fn extract_single(
     let mut s = open_stream(kind, archive, counter)?;
     let name = single_name(archive);
     let rel = sanitize(&name)?.context(crate::tr::tr("Geçersiz dosya adı"))?;
-    ex.file(&rel, &name, &mut s, meta.modified().ok(), None, None)?;
+    ex.file(&rel, &name, &mut s, u64::MAX, meta.modified().ok(), None, None)?;
     ex.emit("", true);
     Ok(ex.stats)
 }
