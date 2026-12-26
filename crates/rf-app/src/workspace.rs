@@ -2595,7 +2595,7 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
                 .unwrap_or_else(|| crate::look::LookManager::images(cx));
             crate::properties_view::open(paths, images, cx);
         }
-        return true;
+        return RouteStep::Done(true);
     }
     if msg.trim() == rf_win::jumplist::NEW_WINDOW_ARG {
         let start = untargeted_launch_tab(cx.global::<crate::settings::Settings>());
