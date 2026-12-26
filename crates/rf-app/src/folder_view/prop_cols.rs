@@ -472,9 +472,9 @@ impl FolderView {
     /// The cells of one row: the text of each value that has arrived, nothing for the others.
     pub(super) fn props_cells(&self, ctx: &PropRowCtx, ei: u32, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
         let e = &self.entries[ei as usize];
-        // a folder has a value only in the Comment column from its note (issue 2038) and a
-        // folder link in the Link target column (issue 4784)
-        let folder_note = ctx.cols.iter().any(|(name, _)| &**name == wp::COMMENT);
+        // a folder has a value in the Comment column from its note (issue 2038), in Rating from
+        // its desktop.ini (issue 6058), and a folder link in the Link target column (issue 4784)
+        let folder_note = ctx.cols.iter().any(|(name, _)| &**name == wp::COMMENT || &**name == wp::RATING);
         let folder_link = e.link && ctx.cols.iter().any(|(name, _)| &**name == wp::LINK_TARGET);
         let path = ((!e.is_dir() || folder_note || folder_link) && !e.is_cloud_placeholder()).then(|| self.path_of(ei)).flatten();
         let guard = path.as_ref().map(|_| cache().lock());
@@ -482,10 +482,17 @@ impl FolderView {
             .iter()
             .map(|(name, width)| {
                 let text: Option<Arc<str>> = match (&path, &guard) {
-                    (Some(path), Some(g)) => g.get(path, e.size, e.modified_ms, name).map(|c| c.text.clone()).filter(|t| !t.is_empty()),
+                    (Some(path), Some(g)) => g.get(path, e.size, e.modified_ms, name).and_then(|c| {
+                        if &**name == wp::RATING {
+                            // Show Windows' 0-99 rating tiers as five star glyphs instead of a raw number (issue 6058).
+                            pc::rating_cell_stars(c).map(|s| Arc::from(pc::rating_stars_text(s)))
+                        } else {
+                            (!c.text.is_empty()).then(|| c.text.clone())
+                        }
+                    }),
                     _ => None,
                 };
-                let right = kind_of(name) == PropKind::Number;
+                let right = &**name != wp::RATING && kind_of(name) == PropKind::Number;
                 div()
                     .w(px(*width))
                     .flex_shrink_0()
@@ -537,13 +544,13 @@ impl FolderView {
             let now = Instant::now();
             // true: nothing to read for this row (a folder, an online-only file, its values are in, or it
             // ran out of time a moment ago)
-            let comment_wanted = names.iter().any(|n| &**n == wp::COMMENT);
+            let comment_wanted = names.iter().any(|n| &**n == wp::COMMENT || &**n == wp::RATING);
             let link_wanted = names.iter().any(|n| &**n == wp::LINK_TARGET);
             let done = |vi: usize| -> bool {
                 let Some(&ei) = self.visible.get(vi) else { return true };
                 let e = &self.entries[ei as usize];
-                // a folder is read only for its note and only when Explorer would honour it
-                // (issue 2038), and a folder link for its target (issue 4784)
+                // a folder is read only for its note or rating and only when Explorer would honour
+                // desktop.ini (issues 2038, 6058), and a folder link for its target (issue 4784)
                 let folder_read = (comment_wanted && e.attrs & (rf_core::attrs::READONLY | rf_core::attrs::SYSTEM) != 0)
                     || (link_wanted && e.link);
                 if e.is_cloud_placeholder() || (e.is_dir() && !folder_read) {
@@ -1153,7 +1160,7 @@ fn gather(
     for (ci, chunk) in entries.chunks(2048).enumerate() {
         let guard = cache.lock();
         for (k, e) in chunk.iter().enumerate() {
-            let folder_read = (&**name == wp::COMMENT && e.attrs & (rf_core::attrs::READONLY | rf_core::attrs::SYSTEM) != 0)
+            let folder_read = ((&**name == wp::COMMENT || &**name == wp::RATING) && e.attrs & (rf_core::attrs::READONLY | rf_core::attrs::SYSTEM) != 0)
                 || (&**name == wp::LINK_TARGET && e.link);
             if e.is_cloud_placeholder() || (e.is_dir() && !folder_read) {
                 cells.push(PropCell::empty());
