@@ -14,10 +14,13 @@ $mutex = New-Object System.Threading.Mutex($false, 'Local\rustyfiles-cargo-guard
 $locked = $false
 $code = 0
 try {
-    if (-not $mutex.WaitOne(0)) {
-        Write-Host 'cargo-guard: another cargo build is running, waiting...'
-        $mutex.WaitOne() | Out-Null
-    }
+    # (a build that was killed leaves the mutex "abandoned": the wait throws, but it is ours then)
+    try {
+        if (-not $mutex.WaitOne(0)) {
+            Write-Host 'cargo-guard: another cargo build is running, waiting...'
+            $mutex.WaitOne() | Out-Null
+        }
+    } catch [System.Threading.AbandonedMutexException] {}
     $locked = $true
     try { [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal' } catch {}
     & cargo @CargoArgs 2>&1 | ForEach-Object {
