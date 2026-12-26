@@ -1763,7 +1763,7 @@ pub(crate) mod tests {
     }
 
     /// Knob tie (issue 6082): slider groups like `Hg`, `SnowKnob` and `BlurKnob` keep their titles and setters in separate matches
-    /// over the same enum variant (`Variant => t!("title")` and `Variant => s.field = ...`), so no row call sits beside the write.
+    /// over the same enum variant (`Variant => title` and `Variant => s.field = ...`), so no row call sits beside the write.
     fn knob_ties_title(src: &str, lit: &str, field: &str) -> bool {
         let is_var_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':';
         src.match_indices(lit).any(|(i, _)| {
