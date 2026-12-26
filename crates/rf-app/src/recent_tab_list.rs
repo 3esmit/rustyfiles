@@ -52,6 +52,8 @@ pub struct RecentTabList {
     /// It has come (before: it waits, see [`Comes::Soon`]).
     pub up: bool,
     pub scroll: ScrollHandle,
+    /// The row it was scrolled to: again only when another one is in front, so the wheel can take the list elsewhere meanwhile.
+    pub scrolled_to: Option<usize>,
     /// The wait; dropped with the list, so a wait that is over too late shows nothing.
     pub _wait: Option<Task<()>>,
 }
@@ -65,6 +67,9 @@ pub struct Row {
     pub name: SharedString,
     /// The folder that holds the tab's folder, already cut to the room it has; empty for a page such as Home.
     pub place: SharedString,
+    /// The left button pressed on the row. WHY not a click: the keys are often let go before the button is, the list goes with them, and
+    /// there would be no row left for the click.
+    pub pick: Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>,
 }
 
 /// The panel's width in a window `viewport_w` wide.
@@ -83,6 +88,33 @@ pub fn place_room(panel_w: f32, name_w: f32) -> f32 {
     room - name_w.min(room * NAME_SHARE)
 }
 
+/// Hears the wheel for the list; the window draws it before the folder. WHY: while the list is up a key is held, mostly Ctrl, and a
+/// folder takes Ctrl and the wheel for the size of its items wherever the pointer is in it, before anything drawn after it hears of it.
+pub fn wheel(scroll: &ScrollHandle) -> AnyElement {
+    let scroll = scroll.clone();
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let view = window.current_view();
+            window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture || !scroll.bounds().dilate(px(PANEL_PAD + 1.)).contains(&ev.position) {
+                    return;
+                }
+                let d = ev.delta.pixel_delta(window.line_height());
+                // (with Shift held the wheel arrives as a sideways scroll)
+                let by = if d.y != px(0.) { d.y } else { d.x };
+                let y = (scroll.offset().y + by).clamp(-scroll.max_offset().y, px(0.));
+                scroll.set_offset(point(px(0.), y));
+                cx.stop_propagation();
+                cx.notify(view);
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+    .into_any_element()
+}
+
 /// The list in the middle of a window `viewport` large; `front`: the row of the tab in front.
 pub fn panel(rows: Vec<Row>, front: usize, scroll: &ScrollHandle, viewport: Size<Pixels>, p: &Palette) -> AnyElement {
     let w = width(f32::from(viewport.width));
@@ -94,6 +126,7 @@ pub fn panel(rows: Vec<Row>, front: usize, scroll: &ScrollHandle, viewport: Size
         let has_place = !row.place.is_empty();
         list = list.child(
             h_flex()
+                .id(("recent-tab", i))
                 .h(px(ROW_H))
                 .flex_shrink_0()
                 .px(px(ROW_PAD))
@@ -101,7 +134,10 @@ pub fn panel(rows: Vec<Row>, front: usize, scroll: &ScrollHandle, viewport: Size
                 .items_center()
                 .rounded(theme::RADIUS_SM)
                 .text_sm()
+                .cursor_pointer()
                 .when(sel, |d| d.bg(p.selection))
+                .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
+                .on_mouse_down(MouseButton::Left, row.pick)
                 .child(match row.picture {
                     Some(image) => img(image).size(icon::SM).flex_shrink_0().into_any_element(),
                     None if row.windows_home => crate::icons::windows_home_icon(icon::SM),

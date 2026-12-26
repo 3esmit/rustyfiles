@@ -1050,6 +1050,9 @@ pub struct Workspace {
     tab_card_serial: u64,
     /// The list of the tabs of "Next / Previous tab in recently used order", from the first press until its keys are let go.
     recent_list: Option<crate::recent_tab_list::RecentTabList>,
+    /// The last press of the mouse picked a tab in that list. The list is gone then, and the second press of a double click would land on
+    /// what lies under it in the tab picked: on Home it would open a drive or a file.
+    recent_picked: bool,
     /// Files dragged over an inactive tab: (tab, serial). Held still there, the tab opens.
     drag_hover_tab: Option<(usize, u64)>,
     /// Files are being dragged over the window: the sidebar shows its "drop here to pin" row.
@@ -1796,6 +1799,15 @@ fn walk_tabs(tabs: &mut [&mut TabUse], active: usize, forward: bool, held: bool)
         end_tab_walk(tabs);
     }
     ix
+}
+
+/// Tab `ix` was picked in the list of the tabs (issue 6087): the walk ends there, as if the presses had gone on to it, and the tabs it
+/// passed on the way stay where they were in the order.
+fn walk_to_tab(tabs: &mut [&mut TabUse], ix: usize) {
+    for (i, t) in tabs.iter_mut().enumerate() {
+        t.reached = i == ix;
+    }
+    end_tab_walk(tabs);
 }
 
 /// The keys of [`walk_tabs`] were let go (or their release will not come to this window): the tab it reached is the one used last. When
@@ -3529,6 +3541,7 @@ impl Workspace {
             tab_card_wait: None,
             tab_card_serial: 0,
             recent_list: None,
+            recent_picked: false,
             drag_hover_tab: None,
             sidebar_ext_drag: false,
             tabbar_focus: cx.focus_handle(),
@@ -4674,7 +4687,7 @@ impl Workspace {
         let ix = walk_tabs(&mut self.tab_uses(), active, forward, held);
         self.show_tab(ix, window, cx);
         // the list of the tabs in that order (issue 6087)
-        let list = |up, wait| RecentTabList { up, scroll: ScrollHandle::new(), _wait: wait };
+        let list = |up, wait| RecentTabList { up, scroll: ScrollHandle::new(), scrolled_to: None, _wait: wait };
         match comes(self.tabs.len(), held, again) {
             Comes::Never => self.recent_list = None,
             Comes::Now => self.recent_list.get_or_insert_with(|| list(true, None)).up = true,
@@ -4700,6 +4713,14 @@ impl Workspace {
         if self.recent_list.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// The row of tab `ix` was pressed in the list: that tab comes to the front and the list goes, though the keys are still held.
+    fn pick_recent_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.recent_list = None;
+        self.recent_picked = true;
+        walk_to_tab(&mut self.tab_uses(), ix);
+        self.show_tab(ix, window, cx);
     }
 
     /// The list of the tabs in last-used order, while it is up. It goes too when the tab it stands on was closed or another one was
@@ -4743,9 +4764,13 @@ impl Workspace {
                 windows_home: windows_icons && matches!(&location, Location::Home),
                 name: crate::rtl::display_text(&name).into(),
                 place: crate::rtl::display_path(&place.unwrap_or_default()).into(),
+                pick: Box::new(cx.listener(move |this, _: &MouseDownEvent, window, cx| this.pick_recent_tab(i, window, cx))),
             });
         }
-        scroll.scroll_to_item(front);
+        if let Some(l) = self.recent_list.as_mut().filter(|l| l.scrolled_to != Some(front)) {
+            l.scrolled_to = Some(front);
+            scroll.scroll_to_item(front);
+        }
         Some(panel(rows, front, &scroll, window.viewport_size(), p))
     }
 
@@ -14315,13 +14340,22 @@ impl Render for Workspace {
                 }
             }))
             // (and on any click in the window: issue 80)
-            .capture_any_mouse_down(|_, _, _| rf_win::dnd::sweep_drag_images())
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                rf_win::dnd::sweep_drag_images();
+                if this.recent_picked && ev.click_count > 1 {
+                    cx.stop_propagation();
+                } else {
+                    this.recent_picked = false;
+                }
+            }))
             // The mouse side buttons step through the history from anywhere in the window. They were heard only on the file
             // list so a press over the sidebar or the status bar did nothing (issue 3588). The list stops its own press so
             // one press there still steps once.
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _: &MouseDownEvent, window, cx| this.nav_history(window, cx, |v, cx| v.back(cx))))
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|this, _: &MouseDownEvent, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx))))
             .child(rf_ui::selection::Selection::for_window(window, cx))
+            // (before the folder: see there)
+            .children(recent_list.as_ref().and(self.recent_list.as_ref()).map(|l| crate::recent_tab_list::wheel(&l.scroll)))
             // a tab let go of outside the window goes into the window under the pointer, or into a new one (issue 305; the capture
             // phase's listeners run only for a pointer over the element, this one for a pointer outside it)
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, window, cx| this.tab_released_outside(ev, window, cx)))
@@ -15899,7 +15933,7 @@ pub(crate) fn visible_places(places: Vec<crate::places::Pinned>, hidden: &[Strin
 
 #[cfg(test)]
 mod recent_tab_tests {
-    use super::{TabUse, end_tab_walk, recent_order, use_tab, walk_tabs};
+    use super::{TabUse, end_tab_walk, recent_order, use_tab, walk_tabs, walk_to_tab};
 
     /// A window's tabs as far as their order goes, driven with what the window itself calls.
     struct Tabs {
@@ -15968,6 +16002,20 @@ mod recent_tab_tests {
         t.previous();
         t.let_go();
         assert_eq!(recent_order(&t.uses()), [3, 2, 0, 1], "only then the tab reached comes to the top");
+    }
+
+    #[test]
+    fn a_tab_picked_in_the_list_comes_before_the_one_the_walk_began_on() {
+        let mut t = Tabs::used_in(5, &[3, 1, 4, 0, 2]);
+        t.next();
+        assert_eq!(t.next(), 4, "passed on the way, with the keys still held");
+        walk_to_tab(&mut t.uses(), 3);
+        t.active = 3;
+        assert_eq!(recent_order(&t.uses()), [3, 2, 0, 4, 1]);
+        // the keys were not let go: the next press begins a walk of its own, and letting go then changes no order by itself
+        assert_eq!(t.next(), 2, "back to where the walk began");
+        t.let_go();
+        assert_eq!(recent_order(&t.uses()), [2, 3, 0, 4, 1]);
     }
 
     #[test]
