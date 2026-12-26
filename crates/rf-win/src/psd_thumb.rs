@@ -412,6 +412,17 @@ fn row_sample(row: &[u8], bytes: usize, x: usize, width: usize) -> u16 {
     if source == width {
         return if bytes == 1 { row[x] as u16 } else { be16(&row[2 * x..]) };
     }
+    // A 16-bit column can straddle two output pixels. Split its weight
+    // instead of rounding both boundaries before the profile transform.
+    if bytes == 2 && source % width != 0 {
+        let (a, b) = (x * source, (x + 1) * source);
+        let (lo, hi) = (a / width, (b - 1) / width);
+        let middle: u64 = row[(lo + 1) * 2..hi * 2].chunks_exact(2).map(|v| u64::from(be16(v))).sum();
+        let sum = u64::from(be16(&row[2 * lo..])) * ((lo + 1) * width - a) as u64
+            + middle * width as u64
+            + u64::from(be16(&row[2 * hi..])) * (b - hi * width) as u64;
+        return ((sum + source as u64 / 2) / source as u64) as u16;
+    }
     let edge = |i| (i * source + width / 2) / width;
     let (start, end) = (edge(x), edge(x + 1));
     let span = &row[start * bytes..end * bytes];
@@ -505,6 +516,16 @@ mod tests {
         assert_eq!(row_sample(&row, 1, 1, 2), 178);
         assert_eq!(row_sample(&[0, 255, 1, 1], 2, 0, 1), 256);
         assert_eq!(row_sample(&vec![255; 600_000], 2, 0, 1), 65535);
+    }
+
+    #[test]
+    fn a_shared_16_bit_column_contributes_to_both_pixels() {
+        let row = [0, 0, 255, 255, 0, 0];
+        assert_eq!(row_sample(&row, 2, 0, 2), 21845);
+        assert_eq!(row_sample(&row, 2, 1, 2), 21845);
+        let white = vec![255; 600_000];
+        assert_eq!(row_sample(&white, 2, 0, 7), 65535);
+        assert_eq!(row_sample(&white, 2, 6, 7), 65535);
     }
 
     #[test]
