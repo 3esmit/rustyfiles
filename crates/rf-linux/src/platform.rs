@@ -2667,7 +2667,8 @@ pub mod git {
     }
 
     fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
-        let mut c = git_base(root).map_err(spawn_err)?;
+        // (`git_cmd`: a switch or a stash runs the programs a repository names as its filters, and those are switched off)
+        let mut c = git_cmd(root)?;
         c.args(args);
         output(&mut c).map_err(spawn_err)
     }
