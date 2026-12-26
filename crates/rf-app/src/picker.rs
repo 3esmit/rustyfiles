@@ -531,9 +531,7 @@ fn is_usable_active_folder(path: &Path) -> bool {
 
 /// The folders the window may start in, in priority order (the first valid one wins):
 /// 1. The folder pinned for this app (`dialog_folders`).
-/// 2. When `dialog_auto_jump` is on (`active` is `Some`), the active rustyfiles folder — unless the calling app
-///    explicitly chose an initial folder (`folder_from_app == Some(true)`, or an older DLL that sent `folder` without
-///    `folder_from_app`).
+/// 2. When `dialog_auto_jump` is on (`active` is `Some`), the active rustyfiles folder (ahead of any folder set by the calling app).
 /// 3. When the app named no folder itself (`folder_from_app == Some(false)`), the folder it last finished in (`dialog_last_folders`).
 /// 4. The folder sent by the calling app (`req.folder`). Pure.
 ///
@@ -546,11 +544,8 @@ fn start_folders(pinned: Option<String>, active: Option<String>, last: Option<St
     if let Some(p) = pinned {
         out.push(StartCandidate { path: p, require_confirmed: false });
     }
-    let app_explicit = req.folder_from_app == Some(true) || (req.folder_from_app.is_none() && req.folder.is_some());
-    if !app_explicit {
-        if let Some(a) = active {
-            out.push(StartCandidate { path: a, require_confirmed: true });
-        }
+    if let Some(a) = active {
+        out.push(StartCandidate { path: a, require_confirmed: true });
     }
     if req.folder_from_app == Some(false) {
         if let Some(l) = last {
@@ -1726,10 +1721,10 @@ mod start_folder_tests {
         assert_eq!(paths(start_folders(None, None, last(), &req(Some(r"C:\Old"), None))), [r"C:\Old"], "an older DLL: as before");
     }
 
-    /// Issue 5544: auto-jump puts the active rustyfiles folder ahead of last/default folders,
-    /// while respecting per-app pins and explicit folders chosen by the calling app.
+    /// Issue 5544: auto-jump puts the active rustyfiles folder ahead of the app's own folder and last/default folders,
+    /// while still keeping per-app pinned folders first.
     #[test]
-    fn auto_jump_precedence_respects_pins_and_explicit_app_folders() {
+    fn auto_jump_precedence_overrides_app_folder_but_respects_pins() {
         let active = || Some(r"F:\ActiveTab".to_string());
         let last = || Some(r"D:\LastUsed".to_string());
         // Common case: app gave only a default folder -> active rustyfiles folder comes first
@@ -1738,16 +1733,20 @@ mod start_folder_tests {
         assert!(c[0].require_confirmed && !c[1].require_confirmed && !c[2].require_confirmed);
         // No folder from app at all -> active rustyfiles folder comes first
         assert_eq!(paths(start_folders(None, active(), last(), &req(None, Some(false)))), [r"F:\ActiveTab", r"D:\LastUsed"]);
-        // Explicit initial folder from calling app -> app's folder wins over auto-jump
-        assert_eq!(paths(start_folders(None, active(), last(), &req(Some(r"C:\Work"), Some(true)))), [r"C:\Work"]);
-        // Per-app pinned folder -> pin wins over auto-jump, with active folder as fallback
+        // Explicit initial folder from calling app (e.g. Chromium SetFolder) -> active folder wins, with app's folder as fallback
+        assert_eq!(paths(start_folders(None, active(), last(), &req(Some(r"C:\Work"), Some(true)))), [r"F:\ActiveTab", r"C:\Work"]);
+        // Per-app pinned folder -> pin still wins over auto-jump, with active folder as fallback
         assert_eq!(
             paths(start_folders(Some(r"E:\Pinned".into()), active(), last(), &req(Some(r"C:\Docs"), Some(false)))),
             [r"E:\Pinned", r"F:\ActiveTab", r"D:\LastUsed", r"C:\Docs"]
         );
-        // Older DLL without folder_from_app: jump only when no folder was provided
+        assert_eq!(
+            paths(start_folders(Some(r"E:\Pinned".into()), active(), last(), &req(Some(r"C:\Work"), Some(true)))),
+            [r"E:\Pinned", r"F:\ActiveTab", r"C:\Work"]
+        );
+        // Older DLL without folder_from_app -> active folder wins with old folder as fallback
         assert_eq!(paths(start_folders(None, active(), last(), &req(None, None))), [r"F:\ActiveTab"]);
-        assert_eq!(paths(start_folders(None, active(), last(), &req(Some(r"C:\Old"), None))), [r"C:\Old"]);
+        assert_eq!(paths(start_folders(None, active(), last(), &req(Some(r"C:\Old"), None))), [r"F:\ActiveTab", r"C:\Old"]);
     }
 
     /// Issue 5544: an inaccessible or timed-out active folder falls back cleanly instead of sticking on a dead path,
