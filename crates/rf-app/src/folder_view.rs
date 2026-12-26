@@ -3113,6 +3113,15 @@ impl FolderView {
         self.load(cx);
     }
 
+    /// Replaces the current history entry with `to` instead of pushing a new step (used when returning a pane from a
+    /// temporary Home detour after a drive stays, issue 5738).
+    pub fn replace_location(&mut self, to: Location, cx: &mut Context<Self>) {
+        self.remember_scroll();
+        self.history.replace_current(to);
+        self.filter.query.clear();
+        self.load(cx);
+    }
+
     /// Goes to a place chosen outside this list and its columns: in the sidebar, the address bar, the bookmarks or the other pane.
     /// The Columns view can start there (Settings → `column_view_start_at_folder`, issue 5478), while a folder opened in the list
     /// keeps the columns before it.
