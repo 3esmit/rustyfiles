@@ -4,6 +4,7 @@
 //! button's menu takes one out. The rules (which pins are a tile, what a drop or a take-out does to the pin file) are
 //! `rf_win::dock::startdrag`; the file keeps a folder as a name on each of its pins.
 
+use rf_ui::scrollbar::Scrollbar;
 use rf_win::dock::startdrag as rules;
 
 use super::*;
@@ -21,6 +22,7 @@ pub(super) struct OpenFolder {
     pub tile: usize,
     pub name: String,
     pub input: Option<Entity<InputState>>,
+    pub scroll: ScrollHandle,
     _sub: Option<Subscription>,
 }
 
@@ -28,6 +30,37 @@ pub(super) struct OpenFolder {
 const FOLDER_COLS: usize = 4;
 const FOLDER_PAD: f32 = 16.0;
 const FOLDER_HEAD: f32 = 44.0;
+/// Breathing room between the open folder's card and the search field or footer.
+const FOLDER_GAP: f32 = 12.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FolderLayout {
+    x: f32,
+    y: f32,
+    w: f32,
+    grid_h: f32,
+    scrollable: bool,
+}
+
+/// Places the open folder's card inside the safe band between the search field (or top header when the search field is in the dock's
+/// row) and the footer, sized to whole rows of tiles so the bottom visible row is never cut in half.
+fn folder_card_layout(view_w: f32, view_h: f32, app_count: usize, field_in_row: bool) -> FolderLayout {
+    let rows = app_count.div_ceil(FOLDER_COLS).max(1);
+    let w = FOLDER_COLS as f32 * CELL_W + 2.0 * FOLDER_PAD;
+    let (top_inset, bottom_inset) = if field_in_row {
+        (page::FOOTER_H + page::DIVIDER_H + FOLDER_GAP, FOLDER_GAP)
+    } else {
+        (page::TOP_PAD + page::SEARCH_H + FOLDER_GAP, page::FOOTER_H + page::DIVIDER_H + FOLDER_GAP)
+    };
+    let avail_h = (view_h - top_inset - bottom_inset).max(FOLDER_HEAD + page::TILE_H + 2.0 * FOLDER_PAD);
+    let max_rows = ((avail_h - FOLDER_HEAD - 2.0 * FOLDER_PAD) / page::TILE_H).floor().max(1.0) as usize;
+    let visible_rows = rows.min(max_rows);
+    let grid_h = visible_rows as f32 * page::TILE_H;
+    let h = FOLDER_HEAD + grid_h + 2.0 * FOLDER_PAD;
+    let x = ((view_w - w) / 2.0).max(8.0);
+    let y = (top_inset + ((view_h - top_inset - bottom_inset - h) / 2.0).max(0.0)).max(8.0);
+    FolderLayout { x, y, w, grid_h, scrollable: rows > visible_rows }
+}
 
 impl StartView {
     /// The folder at tile `i`, if that tile is one.
@@ -102,7 +135,7 @@ impl StartView {
         let Some(f) = self.folder_at(i) else { return };
         let name = f.name.clone();
         self.app_menu = None;
-        self.folder = Some(OpenFolder { tile: i, name, input: None, _sub: None });
+        self.folder = Some(OpenFolder { tile: i, name, input: None, scroll: ScrollHandle::new(), _sub: None });
         cx.notify();
     }
 
@@ -189,19 +222,15 @@ impl StartView {
         }
         let Some(folder) = self.folder_at(f.tile).cloned() else { return Vec::new() };
         let input = f.input.clone();
+        let scroll = f.scroll.clone();
         let (hover, border) = (pal.hover_fill().hsla(), pal.separator().hsla());
         let dark = pal.mix < 0.5;
         // HyperGlass: the card is the glass's own wash, as the panel's menus over the glass are, and the grid under it fades out while it
         // is open (`render_home`) so that only the glass shows through; without the glass it is the plain panel
         let plain = self.popup.as_ref().is_none_or(|g| g.fallback());
         let fill = glass_watch::dock_panel_fill(dark, plain);
-        let rows = folder.apps.len().div_ceil(FOLDER_COLS).max(1);
-        let w = FOLDER_COLS as f32 * CELL_W + 2.0 * FOLDER_PAD;
-        let room = (view_h - 2.0 * PAD - FOLDER_HEAD - 2.0 * FOLDER_PAD).max(page::TILE_H);
-        let grid_h = (rows as f32 * page::TILE_H).min(room);
-        let h = FOLDER_HEAD + grid_h + 2.0 * FOLDER_PAD;
-        let (x, y) = (((view_w - w) / 2.0).max(8.0), ((view_h - h) / 2.5).max(8.0));
-        let mut grid = v_flex().id("start-folder-apps").w_full().h(px(grid_h)).overflow_y_scroll();
+        let lay = folder_card_layout(view_w, view_h, folder.apps.len(), crate::dock::grow_host::field_in_row(cx));
+        let mut grid_scroll = v_flex().id("start-folder-apps").w_full().h_full().overflow_y_scroll().track_scroll(&scroll);
         for line in folder.apps.chunks(FOLDER_COLS) {
             let mut row = h_flex().h(px(page::TILE_H)).flex_shrink_0();
             for &a in line {
@@ -221,7 +250,7 @@ impl StartView {
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
                         .child(icon)
-                        .child(div().w_full().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).child(app.name.clone()))
+                        .child(div().w_full().min_w_0().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().overflow_hidden().line_clamp(2).text_ellipsis().child(app.name.clone()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.click_allowed() {
                                 this.launch_app(a1.clone(), cx)
@@ -233,8 +262,16 @@ impl StartView {
                         })),
                 );
             }
-            grid = grid.child(row);
+            grid_scroll = grid_scroll.child(row);
         }
+        let grid = div()
+            .relative()
+            .w_full()
+            .h(px(lay.grid_h))
+            .child(grid_scroll)
+            .when(lay.scrollable && cx.global::<crate::settings::Settings>().show_scrollbar, |d| {
+                d.child(Scrollbar::vertical("start-folder-scrollbar", &scroll, crate::folder_view::scrollbar_mode()))
+            });
         let close = cx.listener(|this: &mut Self, _: &MouseDownEvent, _, cx| {
             cx.stop_propagation();
             this.close_folder(cx);
@@ -245,15 +282,15 @@ impl StartView {
         });
         let backdrop = div().id("start-folder-backdrop").absolute().inset_0().on_mouse_down(MouseButton::Left, close).on_mouse_down(MouseButton::Right, close_r);
         let name_field = match input {
-            Some(i) => div().w(px((w - 2.0 * FOLDER_PAD).min(260.0))).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(crate::text_menu::input(&i).appearance(false).font_family(rf_ui::theme::system_font(cx))).into_any_element(),
+            Some(i) => div().w(px((lay.w - 2.0 * FOLDER_PAD).min(260.0))).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(crate::text_menu::input(&i).appearance(false).font_family(rf_ui::theme::system_font(cx))).into_any_element(),
             None => div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(folder.name.clone()).into_any_element(),
         };
         let card = v_flex()
             .id("start-folder")
             .absolute()
-            .left(px(x))
-            .top(px(y))
-            .w(px(w))
+            .left(px(lay.x))
+            .top(px(lay.y))
+            .w(px(lay.w))
             .p(px(FOLDER_PAD))
             .rounded(theme::RADIUS)
             .bg(fill)
@@ -266,5 +303,33 @@ impl StartView {
             .child(h_flex().h(px(FOLDER_HEAD)).flex_shrink_0().items_center().px(px(12.)).child(name_field))
             .child(grid);
         vec![backdrop.into_any_element(), card.into_any_element()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FOLDER_HEAD, FOLDER_PAD, folder_card_layout, page};
+
+    #[test]
+    fn folder_card_stays_between_search_and_footer_and_shows_whole_rows() {
+        // 26 apps (7 rows of 4) in a full-height 720 px Start panel
+        let lay = folder_card_layout(page::PANEL_W, page::PANEL_MAX_H, 26, false);
+        let search_bottom = page::TOP_PAD + page::SEARCH_H;
+        let footer_top = page::PANEL_MAX_H - page::FOOTER_H - page::DIVIDER_H;
+        let card_h = FOLDER_HEAD + lay.grid_h + 2.0 * FOLDER_PAD;
+        assert!(lay.y >= search_bottom, "card must not cover the search field");
+        assert!(lay.y + card_h <= footer_top, "card must not overlap the footer");
+        assert_eq!(lay.grid_h % page::TILE_H, 0.0, "grid height must be whole rows so no row is clipped in half");
+        assert!(lay.scrollable, "26 apps overflow the visible rows and need a scrollbar");
+
+        // a small folder (6 apps = 2 rows) fits without scrolling
+        let small = folder_card_layout(page::PANEL_W, page::PANEL_MAX_H, 6, false);
+        assert_eq!(small.grid_h, 2.0 * page::TILE_H);
+        assert!(!small.scrollable);
+
+        // when the search field is in the dock's row, the top header replaces it
+        let grown = folder_card_layout(page::PANEL_W, page::PANEL_MAX_H, 26, true);
+        assert!(grown.y >= page::FOOTER_H + page::DIVIDER_H);
+        assert_eq!(grown.grid_h % page::TILE_H, 0.0);
     }
 }
