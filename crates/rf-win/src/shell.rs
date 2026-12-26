@@ -292,7 +292,7 @@ fn no_app_opens(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
-    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_else(|| ".".to_string());
+    let ext = format!(".{}", rf_core::openrules::type_ext(path).unwrap_or_default());
     let ext_w = wide(&ext);
     let has = |what: ASSOCSTR| {
         let mut buf = [0u16; 1024];
@@ -1263,6 +1263,10 @@ mod tests {
         std::fs::write(&text, b"x").unwrap();
         assert!(super::no_app_opens(&unknown));
         assert!(!super::no_app_opens(&text), "Notepad opens .txt on every Windows");
+        // a name that is only an extension is of that type for Windows (".gitignore", issue 6187)
+        let dot = dir.join(".txt");
+        std::fs::write(&dot, b"x").unwrap();
+        assert!(!super::no_app_opens(&dot), "a file named .txt is a text file");
         // a program runs itself and a shortcut opens its target: neither is a type nothing opens (the 1.1.3 test package showed
         // "Pick an app" for an .exe)
         for name in ["a.exe", "a.bat", "a.cmd", "a.lnk", "a.cpl"] {

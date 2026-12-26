@@ -54,9 +54,17 @@ pub fn parse_exts(text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// A file's extension as the rules keep it; `None` for a name without one (and for a name that is only an extension, ".gitignore").
+/// What Windows takes for a file's type: everything after the last dot of its name, so ".gitignore" is of the type "gitignore"
+/// (issue 6187). `Path::extension` says such a name has none, and a program chosen for the type was then never found.
+pub fn type_ext(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy();
+    let (_, ext) = name.rsplit_once('.')?;
+    (!ext.is_empty()).then(|| ext.to_string())
+}
+
+/// A file's extension as the rules keep it; `None` for a name without one.
 pub fn ext_of(path: &Path) -> Option<String> {
-    path.extension().and_then(|e| clean_ext(&e.to_string_lossy()))
+    clean_ext(&type_ext(path)?)
 }
 
 /// The list for an extension: the first that names it.
@@ -173,7 +181,8 @@ mod tests {
         assert_eq!(ext_of(Path::new(r"C:\a\Lib.DLL")), Some("dll".into()));
         assert_eq!(ext_of(Path::new(r"C:\a\arşiv.tar.gz")), Some("gz".into()));
         assert_eq!(ext_of(Path::new(r"C:\a\README")), None);
-        assert_eq!(ext_of(Path::new(r"C:\a\.gitignore")), None);
+        assert_eq!(ext_of(Path::new("a/.gitignore")).as_deref(), Some("gitignore"), "Windows' type of such a name (issue 6187)");
+        assert_eq!(ext_of(Path::new("a/name.")), None);
     }
 
     #[test]

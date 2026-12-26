@@ -175,7 +175,7 @@ fn package_icon_file(location: &str) -> Option<(String, String)> {
 /// same one. `None` for a folder's background or mixed types (the menu then offers only the
 /// chooser).
 pub fn ext_for_items(items: &[PathBuf]) -> Option<String> {
-    let ext = |p: &Path| p.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase()));
+    let ext = |p: &Path| rf_core::openrules::type_ext(p).map(|e| format!(".{}", e.to_lowercase()));
     let first = ext(items.first()?)?;
     items.iter().all(|p| ext(p).as_ref() == Some(&first)).then_some(first)
 }
