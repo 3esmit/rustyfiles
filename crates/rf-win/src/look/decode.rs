@@ -516,6 +516,15 @@ fn camera_jpeg(path: &Path, max_side: u32, detail: Option<(u8, (u32, u32))>) -> 
                 decoded.source = DecodedSource::EmbeddedJpeg;
                 return Some(decoded);
             }
+            if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
+                && let Some(rgba) = crate::embedded_thumb::dng_jpeg(&bytes)
+            {
+                let orientation = raw_orientation.unwrap_or(1);
+                let image = orient(DynamicImage::ImageRgba8(rgba), orientation);
+                let (width, height) = (image.width(), image.height());
+                let frame = to_bgra(shrink_raw_preview(image.into_rgba8(), max_side));
+                return Some(Decoded { source: DecodedSource::EmbeddedJpeg, frames: vec![(frame, 0)], orientation, exif: Vec::new(), width, height });
+            }
             // An embedded JPEG can carry its own RGB profile, just like a standalone photo (#2171).
             if let Ok(mut decoded) = with_image_crate_frames(&bytes, max_side, raw_orientation.unwrap_or(1), shrink_raw_preview, false, true) {
                 decoded.source = DecodedSource::EmbeddedJpeg;
