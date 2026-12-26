@@ -270,6 +270,10 @@ pub fn add_into(cx: &mut gpui::App, archive: PathBuf, inner: PathBuf, sources: V
     let title = format!("{} {} → {}", t!("Arşive ekleniyor:"), crate::i18n::items(sources.len()), rf_core::history::display_name(&archive));
     let inner_dir = inner.to_string_lossy().replace('\\', "/").trim_matches('/').to_string();
     let (started, done) = (archive.clone(), archive);
+    // a protected archive takes new files with its password only: it is asked for when it is not known (or was wrong), and the files
+    // are added then
+    let asks: Arc<Mutex<Option<bool>>> = Arc::default();
+    let (asks_done, again) = (asks.clone(), sources.clone());
     crate::status_center::start_with(
         cx,
         title,
@@ -279,16 +283,28 @@ pub fn add_into(cx: &mut gpui::App, archive: PathBuf, inner: PathBuf, sources: V
             let opts = options(&started);
             // names already inside: asked as a copy into a folder asks (Discord thread 1584951157380485440: a file pasted over one of
             // the same name always came in as "name (2)"); no answer is a cancel
-            let Some(answers) = ask_clashes(&t, &started, &sources, &inner_dir, &opts)? else { return Ok(false) };
-            let taken_as = |top: &str| answers.get(top).cloned().unwrap_or(rf_archive::Taken::KeepBoth);
-            let mut prog = crate::status_center::archive_progress_pub(&t);
-            match rf_archive::add_with(&started, &sources, &inner_dir, &opts, &taken_as, &mut prog, &|| cancel.load(std::sync::atomic::Ordering::Relaxed)) {
-                Ok(_) => Ok(true),
+            let added = (|| {
+                let Some(answers) = ask_clashes(&t, &started, &sources, &inner_dir, &opts)? else { return Ok(false) };
+                let taken_as = |top: &str| answers.get(top).cloned().unwrap_or(rf_archive::Taken::KeepBoth);
+                let mut prog = crate::status_center::archive_progress_pub(&t);
+                rf_archive::add_with(&started, &sources, &inner_dir, &opts, &taken_as, &mut prog, &|| cancel.load(std::sync::atomic::Ordering::Relaxed)).map(|_| true)
+            })();
+            match added {
                 Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
-                Err(e) => Err(e),
+                Err(e) if password_problem(&e).is_some() => {
+                    set_password(&started, None);
+                    *asks.lock().unwrap() = password_problem(&e);
+                    Ok(false)
+                }
+                r => r,
             }
         },
-        Some(Box::new(move |_, cx| finish_write(&done, cx))),
+        Some(Box::new(move |_, cx| {
+            finish_write(&done, cx);
+            let Some(wrong) = asks_done.lock().unwrap().take() else { return };
+            let (archive, inner, sources) = (done.clone(), inner.clone(), again.clone());
+            crate::status_center::ask_password_in_front(cx, done, wrong, move |cx| add_into(cx, archive.clone(), inner.clone(), sources.clone()));
+        })),
     );
 }
 
@@ -573,6 +589,14 @@ fn nested_place(archive: &Path, place: &Path) -> bool {
     nested_at(archive, place).is_some()
 }
 
+/// Where the member `inner` of an archive is under `dir`, the folder it was taken out to. `None` for a place that is not under it: a
+/// member may be called `C:/Windows/x` or `../x`, and joined to the folder that is another file of this computer, which would then
+/// have been opened as the archive's (a private security report).
+fn taken_out(dir: &Path, inner: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    inner.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)).then(|| dir.join(inner))
+}
+
 /// The real file a nested archive member was taken out to. It is kept while the outer
 /// archive is unchanged. None when it cannot be taken out for example without its password.
 fn nested_copy(archive: &Path, inner: &Path, cancelled: &dyn Fn() -> bool) -> Option<PathBuf> {
@@ -594,11 +618,10 @@ fn nested_copy(archive: &Path, inner: &Path, cancelled: &dyn Fn() -> bool) -> Op
         let _ = std::fs::remove_dir_all(&dir);
         return None;
     }
-    let real = dir.join(inner);
-    if !real.exists() {
+    let Some(real) = taken_out(&dir, inner).filter(|p| p.exists()) else {
         let _ = std::fs::remove_dir_all(&dir);
         return None;
-    }
+    };
     let mut g = NESTED_COPIES.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
     if m.len() > 64 {
@@ -838,11 +861,10 @@ pub fn extract_items_max(paths: &[PathBuf], max_bytes: Option<u64>, cancelled: &
             return Err(e);
         }
         for (i, inner) in idx.into_iter().zip(inners) {
-            let p = dir.join(&inner);
-            if !p.exists() {
+            let Some(p) = taken_out(&dir, &inner).filter(|p| p.exists()) else {
                 let _ = std::fs::remove_dir_all(&dir);
                 anyhow::bail!("{}: {}", t!("Arşivde bulunamadı"), inner.display());
-            }
+            };
             out[i] = p;
         }
     }
@@ -1665,6 +1687,18 @@ mod tests {
 mod search_tests {
     use super::matching;
     use std::path::Path;
+
+    #[test]
+    fn a_member_named_like_another_place_is_not_looked_for_there() {
+        let dir = Path::new("out");
+        assert_eq!(super::taken_out(dir, Path::new("a/b.txt")), Some(dir.join("a/b.txt")));
+        assert_eq!(super::taken_out(dir, Path::new("../b.txt")), None);
+        assert_eq!(super::taken_out(dir, Path::new("/b.txt")), None);
+        #[cfg(windows)]
+        for bad in [r"C:\Windows\win.ini", "C:win.ini", r"\\server\share\x"] {
+            assert_eq!(super::taken_out(dir, Path::new(bad)), None, "{bad}");
+        }
+    }
 
     #[test]
     fn a_search_finds_files_and_unlisted_folders_below_the_place_searched() {

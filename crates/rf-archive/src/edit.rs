@@ -6,7 +6,7 @@
 //!
 //! * zip: untouched entries are raw-copied (no recompression, encrypted entries stay as they
 //!   are, no password needed); new entries are deflated, AES-256 encrypted when the archive
-//!   already holds encrypted entries and a password was given.
+//!   already holds encrypted entries, which takes the archive's password.
 //! * 7z: untouched blocks are copied as they are encoded (solid ones stay solid); a solid block
 //!   that loses entries to a delete is encoded again with LZMA2, new entries too. An encrypted
 //!   archive stays encrypted with the same password.
@@ -248,6 +248,8 @@ fn valid_name(name: &str) -> Result<()> {
     let bad = name.is_empty()
         || name == "."
         || name == ".."
+        // (Windows drops dots and spaces at a name's end: ".. " would be "..", and no such member can be taken out again)
+        || name.trim_end_matches(['.', ' ']).is_empty()
         || name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control());
     if bad {
         bail!(crate::tr::tr("Geçersiz ad"));
@@ -508,6 +510,11 @@ fn rewrite_zip(
         }
     }
     ctx.total += keep_bytes;
+    // A file added to a protected archive is protected too, with the password the archive has: without one it went in for anyone to
+    // read, and with a mistyped one the archive ended up with two passwords (a private security report).
+    if encrypted && items.iter().any(|i| !i.is_dir) {
+        super::check_password(archive, opts)?;
+    }
     let pw = if encrypted { opts.pw() } else { None };
     let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(CHUNK, crate::create_part(part)?));
     let mut n_removed = 0u64;
@@ -652,7 +659,8 @@ impl Seek for Stoppable<'_> {
 fn sz_check_password(archive: &Path, ar: &sevenz_rust2::Archive, opts: &Options) -> Result<()> {
     let aes = |b: &sevenz_rust2::Block| b.coders.iter().any(|c| c.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256);
     let pick = (0..ar.blocks.len())
-        .filter(|&b| aes(&ar.blocks[b]))
+        // (an empty block says nothing about the password)
+        .filter(|&b| aes(&ar.blocks[b]) && ar.blocks[b].get_unpack_size() > 0)
         .map(|b| {
             let block = &ar.blocks[b];
             let first = ar.stream_map.block_first_file_index.get(b).copied();
@@ -1193,6 +1201,36 @@ mod tests {
         assert_eq!(fs::read(dest.join("proje/yeni/b.txt")).unwrap(), b"ikinci");
         assert!(dest.join("proje/kl").is_dir());
         let _ = fs::remove_dir_all(&out);
+    }
+
+    /// A private security report: into a protected zip a file went unprotected without the password, and with another password when
+    /// a wrong one was given. A folder has nothing to protect.
+    #[test]
+    fn a_file_goes_into_a_protected_zip_with_its_password_only() {
+        let (out, arch) = build(Some(Format::Zip), "locked.zip", Some("gizli"));
+        let new = out.join("yeni.txt");
+        fs::write(&new, b"yeni").unwrap();
+        let before = fs::read(&arch).unwrap();
+        for (pw, want) in [(None, PasswordError::Required), (Some(""), PasswordError::Required), (Some("baska"), PasswordError::Wrong)] {
+            let e = add(&arch, &[new.clone()], "", &opts(pw), &mut |_| {}, &|| false).unwrap_err();
+            assert_eq!(e.downcast_ref::<PasswordError>(), Some(&want), "{pw:?}: {e:#}");
+        }
+        assert_eq!(fs::read(&arch).unwrap(), before, "a refused add leaves the archive as it was");
+        create_dir(&arch, "", "bos", &opts(None), &mut |_| {}, &|| false).unwrap();
+        add(&arch, &[new], "", &opts(Some("gizli")), &mut |_| {}, &|| false).unwrap();
+        let list = crate::list_with(&arch, &opts(None)).unwrap();
+        assert!(list.iter().any(|e| e.path == "yeni.txt" && e.encrypted), "{list:?}");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn a_name_of_dots_and_spaces_is_refused() {
+        for bad in ["", ".", "..", ".. ", ". ", "...", " "] {
+            assert!(valid_name(bad).is_err(), "{bad:?}");
+        }
+        for ok in ["a", ".git", "..a", "a b"] {
+            assert!(valid_name(ok).is_ok(), "{ok:?}");
+        }
     }
 
     #[test]

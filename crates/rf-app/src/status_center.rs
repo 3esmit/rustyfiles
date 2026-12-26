@@ -1948,28 +1948,28 @@ pub fn move_pick(cx: &mut App, sources: Vec<std::path::PathBuf>) {
     .detach();
 }
 
-/// Asks for the password of the last archive of `rest`, starts it, and goes on with the others.
-fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: ExtractTo) {
-    let Some(archive) = rest.pop() else { return };
+/// Asks for `archive`'s password in a main window; `then` runs once one was entered. False when there is no window to ask in.
+pub(crate) fn ask_password_in_front(cx: &mut App, archive: std::path::PathBuf, wrong: bool, then: impl Fn(&mut App) + 'static) -> bool {
     // The question goes to a main window. The window in front can be the right-click menu's own, which is closing: the prompt was
     // drawn there and went with it, so no password was asked and nothing was extracted.
     let main = crate::workspace::main_windows(cx);
     let front = cx.active_window().filter(|a| main.iter().any(|m| m.window_id() == a.window_id())).or_else(|| main.first().copied());
-    if let Some(w) = front {
-        let (a, t, r) = (archive.clone(), to.clone(), rest.clone());
-        let asked = w
-            .update(cx, |_, window, cx| {
-                crate::archive_view::ask_password(archive.clone(), false, window, cx, move |cx| {
-                    extract_now(cx, a.clone(), t.clone());
-                    // (the prompt is still closing: the next one opens after it)
-                    let (r, t) = (r.clone(), t.clone());
-                    cx.defer(move |cx| ask_then_extract(cx, r, t));
-                })
-            })
-            .is_ok();
-        if asked {
-            return;
-        }
+    let Some(w) = front else { return false };
+    w.update(cx, |_, window, cx| crate::archive_view::ask_password(archive, wrong, window, cx, then)).is_ok()
+}
+
+/// Asks for the password of the last archive of `rest`, starts it, and goes on with the others.
+fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: ExtractTo) {
+    let Some(archive) = rest.pop() else { return };
+    let (a, t, r) = (archive.clone(), to.clone(), rest.clone());
+    let asked = ask_password_in_front(cx, archive.clone(), false, move |cx| {
+        extract_now(cx, a.clone(), t.clone());
+        // (the prompt is still closing: the next one opens after it)
+        let (r, t) = (r.clone(), t.clone());
+        cx.defer(move |cx| ask_then_extract(cx, r, t));
+    });
+    if asked {
+        return;
     }
     extract_now(cx, archive, to.clone());
     ask_then_extract(cx, rest, to);

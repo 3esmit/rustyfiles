@@ -954,7 +954,7 @@ pub fn check_password(path: &Path, opts: &Options) -> Result<()> {
             own_zip(path, opts).unwrap().verify_password().map_err(own::map_err)
         }
         Kind::Zip => {
-            let Some(pw) = opts.password.as_deref() else { return Err(PasswordError::Required.into()) };
+            let Some(pw) = opts.pw() else { return Err(PasswordError::Required.into()) };
             let mut za = zip::ZipArchive::new(BufReader::new(open_source(path)?)).context(crate::tr::tr("Zip dosyası okunamadı"))?;
             for i in 0..za.len() {
                 if !za.by_index_raw(i).context(crate::tr::tr("Zip girdisi okunamadı"))?.encrypted() {
@@ -1403,7 +1403,10 @@ fn renamed_as(answer: Option<&Taken>, at: PathBuf) -> PathBuf {
 pub(crate) fn put_over(new: &Path, old: &Path) -> Result<()> {
     // Windows does not replace a read-only file (a copy clears the attribute too)
     #[cfg(windows)]
-    if let Ok(mut p) = fs::metadata(old).map(|m| m.permissions())
+    if let Ok(m) = fs::symlink_metadata(old)
+        // (a link is replaced itself: the file it leads to keeps its attribute)
+        && !m.is_symlink()
+        && let mut p = m.permissions()
         && p.readonly()
     {
         p.set_readonly(false);
@@ -1787,8 +1790,6 @@ fn extract_tar(
     let mut ar = tar::Archive::new(open_stream(kind, archive, counter)?);
     // small files are written by a pool while the stream keeps decoding (see parwrite)
     let pw = parwrite::ParWriter::new(parwrite::threads());
-    // bytes of the small members already handed to the pool (those writers never see `Options`)
-    let mut pooled = 0u64;
     let res = (|| -> Result<()> {
         for e in ar.entries().context(crate::tr::tr("Tar okunamadı"))? {
             let mut e = e.context(crate::tr::tr("Tar girdisi okunamadı"))?;
@@ -1817,11 +1818,12 @@ fn extract_tar(
                         return Err(anyhow::Error::new(err).context(crate::tr::tr("Arşiv girdisi okunamadı: {name}").replace("{name}", &name.to_string())));
                     }
                     // the pool writes on other threads, so `max_bytes` (what keeps a crafted archive from filling TEMP for
-                    // the preview) has to count these bytes here, together with the big members `Extractor` wrote itself
-                    if ex.max != u64::MAX && ex.written_all.saturating_add(pooled).saturating_add(data.len() as u64) > ex.max {
+                    // the preview) has to count these bytes here, together with the big members `Extractor` writes itself (which
+                    // look at the same number: counted apart, a big member after many small ones went past the limit)
+                    ex.written_all = ex.written_all.saturating_add(data.len() as u64);
+                    if ex.written_all > ex.max {
                         return Err(too_big());
                     }
-                    pooled += data.len() as u64;
                     ex.emit(&name, false);
                     pw.submit(dest.join(ex.unlinked(&rel, false)?), data, mt, mode)?;
                 } else {
@@ -3215,6 +3217,20 @@ mod tests {
         let dest = out.join("capped");
         let opts = Options { max_bytes: Some(4 << 20), ..Default::default() };
         let err = extract_with(&arch, &dest, &opts, &mut |_| {}, &|| false).unwrap_err();
+        assert!(format!("{err:#}").contains("büyük"), "{err:#}");
+        // a small one and then a big one, which is not written by the pool: together they are over it
+        let mixed = out.join("mixed.tar");
+        let mut tb = tar::Builder::new(File::create(&mixed).unwrap());
+        for (name, size) in [("small.bin", 3usize << 20), ("big.bin", parwrite::SMALL as usize + 1)] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(size as u64);
+            h.set_mode(0o644);
+            tb.append_data(&mut h, name, vec![0u8; size].as_slice()).unwrap();
+        }
+        tb.finish().unwrap();
+        drop(tb);
+        let opts = Options { max_bytes: Some(parwrite::SMALL + (1 << 20)), ..Default::default() };
+        let err = extract_with(&mixed, &out.join("mixed"), &opts, &mut |_| {}, &|| false).unwrap_err();
         assert!(format!("{err:#}").contains("büyük"), "{err:#}");
         let free = out.join("free");
         let st = extract_with(&arch, &free, &Options::default(), &mut |_| {}, &|| false).unwrap();
