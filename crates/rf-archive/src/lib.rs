@@ -523,6 +523,12 @@ fn unique_path(p: &Path, keep_ext: bool) -> PathBuf {
     if fs::symlink_metadata(p).is_err() {
         return p.to_path_buf();
     }
+    numbered_path(p, keep_ext)
+}
+
+/// First free numbered name `dir\name (2)`, `dir\name (3)`, ... even if the bare `p` is still free.
+/// Used when a file must yield the bare name to a folder that extraction has not made yet.
+fn numbered_path(p: &Path, keep_ext: bool) -> PathBuf {
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (stem, ext) = if keep_ext { split_name(&name) } else { (name.as_str(), "") };
     let dir = p.parent().unwrap_or(Path::new(""));
@@ -1190,13 +1196,15 @@ impl<'a> Extractor<'a> {
             quarantine::create_dir_all(&self.mark, parent).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &parent.display().to_string()))?;
         }
         // Never overwrite: pick a free name; create_new closes the race window.
-        let mut target = unique_path(&wanted, true);
+        let yields_name = self.collision.file_yields_name(rel);
+        let next_free = |p: &Path| if yields_name { numbered_path(p, true) } else { unique_path(p, true) };
+        let mut target = next_free(&wanted);
         let mut file = loop {
             match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
                 Ok(f) => break f,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     // (every free name taken: the same one again would loop for ever, a private security report)
-                    let next = unique_path(&wanted, true);
+                    let next = next_free(&wanted);
                     if next == target {
                         return Err(e).with_context(|| crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string()));
                     }

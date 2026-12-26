@@ -321,8 +321,19 @@ fn cancelling_the_name_question_writes_nothing() {
 }
 
 #[test]
-fn file_against_folder_in_an_archive_keeps_the_chosen_side() {
+fn file_against_folder_in_an_archive_keeps_both_or_the_chosen_side() {
     for (choice, want) in [
+        (
+            CollisionChoice::KeepBoth,
+            if FOLDS_CASE {
+                vec![
+                    ("icons/Appimage (2).ico".to_string(), b"FILE".to_vec()),
+                    ("icons/appimage.ico/x.txt".to_string(), b"CHILD".to_vec()),
+                ]
+            } else {
+                vec![]
+            },
+        ),
         (
             CollisionChoice::KeepFirst,
             vec![("icons/Appimage.ico".to_string(), b"FILE".to_vec())],
@@ -349,7 +360,12 @@ fn file_against_folder_in_an_archive_keeps_the_chosen_side() {
             assert_eq!(asked, 1);
             assert_eq!(seen.len(), 1, "{seen:?}");
             assert_eq!(files(&out), want, "{choice:?}");
-            assert_eq!(st.files, 1, "{choice:?}");
+            if choice == CollisionChoice::KeepBoth {
+                assert_eq!((st.files, st.renamed), (2, 1), "the file yields the bare name to the folder");
+                assert!(out.join("icons/appimage.ico").is_dir());
+            } else {
+                assert_eq!(st.files, 1, "{choice:?}");
+            }
         } else {
             // A file and a differently-cased folder coexist on a case-sensitive destination:
             // both are extracted, nothing is numbered and there is no question to ask.
@@ -369,6 +385,37 @@ fn file_against_folder_in_an_archive_keeps_the_chosen_side() {
         }
         let _ = fs::remove_dir_all(&base);
     }
+}
+
+#[test]
+fn keep_both_renames_the_file_when_a_file_and_folder_have_the_same_name() {
+    // Same spelling, so this is a file/folder collision on every destination: the folder keeps
+    // `icons/appimage.ico`, the file receives `icons/appimage (2).ico`, and the child stays
+    // under the folder. Neither the file nor the child overwrites or blocks the other.
+    let base = tmp("exact-file-folder");
+    let zip = base.join("case.zip");
+    write_zip(
+        &zip,
+        &[
+            ("icons/appimage.ico", b"FILE"),
+            ("icons/appimage.ico/", b""),
+            ("icons/appimage.ico/x.txt", b"CHILD"),
+        ],
+    );
+    let out = base.join("out");
+    let (res, seen, asked) = planned(&zip, &out, Some(CollisionChoice::KeepBoth));
+    let (st, _) = res.unwrap();
+    assert_eq!((asked, seen.len()), (1, 1), "{seen:?}");
+    assert_eq!(
+        files(&out),
+        vec![
+            ("icons/appimage (2).ico".to_string(), b"FILE".to_vec()),
+            ("icons/appimage.ico/x.txt".to_string(), b"CHILD".to_vec()),
+        ]
+    );
+    assert_eq!((st.files, st.renamed), (2, 1));
+    assert!(out.join("icons/appimage.ico").is_dir());
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]

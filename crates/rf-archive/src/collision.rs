@@ -45,7 +45,8 @@ pub struct CaseConflict {
 /// What the user chose for every collision in the archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CollisionChoice {
-    /// Extract all of them; the later entry is renamed with a number, as extraction did before.
+    /// Extract all of them; a later duplicate gets a number, as extraction did before. When a file
+    /// meets a folder at the same name, the folder keeps the bare name and the file gets the number.
     #[default]
     KeepBoth,
     /// Extract only the first entry of each collision.
@@ -60,9 +61,8 @@ type MemberKey = (String, bool);
 ///
 /// `case_insensitive` is the target file system's rule (Windows here). Even on a case-sensitive
 /// file system exact duplicate member names collide; differing case alone does not. Symbolic links
-/// are left out: extraction skips them and reports them separately. Directories that only differ
-/// by case merge and are not reported; a file against a directory (explicit or needed by a child
-/// entry) is a collision.
+/// are left to extraction's link handling. Directories that only differ by case merge and are not
+/// reported; a file against a directory (explicit or needed by a child entry) is a collision.
 pub fn plan(entries: &[ArchiveEntry], case_insensitive: bool) -> Vec<CaseConflict> {
     let ordered: Vec<(usize, &ArchiveEntry)> = entries.iter().enumerate().collect();
     plan_ordered(&ordered, case_insensitive)
@@ -164,13 +164,23 @@ pub(crate) struct CollisionFilter {
     skip_orders: Arc<HashSet<usize>>,
     /// The destination's case rule, the same one `plan` used to build `skip_dirs`.
     case_insensitive: bool,
+    /// Files that meet a folder at the same name under KeepBoth: the folder keeps the bare name,
+    /// so extraction gives each such file a numbered name instead of colliding with the folder.
+    rename_files: Arc<HashSet<MemberKey>>,
 }
 
 impl CollisionFilter {
     pub(crate) fn for_choice(conflicts: &[CaseConflict], choice: CollisionChoice, case_insensitive: bool) -> Self {
-        let this = Self { case_insensitive, ..Self::default() };
         if choice == CollisionChoice::KeepBoth {
-            return this;
+            let mut rename_files = HashSet::new();
+            for c in conflicts {
+                if c.entries.iter().any(|e| e.is_dir) {
+                    for e in c.entries.iter().filter(|e| !e.is_dir) {
+                        rename_files.insert(e.key());
+                    }
+                }
+            }
+            return Self { case_insensitive, rename_files: Arc::new(rename_files), ..Self::default() };
         }
         let mut skip = HashSet::new();
         let mut skip_dirs = HashSet::new();
@@ -213,7 +223,17 @@ impl CollisionFilter {
             skip_dirs: Arc::new(skip_dirs),
             skip_orders: Arc::new(skip_orders),
             case_insensitive,
+            rename_files: Arc::new(HashSet::new()),
         }
+    }
+
+    /// Whether a file at `rel` meets a folder at its name and so takes a numbered name under
+    /// KeepBoth (the folder keeps the bare name, as it did before issue 5103).
+    pub(crate) fn file_yields_name(&self, rel: &Path) -> bool {
+        if self.rename_files.is_empty() {
+            return false;
+        }
+        self.rename_files.contains(&member_key(rel, false))
     }
 
     /// Whether extraction writes the member at `rel` (`is_dir` for a directory entry).
@@ -244,10 +264,7 @@ impl CollisionFilter {
                 }
             }
         }
-        let key = (
-            rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"),
-            is_dir,
-        );
+        let key = member_key(rel, is_dir);
         if self.skip.contains(&key) {
             return false;
         }
@@ -256,6 +273,10 @@ impl CollisionFilter {
         }
         true
     }
+}
+
+fn member_key(rel: &Path, is_dir: bool) -> MemberKey {
+    (rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"), is_dir)
 }
 
 #[cfg(test)]
@@ -509,5 +530,38 @@ mod tests {
         let entries = [ent("icons/appimage.ico", false), link];
         let plan = plan(&entries, true);
         assert!(plan.is_empty(), "{plan:?}");
+    }
+
+    #[test]
+    fn keep_both_gives_a_file_that_meets_a_folder_the_numbered_name() {
+        // Explicit folder whose name folds with the file's.
+        let entries = [
+            ent("icons/Appimage.ico", false),
+            ent("icons/appimage.ico/", true),
+            ent("icons/appimage.ico/child.txt", false),
+        ];
+        let conflicts = plan(&entries, true);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        let both = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepBoth, true);
+        assert!(admits(&both, "icons/Appimage.ico", false));
+        assert!(admits(&both, "icons/appimage.ico", true));
+        assert!(admits(&both, "icons/appimage.ico/child.txt", false));
+        assert!(both.file_yields_name(Path::new("icons/Appimage.ico")));
+        assert!(!both.file_yields_name(Path::new("icons/appimage.ico/child.txt")));
+
+        // Implicit folder made by a child: the file also yields the bare name.
+        let entries = [ent("Foo", false), ent("foo/bar.txt", false), ent("other.txt", false)];
+        let conflicts = plan(&entries, true);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        let both = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepBoth, true);
+        assert!(both.file_yields_name(Path::new("Foo")));
+        assert!(!both.file_yields_name(Path::new("foo/bar.txt")));
+        assert!(!both.file_yields_name(Path::new("other.txt")));
+
+        // Choosing a side still drops the other; only KeepBoth has to number the file.
+        for choice in [CollisionChoice::KeepFirst, CollisionChoice::KeepLast] {
+            let filter = CollisionFilter::for_choice(&conflicts, choice, true);
+            assert!(!filter.file_yields_name(Path::new("Foo")), "{choice:?}");
+        }
     }
 }

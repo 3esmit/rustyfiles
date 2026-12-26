@@ -282,8 +282,13 @@ impl rarchive::Sink for DiskSink<'_> {
             self.sh.stats.lock().unwrap().dirs += 1;
             return Ok(false);
         }
+        // A file that meets a folder at its name yields the bare name to the folder even if
+        // the folder has not been created yet (issue 5103, KeepBoth). Other files keep the old
+        // rule: the bare name when free, a number when something is already there.
+        let yields_name = self.sh.collision.file_yields_name(&rel);
+        let next_free = |p: &Path| if yields_name { super::numbered_path(p, true) } else { super::unique_path(p, true) };
         // the pool only makes new files: one that takes another's place is written below
-        if self.pool.is_some() && !over && e.size <= parwrite::SMALL {
+        if self.pool.is_some() && !over && !yields_name && e.size <= parwrite::SMALL {
             *self.sh.current.lock().unwrap() = name;
             self.small = Some(SmallFile { wanted, mtime: mtime(e), mode, data: Vec::with_capacity(e.size as usize) });
             return Ok(true);
@@ -294,13 +299,13 @@ impl rarchive::Sink for DiskSink<'_> {
         }
         // Never overwrite: pick a free name; create_new closes the race window (other
         // threads may be creating files in the same folder).
-        let mut target = super::unique_path(&wanted, true);
+        let mut target = next_free(&wanted);
         let file = loop {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
                 Ok(f) => break f,
                 // (every free name taken: the same one again would loop for ever, a private security report)
-                Err(x) if x.kind() == io::ErrorKind::AlreadyExists && super::unique_path(&wanted, true) != target => {
-                    target = super::unique_path(&wanted, true)
+                Err(x) if x.kind() == io::ErrorKind::AlreadyExists && next_free(&wanted) != target => {
+                    target = next_free(&wanted)
                 }
                 Err(x) => {
                     return Err(self.fail(anyhow::Error::new(x).context(crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string()))));

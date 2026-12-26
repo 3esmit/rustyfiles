@@ -59,6 +59,12 @@ pub(crate) fn choice_when_no_window() -> Option<CollisionChoice> {
     Some(CollisionChoice::KeepBoth)
 }
 
+/// Whether the collision answer left archive members out. Like a skipped existing-file clash,
+/// this must keep the archive out of the Recycle Bin: the left-out entries exist only in it.
+pub(crate) fn choice_leaves_entries_out(answer: Option<CollisionChoice>) -> bool {
+    answer != Some(CollisionChoice::KeepBoth)
+}
+
 /// Says after a successful extraction how many links could not be written.
 pub fn notify_skipped_links(n: u64, cx: &mut App) {
     if n == 0 {
@@ -88,5 +94,13 @@ mod tests {
     #[test]
     fn no_window_keeps_both_instead_of_cancelling_the_extraction() {
         assert_eq!(choice_when_no_window(), Some(CollisionChoice::KeepBoth));
+    }
+
+    #[test]
+    fn only_keep_both_leaves_nothing_out_for_the_recycle_decision() {
+        assert!(!choice_leaves_entries_out(Some(CollisionChoice::KeepBoth)));
+        assert!(choice_leaves_entries_out(Some(CollisionChoice::KeepFirst)));
+        assert!(choice_leaves_entries_out(Some(CollisionChoice::KeepLast)));
+        assert!(choice_leaves_entries_out(None), "a cancelled answer wrote nothing");
     }
 }

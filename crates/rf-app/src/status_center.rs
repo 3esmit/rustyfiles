@@ -2060,10 +2060,10 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         let stop = || cancel.load(Ordering::Relaxed);
-        let mut skipped = false;
+        let skipped = AtomicBool::new(false);
         let mut ask = |found: &[rf_archive::Clash]| {
             let answers = ask_taken(&t, taken, &archive, found);
-            skipped = answers.iter().flatten().any(|a| *a == rf_archive::Taken::Skip);
+            skipped.fetch_or(answers.iter().flatten().any(|a| *a == rf_archive::Taken::Skip), Ordering::Relaxed);
             answers
         };
         let col_cancel = t.cancel.clone();
@@ -2074,7 +2074,10 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
             }
             loop {
                 match rx.recv_timeout(Duration::from_millis(200)) {
-                    Ok(answer) => break answer,
+                    Ok(answer) => {
+                        skipped.fetch_or(crate::archive_collision::choice_leaves_entries_out(answer), Ordering::Relaxed);
+                        break answer;
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !col_cancel.load(Ordering::Relaxed) => {}
                     Err(_) => break None,
                 }
@@ -2085,7 +2088,7 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
                 links_work.store(stats.skipped, Ordering::Relaxed);
                 *made2.lock() = (result != parent).then_some(result);
                 if recycle && own_file {
-                    *spent2.lock() = extracted_to_recycle(&archive, skipped || stats.skipped > 0, &rf_win::fastrecycle::bin_refuses_any);
+                    *spent2.lock() = extracted_to_recycle(&archive, skipped.load(Ordering::Relaxed) || stats.skipped > 0, &rf_win::fastrecycle::bin_refuses_any);
                 }
                 Ok(true)
             }
