@@ -5550,7 +5550,8 @@ impl Workspace {
     }
 
     fn handle_parent_backspace(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        let enabled = cx.global::<crate::settings::Settings>().backspace_to_parent;
+        // (Backspace the user gave to a command of their own is that command's: issue 6080)
+        let enabled = cx.global::<crate::settings::Settings>().backspace_to_parent && !crate::actions::backspace_is_taken(cx);
         // Check the input before the delete action can change its value. Only the filter
         // and the focused file list may navigate; rename, address and search keep their keys.
         let recording = crate::keymap_editor::capturing(cx).is_some();

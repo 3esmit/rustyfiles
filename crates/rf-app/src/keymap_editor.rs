@@ -102,8 +102,10 @@ pub fn init(cx: &mut App) {
             window.refresh();
             return;
         }
-        // Delete or Backspace alone: the command keeps no shortcut at all (not for a global hotkey's)
-        let clear = !quick_search && !usb_stop && matches!(ev.keystroke.key.as_str(), "delete" | "backspace") && !ev.keystroke.modifiers.modified();
+        // Delete or Backspace alone: the command keeps no shortcut at all (not for a global hotkey's); one that has none gets the
+        // key itself (issue 6080)
+        let none = has_no_keys(&action, cx.global::<crate::settings::Settings>().keybindings.keys_of(&action));
+        let clear = !quick_search && !usb_stop && !none && matches!(ev.keystroke.key.as_str(), "delete" | "backspace") && !ev.keystroke.modifiers.modified();
         let Some(keys) = (if clear { Some(cleared_key(&action)) } else { keys_of(&ev.keystroke) }) else { return };
         cx.global_mut::<KeyCapture>().0 = None;
         if quick_search {
@@ -132,9 +134,26 @@ pub fn init(cx: &mut App) {
 
 /// Whether Delete, pressed while `action` is recorded, sets its built-in Del again instead of taking the shortcut away: only for a
 /// command that has Del of its own (Move to Recycle Bin), and only once it was changed or cleared (`own`). On an unchanged one
-/// Delete still clears, and Backspace always does.
+/// Delete still clears.
 fn del_comes_back(action: &str, own: bool) -> bool {
     own && crate::command_palette::shortcut_entries().iter().any(|(_, built_in, a)| a == action && *built_in == "Del")
+}
+
+/// Whether `action` has no shortcut now: `own`, the user's entry for it, is the cleared one, or there is neither one nor a built-in
+/// shortcut.
+pub(crate) fn has_no_keys(action: &str, own: Option<&str>) -> bool {
+    match own {
+        Some(keys) => is_cleared(keys),
+        None => crate::command_palette::shortcut_entries().iter().any(|(_, built_in, a)| a == action && built_in.is_empty()),
+    }
+}
+
+/// Takes the shortcut of `action` away: the row's own button, for the mouse (issue 6080).
+pub fn clear(action: &str, cx: &mut App) {
+    cancel(cx);
+    let action = action.to_string();
+    crate::settings::update(cx, |s| s.keybindings.record(&cleared_key(&action), &action));
+    crate::actions::rebind(cx);
 }
 
 pub fn start(action: String, cx: &mut App) {
@@ -434,6 +453,18 @@ mod tests {
         assert!(super::del_comes_back("DeleteItems", true));
         assert!(!super::del_comes_back("DeleteItems", false), "unchanged: Delete takes it away");
         assert!(!super::del_comes_back("NewTab", true));
+    }
+
+    /// Issue 6080: Delete and Backspace take a shortcut away, so they can be recorded only for a command that has none.
+    #[test]
+    fn a_command_has_no_keys_when_cleared_or_without_a_built_in_shortcut() {
+        assert!(super::has_no_keys("NewTab", Some(&super::cleared_key("NewTab"))));
+        assert!(!super::has_no_keys("NewTab", None), "its built-in Ctrl+T");
+        assert!(!super::has_no_keys("NewTab", Some("f9")));
+        let bare = crate::command_palette::shortcut_entries().into_iter().find(|(_, built_in, _)| built_in.is_empty());
+        if let Some((_, _, action)) = bare {
+            assert!(super::has_no_keys(&action, None), "{action}");
+        }
     }
 
     /// (a Discord report, 2026-12-04: Ctrl+Shift+2 recorded for another command was written "Ctrl+@" and nothing said that the

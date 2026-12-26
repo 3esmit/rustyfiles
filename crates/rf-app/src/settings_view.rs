@@ -7165,8 +7165,12 @@ fn shortcut_grid(p: &Palette, entries: Vec<(&'static str, &'static str, String)>
         }
         let act = action.clone();
         let reset_act = action.clone();
+        let clear_act = action.clone();
+        // (something to take away: a button for the mouse, issue 6080)
+        let has_keys = !crate::keymap_editor::has_no_keys(&action, custom.as_deref());
         let row = h_flex()
                 .id(("kb", i))
+                .group("kb-row")
                 .w(px(380.))
                 .h(px(32.))
                 .px_2()
@@ -7226,7 +7230,31 @@ fn shortcut_grid(p: &Palette, entries: Vec<(&'static str, &'static str, String)>
                                         window.refresh();
                                     }),
                             )
-                        }),
+                        })
+                        // (seen on the row under the pointer; its room is kept on every row)
+                        .child(
+                            div().size(px(20.)).flex_shrink_0().when(has_keys && !waiting, |d| {
+                                d.child(
+                                    div()
+                                        .id(("kb-clear", i))
+                                        .size(px(20.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(theme::RADIUS_SM)
+                                        .invisible()
+                                        .group_hover("kb-row", |s| s.visible())
+                                        .hover(|s| s.bg(p.pressed))
+                                        .child(Icon::new(L::Trash).size(px(12.)).text_color(p.text_secondary))
+                                        .tooltip(|_, cx| rf_ui::tooltip::text(t!("Kısayolu kaldır"), cx))
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            crate::keymap_editor::clear(&clear_act, cx);
+                                            window.refresh();
+                                        }),
+                                )
+                            }),
+                        ),
                 );
         groups[group].push(found_mark(named, p, row).into_any_element());
     }
@@ -7390,7 +7418,7 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 p,
                 L::Keyboard,
                 t!("Klavye kısayolları").into(),
-                Some(t!("Değiştirmek için bir komuta tıklayıp yeni tuşlara basın (Esc: vazgeç, Delete: kısayolu kaldırır). ↺ varsayılana döndürür.").into()),
+                Some(t!("Değiştirmek için bir komuta tıklayıp yeni tuşlara basın (Esc: vazgeç, Delete: kısayolu kaldırır). ↺ varsayılana döndürür. Delete ya da Backspace tuşunun kendisi, kısayolu olmayan bir komuta verilebilir.").into()),
                 None,
             ))
             .child(div().h(px(1.)).bg(p.divider))
