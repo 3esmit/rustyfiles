@@ -333,7 +333,7 @@
     {
       "id": "wave",
       "name": "Wave",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "license": "AGPL-3.0-or-later",
       "by": "community",
       "author": "itszspikey-dotcom",
@@ -341,15 +341,15 @@
       "source": "https://github.com/itszspikey-dotcom/wave",
       "files": {
         "x64": {
-          "url": "https://github.com/itszspikey-dotcom/wave/releases/download/v0.1.2/wave-0.1.2-x64.zip",
-          "sha256": "83199122a22488ee5116374cfb3f0d1862067cc7349980a334bc928c1b26e203",
-          "size": 5761561
+          "url": "https://github.com/itszspikey-dotcom/wave/releases/download/v0.1.3/wave-0.1.3-x64.zip",
+          "sha256": "a6bd37c810888c0460f759e282bdea446cb9ad1c8f9f2dee88e0a917b39a86a0",
+          "size": 5760023
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://raw.githubusercontent.com/itszspikey-dotcom/wave/v0.1.2/assets/wave-256.png",
+      "icon": "https://raw.githubusercontent.com/itszspikey-dotcom/wave/v0.1.3/assets/wave-256.png",
       "summary": "RGB lighting for Windows",
-      "description": "RGB lighting for Windows with built-in effects. It uses the network only when you ask Studio to make an effect with the AI service you set up.",
+      "description": "RGB lighting for Windows with built-in effects. It writes to the hardware of motherboards, memory and graphics cards you switch on; memory lighting needs PawnIO (a kernel driver you install) and administrator rights. It uses the network only when you ask Studio to make an effect: the text you type goes to Gemini, or to Claude Code if you choose that.",
       "usage": "Open it, then switch devices on in Devices. Settings are in %LOCALAPPDATA%\\WaveOpen.",
       "screenshots": ["https://raw.githubusercontent.com/itszspikey-dotcom/wave/main/assets/screenshot.jpg"]
     }
