@@ -6,7 +6,7 @@
 //!
 //! THE TIMING is `rf_win::dock::preview::Machine` (pure, tested): this file feeds it the icons' hover events and the preview's own, carries
 //! out what it answers, and sleeps until its next deadline (no polling for the timing). Moving from the icon into the preview keeps it
-//! open, resting on a neighbouring running icon swaps it (crossing one on the way to a card does not), leaving both closes it after 300 ms, a click on an icon closes it, a
+//! open, resting on a neighbouring running icon swaps it (crossing one on the way to a card does not), leaving both closes it after the close delay (300 ms by default, issue 6202), a click on an icon closes it, a
 //! right click replaces it with the menu (the menu blocks the machine while it is open), and it closes when the dock hides.
 //!
 //! IT IS NEVER ACTIVATED AND NEVER TAKES THE KEYBOARD. The dock's panels are activated (they need the keys); this is not a panel. Its
@@ -18,7 +18,7 @@
 //! THE WINDOW is made when the first preview is due and kept hidden afterwards. While it is open one 100 ms look removes the cards of
 //! windows that have closed (the x, or the program itself), closes the preview when the dock hides or the monitor changes, and reads the
 //! real pointer: the toolkit's hover events do not report a pointer that leaves a window (Windows sends the window no last move), so
-//! when the pointer is on neither the preview nor the dock's glass the look tells the machine that it left both and the 300 ms of grace
+//! when the pointer is on neither the preview nor the dock's glass the look tells the machine that it left both and the close grace
 //! runs from there. Closed, nothing runs. There is no easing: DWM draws the pictures at full strength, so a fading card would show its
 //! picture first.
 //!
@@ -48,7 +48,7 @@ use crate::glass_watch::{self, PopupGlass};
 use crate::settings::Settings;
 
 /// How often an open preview looks at its windows, the dock and the pointer. The pointer is read here because the toolkit does not
-/// tell when it leaves a window (see `preview::pointer_away`), and the machine's 300 ms of grace should not be followed by a long wait
+/// tell when it leaves a window (see `preview::pointer_away`), and the machine's close grace should not be followed by a long wait
 /// for the next look.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 
@@ -100,10 +100,16 @@ struct PreviewHost {
 
 impl Global for PreviewHost {}
 
+fn close_grace(cx: &App) -> u64 {
+    cx.try_global::<Settings>().map_or(preview::GRACE_MS, |s| u64::from(s.dock_preview_close_ms))
+}
+
 fn host_g(cx: &mut App) -> &mut PreviewHost {
     if !cx.has_global::<PreviewHost>() {
+        let mut machine = Machine::new();
+        machine.set_grace(close_grace(cx));
         cx.set_global(PreviewHost {
-            machine: Machine::new(),
+            machine,
             info: None,
             refs: Vec::new(),
             rect: Rect::default(),
@@ -118,6 +124,21 @@ fn host_g(cx: &mut App) -> &mut PreviewHost {
         });
     }
     cx.global_mut::<PreviewHost>()
+}
+
+/// Hands the close-delay setting to the machine when settings reload (issue 6202).
+/// If no preview host exists yet, `host_g` reads the setting when it creates one.
+pub fn sync_grace(cx: &mut App) {
+    if !cx.has_global::<PreviewHost>() {
+        return;
+    }
+    let ms = close_grace(cx);
+    let host = cx.global_mut::<PreviewHost>();
+    let before = host.machine.grace();
+    host.machine.set_grace(ms);
+    if host.machine.grace() != before {
+        rearm(cx);
+    }
 }
 
 fn enabled(cx: &App) -> bool {
@@ -844,6 +865,17 @@ mod tests {
         let back = crate::settings::Settings::parse_lenient_pub(&toml::to_string_pretty(&off).unwrap()).unwrap();
         assert!(!back.dock_hover_previews, "off survives a save and a load");
         assert!(crate::settings::Settings::parse_lenient_pub("dock_hover_previews = \"nein\"\n").unwrap().dock_hover_previews, "a wrong value falls back to the default");
+    }
+
+    #[test]
+    fn the_preview_close_delay_defaults_to_300_and_survives_save_and_load() {
+        assert_eq!(crate::settings::Settings::default().dock_preview_close_ms, 300);
+        assert_eq!(crate::settings::Settings::parse_lenient_pub("theme = \"dark\"\n").unwrap().dock_preview_close_ms, 300, "a file without the key gives 300");
+        assert_eq!(crate::settings::Settings::parse_lenient_pub("dock_preview_close_ms = \"fast\"\n").unwrap().dock_preview_close_ms, 300, "a wrong value falls back to the default");
+        assert_eq!(crate::settings::Settings::parse_lenient_pub("dock_preview_close_ms = -50\n").unwrap().dock_preview_close_ms, 300, "a negative value falls back to the default");
+        let custom = crate::settings::Settings { dock_preview_close_ms: 400, ..Default::default() };
+        let back = crate::settings::Settings::parse_lenient_pub(&toml::to_string_pretty(&custom).unwrap()).unwrap();
+        assert_eq!(back.dock_preview_close_ms, 400, "custom close delay survives a save and a load");
     }
 
     #[test]

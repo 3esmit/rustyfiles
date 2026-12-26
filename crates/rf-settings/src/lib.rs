@@ -2546,6 +2546,9 @@ pub struct Settings {
     pub dock_icon_gap: u8,
     /// The size of the window previews over the Dock's icons, in percent of the normal (issue 463): 80, 100, 130 or 160.
     pub dock_preview_size: u8,
+    /// How long the hover preview stays after the pointer leaves the icon or the preview, in ms (220 to 500; default 300; issue 6202).
+    /// Clamped above `SWAP_MS` (200) where it is applied so an open preview does not close before a swap.
+    pub dock_preview_close_ms: u16,
     /// Hover previews open closer to the Dock's glass (off by default).
     pub dock_preview_near: bool,
     /// Apps never shown in the dock: program file names or app names, separated by commas (the same request).
@@ -3395,6 +3398,7 @@ impl Default for Settings {
             dock_edge_gap: 4,
             dock_icon_gap: 10,
             dock_preview_size: 100,
+            dock_preview_close_ms: 300,
             dock_preview_near: false,
             dock_ignored_apps: String::new(),
             dock_fullscreen_ignored_apps: String::new(),
