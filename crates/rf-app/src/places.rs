@@ -1067,6 +1067,12 @@ impl Places {
         let work = cx.background_spawn(async move {
             let t = std::time::Instant::now();
             let known = rf_win::known_folders();
+            // (a user folder moved in Windows takes its pin along: once the pins had been changed they were plain paths, and
+            // Downloads stayed pinned at C:\Users\name\Downloads, issue 6235)
+            let moved = match &user_pins {
+                Some(pins) => moved_known(pins, &known, &rf_win::known::default_places(), |p| p.is_dir()),
+                None => Vec::new(),
+            };
             // (SHGetKnownFolderPath: a folder moved to another drive or into a sync folder is found where it is now)
             let user_folders: Vec<(KnownFolder, Pinned)> =
                 known.iter().map(|(k, path)| (*k, Pinned { title: k.title().to_string(), path: path.clone(), icon: known_icon(*k), shell_icon: None })).collect();
@@ -1100,7 +1106,7 @@ impl Places {
             let libraries = if want_libraries { rf_win::libraries::list() } else { Vec::new() };
             let network = rf_win::network::network_shortcuts();
             log::debug!("places: pins, drives, libraries and network read in {} ms", t.elapsed().as_millis());
-            (pinned, user_folders, drives, libraries, network)
+            (pinned, user_folders, drives, libraries, network, moved)
         });
         let began = std::time::Instant::now();
         // The first reading of the recent items waits (see `first_recent`): only Home and the jump list show them, and reading them
@@ -1126,7 +1132,16 @@ impl Places {
             r
         });
         self._task = Some(cx.spawn(async move |this, cx| {
-            let (pinned, user_folders, mut drives, libraries, network) = work.await;
+            let (pinned, user_folders, mut drives, libraries, network, moved) = work.await;
+            // (the pins change, and the watch on them reads the places again)
+            if !moved.is_empty() {
+                let _ = cx.update(|cx| {
+                    for (from, to) in moved {
+                        log::info!("places: a user folder was moved in Windows; its pin follows");
+                        pins_follow(cx, &from, Some(&to));
+                    }
+                });
+            }
             // the names of the pinned folders and of the folders above them (the breadcrumb of a click on a pin), read off the UI
             // thread and not in the piece the sidebar waits for
             let pin_paths: Vec<PathBuf> = pinned.iter().chain(user_folders.iter().map(|(_, f)| f)).flat_map(|p| crate::nav_touch::label_paths(&p.path)).collect();
@@ -1318,6 +1333,26 @@ fn path_attrs(_path: &std::path::Path) -> u32 {
     0
 }
 
+/// The pins that stand at a user folder's own first place while Windows has that folder elsewhere now, each with its new place
+/// (issue 6235). Only where the old folder is gone: one that is still there may be pinned on purpose. Nor where the new place is
+/// pinned already.
+fn moved_known<K: PartialEq>(
+    pins: &[PathBuf],
+    now: &[(K, PathBuf)],
+    first: &[(K, PathBuf)],
+    there: impl Fn(&std::path::Path) -> bool,
+) -> Vec<(PathBuf, PathBuf)> {
+    let same = |a: &std::path::Path, b: &std::path::Path| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+    first
+        .iter()
+        .filter_map(|(k, old)| {
+            let new = &now.iter().find(|(n, _)| n == k)?.1;
+            let pin = pins.iter().find(|p| same(p, old))?;
+            (!same(old, new) && !pins.iter().any(|p| same(p, new)) && !there(old) && there(new)).then(|| (pin.clone(), new.clone()))
+        })
+        .collect()
+}
+
 /// Applies [`pins_after`] to the user's own pin list (the default pins, when the user never changed them, are the known folders and
 /// stay as they are).
 pub fn pins_follow(cx: &mut App, from: &std::path::Path, to: Option<&std::path::Path>) {
@@ -1497,6 +1532,24 @@ mod recent_merge_tests {
 
 #[cfg(test)]
 mod pins_follow_tests {
+    /// Issue 6235: Downloads moved to another drive in Windows takes its pin along; a folder still at the old place keeps it.
+    #[test]
+    fn a_pin_follows_a_user_folder_moved_in_windows() {
+        use std::path::{Path, PathBuf};
+        let p = PathBuf::from;
+        let first = [("dl", p(r"C:\Users\a\Downloads")), ("doc", p(r"C:\Users\a\Documents"))];
+        let now = [("dl", p(r"D:\Downloads")), ("doc", p(r"C:\Users\a\Documents"))];
+        let pins = [p(r"C:\Users\a\downloads"), p(r"C:\Users\a\Documents"), p(r"E:\Work")];
+        let gone = |d: &Path| !d.starts_with(r"C:\Users\a\Downloads");
+        assert_eq!(super::moved_known(&pins, &now, &first, gone), vec![(pins[0].clone(), p(r"D:\Downloads"))]);
+        // the old folder is still there, or the new place cannot be reached: left alone
+        assert!(super::moved_known(&pins, &now, &first, |_| true).is_empty());
+        assert!(super::moved_known(&pins, &now, &first, |_| false).is_empty());
+        // the new place is pinned already
+        let both = [pins[0].clone(), p(r"D:\Downloads")];
+        assert!(super::moved_known(&both, &now, &first, gone).is_empty());
+    }
+
     use super::pins_after;
     use std::path::{Path, PathBuf};
 

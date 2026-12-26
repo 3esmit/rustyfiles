@@ -4035,6 +4035,9 @@ pub mod known {
         }
     }
 
+    /// (Windows moves a user folder and leaves its first place known; here a pin stays where it is)
+    pub fn default_places() -> Vec<(KnownFolder, PathBuf)> { Vec::new() }
+
     pub fn known_folders() -> Vec<(KnownFolder, PathBuf)> {
         [
             KnownFolder::Profile,
