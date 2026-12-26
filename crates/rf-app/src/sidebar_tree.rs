@@ -1377,7 +1377,8 @@ impl Workspace {
 
     /// Whether the sidebar that is being built shows the tree (the setting is on; not the rail, but the sidebar that comes out of it
     /// does: an Open / Save dialog starts on the rail and never showed its folder tree, issue 6294). The drives are
-    /// the tree's roots then, and the separate "Sürücüler" section would show them a second time.
+    /// the tree's roots then, and the separate "Sürücüler" section would show them a second time; the sidebar that comes out of the
+    /// rail keeps that section all the same, so that no row is another one than the icon the pointer was on.
     pub(super) fn shows_tree(&self, rail: bool) -> bool {
         !rail && self.side_tree.view.is_some()
     }

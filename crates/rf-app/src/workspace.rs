@@ -11166,7 +11166,9 @@ impl Workspace {
         let hidden = cx.global::<crate::settings::Settings>().sidebar_hidden.clone();
         let shown = |k: &str| !hidden.iter().any(|h| h == k);
         // (with the folder tree on, the drives are the tree's roots: the user found the second list of them needless)
-        let drives_section = shown("drives") && !self.shows_tree(rail);
+        // (not in the sidebar that comes out of the rail: a click meant for the drive under the pointer would land on another row,
+        // issue 5330, so there the drives stay in their places and the tree comes after everything else)
+        let drives_section = shown("drives") && (!self.shows_tree(rail) || rail_peek);
         let drives = if drives_section { drives } else { Vec::new() };
         let drives_folded = folded("drives");
         // force-stopped USB drives (#3065): greyed rows with a Reconnect button, under the active drives
@@ -11207,7 +11209,9 @@ impl Workspace {
                 col = col.child(row);
             }
         }
-        col = self.append_tree(col, &cur, shown_elsewhere, rail, p, cx);
+        if !rail_peek {
+            col = self.append_tree(col, &cur, shown_elsewhere, rail, p, cx);
+        }
         // the user's own places of the Drives section, after the drives (issue 408)
         let drive_places: Vec<PathBuf> = if shown("drives") { cx.global::<crate::settings::Settings>().drive_places.clone() } else { Vec::new() };
         // network drives under Network instead (discussion 1174): their rows are made with the others and put there below
@@ -11559,6 +11563,9 @@ impl Workspace {
             } else {
                 bottom.push(row.into_any_element());
             }
+        }
+        if rail_peek {
+            col = self.append_tree(col, &cur, shown_elsewhere, rail, p, cx);
         }
         let settings = self.sidebar_item(
             "sb-settings".into(),
