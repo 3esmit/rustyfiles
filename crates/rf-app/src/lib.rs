@@ -1101,9 +1101,27 @@ fn launch_arg_path(arg: &str, cwd: Option<&std::path::Path>) -> String {
     full.to_string_lossy().into_owned()
 }
 
-/// `launch_arg_path` read from this launch's own folder.
+/// `launch_arg_path` read from this launch's own folder, with the real names of its folders.
 fn full_launch_path(arg: &str) -> String {
-    launch_arg_path(arg, std::env::current_dir().ok().as_deref())
+    with_real_names(launch_arg_path(arg, std::env::current_dir().ok().as_deref()))
+}
+
+/// Programs that cannot handle a long path hand over its 8.3 short names (`C:\PROGRA~1`), and the address bar and the tab showed those
+/// (issue 6224). A path without a `~` has none and the disk is not asked. One that does not answer in time, or is not there, stays as
+/// it was given.
+fn with_real_names(path: String) -> String {
+    #[cfg(windows)]
+    if path.contains('~') {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let given = [PathBuf::from(&path)];
+        std::thread::spawn(move || {
+            let _ = tx.send(rf_win::wide::long_names(&given).remove(0));
+        });
+        if let Ok(real) = rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            return real.to_string_lossy().into_owned();
+        }
+    }
+    path
 }
 
 /// Whether a plain folder launch is handed to the running instance before the rest of the start-up: the settings, logging, the
@@ -1120,7 +1138,7 @@ fn hands_over_early(multi_instance: bool, default_file_manager: bool, is_dir: Op
 /// there, with its guard).
 fn early_handover() -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(message) = plain_folder_launch(&args) else { return false };
+    let Some(message) = plain_folder_launch(&args).map(with_real_names) else { return false };
     let multi = std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some();
     let default_file_manager = !multi && rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES);
     let is_dir = if multi || default_file_manager { None } else { is_dir_bounded(PathBuf::from(&message), std::time::Duration::from_secs(2)) };
@@ -1188,6 +1206,26 @@ mod early_handover_tests {
         for a in [r"D:\Photos", "shell:Downloads", "--help", r"/select,D:\a.txt", "ftp://host/dir"] {
             assert_eq!(launch_arg_path(a, Some(&cwd)), a, "{a:?}");
         }
+    }
+
+    /// Issue 6224. (On a disk with short names turned off Windows gives the long path back, and there is nothing to write out.)
+    #[test]
+    #[cfg(windows)]
+    fn short_names_are_written_out() {
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        let base = std::env::temp_dir().join(format!("rf-6224-{}", std::process::id()));
+        let dir = base.join("a folder with a long name, klasör");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut buf = [0u16; 1024];
+        let w = rf_win::wide::wide(&dir);
+        let n = unsafe { GetShortPathNameW(windows::core::PCWSTR(w.as_ptr()), Some(&mut buf)) } as usize;
+        let real = super::with_real_names(rf_win::wide::from_wide(&buf[..n]));
+        assert!(real.ends_with(r"\a folder with a long name, klasör"), "{real}");
+        // a path that is not there, an option and a shell name stay as they are
+        for a in [r"C:\rf-6224\NOTHER~1", "--x~1", "shell:~"] {
+            assert_eq!(super::with_real_names(a.to_string()), a);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
