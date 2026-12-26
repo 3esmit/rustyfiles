@@ -488,6 +488,9 @@ pub mod dock {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
         #[serde(rename_all = "lowercase")]
         pub enum DockEdge { #[default] Bottom, Top, Left, Right }
+        impl DockEdge {
+            pub fn is_vertical(self) -> bool { matches!(self, DockEdge::Left | DockEdge::Right) }
+        }
         #[derive(Debug, Clone, Copy, Default)]
         pub struct Rect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
         impl Rect {

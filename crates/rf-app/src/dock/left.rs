@@ -782,7 +782,9 @@ impl Render for LeftIsland {
         let me = cx.entity();
         let mon = self.mon;
         let logo_glass = self.glass.clone();
-        let vertical = super::host::vertical(cx);
+        use rf_win::dock::layout::DockEdge;
+        let edge = super::host::dock_edge(cx);
+        let vertical = edge.is_vertical();
         let shown = plan::shown_search(self.search);
         let show_logo = vertical || self.mon.is_home() || plan::secondary_logo(shown);
         let button = vertical || shown == Some(Search::Button);
@@ -884,7 +886,7 @@ impl Render for LeftIsland {
             .when(button && !show_logo && non_compact_pad > 0.0 && vertical, |d| d.mt(px(non_compact_pad * k)))
             .when(button && non_compact_pad > 0.0 && !vertical, |d| d.mr(px(non_compact_pad * k)))
             .when(button && non_compact_pad > 0.0 && vertical, |d| d.mb(px(non_compact_pad * k)))
-            .when(field_align > 0.0, |d| d.mb(px(field_align * k)))
+            .when(field_align > 0.0, |d| if edge == DockEdge::Top { d.mt(px(field_align * k)) } else { d.mb(px(field_align * k)) })
             .w(px(if button { search_btn_size } else { plan::SEARCH_W } * k))
             .h(px(if button { search_btn_size } else { plan::SEARCH_H } * k))
             .when(!button, |d| d.px(px(plan::FIELD_PAD_X * k)).gap(px(plan::FIELD_GAP * k)))
@@ -1018,8 +1020,9 @@ impl Render for LeftIsland {
                                 d.child(
                                     div()
                                         .absolute()
-                                        .when(!vertical, |d| d.bottom(px(1. * k)).left(px((PIN * pin_mag - dw) / 2. * k)).w(px(dw * k)).h(px(dh * k)))
-                                        .when(vertical, |d| d.right(px(1. * k)).top(px((PIN * pin_mag - dw) / 2. * k)).w(px(dh * k)).h(px(dw * k)))
+                                        .map(|d| super::middle::stand(d, edge, px((PIN * pin_mag - dw) / 2. * k), px(1. * k)))
+                                        .when(!vertical, |d| d.w(px(dw * k)).h(px(dh * k)))
+                                        .when(vertical, |d| d.w(px(dh * k)).h(px(dw * k)))
                                         .rounded_full()
                                         .bg(dot),
                                 )
@@ -1081,9 +1084,14 @@ impl Render for LeftIsland {
                 .when(vertical, |d| d.flex_col().pt(px(lead_pad * k)).pb(px(plan::left_trailing_pad(merged) * k)))
                 .when(!merged, |d| d.items_center())
                 .when(merged, |d| {
-                    d.items_end()
-                        .when(!vertical, |d| d.pb(px(self.shared_baseline * k)))
-                        .when(vertical, |d| d.pr(px(self.shared_baseline * k)))
+                    // (the shared island's icons stand at the dock's edge, as the apps' beside them do)
+                    let foot = px(self.shared_baseline * k);
+                    match edge {
+                        DockEdge::Bottom => d.items_end().pb(foot),
+                        DockEdge::Top => d.items_start().pt(foot),
+                        DockEdge::Right => d.items_end().pr(foot),
+                        DockEdge::Left => d.items_start().pl(foot),
+                    }
                 }).when(show_logo, |d| d.child(logo)).children(search).children(weather).children(launchers))
     }
 }

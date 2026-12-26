@@ -479,9 +479,9 @@ pub(super) fn leading_width(wanted: f32, apps: f32, room: f32) -> f32 {
 
 /// The leading row in screen coordinates, using the same length as drawing and hit testing.
 pub(super) fn leading_rect(glass: Rect, edge: rf_win::dock::layout::DockEdge, width: f32, unit: f32) -> Rect {
-    use rf_win::dock::layout::{edge_axes, px};
+    use rf_win::dock::layout::{edge_axes, edge_axes_back, px};
     let r = edge_axes(glass, edge);
-    edge_axes(Rect::new(r.left, r.top, r.left + px(width, unit).clamp(0, r.width()), r.bottom), edge)
+    edge_axes_back(Rect::new(r.left, r.top, r.left + px(width, unit).clamp(0, r.width()), r.bottom), edge)
 }
 
 /// Keep the leading row fixed while the app icons magnify or compact (issue 1939).

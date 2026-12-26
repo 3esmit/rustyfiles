@@ -506,7 +506,7 @@ const OLD_NAMES: &[(&str, &[&str])] = &[
     // (the two switches that fought are one choice since M27, design 4.7)
     ("Görev çubuğu düzeni", &["Apps on the left", "Start and search in the middle", "Uygulamalar solda", "Başlat ve arama ortada"]),
     ("Simge üzerinde kaydırmak şunu değiştirsin", &["Scroll over an icon to change the app's volume", "Scroll over an icon to change the overall volume", "Simge üzerinde kaydırarak uygulamanın sesini ayarla", "Simge üzerinde kaydırarak sistemin sesini ayarla"]),
-    ("Dock'un yeri", &["Dock on the right edge", "Dock sağ kenarda"]),
+    ("Dock'un yeri", &["Dock on the right edge", "Dock sağ kenarda", "Dock at the top", "Dock on the left", "Dock solda", "Dock üstte"]),
     ("Tepsi simgeleri sık dursun", &["Compact tray", "Sıkışık tepsi"]),
     ("Başka programlardan açılan klasörler şurada açılsın", &["Folders opened from elsewhere", "Başka yerden açılan klasörler"]),
     ("Windows'un adlarda izin vermediği karakterleri düzelt", &["Correct characters names cannot have", "Adlardaki geçersiz karakterleri düzelt"]),

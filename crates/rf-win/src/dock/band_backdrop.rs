@@ -146,12 +146,28 @@ pub fn band_rect(monitor: Rect, work: Rect, edge: DockEdge, fallback_thickness: 
                 Rect::new(monitor.left, monitor.bottom - t, monitor.right, monitor.bottom)
             }
         }
+        DockEdge::Top => {
+            if work.top > monitor.top && work.top < monitor.bottom {
+                Rect::new(monitor.left, monitor.top, monitor.right, work.top)
+            } else {
+                let t = fallback_thickness.clamp(1, monitor.height().max(1));
+                Rect::new(monitor.left, monitor.top, monitor.right, monitor.top + t)
+            }
+        }
         DockEdge::Right => {
             if work.right < monitor.right && work.right > monitor.left {
                 Rect::new(work.right, monitor.top, monitor.right, monitor.bottom)
             } else {
                 let t = fallback_thickness.clamp(1, monitor.width().max(1));
                 Rect::new(monitor.right - t, monitor.top, monitor.right, monitor.bottom)
+            }
+        }
+        DockEdge::Left => {
+            if work.left > monitor.left && work.left < monitor.right {
+                Rect::new(monitor.left, monitor.top, work.left, monitor.bottom)
+            } else {
+                let t = fallback_thickness.clamp(1, monitor.width().max(1));
+                Rect::new(monitor.left, monitor.top, monitor.left + t, monitor.bottom)
             }
         }
     }
@@ -183,7 +199,7 @@ pub fn progressive_wipe_clips(
     let mid_clip = middle_win.map(|_| [0.0; 4]);
 
     let left_clip = left_win.and_then(|w| match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             let bar_l = bar_ltrb[0];
             if bar_l >= w.right as f32 {
                 None
@@ -193,7 +209,7 @@ pub fn progressive_wipe_clips(
                 Some([0.0, 0.0, (bar_l - w.left as f32).max(0.0), w.height().max(0) as f32])
             }
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let bar_t = bar_ltrb[1];
             if bar_t >= w.bottom as f32 {
                 None
@@ -206,7 +222,7 @@ pub fn progressive_wipe_clips(
     });
 
     let right_clip = right_win.and_then(|w| match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             let bar_r = bar_ltrb[2];
             if bar_r <= w.left as f32 {
                 None
@@ -216,7 +232,7 @@ pub fn progressive_wipe_clips(
                 Some([(bar_r - w.left as f32).max(0.0), 0.0, w.width().max(0) as f32, w.height().max(0) as f32])
             }
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let bar_b = bar_ltrb[3];
             if bar_b <= w.top as f32 {
                 None
@@ -258,8 +274,8 @@ pub fn pill_wipe_effects(
     let mut left_fx = GlassEffects::default();
     if let Some((g, w)) = left {
         let (bar_edge, g_outer, g_inner, w_origin, inner_rim_idx) = match edge {
-            DockEdge::Bottom => (bar_ltrb[0], g.left as f32, g.right as f32, w.left as f32, 2usize),
-            DockEdge::Right => (bar_ltrb[1], g.top as f32, g.bottom as f32, w.top as f32, 3usize),
+            DockEdge::Bottom | DockEdge::Top => (bar_ltrb[0], g.left as f32, g.right as f32, w.left as f32, 2usize),
+            DockEdge::Right | DockEdge::Left => (bar_ltrb[1], g.top as f32, g.bottom as f32, w.top as f32, 3usize),
         };
         left_fx.rim_edges[inner_rim_idx] = ((bar_edge - g_inner) / fade_dist).clamp(0.0, 1.0);
         let span = (g_inner - g_outer).max(1.0);
@@ -272,8 +288,8 @@ pub fn pill_wipe_effects(
         } else {
             let extent = (cut - w_origin).max(0.0);
             Some(match edge {
-                DockEdge::Bottom => [0.0, 0.0, extent, w.height().max(0) as f32],
-                DockEdge::Right => [0.0, 0.0, w.width().max(0) as f32, extent],
+                DockEdge::Bottom | DockEdge::Top => [0.0, 0.0, extent, w.height().max(0) as f32],
+                DockEdge::Right | DockEdge::Left => [0.0, 0.0, w.width().max(0) as f32, extent],
             })
         };
     }
@@ -281,8 +297,8 @@ pub fn pill_wipe_effects(
     let mut right_fx = GlassEffects::default();
     if let Some((g, w)) = right {
         let (bar_edge, g_inner, g_outer, w_origin, inner_rim_idx) = match edge {
-            DockEdge::Bottom => (bar_ltrb[2], g.left as f32, g.right as f32, w.left as f32, 0usize),
-            DockEdge::Right => (bar_ltrb[3], g.top as f32, g.bottom as f32, w.top as f32, 1usize),
+            DockEdge::Bottom | DockEdge::Top => (bar_ltrb[2], g.left as f32, g.right as f32, w.left as f32, 0usize),
+            DockEdge::Right | DockEdge::Left => (bar_ltrb[3], g.top as f32, g.bottom as f32, w.top as f32, 1usize),
         };
         right_fx.rim_edges[inner_rim_idx] = ((g_inner - bar_edge) / fade_dist).clamp(0.0, 1.0);
         let span = (g_outer - g_inner).max(1.0);
@@ -295,8 +311,8 @@ pub fn pill_wipe_effects(
         } else {
             let start = (cut - w_origin).max(0.0);
             Some(match edge {
-                DockEdge::Bottom => [start, 0.0, w.width().max(0) as f32, w.height().max(0) as f32],
-                DockEdge::Right => [0.0, start, w.width().max(0) as f32, w.height().max(0) as f32],
+                DockEdge::Bottom | DockEdge::Top => [start, 0.0, w.width().max(0) as f32, w.height().max(0) as f32],
+                DockEdge::Right | DockEdge::Left => [0.0, start, w.width().max(0) as f32, w.height().max(0) as f32],
             })
         };
     }
@@ -324,8 +340,8 @@ pub fn blur_under_weights(
     }
     let overlap_frac = |rect: Rect| -> f32 {
         let (bar_min, bar_max, isl_min, isl_max) = match edge {
-            DockEdge::Bottom => (bar_ltrb[0], bar_ltrb[2], rect.left as f32, rect.right as f32),
-            DockEdge::Right => (bar_ltrb[1], bar_ltrb[3], rect.top as f32, rect.bottom as f32),
+            DockEdge::Bottom | DockEdge::Top => (bar_ltrb[0], bar_ltrb[2], rect.left as f32, rect.right as f32),
+            DockEdge::Right | DockEdge::Left => (bar_ltrb[1], bar_ltrb[3], rect.top as f32, rect.bottom as f32),
         };
         let span = isl_max - isl_min;
         if !bar_min.is_finite() || !bar_max.is_finite() || span <= 0.0 {
@@ -380,7 +396,7 @@ pub fn merge_bar_frame(start: Rect, band: Rect, start_radius: f32, edge: DockEdg
     let cross_rim = 1.0 - smoothstep(0.25, 0.92, t);
 
     match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             let raw_l = lerp(start.left as f32, band.left as f32 - overshoot, e);
             let raw_r = lerp(start.right as f32, band.right as f32 + overshoot, e);
             let l = raw_l.clamp(band.left as f32, band.right as f32);
@@ -394,7 +410,7 @@ pub fn merge_bar_frame(start: Rect, band: Rect, start_radius: f32, edge: DockEdg
             let rim = [smoothstep(0.0, 1.0, l_rem), cross_rim, smoothstep(0.0, 1.0, r_rem), cross_rim];
             ([l, top, r, bottom], radius, rim)
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let raw_t = lerp(start.top as f32, band.top as f32 - overshoot, e);
             let raw_b = lerp(start.bottom as f32, band.bottom as f32 + overshoot, e);
             let top = raw_t.clamp(band.top as f32, band.bottom as f32);
@@ -508,9 +524,20 @@ pub fn render_solid_pixels_themed(width: usize, height: usize, edge: DockEdge, d
         let mut pixels = vec![fill; width * height];
         match edge {
             DockEdge::Bottom => pixels[0..width].fill(border),
+            DockEdge::Top => {
+                // (the hairline is the LAST row on the top edge: the band's inner edge, facing the desktop)
+                let last = (height - 1) * width;
+                pixels[last..last + width].fill(border);
+            }
             DockEdge::Right => {
                 for y in 0..height {
                     pixels[y * width] = border;
+                }
+            }
+            DockEdge::Left => {
+                let at = width.saturating_sub(1);
+                for y in 0..height {
+                    pixels[y * width + at] = border;
                 }
             }
         }
@@ -530,6 +557,15 @@ pub fn render_solid_pixels_themed(width: usize, height: usize, edge: DockEdge, d
                 pixels[y * width..(y + 1) * width].fill(px);
             }
         }
+        DockEdge::Top => {
+            // (the inner edge is the band's last row here: the gradient runs outwards from it, as on the bottom)
+            let den = height.saturating_sub(1);
+            for y in 0..height {
+                let t = den.saturating_sub(y);
+                let px = premul_bgra(lerp_u8(start.0, end.0, t, den), lerp_u8(start.1, end.1, t, den), lerp_u8(start.2, end.2, t, den), lerp_u8(start.3, end.3, t, den));
+                pixels[y * width..(y + 1) * width].fill(px);
+            }
+        }
         DockEdge::Right => {
             let den = width.saturating_sub(1);
             let mut row_colors = vec![0u32; width];
@@ -538,6 +574,16 @@ pub fn render_solid_pixels_themed(width: usize, height: usize, edge: DockEdge, d
             }
             for y in 0..height {
                 pixels[y * width..(y + 1) * width].copy_from_slice(&row_colors);
+            }
+        }
+        DockEdge::Left => {
+            // (the inner edge is the band's last column here, as the top edge's last row)
+            let den = width.saturating_sub(1);
+            for y in 0..height {
+                for x in 0..width {
+                    let t = den.saturating_sub(x);
+                    pixels[y * width + x] = premul_bgra(lerp_u8(start.0, end.0, t, den), lerp_u8(start.1, end.1, t, den), lerp_u8(start.2, end.2, t, den), lerp_u8(start.3, end.3, t, den));
+                }
             }
         }
     }
@@ -1068,11 +1114,18 @@ mod tests {
         let px = render_solid_pixels_themed(8, 4, DockEdge::Right, true, Some((fill, border)));
         assert!((0..4).all(|y| px[y * 8] == premul_bgra(0x40, 0x40, 0x40, 255) && px[y * 8 + 1] == premul_bgra(0x20, 0x20, 0x20, 255)));
         assert_eq!(render_solid_pixels_themed(8, 4, DockEdge::Bottom, true, None), render_solid_pixels(8, 4, DockEdge::Bottom, true));
+        // (issue 1996: the top edge's hairline is its last row — the band's inner edge, facing the desktop — and the left
+        // edge's its last column, the mirrors of the bottom and right cases)
+        let px = render_solid_pixels_themed(8, 4, DockEdge::Top, true, Some((fill, border)));
+        assert!(px[24..].iter().all(|&p| p == premul_bgra(0x40, 0x40, 0x40, 255)), "top: the last row is the border");
+        assert!(px[..24].iter().all(|&p| p == premul_bgra(0x20, 0x20, 0x20, 255)), "top: the rest is the fill");
+        let px = render_solid_pixels_themed(8, 4, DockEdge::Left, true, Some((fill, border)));
+        assert!((0..4).all(|y| px[y * 8 + 7] == premul_bgra(0x40, 0x40, 0x40, 255) && px[y * 8 + 6] == premul_bgra(0x20, 0x20, 0x20, 255)), "left: the last column is the border");
     }
 
     #[test]
     fn solid_pixels_are_valid_premultiplied_bgra() {
-        for edge in [DockEdge::Bottom, DockEdge::Right] {
+        for edge in [DockEdge::Bottom, DockEdge::Right, DockEdge::Left, DockEdge::Top] {
             for dark in [true, false] {
                 let pixels = render_solid_pixels(16, 12, edge, dark);
                 assert_eq!(pixels.len(), 16 * 12);
@@ -1080,6 +1133,9 @@ mod tests {
                 match edge {
                     DockEdge::Bottom => assert!(pixels[..16].iter().all(|&p| p == expected_start)),
                     DockEdge::Right => assert!((0..12).all(|y| pixels[y * 16] == expected_start)),
+                    // (the mirrored starts: the last row on the top edge, the last column on the left — issue 1996)
+                    DockEdge::Top => assert!(pixels[pixels.len() - 16..].iter().all(|&p| p == expected_start)),
+                    DockEdge::Left => assert!((0..12).all(|y| pixels[y * 16 + 15] == expected_start)),
                 }
                 for &p in &pixels {
                     let a = (p >> 24) & 0xff;

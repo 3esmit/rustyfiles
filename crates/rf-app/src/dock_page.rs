@@ -242,9 +242,9 @@ fn dock_rows() -> Vec<Entry> {
             dock,
             L::PanelRight,
             t!("Dock'un yeri"),
-            Some(t!("Sağda Dock ekranın sağ kenarı boyunca dik durur.")),
+            Some(t!("Dock'un hangi ekran kenarında duracağı. Yan kenarda adalar üstte, ortada ve altta durur.")),
             // (a place, not a yes or no: it was the switch "Dock on the right edge", off for the bottom; design 2.3)
-            Control::Pick(|s| (s.dock_position == crate::settings::DockPosition::Right) as u8, |s, v| s.dock_position = if v == 1 { crate::settings::DockPosition::Right } else { crate::settings::DockPosition::Bottom }, position_choices),
+            Control::Pick(position_of, set_position, position_choices),
         ),
         e(
             "dock-edge-gap",
@@ -669,7 +669,7 @@ fn start_rows() -> Vec<Entry> {
             dock,
             L::PanelLeft,
             t!("Görev çubuğu düzeni"),
-            Some(t!("Alttaki Dock'ta Başlat, arama ve uygulamaların yeri. Dock sağ kenardayken etkisi yoktur.")),
+            Some(t!("Alttaki ya da üstteki Dock'ta Başlat, arama ve uygulamaların yeri. Dock yan kenardayken etkisi yoktur.")),
             Control::Pick(taskbar_layout_of, set_taskbar_layout, taskbar_layout_choices),
         ),
         e(
@@ -952,7 +952,7 @@ fn apps_rows() -> Vec<Entry> {
             Apps,
             dock,
             L::PanelLeft,
-            if crate::settings::dock_on_right() { t!("Çalışmayan sabit uygulamalar üstte") } else { t!("Çalışmayan sabit uygulamalar solda") },
+            if crate::settings::dock_on_side() { t!("Çalışmayan sabit uygulamalar üstte") } else { t!("Çalışmayan sabit uygulamalar solda") },
             Some(t!("Sabitlenmiş ama açık olmayan uygulamalar sol adada başlatıcı olarak durur; ortadaki adada yalnızca çalışan uygulamalar olur.")),
             Control::Switch(|s| s.dock_pins_left, |s, v| s.dock_pins_left = v),
         ),
@@ -2113,7 +2113,26 @@ fn reveal_delay_choices() -> Vec<(u8, String)> {
 
 /// The edges the Dock stands at, as the position entry numbers them.
 fn position_choices() -> Vec<(u8, String)> {
-    vec![(0, t!("Altta").into()), (1, t!("Sağda").into())]
+    vec![(0, t!("Alt kenar").into()), (1, t!("Üst kenar").into()), (2, t!("Sol kenar").into()), (3, t!("Sağ kenar").into())]
+}
+
+/// The position entry's number for the edge the Dock stands at.
+pub(crate) fn position_of(s: &Settings) -> u8 {
+    match s.dock_position {
+        crate::settings::DockPosition::Bottom => 0,
+        crate::settings::DockPosition::Top => 1,
+        crate::settings::DockPosition::Left => 2,
+        crate::settings::DockPosition::Right => 3,
+    }
+}
+
+fn set_position(s: &mut Settings, v: u8) {
+    s.dock_position = match v {
+        1 => crate::settings::DockPosition::Top,
+        2 => crate::settings::DockPosition::Left,
+        3 => crate::settings::DockPosition::Right,
+        _ => crate::settings::DockPosition::Bottom,
+    };
 }
 
 fn edge_gap_choices() -> Vec<(u8, String)> {

@@ -525,7 +525,7 @@ fn panel_limits(st: &TrayState, cx: &App) -> ts::OvfLimits {
 fn source_rect(src: Source, cx: &App) -> Option<Rect> {
     let st = cx.try_global::<TrayState>()?;
     let (glass, unit) = glass_and_unit(cx)?;
-    let edge = host::dock_edge(cx);
+    let edge = host::dock_edge(cx).upright();
     let axes = |r| rf_win::dock::layout::edge_axes(r, edge);
     let glass = axes(glass);
     match src {
@@ -584,7 +584,7 @@ pub fn report_rects(cx: &App) {
     let Some(st) = cx.try_global::<TrayState>() else { return };
     let Some(snap) = &st.snap else { return };
     let Some((glass, unit)) = glass_and_unit(cx) else { return };
-    let edge = host::dock_edge(cx);
+    let edge = host::dock_edge(cx).upright();
     let axes = |r| rf_win::dock::layout::edge_axes(r, edge);
     let glass = axes(glass);
     let mut rects: Vec<(IconKey, Rect)> = Vec::with_capacity(snap.icons.len());
@@ -734,7 +734,7 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
             .cursor_pointer()
             .when(chevron_hot, |d| d.bg(if target == Some(DropTarget::Chevron) { drop_bg } else { hover_bg }))
             .when(pressed == Some(Source::Chevron), |d| d.bg(press_bg))
-            .child(Icon::new(L::ChevronUp).size(px(14. * k)).text_color(pal.text_secondary().hsla()));
+            .child(Icon::new(if host::dock_edge(cx) == rf_win::dock::layout::DockEdge::Top { L::ChevronDown } else { L::ChevronUp }).size(px(14. * k)).text_color(pal.text_secondary().hsla()));
         row = row.child(wire(chevron, Source::Chevron));
     }
     Some(
@@ -1044,9 +1044,9 @@ fn drop_target_at(cursor: (i32, i32), cx: &App) -> Option<DropTarget> {
     {
         return Some(DropTarget::OverflowAt(ts::ovf_drop_slot(ovf, unit, st.lay.overflow.len(), panel_limits(st, cx), cursor)));
     }
-    let edge = host::dock_edge(cx);
-    if edge == rf_win::dock::layout::DockEdge::Right {
-        return Some(ts::drop_target(&Geometry { glass: rf_win::dock::layout::edge_axes(glass, edge), scale: unit, visible: st.lay.visible.len(), chevron: st.lay.chevron, overflow: None }, (cursor.1, cursor.0)));
+    let edge = host::dock_edge(cx).upright();
+    if edge.is_vertical() {
+        return Some(ts::drop_target(&Geometry { glass: rf_win::dock::layout::edge_axes(glass, edge), scale: unit, visible: st.lay.visible.len(), chevron: st.lay.chevron, overflow: None }, host::logical_point(cursor, edge)));
     }
     Some(ts::drop_target(&Geometry { glass, scale: unit, visible: st.lay.visible.len(), chevron: st.lay.chevron, overflow: None }, cursor))
 }

@@ -291,11 +291,16 @@ pub(crate) fn taskbar_preview(p: &Palette, v: View, layout: u8) -> AnyElement {
     s.into_any_element()
 }
 
-/// Dock position: at the bottom, or upright at the right edge (0, 1 as the position entry numbers them).
+/// Dock position: at the bottom, the top, the left or the right edge (0..3 as the position entry numbers them).
 pub(crate) fn position_preview(p: &Palette, v: View, at: u8) -> AnyElement {
     let dock = p.text_secondary.opacity(0.55);
-    let s = screen(p);
-    (if at == 1 { s.child(v.right(PREVIEW_W - 14., 6., 8., 42., dock)) } else { s.child(v.mid(20., 44., 74., 8., dock)) }).into_any_element()
+    let bar = match at {
+        1 => v.mid(20., 8., 74., 8., dock),
+        2 => v.left(6., 10., 8., 42., dock),
+        3 => v.right(PREVIEW_W - 14., 10., 8., 42., dock),
+        _ => v.mid(20., 44., 74., 8., dock),
+    };
+    screen(p).child(bar).into_any_element()
 }
 
 /// A preview that is the choice's icon (Space opens: three programs, nothing to draw of them).
