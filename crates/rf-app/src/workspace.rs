@@ -1220,9 +1220,9 @@ fn name_pin(path: PathBuf, own: String, window: &mut Window, cx: &mut Context<Wo
         Some((now.unwrap_or_else(|| own.clone()), own.clone())),
         vec![
             crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, move |text, _, cx| {
-                // (the folder's own name typed again is no name of its own: the pin goes on following the folder's)
-                let name = text.filter(|n| n.trim() != own).unwrap_or_default();
-                let next = crate::places::with_pin_name(&cx.global::<crate::settings::Settings>().pinned_names, &path, &name);
+                // (the folder's shown default name typed again is no name of its own: the pin goes on following it)
+                let name = text.as_deref().map(|n| crate::places::typed_pin_name(n, &own)).unwrap_or_default();
+                let next = crate::places::with_pin_name(&cx.global::<crate::settings::Settings>().pinned_names, &path, name);
                 crate::settings::update(cx, move |s| s.pinned_names = next);
                 Ok(())
             }),
