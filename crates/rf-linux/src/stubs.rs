@@ -1400,6 +1400,7 @@ pub mod sysparams {
 pub mod sysstatus {}
 pub mod taskbar_autohide {
     pub const NOTE_FILE: &str = "taskbar-autohide-before";
+    pub const RELEASE_ARG: &str = "--release-taskbar-autohide";
 }
 pub mod taskbar_hide {}
 
