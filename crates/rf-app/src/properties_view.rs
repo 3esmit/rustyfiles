@@ -417,6 +417,7 @@ struct Loaded {
     compat: Compat,
     compat_all_users: Compat,
     folder_icon: Option<(String, i32)>,
+    folder_tags: Vec<String>,
     /// Title, tags and the like, when the file's type lets them be written.
     desc: Option<rf_win::props::Editable>,
 }
@@ -487,6 +488,8 @@ pub struct PropsView {
     compat_all_users: Compat,
     folder_icon: Option<(String, i32)>,
     folder_icon_loaded: Option<(String, i32)>,
+    folder_tags_input: Option<Entity<InputState>>,
+    folder_tags_loaded: String,
     hash: Option<Entity<crate::hash_panel::HashPanel>>,
     error: Option<SharedString>,
     busy: bool,
@@ -614,6 +617,8 @@ impl PropsView {
             compat_all_users: Compat::default(),
             folder_icon: None,
             folder_icon_loaded: None,
+            folder_tags_input: None,
+            folder_tags_loaded: String::new(),
             hash: None,
             error: None,
             busy: false,
@@ -664,6 +669,15 @@ impl PropsView {
                             i
                         })
                     };
+                    if l.info.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|i| i.is_dir)) && v.drive.is_none() {
+                        let joined = l.folder_tags.join("; ");
+                        v.folder_tags_loaded = joined.clone();
+                        v.folder_tags_input = Some(cx.new(|cx| {
+                            let mut i = InputState::new(window, cx).placeholder("Tag1; Tag2");
+                            i.set_value(joined, window, cx);
+                            i
+                        }));
+                    }
                     if let Some(d) = l.desc {
                         v.desc_inputs = Some([&d.title, &d.subject, &d.tags, &d.comment, &d.authors].map(|s| mk_input(s, window, cx)));
                         v.desc_loaded = Some(d);
@@ -900,6 +914,12 @@ impl PropsView {
         Some(rf_win::props::Editable { title: get(0), subject: get(1), tags: get(2), comment: get(3), authors: get(4) })
     }
 
+    /// The folder's Windows tags as typed, when different from what was loaded (issue 6059).
+    fn folder_tags_now(&self, cx: &App) -> Option<String> {
+        let v = self.folder_tags_input.as_ref()?.read(cx).value().trim().to_string();
+        (v != self.folder_tags_loaded).then_some(v)
+    }
+
     /// The drive's label as typed, when it differs from the one it has.
     fn label_now(&self, cx: &App) -> Option<String> {
         let v = self.label_input.as_ref()?.read(cx).value().trim().to_string();
@@ -925,6 +945,7 @@ impl PropsView {
             || self.url_now(cx).is_some()
             || self.web_icon != self.web_icon_loaded
             || self.folder_icon != self.folder_icon_loaded
+            || self.folder_tags_now(cx).is_some()
             || self.desc_now(cx) != self.desc_loaded
             || self.label_now(cx).is_some()
     }
@@ -984,6 +1005,10 @@ impl PropsView {
         };
         let compat = (self.compat != self.compat_loaded).then(|| (self.compat_exe.clone(), self.compat.clone()));
         let icon = (self.folder_icon != self.folder_icon_loaded).then(|| self.folder_icon.clone());
+        let folder_tags_edit = self.folder_tags_now(cx).map(|raw| {
+            let parsed: Vec<String> = raw.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            (raw, parsed)
+        });
         let icon_changed = icon.is_some() || web_icon_changed;
         let desc = match (self.desc_loaded.clone(), self.desc_now(cx)) {
             (Some(was), Some(now)) if was != now => Some((was, now)),
@@ -1079,6 +1104,10 @@ impl PropsView {
                 // the list and the tree show the new icon, not the one they kept (issues 65 and 349)
                 crate::image_cache::folder_icon_changed(&paths[0]);
             }
+            let tags_changed = folder_tags_edit.is_some();
+            if let Some((_, tags)) = &folder_tags_edit {
+                rf_win::folder_custom::set_folder_tags(&paths[0], tags).map_err(|e| named(&paths[0], &format!("{e:#}")))?;
+            }
             let mut renamed = None;
             if let Some(n) = new_name {
                 let from = paths[0].clone();
@@ -1090,14 +1119,14 @@ impl PropsView {
                 renamed = Some((from, to.clone()));
                 paths[0] = to;
             }
-            Ok::<_, String>((paths, renamed, saved_web))
+            Ok::<_, String>((paths, renamed, saved_web, tags_changed))
         });
         cx.spawn_in(window, async move |this, cx| {
             let r = task.await;
             let _ = this.update_in(cx, |v, window, cx| {
                 v.busy = false;
                 match r {
-                    Ok((paths, renamed, saved_web)) => {
+                    Ok((paths, renamed, saved_web, tags_changed)) => {
                         if let Some(shortcut) = saved_web {
                             v.web_icon = shortcut.icon.clone();
                             v.web_icon_loaded = shortcut.icon.clone();
@@ -1121,6 +1150,12 @@ impl PropsView {
                         v.link = v.link_loaded.clone();
                         v.compat_loaded = v.compat.clone();
                         v.folder_icon_loaded = v.folder_icon.clone();
+                        if let Some(raw) = v.folder_tags_now(cx) {
+                            v.folder_tags_loaded = raw;
+                        }
+                        if tags_changed {
+                            cx.refresh_windows();
+                        }
                         if v.desc_inputs.is_some() {
                             v.desc_loaded = v.desc_now(cx);
                         }
@@ -2094,7 +2129,7 @@ impl PropsView {
         };
         let start = self.folder_icon.clone().unwrap_or_else(|| (r"%SystemRoot%\System32\shell32.dll".to_string(), 3));
         let custom = self.folder_icon.is_some();
-        vec![
+        let mut cards = vec![
             card(
                 p,
                 vec![
@@ -2114,7 +2149,25 @@ impl PropsView {
                 ],
             ),
             note(p, t!("Simge, klasöre bir desktop.ini dosyası yazılarak ayarlanır; Dosya Gezgini de aynı simgeyi gösterir.")),
-        ]
+        ];
+        if let Some(tags_input) = &self.folder_tags_input {
+            cards.push(card(
+                p,
+                vec![
+                    section(p, t!("Etiketler")),
+                    h_flex()
+                        .gap_3()
+                        .py_1()
+                        .items_center()
+                        .text_sm()
+                        .child(div().w(px(150.)).flex_shrink_0().text_color(p.text_secondary).child(t!("Etiketler")))
+                        .child(text_field(p, tags_input))
+                        .into_any_element(),
+                ],
+            ));
+            cards.push(note(p, t!("Tags are saved in desktop.ini, separated by semicolons; File Explorer shows the same tags.")));
+        }
+        cards
     }
 }
 
@@ -2144,6 +2197,7 @@ fn load_one(p: &Path) -> Loaded {
         l.share = rf_win::fileinfo::share_of(p);
         if l.drive.is_none() {
             l.folder_icon = rf_win::folder_custom::folder_icon(p);
+            l.folder_tags = rf_win::folder_custom::folder_tags(p);
         }
     }
     if is_file {
