@@ -679,7 +679,8 @@ pub fn heal(path: &Path) -> usize {
     let list_dirs = |d: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(d).map(|r| r.flatten().filter(|e| e.path().is_dir()).map(|e| e.path()).collect()).unwrap_or_default()
     };
-    let mut changed = repair_store_pins(&mut file.pins, super::identity::store_id);
+    let mut changed = repair_store_pins_with(&mut file.pins, &file.left, super::identity::repair_store_id);
+    changed += repair_store_pins_with(&mut file.left, &file.pins, super::identity::repair_store_id);
     changed += repair_link_pins(&mut file.pins, super::pins::pinned_from_shortcut);
     changed += repair_link_pins(&mut file.left, super::pins::pinned_from_shortcut);
     let started: Vec<PathBuf> = file.pins.iter().chain(&file.left).filter_map(|p| match &p.launch {
@@ -740,7 +741,11 @@ pub fn heal(path: &Path) -> usize {
 /// Only repair plain executable pins. If Start already supplied the same pin, keep its position and picture.
 /// An id the window set at run time is no package's, so it does not make the pin another app's.
 fn repair_store_pins(pins: &mut Vec<OwnPin>, resolve: impl Fn(&Path) -> Option<String>) -> usize {
-    let mut known: Vec<String> = pins.iter().filter_map(|p| match &p.launch {
+    repair_store_pins_with(pins, &[], resolve)
+}
+
+fn repair_store_pins_with(pins: &mut Vec<OwnPin>, other: &[OwnPin], resolve: impl Fn(&Path) -> Option<String>) -> usize {
+    let mut known: Vec<String> = pins.iter().chain(other).filter_map(|p| match &p.launch {
         LaunchRec::Packaged { id } => Some(id.to_lowercase()),
         _ => None,
     }).collect();
@@ -907,6 +912,19 @@ mod tests {
         assert_eq!(repair_store_pins(&mut pins, |_| Some(id.into())), 1);
         assert_eq!(pins[0].launch, LaunchRec::Packaged { id: id.into() });
         assert_eq!(pins[1], named("other_family!app"));
+        // a stale Store pin on the left island is repaired too, and dropped if the middle island already holds that package
+        let left_path = Path::new(r"C:\Apps\sample.exe");
+        let mut left = vec![plain_pin_for_left(left_path)];
+        assert_eq!(repair_store_pins_with(&mut left, &[], |_| Some(id.into())), 1);
+        assert_eq!(left[0].launch, LaunchRec::Packaged { id: id.into() });
+        let mut dup_left = vec![plain_pin_for_left(left_path)];
+        assert_eq!(repair_store_pins_with(&mut dup_left, &left, |_| Some(id.into())), 1);
+        assert!(dup_left.is_empty());
+    }
+
+    fn plain_pin_for_left(path: &Path) -> OwnPin {
+        OwnPin { name: "Left Sample".into(), aumid: None, exe: Some(path.to_string_lossy().to_lowercase()),
+            launch: LaunchRec::Exe { path: path.to_path_buf(), args: String::new() }, icon: IconRec::File { path: path.to_path_buf() }, screen: None }
     }
 
     #[test]

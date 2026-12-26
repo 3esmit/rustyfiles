@@ -325,7 +325,7 @@ fn is_guid(id: &str) -> bool {
 }
 
 /// Convert a package full name to its package family name.
-fn package_family(full_name: &str) -> Option<String> {
+pub(crate) fn package_family(full_name: &str) -> Option<String> {
     let parts: Vec<_> = full_name.split('_').collect();
     if parts.len() != 5 || parts[0].is_empty() || parts[4].is_empty() || !parts[1].bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return None;
