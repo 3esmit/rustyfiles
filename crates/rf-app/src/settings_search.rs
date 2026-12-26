@@ -459,6 +459,7 @@ pub(crate) const WORDS: &[(&str, &str)] = &[
     ("Arşivleri klasör gibi aç", "winrar 7-zip open zip in archive program zip opens inside arşiv programı"),
     ("Ad çakışmasını pencerenin ortasında sor", "overwrite replace skip keep both prompt popup dialog conflict already exists same name üzerine yaz değiştir atla aynı ad"),
     ("İlerleme nerede görünsün", "status center copy progress progress popup too small progress window kopyalama ilerlemesi"),
+    ("Önizleme kapanma gecikmesi", "hover preview close delay grace timeout linger disappear önizleme kapanma gecikme süre"),
     ("Önizlemede orta tıkla pencereyi kapat", "middle click wheel click close window mouse wheel close orta tık"),
     ("Masaüstünü göster şeridi", "show desktop win+d peek aero peek desktop button masaüstünü göster"),
     ("Küçültülen pencereler Dock'a doğru uçsun", "minimize animation genie fly minimise effect küçültme animasyonu"),

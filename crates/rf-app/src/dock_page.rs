@@ -118,6 +118,8 @@ pub(crate) enum Control {
     Calendar(fn(&Settings) -> &str, fn(&mut Settings, String)),
     /// A number from a short list (a dropdown): the islands' corner radius, the previews' size (issue 463).
     Pick(fn(&Settings) -> u8, fn(&mut Settings, u8), fn() -> Vec<(u8, String)>),
+    /// A wider number from a short list (a dropdown): the hover preview's close delay in ms (issue 6202).
+    PickU16(fn(&Settings) -> u16, fn(&mut Settings, u16), fn() -> Vec<(u16, String)>),
     /// A colour, `#RRGGBB`, or empty for the look's own: a few to click and one's own written in a window (as the accent colour).
     Color(fn(&Settings) -> &str, fn(&mut Settings, String)),
     /// Custom image path for the dock's Start button (Browse + Reset).
@@ -865,6 +867,16 @@ fn apps_rows() -> Vec<Entry> {
             t!("Önizleme boyutu"),
             Some(t!("Dock'taki bir uygulamanın üzerine gelince açılan pencere önizlemeleri.")),
             Control::Pick(|s| s.dock_preview_size, |s, v| s.dock_preview_size = v, preview_choices),
+        ),
+        e(
+            "dock-preview-close-ms",
+            "dock_preview_close_ms",
+            Apps,
+            dock,
+            L::Timer,
+            t!("Önizleme kapanma gecikmesi"),
+            Some(t!("İmleç simgeden veya önizlemeden ayrıldıktan sonra önizlemenin ne kadar açık kalacağı.")),
+            Control::PickU16(|s| s.dock_preview_close_ms, |s, v| s.dock_preview_close_ms = v, preview_close_choices),
         ),
         e(
             "dock-preview-near",
@@ -1815,6 +1827,7 @@ fn value_words(e: &Entry, s: &Settings) -> Option<String> {
         Control::Magnify(get, _) => label_of(magnify_choices(), get(s)),
         Control::MaximizedBackdrop(get, _) => label_of(maximized_backdrop_choices(), get(s)),
         Control::Pick(get, _, choices) => label_of(choices(), get(s)),
+        Control::PickU16(get, _, choices) => label_of(choices(), get(s)),
         Control::AppsWhere(get, _) => label_of(apps_where_choices(), get(s)),
         Control::Search(get, _) => label_of(search_choices(), get(s)),
         Control::Color(get, _) => Some(rf_win::accent::parse_hex(get(s)).map_or_else(|| t!("Varsayılan").to_string(), rf_win::accent::to_hex)),
@@ -1850,6 +1863,7 @@ fn reset_entry(e: &Entry, s: &mut Settings) {
         Control::Magnify(get, set) => set(s, get(&d)),
         Control::MaximizedBackdrop(get, _) => s.set_dock_maximized_backdrop(get(&d)),
         Control::Pick(get, set, _) => set(s, get(&d)),
+        Control::PickU16(get, set, _) => set(s, get(&d)),
         Control::AppsWhere(get, set) => set(s, get(&d)),
         Control::Search(get, set) => set(s, get(&d)),
         Control::City(get, set) | Control::Apps(get, set) | Control::Calendar(get, set) | Control::Color(get, set) | Control::StartIcon(get, set) | Control::Program(get, set) => {
@@ -1951,6 +1965,15 @@ fn volume_step_choices() -> Vec<(u8, String)> {
 
 fn preview_choices() -> Vec<(u8, String)> {
     vec![(80, t!("Küçük").into()), (100, t!("Orta boy").into()), (130, t!("Büyük").into()), (160, t!("Çok büyük").into())]
+}
+
+/// How long the hover preview stays after the pointer leaves the icon or the preview (`Settings::dock_preview_close_ms`, issue 6202).
+fn preview_close_choices() -> Vec<(u16, String)> {
+    let default = rf_win::dock::preview::GRACE_MS as u16;
+    [220u16, 260, 300, 400, 500]
+        .into_iter()
+        .map(|n| (n, if n == default { format!("{n} ms ({})", t!("Varsayılan")) } else { format!("{n} ms") }))
+        .collect()
 }
 
 /// What the style's dropdown writes: one bar while the backdrop is off also picks the merged glass, so the bar shows at once (the
@@ -2196,6 +2219,9 @@ fn live_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
         Control::Pick(get, set, choices) => {
             dropdown(e.id, p, get(s), choices(), set)
         }
+        Control::PickU16(get, set, choices) => {
+            dropdown(e.id, p, get(s), choices(), set)
+        }
         Control::AppsWhere(get, set) => dropdown(e.id, p, get(s), apps_where_choices(), set),
         Control::Search(get, set) => dropdown(e.id, p, get(s), search_choices(), set),
         Control::Color(get, set) => color_picker(p, get(s), set),
@@ -2391,6 +2417,7 @@ fn inert_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
         Control::Magnify(get, _) => label(magnify_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::MaximizedBackdrop(get, _) => label(maximized_backdrop_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::Pick(get, _, choices) => label(choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_else(|| get(s).to_string())),
+        Control::PickU16(get, _, choices) => label(choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_else(|| get(s).to_string())),
         Control::AppsWhere(get, _) => label(apps_where_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::Search(get, _) => label(search_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::Color(get, _) => label(rf_win::accent::parse_hex(get(s)).map_or_else(|| t!("Varsayılan").to_string(), rf_win::accent::to_hex)),
@@ -2653,7 +2680,7 @@ mod tests {
         assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_weather_city"]);
-        assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_near", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
+        assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_close_ms", "dock_preview_near", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
         assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
         assert_eq!(ids(Section::HyperTask), ["dock_hypertask"]);
@@ -2796,6 +2823,7 @@ mod tests {
             Control::Magnify(get, set) => set(s, magnify_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::MaximizedBackdrop(get, set) => set(s, maximized_backdrop_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::Pick(get, set, choices) => set(s, choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
+            Control::PickU16(get, set, choices) => set(s, choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::AppsWhere(get, set) => set(s, apps_where_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::Search(get, set) => set(s, search_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::Color(get, set) => {

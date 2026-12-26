@@ -2977,6 +2977,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Ekle:", "Insert:"),
     ("Köşe yuvarlaklığı", "Corner roundness"),
     ("Önizleme boyutu", "Preview size"),
+    ("Önizleme kapanma gecikmesi", "Preview close delay"),
+    ("İmleç simgeden veya önizlemeden ayrıldıktan sonra önizlemenin ne kadar açık kalacağı.", "How long the preview stays after the pointer leaves the icon or the preview."),
     ("Önizlemeyi Dock'a yaklaştır", "Preview closer to the Dock"),
     ("Pencere önizlemeleri Dock'un hemen üstünde, büyüyen simgeye değmeden açılır. Kapalıyken diğer açılır pencereler kadar yukarıda durur.", "Window previews open just above the Dock, clear of the growing icon. When off, they stand as high as the other pop-ups."),
     ("Her zaman klasik Windows menüsü", "Always the classic Windows menu"),
