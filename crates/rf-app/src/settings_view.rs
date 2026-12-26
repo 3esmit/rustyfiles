@@ -8939,11 +8939,11 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                         |s, v| s.dialog_placement = v,
                     ),
                 )),
-                // issue 5544: open directly in the active rustyfiles folder unless the calling app explicitly passed a directory
+                // issue 5544: open directly in the active rustyfiles folder (below per-app pins)
                 Kid::of(sub(
                     &pp,
                     t!("Aç / Kaydet penceresi açık rustyfiles klasöründe başlasın"),
-                    Some(t!("Açıkken, çağıran program kendi klasörünü belirtmediyse pencere son etkin rustyfiles sekmesinin klasöründe açılır. Kaydet pencerelerindeki dosya adı korunur.")),
+                    Some(t!("When on, dialogs open in the last active rustyfiles tab's folder unless a folder is pinned for the app. Pre-filled file names in Save dialogs are preserved.")),
                     switch("dialog-auto-jump", &pp, auto_jump, move |_, cx| settings::update(cx, |s| s.dialog_auto_jump = !auto_jump)),
                 )),
             ];
