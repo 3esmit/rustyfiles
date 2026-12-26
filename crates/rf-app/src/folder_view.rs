@@ -8247,7 +8247,13 @@ impl FolderView {
         let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
         // a picture here has no name to stand beside: the sync icon goes into its bottom-right corner, on a dark disc so that it
         // shows on any picture (issue 2198)
-        let sync_mark = sync_box(self.sync_icons(ei, vi, false, false, &p, cx));
+        // (the disc is dark in every theme, so its icon has the dark theme's colours: the light theme's red could hardly be seen on it)
+        let on_disc = if p.dark { p } else {
+            let mut dark = Palette::dark();
+            crate::themes::apply(&mut dark);
+            dark
+        };
+        let sync_mark = sync_box(self.sync_icons(ei, vi, false, false, &on_disc, cx));
         let base = div()
             .relative()
             .overflow_hidden()
