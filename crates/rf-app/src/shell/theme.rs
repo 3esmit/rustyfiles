@@ -19,6 +19,10 @@ const WALLPAPERS: &str = rf_core::desktop::wallpaper::KEY_WALLPAPERS;
 
 static WATCH: Mutex<Option<RegWatch>> = Mutex::new(None);
 
+/// How long after a theme was chosen its slideshow may still put its first picture up: Windows writes the theme and the background's
+/// type one after the other, so the type can be the old one when the theme is seen.
+const THEME_SETTLES: Duration = Duration::from_secs(10);
+
 struct ActiveSlideshow {
     theme: PathBuf,
     slideshow: ThemeSlideshow,
@@ -60,13 +64,23 @@ pub fn watch() {
 
 fn follow_theme(rx: Receiver<(Option<PathBuf>, bool)>) {
     let mut active: Option<ActiveSlideshow> = None;
+    let mut chosen_at: Option<Instant> = None;
     loop {
         let wait = active
             .as_ref()
             .map(|s| s.next_at.saturating_duration_since(Instant::now()))
             .unwrap_or(Duration::from_secs(24 * 60 * 60));
         match rx.recv_timeout(wait) {
-            Ok((theme, changed)) => active = theme.and_then(|theme| configure_theme(theme, changed)),
+            Ok((theme, changed)) => {
+                if changed {
+                    chosen_at = Some(Instant::now());
+                }
+                let fresh = chosen_at.is_some_and(|t| t.elapsed() < THEME_SETTLES);
+                active = theme.and_then(|theme| configure_theme(theme, changed, fresh));
+                if active.is_some() {
+                    chosen_at = None;
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {
                 let Some(slideshow) = active.as_mut() else { continue };
                 if !themewall::windows_slideshow_active() {
@@ -87,7 +101,10 @@ fn follow_theme(rx: Receiver<(Option<PathBuf>, bool)>) {
                         continue;
                     }
                 }
-                if super::live::current() == Some(ShellMode::Shell) {
+                // (a picture the user chose meanwhile stays; the turns go on once a picture of the slideshow is back)
+                if super::live::current() == Some(ShellMode::Shell)
+                    && themewall::shows_slideshow(&slideshow.slideshow, themewall::current_wallpaper().as_deref())
+                {
                     if let Err(why) = advance(&slideshow.theme, &slideshow.slideshow) {
                         log::warn!("shell: slideshow did not advance: {why}");
                     }
@@ -99,7 +116,8 @@ fn follow_theme(rx: Receiver<(Option<PathBuf>, bool)>) {
     }
 }
 
-fn configure_theme(theme: PathBuf, changed: bool) -> Option<ActiveSlideshow> {
+/// `changed`: this call is about a theme chosen now. `fresh`: one was chosen a moment ago and its slideshow has not started yet.
+fn configure_theme(theme: PathBuf, changed: bool, fresh: bool) -> Option<ActiveSlideshow> {
     if super::live::current() != Some(ShellMode::Shell) {
         return None;
     }
@@ -109,10 +127,9 @@ fn configure_theme(theme: PathBuf, changed: bool) -> Option<ActiveSlideshow> {
                 log::info!("shell: theme slideshow was not started because Windows is not using a slideshow background");
                 return None;
             }
-            let current = themewall::current_wallpaper();
-            if !current.as_deref().is_some_and(|p| {
-                slideshow.pictures.iter().any(|candidate| candidate.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy()))
-            }) {
+            // Only a theme chosen just now puts its picture up at once: at a start, or when Windows writes the background's type, the
+            // picture that is there may be one the user chose.
+            if fresh {
                 let Some(picture) = themewall::next_picture(&slideshow, None, random_seed()) else { return None };
                 if let Err(why) = themewall::apply_slideshow_picture(&theme, &picture) {
                     log::info!("shell: slideshow was left as it is: {why}");

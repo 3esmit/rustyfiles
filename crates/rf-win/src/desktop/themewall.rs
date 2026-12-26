@@ -128,6 +128,14 @@ fn same_path(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
+/// Whether the wallpaper `current` belongs to the slideshow: one of its pictures, or the copy Explorer keeps of the picture it shows.
+///
+/// WHY (PR #5427): a picture the user chose while no Explorer runs ("Set as wallpaper") leaves `BackgroundType` at slideshow, so the
+/// type alone would let the next turn put a slideshow picture over it.
+pub fn shows_slideshow(slideshow: &ThemeSlideshow, current: Option<&Path>) -> bool {
+    current.is_some_and(|c| rf_core::desktop::wallpaper::is_transcoded_copy(c) || slideshow.pictures.iter().any(|p| same_path(p, c)))
+}
+
 /// Selects the next picture, wrapping at the end and avoiding the current picture when shuffling (issue 5384).
 pub fn next_picture(slideshow: &ThemeSlideshow, current: Option<&Path>, seed: u64) -> Option<PathBuf> {
     if slideshow.pictures.is_empty() {
@@ -328,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn slideshow_reads_sorted_files_from_its_root_and_clamps_a_zero_interval() {
+    fn slideshow_reads_sorted_files_from_its_root_and_never_turns_faster_than_a_second() {
         let dir = std::env::temp_dir().join(format!("rf-theme-slideshow-root-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let first = dir.join("a.jpg");
@@ -338,9 +346,20 @@ mod tests {
         let text = format!("[Slideshow]\r\nImagesRootPath={}\r\nInterval=0\r\n", dir.display());
         let slideshow = slideshow_of(&text, &|_| None).unwrap();
         assert_eq!(slideshow.pictures, vec![first, second]);
-        assert_eq!(slideshow.interval_ms, 1_000);
+        assert_eq!(slideshow.interval_ms, 1_800_000, "no usable interval: Windows' half an hour");
+        let quick = slideshow_of(&text.replace("Interval=0", "Interval=5"), &|_| None).unwrap();
+        assert_eq!(quick.interval_ms, 1_000);
         assert!(!slideshow.shuffle);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picture_the_user_chose_is_not_part_of_the_slideshow() {
+        let s = ThemeSlideshow { pictures: vec![PathBuf::from(r"C:\w\a.jpg"), PathBuf::from(r"C:\w\b.jpg")], interval_ms: 60_000, shuffle: false };
+        assert!(shows_slideshow(&s, Some(Path::new(r"c:\W\B.jpg"))));
+        assert!(shows_slideshow(&s, Some(Path::new(r"C:\Users\x\AppData\Roaming\Microsoft\Windows\Themes\TranscodedWallpaper"))), "Explorer's copy");
+        assert!(!shows_slideshow(&s, Some(Path::new(r"D:\mine\holiday.jpg"))));
+        assert!(!shows_slideshow(&s, None));
     }
 
     #[test]
