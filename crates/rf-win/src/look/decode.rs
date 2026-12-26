@@ -335,7 +335,7 @@ fn wic(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
 }
 
 /// Kamera RAW dosyasının içine gömülü en büyük JPEG önizleme.
-fn raw_embedded_jpeg(bytes: &[u8], max_side: u32, raw_orientation: u8) -> anyhow::Result<Decoded> {
+fn raw_embedded_jpeg(bytes: &[u8], max_side: u32, raw_orientation: u8, manage_jpeg: bool) -> anyhow::Result<Decoded> {
     let mut candidates = Vec::new();
     let mut i = 0;
     while i + 3 < bytes.len() {
@@ -349,7 +349,7 @@ fn raw_embedded_jpeg(bytes: &[u8], max_side: u32, raw_orientation: u8) -> anyhow
     }
     candidates.sort_unstable();
     for (_, start) in candidates {
-        if let Ok(mut decoded) = with_image_crate_oriented(&bytes[start..], max_side, raw_orientation, shrink) {
+        if let Ok(mut decoded) = with_image_crate_frames(&bytes[start..], max_side, raw_orientation, shrink, false, manage_jpeg) {
             decoded.source = DecodedSource::EmbeddedJpeg;
             return Ok(decoded);
         }
@@ -505,7 +505,8 @@ fn camera_jpeg(path: &Path, max_side: u32, detail: Option<(u8, (u32, u32))>) -> 
                 decoded.source = DecodedSource::EmbeddedJpeg;
                 return Some(decoded);
             }
-            if let Ok(mut decoded) = with_image_crate_oriented(&bytes, max_side, raw_orientation.unwrap_or(1), shrink_raw_preview) {
+            // An embedded JPEG can carry its own RGB profile, just like a standalone photo (#2171).
+            if let Ok(mut decoded) = with_image_crate_frames(&bytes, max_side, raw_orientation.unwrap_or(1), shrink_raw_preview, false, true) {
                 decoded.source = DecodedSource::EmbeddedJpeg;
                 return Some(decoded);
             }
@@ -828,7 +829,8 @@ fn decode_full_with_orientation(
         }
     }
     if raw {
-        if let Ok(d) = raw_embedded_jpeg(&bytes, max_side, raw_orientation) {
+        let viewing = shell_fallback.is_some() || raw_preview.is_some();
+        if let Ok(d) = raw_embedded_jpeg(&bytes, max_side, raw_orientation, viewing) {
             return Ok(d);
         }
     }
@@ -1122,6 +1124,11 @@ mod tests {
         assert_eq!(frame.data[3], 255);
         let original = with_image_crate_oriented(&bytes, u32::MAX, 1, shrink).unwrap();
         assert!(original.frames[0].0.data[2].abs_diff(128) <= 1);
+        let embedded = raw_embedded_jpeg(&bytes, 8, 6, true).unwrap();
+        assert_eq!((embedded.frames[0].0.width, embedded.frames[0].0.height), (4, 8));
+        assert!(embedded.frames[0].0.data[2].abs_diff(188) <= 2);
+        let unconverted = raw_embedded_jpeg(&bytes, 8, 6, false).unwrap();
+        assert!(unconverted.frames[0].0.data[2].abs_diff(128) <= 1);
     }
 
     #[test]
@@ -1145,7 +1152,7 @@ mod tests {
         let original = with_image_crate(&intact, 8192).unwrap();
         broken.extend(intact);
 
-        let decoded = raw_embedded_jpeg(&broken, 8192, 6).unwrap();
+        let decoded = raw_embedded_jpeg(&broken, 8192, 6, true).unwrap();
         assert_eq!(decoded.source, DecodedSource::EmbeddedJpeg);
         assert_eq!((decoded.width, decoded.height, decoded.orientation), (original.height, original.width, 6));
     }
