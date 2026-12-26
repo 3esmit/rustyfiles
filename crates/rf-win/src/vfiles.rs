@@ -124,9 +124,7 @@ fn parse_group_as(bytes: &[u8], descriptor: usize, name: impl Fn(&[u8]) -> Strin
 
 /// Names Windows keeps for devices: a file of such a name is the device, whatever its extension.
 fn is_device_name(stem: &str) -> bool {
-    let s = stem.trim_end().to_ascii_uppercase();
-    matches!(s.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (s.len() == 4 && (s.starts_with("COM") || s.starts_with("LPT")) && s.as_bytes()[3].is_ascii_digit() && s.as_bytes()[3] != b'0')
+    rf_core::rename::is_device_name(stem)
 }
 
 /// An item's name as a path under the folder pasted into: its parts, each a name a file can have. `None` for a name that tries to

@@ -158,9 +158,10 @@ pub fn local_name(part: &str) -> String {
         if s.is_empty() {
             s.push('_');
         }
-        let base = s.split('.').next().unwrap_or_default().to_ascii_uppercase();
-        let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || (base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) && base.as_bytes()[3].is_ascii_digit());
+        let base = s.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+        let port = base.strip_prefix("COM").or_else(|| base.strip_prefix("LPT")).map(|n| n.chars().collect::<Vec<_>>());
+        let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || port.is_some_and(|n| matches!(n[..], ['0'..='9' | '¹' | '²' | '³']));
         if reserved { format!("_{s}") } else { s }
     } else {
         part.to_string()
@@ -186,6 +187,10 @@ mod tests {
         assert_eq!(local_name("back\\slash"), "back_slash");
         assert_eq!(local_name("trailing. . "), "trailing");
         assert_eq!(local_name("CON"), "_CON");
+        for name in ["CON .txt", "CONIN$", "conout$.log", "COM¹", "lpt³.txt"] {
+            assert_eq!(local_name(name), format!("_{name}"));
+        }
+        assert_eq!(local_name("COM12"), "COM12");
         assert_eq!(local_name("nul.txt"), "_nul.txt");
         assert_eq!(local_name("COM1.log"), "_COM1.log");
         assert_eq!(local_name("COMPUTER.txt"), "COMPUTER.txt");

@@ -192,6 +192,12 @@ const RESERVED: [&str; 30] = [
     "LPT²", "LPT³",
 ];
 
+/// Whether Windows keeps this name for a device (CON, NUL, COM1, `COM¹`...), whatever comes after its first dot.
+pub fn is_device_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    RESERVED.contains(&base.as_str())
+}
+
 /// Validates a single file name against Windows rules.
 /// File Explorer's rule for several items renamed to one name (discussion 1214): when every new name is the same, they become
 /// "name (1)", "name (2)", ... in order, the number before the extension ("photo (2).jpg"). `None` when the names differ (a pattern
@@ -227,8 +233,7 @@ pub fn validate(name: &str) -> Result<(), RenameError> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Err(RenameError::TrailingDotSpace);
     }
-    let base = name.split('.').next().unwrap_or("").trim_end().to_uppercase();
-    if RESERVED.contains(&base.as_str()) {
+    if is_device_name(name) {
         return Err(RenameError::Reserved);
     }
     // Windows counts a name in UTF-16 units, not characters: 128 emoji are 256 units and cannot be made.
