@@ -93,6 +93,8 @@ pub(crate) fn experimental_pill(p: &Palette) -> Div {
 struct Ui {
     /// Where Settings stands: a category and a sub-page in it (`settings_nav`).
     at: Place,
+    /// The pages walked through in this visit to Settings, each with where it was scrolled to: Back returns through them.
+    trail: Vec<(Place, Pixels)>,
     /// The search box's text at the last paint (Back needs to know whether the results are on screen).
     query_now: String,
     /// The query a search result was picked for: its page is shown with the query kept in the box (D1268); Back, or a change of
@@ -164,7 +166,7 @@ fn ui(cx: &mut App) -> &mut Ui {
         let last = cx.try_global::<Settings>().map(|s| s.settings_page.clone()).unwrap_or_default();
         let at = nav::place_from_arg(&last).place.filter(|p| p.sub.is_some_and(nav::on_this_system)).unwrap_or(Place::sub(Sub::Overview));
         let focus_search = at.sub == Some(Sub::Overview);
-        cx.set_global(Ui { at, query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search, filter: None, filter_page: None });
+        cx.set_global(Ui { at, trail: Vec::new(), query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search, filter: None, filter_page: None });
     }
     cx.global_mut::<Ui>()
 }
@@ -907,6 +909,25 @@ pub(crate) fn set_filter(filter: Option<crate::settings_changed::Filter>, page: 
 }
 
 pub fn open_place(place: Place, cx: &mut App) {
+    let from = (ui(cx).at, PAGE_SCROLL.with(|s| s.borrow().as_ref().map_or(px(0.), |s| s.offset().y)));
+    show_place(place, cx);
+    let u = ui(cx);
+    if u.at != from.0 {
+        remember(&mut u.trail, from);
+    }
+}
+
+/// Keeps a page left for another one, for Back; the oldest is let go of in a very long visit.
+fn remember(trail: &mut Vec<(Place, Pixels)>, page: (Place, Pixels)) {
+    const KEPT: usize = 64;
+    if trail.len() == KEPT {
+        trail.remove(0);
+    }
+    trail.push(page);
+}
+
+/// [`open_place`] without the step in Back's trail (Back itself).
+fn show_place(place: Place, cx: &mut App) {
     // (a page opened with no query in the box leaves a chip's list: with a query the chip stays, so Back finds the same results)
     if ui(cx).query_now.is_empty() {
         let u = ui(cx);
@@ -946,6 +967,8 @@ pub fn open_place(place: Place, cx: &mut App) {
 /// also made anew for this window: the one it was made in may be closed.
 pub(crate) fn entered(cx: &mut App) {
     ui(cx).shortcut_box = None;
+    // (Back in Settings goes through the pages of this visit, then out of it)
+    ui(cx).trail.clear();
 }
 
 /// The address `--settings=` takes for a sub-page: its page's in the new layout (design 4.13), else its old pair.
@@ -976,18 +999,18 @@ fn shows_page(query: &str, result_for: Option<&str>) -> bool {
 enum BackStep {
     /// From a page opened from the search back to its results.
     Results,
-    /// One level up (`nav::up`).
-    To(Place),
-    /// Out of Settings: the tab's own Back (the results themselves are on screen, or Settings is at its top).
+    /// To the page before this one (it went to the category's first page, from its top: reported in the 1.3.5 beta).
+    Before,
+    /// Out of Settings: the tab's own Back (the results themselves are on screen, or no page was before this one).
     Leave,
 }
 
-fn back_step(query: &str, result_for: Option<&str>, at: Place) -> BackStep {
+fn back_step(query: &str, result_for: Option<&str>, walked: bool) -> BackStep {
     if !query.is_empty() {
-        // a picked result's page, or the results (going up a level behind them would be a Back nobody sees: review)
+        // a picked result's page, or the results (another page behind them would be a Back nobody sees: review)
         return if result_for == Some(query) { BackStep::Results } else { BackStep::Leave };
     }
-    nav::up(at).map_or(BackStep::Leave, BackStep::To)
+    if walked { BackStep::Before } else { BackStep::Leave }
 }
 
 /// The picked result's query, while it still stands: a box cleared since ends it (else typing the same word again showed the old
@@ -1014,21 +1037,29 @@ fn shows_results_again(ev: &rf_ui::input::InputEvent) -> bool {
     matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Focus)
 }
 
+/// Whether [`go_up`] has somewhere to go (for the Back button's look).
+pub(crate) fn can_go_back(cx: &App) -> bool {
+    cx.try_global::<Ui>().is_some_and(|u| back_step(&u.query_now, u.result_for.as_deref(), !u.trail.is_empty()) != BackStep::Leave)
+}
+
 /// Back in Settings (the tab's Back, Alt+Left, the mouse's back button): from a page opened from the search back to its results;
-/// else one level up (`nav::up`: a later page of a category to its first page). False when the tab's own Back is to go on.
+/// else to the page before this one, where it was scrolled to. False when the tab's own Back is to go on.
 pub fn go_up(cx: &mut App) -> bool {
-    let step = { let u = ui(cx); back_step(&u.query_now, u.result_for.as_deref(), u.at) };
-    if step == BackStep::Results {
-        show_results(cx);
-        return true;
-    }
+    let step = { let u = ui(cx); back_step(&u.query_now, u.result_for.as_deref(), !u.trail.is_empty()) };
     match step {
-        BackStep::To(place) => {
-            open_place(place, cx);
-            true
+        BackStep::Results => show_results(cx),
+        BackStep::Before => {
+            let Some((place, y)) = ui(cx).trail.pop() else { return false };
+            show_place(place, cx);
+            PAGE_SCROLL.with(|s| {
+                if let Some(scroll) = s.borrow().as_ref() {
+                    scroll.set_offset(point(px(0.), y));
+                }
+            });
         }
-        _ => false,
+        BackStep::Leave => return false,
     }
+    true
 }
 
 // ---------------------------------------------------------------- controls
@@ -10898,20 +10929,31 @@ mod placement_tests {
     }
 
     /// Back in Settings (review findings): from a picked result to the results; with the results themselves on screen, out of
-    /// Settings (the tab's own Back), not up a level nobody sees; else up a level.
+    /// Settings (the tab's own Back), not to a page nobody sees; else to the page before, and out of Settings with none before.
     #[test]
-    fn back_goes_to_the_results_then_out_of_them_and_otherwise_up() {
+    fn back_goes_to_the_results_then_out_of_them_and_otherwise_to_the_page_before() {
         use super::{BackStep, back_step};
-        use crate::settings_nav::{Cat, Place, Sub};
-        let sub = Place::sub(Sub::FilesCopy);
-        assert_eq!(back_step("kopya", Some("kopya"), sub), BackStep::Results);
-        assert_eq!(back_step("kopya", None, sub), BackStep::Leave, "the results are on screen");
-        // a later page of a category goes up to its first page; the first page is the top, the tab's own Back goes on
-        assert_eq!(back_step("", None, sub), BackStep::To(Place::cat(Cat::Files)));
-        assert_eq!(back_step("", None, Place::cat(Cat::Files)), BackStep::Leave);
+        assert_eq!(back_step("kopya", Some("kopya"), true), BackStep::Results);
+        assert_eq!(back_step("kopya", None, true), BackStep::Leave, "the results are on screen");
+        assert_eq!(back_step("", None, true), BackStep::Before);
+        assert_eq!(back_step("", None, false), BackStep::Leave);
         // a box cleared since a result was picked: that pick is over
         assert_eq!(super::result_for_now("", Some("kopya")), None);
         assert_eq!(super::result_for_now("kopya", Some("kopya")).as_deref(), Some("kopya"));
+    }
+
+    /// Back takes the newest page of the trail, with its scroll; a very long visit keeps its newest pages.
+    #[test]
+    fn back_remembers_the_pages_in_order_and_where_they_were() {
+        use crate::settings_nav::{Place, Sub};
+        use gpui::px;
+        let mut trail = Vec::new();
+        for i in 0..100 {
+            super::remember(&mut trail, (Place::sub(if i % 2 == 0 { Sub::About } else { Sub::FilesCopy }), px(-(i as f32))));
+        }
+        assert_eq!(trail.len(), 64);
+        assert_eq!(trail.pop(), Some((Place::sub(Sub::FilesCopy), px(-99.))));
+        assert_eq!(trail.first(), Some(&(Place::sub(Sub::About), px(-36.))));
     }
 
     /// Issue 3166: Enter in the search box, or a click into it, brings the results back after a result was picked; typing and leaving

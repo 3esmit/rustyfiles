@@ -3122,7 +3122,7 @@ impl FolderView {
     }
 
     pub fn back(&mut self, cx: &mut Context<Self>) {
-        // in Settings a sub-page goes back to its category's cards first (the tab's history has one place for all of Settings)
+        // in Settings Back goes to the page before first (the tab's history has one place for all of Settings)
         if *self.location() == Location::Settings && crate::settings_view::go_up(cx) {
             self.arm_nav_anim(Some(crate::nav_anim::NavTransition::LeftToRight));
             self.commit_nav_anim();
@@ -3700,9 +3700,12 @@ impl FolderView {
     }
 
     /// The disk analysis made in this pane, if there is one.
-    /// Whether Back / Forward have somewhere to go: the tab's history, or in Disk usage the folders of its map (issue 4227).
+    /// Whether Back / Forward have somewhere to go: the tab's history, in Disk usage the folders of its map (issue 4227), or in
+    /// Settings the pages walked through.
     pub(crate) fn can_back(&self, cx: &App) -> bool {
-        self.history.can_back() || self.disk_usage_shown(cx).is_some_and(|d| d.can_back())
+        self.history.can_back()
+            || self.disk_usage_shown(cx).is_some_and(|d| d.can_back())
+            || *self.location() == Location::Settings && crate::settings_view::can_go_back(cx)
     }
 
     pub(crate) fn can_forward(&self, cx: &App) -> bool {
