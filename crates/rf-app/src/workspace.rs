@@ -9915,19 +9915,19 @@ impl Workspace {
         // was cut (issue 895).
         let measured = self.crumb_room.get();
         let budget = if measured > 0. { measured } else { self.viewport_w - 260. - 4. * 36. - 9. * 36. - 90. };
-        let sm = px(f32::from(window.rem_size()) * 0.875);
+        let rem = f32::from(window.rem_size());
         let font = window.text_style().font();
         let ts = window.text_system();
-        let est = |l: &str| {
-            let run = TextRun { len: l.len(), font: font.clone(), color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
-            crumb_width(f32::from(ts.layout_line(l, sm, &[run], None).width))
+        let width = |l: &str, last: bool| {
+            // (the current folder's name is drawn heavier)
+            let font = Font { weight: if last { FontWeight::MEDIUM } else { font.weight }, ..font.clone() };
+            let run = TextRun { len: l.len(), font, color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
+            crumb_width(f32::from(ts.layout_line(l, px(rem * 0.875), &[run], None).width), rem)
         };
         let mut crumbs = crumbs;
-        let mut hidden: Option<Location> = None;
-        while crumbs.len() > 2 && crumbs.iter().map(|(l, _)| est(l)).sum::<f32>() + 60. > budget {
-            let (_, loc) = crumbs.remove(1);
-            hidden = Some(loc);
-        }
+        let widths: Vec<f32> = crumbs.iter().enumerate().map(|(i, (l, _))| width(l, i + 1 == crumbs.len())).collect();
+        let hide = crumbs_to_hide(&widths, width("…", false), budget - crumb_ends(rem));
+        let hidden = if hide > 0 { crumbs.drain(1..=hide).last().map(|(_, loc)| loc) } else { None };
         let n = crumbs.len();
         let windows_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let home_icon = div()
@@ -12085,7 +12085,7 @@ fn bar_menu_pos(button: Bounds<Pixels>, windows_theme: bool) -> Point<Pixels> {
 #[cfg(test)]
 mod bar_menu_tests {
     // (not `use super::*` nor `use gpui::*`: either brings gpui's `test` attribute in, and `#[test]` expands into itself)
-    use super::{bar_menu_pos, button_name, crumb_width};
+    use super::{bar_menu_pos, button_name, crumb_width, crumbs_to_hide};
     use gpui::{Bounds, point, px, size};
 
     #[test]
@@ -12109,8 +12109,24 @@ mod bar_menu_tests {
     /// Issue 895: a folder name is measured as drawn, so a name of wide letters takes its real room in the address bar.
     #[test]
     fn a_crumb_takes_its_measured_name_and_its_chevron() {
-        assert_eq!(crumb_width(84.), 114.);
-        assert_eq!(crumb_width(0.), 30.);
+        assert_eq!(crumb_width(84., 16.), 116.);
+        assert_eq!(crumb_width(0., 16.), 32.);
+        assert_eq!(crumb_width(0., 20.), 37.);
+    }
+
+    /// The current folder was cut in a long path: "…" and the room at the row's ends were counted too small.
+    #[test]
+    fn a_long_path_hides_folders_until_the_current_one_fits() {
+        let path = [50., 100., 100., 100., 80.];
+        assert_eq!(crumbs_to_hide(&path, 40., 430.), 0);
+        // one folder less would do without the "…" that takes its place
+        assert_eq!(crumbs_to_hide(&path, 40., 369.), 2);
+        assert_eq!(crumbs_to_hide(&path, 40., 370.), 1);
+        // the drive and the current folder stay, however narrow the bar
+        assert_eq!(crumbs_to_hide(&path, 40., 10.), 3);
+        assert_eq!(crumbs_to_hide(&path[..2], 40., 10.), 0);
+        assert_eq!(crumbs_to_hide(&path[..1], 40., 10.), 0);
+        assert_eq!(crumbs_to_hide(&[], 40., 10.), 0);
     }
 }
 
@@ -12996,9 +13012,25 @@ pub fn open_in_ide(dir: PathBuf, ide: String) {
 /// all it lights up (issue 835: the home button and the chevrons were shorter than the folders).
 const CRUMB_H: f32 = 24.0;
 
-/// The room one address bar folder takes: its measured name plus the chevron before it and the padding around it (issue 895).
-fn crumb_width(text_width: f32) -> f32 {
-    text_width + 30.
+/// The room one address bar folder takes: its measured name and the padding around it (`px_1p5`), the chevron before it (its icon and
+/// `px_0p5`) and the row's gap before each of the two (`gap_0p5`); `rem`: the window's base text size (issue 895).
+fn crumb_width(text_width: f32, rem: f32) -> f32 {
+    text_width + 1.25 * rem + f32::from(icon::XS)
+}
+
+/// The room the rest of the row takes: the home button (`px_1`), the chevron after the last folder and its gap, and some free room,
+/// where a click makes the path a text box.
+fn crumb_ends(rem: f32) -> f32 {
+    const FREE: f32 = 24.;
+    0.875 * rem + f32::from(icon::SM) + f32::from(icon::XS) + FREE
+}
+
+/// How many folders after the first one hide behind "…", itself `more` wide, for the path to fit in `room`. The first folder and the
+/// current one always stay.
+fn crumbs_to_hide(widths: &[f32], more: f32, room: f32) -> usize {
+    let most = widths.len().saturating_sub(2);
+    let shown = |hide: usize| widths.iter().sum::<f32>() - widths.iter().skip(1).take(hide).sum::<f32>() + if hide > 0 { more } else { 0. };
+    (0..most).find(|&hide| shown(hide) <= room).unwrap_or(most)
 }
 
 pub(crate) fn drop_files(paths: &ExternalPaths, dest: PathBuf, cx: &mut App) {
