@@ -493,6 +493,14 @@ pub fn parse_args(args: &[String]) -> Option<Command> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn a_way_up_is_refused_in_a_verbatim_path_too() {
+        let (public, menu) = (std::path::Path::new(r"C:\Users\Public\Desktop"), [std::path::PathBuf::from(r"C:\ProgramData\Menu")]);
+        assert!(super::is_direct_child_of(std::path::Path::new(r"\\?\C:\Users\Public\Desktop\a.lnk"), public));
+        assert!(!super::is_direct_child_of(std::path::Path::new(r"\\?\C:\Users\Public\Desktop\.."), public));
+        assert!(!super::is_allowed_shortcut_path(std::path::Path::new(r"\\?\C:\ProgramData\Menu\..\a.lnk"), &menu));
+    }
     #[test]
     fn an_icon_on_another_computer_is_told_apart() {
         for p in [r"\\server\share\a.ico", "//server/share/a.ico", r"\\?\UNC\server\share\a.ico", r"%TEMP%\a.ico", r"@\\server\a.dll"] {

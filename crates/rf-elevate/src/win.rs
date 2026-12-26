@@ -255,7 +255,8 @@ fn read_line(h: HANDLE) -> Option<String> {
             break;
         }
     }
-    let end = out.iter().position(|&c| c == b'\n').unwrap_or(out.len());
+    // (a line that did not end is a request cut in two, and half a request is not answered)
+    let end = out.iter().position(|&c| c == b'\n')?;
     String::from_utf8(out[..end].to_vec()).ok()
 }
 
@@ -665,10 +666,7 @@ fn confirm_shared_delete(names: &[String]) -> bool {
     let lang = unsafe { GetUserDefaultUILanguage() } & 0x3FF;
     let turkish = lang == 0x1F;
     let russian = lang == 0x19;
-    let mut list: String = names.iter().take(12).map(|n| format!("\n  {n}")).collect();
-    if names.len() > 12 {
-        list.push_str(&format!("\n  … (+{})", names.len() - 12));
-    }
+    let list: String = names.iter().map(|n| format!("\n  {n}")).collect();
     let (title, text) = if russian {
         (
             "rustyfiles — помощник администратора",
@@ -710,7 +708,8 @@ fn serve_delete_shared(pipe: HANDLE, paths: &[String]) {
         items.push(p);
     }
     let names: Vec<String> = items.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
-    if !confirm_shared_delete(&names) {
+    // (every name is shown: what the question does not name is not deleted. Many are asked about in turns, all before the first goes)
+    if !names.chunks(25).all(confirm_shared_delete) {
         write_line(pipe, "declined");
         return;
     }
@@ -944,7 +943,7 @@ pub fn serve() -> u32 {
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(5));
-                let idle = started.elapsed().as_millis() as u64 - last.load(Ordering::Relaxed);
+                let idle = (started.elapsed().as_millis() as u64).saturating_sub(last.load(Ordering::Relaxed));
                 if idle > crate::IDLE_EXIT_MS && !busy.load(Ordering::Relaxed) {
                     std::process::exit(exit::OK as i32);
                 }
