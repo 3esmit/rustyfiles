@@ -7,7 +7,7 @@
 //! strip's snapshot (path lookups, picture conversion, all cached) and stores the result. The interface thread only copies the stored
 //! snapshot ([`Feed::snapshot`]), so nothing the strip does on the interface thread opens a process, converts a picture or waits for
 //! the host. A burst of hints is one rebuild (everything queued is drained first) and rebuilds are at least [`GAP`] apart, with the
-//! last one always made, so a program that changes its tip a hundred times a second costs the interface at most about 25 wake-ups
+//! last one always made, so a program that changes its tip a hundred times a second costs the interface at most about 63 wake-ups
 //! a second, and a change that alters nothing the strip draws (a balloon, a version) wakes nobody.
 //!
 //! WHAT RUNS WHEN. With the setting off nothing is attached: no thread, no timer, no lookup; [`Feed::snapshot`] is `None`, so the
@@ -51,7 +51,7 @@ use rf_win::trayhost::{ClickOutcome, ClickRequest, IconId, OwnerRef, Snapshot, T
 use super::tray_source::{Bitmap, IconKey, Subscription, TrayClick, TrayIcon, TraySnapshot};
 
 /// The least time between two rebuilds of the snapshot.
-const GAP: Duration = Duration::from_millis(40);
+const GAP: Duration = Duration::from_millis(16);
 
 // ---------------------------------------------------------------- the host, as the feed sees it
 
