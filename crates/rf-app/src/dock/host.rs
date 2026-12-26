@@ -686,9 +686,10 @@ pub fn dock_away_on(mon: MonId, cx: &App) -> bool {
     cx.try_global::<Host>().and_then(|h| h.dock(mon)).is_some_and(|d| d.tucked || d.fullscreen)
 }
 
-/// Whether an island can be seen now or is still moving during an auto-hide slide.
+/// Whether an island can be seen now or is still moving during an auto-hide slide. Yes for a dock that is still being made, so that
+/// nothing that changes meanwhile is left undrawn.
 pub fn dock_frame_visible_on(mon: MonId, cx: &App) -> bool {
-    cx.try_global::<Host>().and_then(|h| h.dock(mon)).is_some_and(|d| dock_frame_visible(d.tucked, d.fullscreen, d.sliding))
+    cx.try_global::<Host>().and_then(|h| h.dock(mon)).is_none_or(|d| dock_frame_visible(d.tucked, d.fullscreen, d.sliding))
 }
 
 fn dock_frame_visible(tucked: bool, fullscreen: bool, sliding: bool) -> bool {
