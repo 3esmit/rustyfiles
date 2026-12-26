@@ -128,6 +128,9 @@ struct Ui {
     filter: Option<crate::settings_changed::Filter>,
     /// The Changed view for one page alone (that page's "Changed N" chip).
     filter_page: Option<Sub>,
+    /// Categories currently unfolded in the left navigation tree (issue 6084): each unfolds and folds independently so opening
+    /// one never collapses the ones above it and shifts the clicked row under the pointer.
+    open_cats: HashSet<Cat>,
 }
 impl Global for Ui {}
 
@@ -166,7 +169,7 @@ fn ui(cx: &mut App) -> &mut Ui {
         let last = cx.try_global::<Settings>().map(|s| s.settings_page.clone()).unwrap_or_default();
         let at = nav::place_from_arg(&last).place.filter(|p| p.sub.is_some_and(nav::on_this_system)).unwrap_or(Place::sub(Sub::Overview));
         let focus_search = at.sub == Some(Sub::Overview);
-        cx.set_global(Ui { at, trail: Vec::new(), query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search, filter: None, filter_page: None });
+        cx.set_global(Ui { at, trail: Vec::new(), query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search, filter: None, filter_page: None, open_cats: HashSet::from([at.cat]) });
     }
     cx.global_mut::<Ui>()
 }
@@ -958,6 +961,8 @@ fn show_place(place: Place, cx: &mut App) {
         }
     }
     ui(cx).at = place;
+    // Unfold the destination category without collapsing any other open category (issue 6084).
+    ui(cx).open_cats.insert(place.cat);
     // The shortcut list is whole again whenever a page is opened: a command picked from the search has its row there, whatever its
     // filter box held (issue 5004).
     ui(cx).shortcut_box = None;
@@ -1933,12 +1938,13 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         Page(&'static nav::SubInfo),
     }
     // (a category with no sub-page ready yet is not listed: the pages are moved into their places one by one)
+    let open_cats = ui(cx).open_cats.clone();
     let cats: Vec<_> = nav::CATS.iter().copied().filter(|c| !nav::subs(c.0).is_empty()).collect();
     let mut rows: Vec<NavRow> = Vec::new();
     for (i, (cat, icon, label)) in cats.into_iter().enumerate() {
         rows.push(NavRow::Cat(i, cat, icon, label));
         let pages = nav::subs(cat);
-        if cat == at.cat && !strip && pages.len() > 1 {
+        if open_cats.contains(&cat) && !strip && pages.len() > 1 {
             rows.extend(pages.into_iter().map(NavRow::Page));
         }
     }
@@ -1947,8 +1953,10 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         let (row, place, tip) = match entry {
             NavRow::Cat(i, cat, icon, label) => {
                 let open = cat == at.cat;
-                // (selected itself only when no page of it is listed under it to carry the selection)
-                let selected = open && (strip || nav::subs(cat).len() < 2);
+                let has_pages = nav::subs(cat).len() > 1;
+                let unfolded = open_cats.contains(&cat);
+                // (selected itself when no page of it is visible under it to carry the selection)
+                let selected = open && (strip || !has_pages || !unfolded);
                 // (while results are shown: how many are in this category, and a category with none dimmed, still a click away)
                 let hits = counts.as_ref().map(|c| c.get(&cat).copied().unwrap_or(0));
                 let dim = hits == Some(0);
@@ -1962,12 +1970,38 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                         // (the pill never shrinks; a long page name gives way, with "…": the Russian pill was cut, a Discord report)
                         d.child(
                             h_flex()
+                                .flex_1()
                                 .min_w_0()
                                 .gap_2()
                                 .items_center()
                                 .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().when(dim, |d| d.text_color(p.text_tertiary)).child(crate::i18n::t(label)))
                                 .when_some(hits.filter(|n| *n > 0), |d, n| d.child(count_pill(p, n))),
                         )
+                        .when(has_pages, |d| {
+                            let chevron_hover = p.pressed;
+                            d.child(
+                                div()
+                                    .id(("set-nav-fold", i))
+                                    .flex_shrink_0()
+                                    .size(px(22.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(theme::RADIUS_SM)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(chevron_hover))
+                                    .child(Icon::new(if unfolded { L::ChevronDown } else { L::ChevronRight }).size(icon::XS).text_color(p.text_tertiary))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        let cats = &mut ui(cx).open_cats;
+                                        if !cats.remove(&cat) {
+                                            cats.insert(cat);
+                                        }
+                                        window.refresh();
+                                    }),
+                            )
+                        })
                     });
                 (row, Place::cat(cat), strip.then_some(label))
             }
