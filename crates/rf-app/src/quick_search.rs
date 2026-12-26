@@ -1087,9 +1087,14 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     }
     let mut items = merge(query, local, files.items);
     if let Some(result) = answer {
-        items.insert(0, Item { title: result.clone(), detail: t!("Panoya kopyala").to_string(), target: Target::Calc { result }, section: Section::Calc, score: 0 });
+        items.insert(0, calc_item(result));
     }
     Found { items, index_building: files.index_building, index_off: files.index_off }
+}
+
+/// The row of a typed calculation's answer.
+pub(crate) fn calc_item(result: String) -> Item {
+    Item { title: result.clone(), detail: t!("Panoya kopyala").to_string(), target: Target::Calc { result }, section: Section::Calc, score: 0 }
 }
 
 /// Whether the app `id` is among the installed apps. An empty list (not read yet, or the read failed) keeps everything: nothing is
