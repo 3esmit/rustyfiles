@@ -6122,15 +6122,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "psd"
-version = "0.3.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a25f9b8cfffd65d911baf31a033239f7a0facb755faa2481575b70db5dc9195"
-dependencies = [
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "pxfm"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6909,7 +6900,6 @@ dependencies = [
  "notify",
  "parking_lot 0.12.5",
  "png 0.18.1",
- "psd",
  "rayon",
  "resvg 0.46.0",
  "rf-convert",

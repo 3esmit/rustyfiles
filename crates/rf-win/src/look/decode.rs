@@ -217,6 +217,9 @@ fn with_image_crate_frames(
     } else {
         None
     };
+    // (`from_decoder` sets the whole picture's memory aside from the header's numbers and asks no limit, which only
+    // `ImageReader::decode` does: a 54-byte BMP could ask for terabytes, and the program ended; reported privately)
+    decode_limits().reserve(dec.total_bytes())?;
     let img = orient(DynamicImage::from_decoder(dec)?, orientation);
     let (width, height) = (img.width(), img.height());
     let mut fitted = resize(img.into_rgba8(), max_side);
@@ -548,8 +551,7 @@ pub(crate) fn raw_jpeg_within(img: RgbaImage, max_side: u32) -> Bgra {
 }
 
 fn psd(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
-    let p = psd::Psd::from_bytes(bytes).map_err(|e| anyhow!("psd: {e}"))?;
-    let img = RgbaImage::from_raw(p.width(), p.height(), p.rgba()).context("psd pixels")?;
+    let img = crate::psd_thumb::whole(bytes).context("psd pixels")?;
     let (width, height) = img.dimensions();
     Ok(Decoded { source: DecodedSource::Image, frames: vec![(to_bgra(shrink(img, max_side)), 0)], orientation: 1, exif: Vec::new(), width, height })
 }
@@ -786,7 +788,7 @@ fn decode_full_with_orientation(
             return Ok(d);
         }
     }
-    // (before reading the file: a PSB can be multi-GB on NAS and the `psd` crate only decodes PSD v1;
+    // (before reading the file: a PSB can be multi-GB on NAS;
     // stream header/merged rows for .psb while keeping ordinary .psd files on the full-resolution path below)
     if ext == "psb" {
         if let Some(b) = crate::psd_thumb::thumbnail(path, max_side.min(2048)) {
@@ -846,6 +848,19 @@ fn decode_full_with_orientation(
 
 #[cfg(test)]
 mod tests {
+    /// 54 bytes that ask for 65,535 x 2,147,483,647 pixels: an error, where the program ended before.
+    #[test]
+    fn a_header_that_asks_for_terabytes_is_an_error() {
+        let mut b = b"BM".to_vec();
+        for v in [54i32, 0, 54, 40, 65535, -2147483647] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend([1, 0, 24, 0]);
+        b.extend([0; 24]);
+        assert_eq!(b.len(), 54);
+        assert!(super::with_image_crate(&b, 256).is_err());
+    }
+
     /// An SVG's `<image href>` naming a file on the disk draws nothing: only pictures inside the file are drawn.
     #[test]
     fn an_svg_does_not_draw_a_file_its_image_names() {
