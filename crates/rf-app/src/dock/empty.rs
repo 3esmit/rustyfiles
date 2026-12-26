@@ -140,7 +140,7 @@ pub fn edge_boxes(icons: &[IconBox], edge: f32) -> Vec<Box4> {
 /// (issue 5796). The glass at the row's ends and round a separator is nobody's. In the gap between two icons the double click and the
 /// dock's menu come first ([`in_gap`]).
 pub fn cell_owner(icons: &[IconBox], point: (f32, f32), top: f32, edge: f32) -> Option<usize> {
-    let side = rf_win::dock::layout::ICON_GAP / 2.0;
+    let side = rf_win::dock::layout::icon_gap() / 2.0;
     icons
         .iter()
         .find(|b| empty_spot::contains([b.icon[0] - side, top, b.icon[2] + 2.0 * side, edge - top], point))

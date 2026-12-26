@@ -511,6 +511,16 @@ fn look_rows() -> Vec<Entry> {
             Control::Pick(|s| s.dock_corner_radius, |s, v| s.dock_corner_radius = v, radius_choices),
         ),
         e(
+            "dock-icon-gap",
+            "dock_icon_gap",
+            Look,
+            dock,
+            L::MoveHorizontal,
+            t!("Simgeler arasındaki boşluk"),
+            Some(t!("Dock'un ortasındaki uygulama simgelerinin arasındaki boşluk. Dock'un boyutu simgeleri ve boşlukları birlikte büyütür.")),
+            Control::Pick(|s| s.dock_icon_gap, |s, v| s.dock_icon_gap = v, icon_gap_choices),
+        ),
+        e(
             "dock-labels",
             "dock_labels",
             Look,
@@ -2092,6 +2102,11 @@ fn edge_gap_choices() -> Vec<(u8, String)> {
     vec![(0, t!("Kenara bitişik").into()), (2, "2 px".into()), (4, t!("Varsayılan").into()), (8, "8 px".into()), (12, "12 px".into()), (16, "16 px".into())]
 }
 
+/// The gap between the dock's icons (issue 3197): 10 is the dock's own.
+fn icon_gap_choices() -> Vec<(u8, String)> {
+    vec![(4, t!("Dar").into()), (10, t!("Varsayılan").into()), (16, t!("Geniş").into()), (24, t!("Çok geniş").into())]
+}
+
 fn radius_choices() -> Vec<(u8, String)> {
     vec![(0, t!("Köşeli").into()), (8, t!("Az yuvarlak").into()), (16, t!("Yuvarlak").into()), (24, t!("Varsayılan").into()), (32, t!("Çok yuvarlak").into())]
 }
@@ -2598,7 +2613,7 @@ mod tests {
         // the sections hold what the page promises
         let ids = |sec: Section| g.iter().find(|(s, _)| *s == sec).map(|(_, v)| v.iter().map(|e| e.field).collect::<Vec<_>>()).unwrap();
         assert_eq!(ids(Section::Dock), ["dock_enabled", "dock_size", "dock_side_tall", "dock_position", "dock_edge_gap", "dock_all_monitors", "dock_apps_where", "dock_pins_main_only", "dock_places_main_only", "dock_open_on_clicked_monitor", "dock_start_main_only", "dock_autohide", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search", "dock_reserve", "dock_fullscreen_ignored_apps", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_gap_menu"]);
-        assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_labels", "dock_text_color", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
+        assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_weather_city"]);
         assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_near", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);

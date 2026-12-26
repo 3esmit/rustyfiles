@@ -90,7 +90,23 @@ pub fn set_radius(r: f32) {
 /// An icon at rest, the padding inside the middle island and the gap between two items of it, logical px.
 pub const ICON_REST: f32 = 44.0;
 pub const DOCK_PADDING: f32 = 12.0;
+/// The gap between two items of the middle island when nothing else is chosen (see [`icon_gap`]).
 pub const ICON_GAP: f32 = 10.0;
+/// The least and the most gap Settings > Dock > "Space between icons" can choose, logical px.
+pub const ICON_GAP_RANGE: (f32, f32) = (2.0, 32.0);
+
+static ICON_GAP_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4120_0000); // 10.0
+
+/// The gap between two items of the middle island in logical px: Settings > Dock > "Space between icons" (issue 3197), [`ICON_GAP`]
+/// unless chosen. The island's width, the hit test along it and the room the grown icons take all read it, so they agree.
+pub fn icon_gap() -> f32 {
+    f32::from_bits(ICON_GAP_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Sets the gap between the middle island's items (logical px, kept inside [`ICON_GAP_RANGE`]).
+pub fn set_icon_gap(g: f32) {
+    ICON_GAP_BITS.store(g.clamp(ICON_GAP_RANGE.0, ICON_GAP_RANGE.1).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
 /// Width of the thin separator in the middle island.
 pub const SEPARATOR_WIDTH: f32 = 1.0;
 /// What the application desktop toolbar reserves above the bottom of the work area: the middle island's height and a margin above
@@ -371,11 +387,16 @@ pub fn growth_room_on_edge(islands: &Islands, scale: f32, edge: DockEdge) -> i32
 /// The width of the middle island for these item sizes (logical px, icons only, in order) and this many thin separators: the
 /// padding on both sides, the items and a gap between every two neighbouring items (separators are items).
 pub fn middle_width(icon_sizes: &[f32], separators: usize) -> f32 {
+    middle_width_with_gap(icon_sizes, separators, icon_gap())
+}
+
+/// [`middle_width`] with the gap between the items given.
+pub fn middle_width_with_gap(icon_sizes: &[f32], separators: usize, gap: f32) -> f32 {
     let items = icon_sizes.len() + separators;
     if items == 0 {
         return 2.0 * DOCK_PADDING;
     }
-    2.0 * DOCK_PADDING + icon_sizes.iter().sum::<f32>() + separators as f32 * SEPARATOR_WIDTH + (items - 1) as f32 * ICON_GAP
+    2.0 * DOCK_PADDING + icon_sizes.iter().sum::<f32>() + separators as f32 * SEPARATOR_WIDTH + (items - 1) as f32 * gap
 }
 
 /// The band the application desktop toolbar asks for, device px thick.
@@ -641,6 +662,17 @@ mod tests {
         // three icons, one separator, two more icons: 6 items, 5 gaps
         let sizes = [44.0; 5];
         assert_eq!(middle_width(&sizes, 1), 24.0 + 220.0 + 1.0 + 50.0);
+    }
+
+    #[test]
+    fn the_chosen_icon_gap_widens_every_gap_and_only_the_gaps() {
+        // (no test sets the gap itself: tests run side by side and the others measure with the dock's own)
+        let sizes = [44.0; 5];
+        assert_eq!(middle_width_with_gap(&sizes, 1, ICON_GAP), middle_width(&sizes, 1));
+        assert_eq!(middle_width_with_gap(&sizes, 1, 20.0), 24.0 + 220.0 + 1.0 + 100.0);
+        assert_eq!(middle_width_with_gap(&[44.0], 0, 20.0), 24.0 + 44.0, "one item has no gap");
+        assert_eq!(middle_width_with_gap(&[], 0, 20.0), 24.0);
+        assert!((ICON_GAP_RANGE.0..=ICON_GAP_RANGE.1).contains(&ICON_GAP));
     }
 
     #[test]

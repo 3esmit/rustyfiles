@@ -3196,6 +3196,12 @@ pub const EN: &[(&str, &str)] = &[
     ("Dolulu fırtına", "Thunderstorm with hail"),
     ("Konumumu kullan", "Use my location"),
     ("Ayarlanmadı: hava durumu konumunuza göre gösterilir", "Not set: the weather is for your location"),
+    // The space between the Dock's icons (issue 3197)
+    ("Simgeler arasındaki boşluk", "Space between icons"),
+    (
+        "Dock'un ortasındaki uygulama simgelerinin arasındaki boşluk. Dock'un boyutu simgeleri ve boşlukları birlikte büyütür.",
+        "The space between the app icons in the middle of the Dock. The Dock's size scales the icons and the spaces together.",
+    ),
     ("Fahrenheit kullan", "Use Fahrenheit"),
     ("Bilgisayarın yaklaşık konumu (yaklaşık bir kilometreye yuvarlanmış) Windows'tan istenir ve hava durumunu almak için Open-Meteo'ya gönderilir; başka hiçbir yere gönderilmez.", "The PC's approximate position (rounded to about a kilometre) is asked from Windows and sent to Open-Meteo to get the forecast; nothing else is sent anywhere."),
     ("Konum Windows'ta kapalı ya da masaüstü uygulamalara izin verilmemiş; şehir adı yazılmışsa o kullanılır.", "Location is off in Windows, or desktop apps are not allowed to use it; the typed city is used if there is one."),

@@ -2487,12 +2487,12 @@ impl Render for MiddleIsland {
 
 /// The "Highlight" plate's margins around an icon of side `w` (dock units): along the dock, toward the screen edge the dock stands at,
 /// and away from it. Windows' taskbar puts a 24 px icon on a 40 px plate, so the margin is about a third of the icon; along the dock it
-/// stops short of the next icon (`ICON_GAP` apart). The icon stands `baseline` above the glass's edge and the glass is `glass_h` high:
+/// stops short of the next icon (`icon_gap()` apart). The icon stands `baseline` above the glass's edge and the glass is `glass_h` high:
 /// across the dock the plate keeps `PLATE_INSET` inside the glass, as Windows' plate keeps inside the taskbar, and what would stand out
 /// of the glass would not be shown anyway (a thin dock leaves little room).
 fn highlight_pads(w: f32, baseline: f32, glass_h: f32) -> (f32, f32, f32) {
     const PLATE_INSET: f32 = 2.0;
-    let along = (w * 0.33).clamp(4.0, rf_win::dock::layout::ICON_GAP * 0.8);
+    let along = (w * 0.33).clamp(4.0, (rf_win::dock::layout::icon_gap() * 0.8).max(4.0));
     let below = (baseline - PLATE_INSET).max(0.0);
     let above = (glass_h - baseline - w - PLATE_INSET).max(0.0);
     (along, along.min(below), along.min(above))

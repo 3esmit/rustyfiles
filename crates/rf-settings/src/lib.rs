@@ -2527,6 +2527,9 @@ pub struct Settings {
     /// The distance of the islands from the edge the dock stands at, in logical px (0 to 16; issue 4359). 4 is the dock's own;
     /// 0 stands flush with the screen edge.
     pub dock_edge_gap: u8,
+    /// The gap between two icons of the middle island in logical px (issue 3197). 10 is the dock's own, so nothing changes for
+    /// anyone who does not choose another.
+    pub dock_icon_gap: u8,
     /// The size of the window previews over the Dock's icons, in percent of the normal (issue 463): 80, 100, 130 or 160.
     pub dock_preview_size: u8,
     /// Hover previews open closer to the Dock's glass (off by default).
@@ -3374,6 +3377,7 @@ impl Default for Settings {
             dock_lock_icons: false,
             dock_corner_radius: 24,
             dock_edge_gap: 4,
+            dock_icon_gap: 10,
             dock_preview_size: 100,
             dock_preview_near: false,
             dock_ignored_apps: String::new(),

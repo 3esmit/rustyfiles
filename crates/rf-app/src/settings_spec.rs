@@ -416,6 +416,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_compact_when_thin", Some(DockLook), Child),
     p("dock_middle_low", Some(DockLook), Top),
     p("dock_corner_radius", Some(DockLook), Top),
+    p("dock_icon_gap", Some(DockLook), Top),
     p("dock_labels", Some(DockLook), Top),
     p("dock_text_color", Some(DockLook), Top),
     p("dock_lively", Some(DockLook), Top),
