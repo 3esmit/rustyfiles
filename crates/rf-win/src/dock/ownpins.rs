@@ -679,7 +679,7 @@ pub fn heal(path: &Path) -> usize {
     let list_dirs = |d: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(d).map(|r| r.flatten().filter(|e| e.path().is_dir()).map(|e| e.path()).collect()).unwrap_or_default()
     };
-    let mut changed = repair_store_pins(&mut file.pins, super::identity::store_id);
+    let mut changed = repair_store_pins(&mut file.pins, super::identity::repair_store_id);
     changed += repair_link_pins(&mut file.pins, super::pins::pinned_from_shortcut);
     changed += repair_link_pins(&mut file.left, super::pins::pinned_from_shortcut);
     let started: Vec<PathBuf> = file.pins.iter().chain(&file.left).filter_map(|p| match &p.launch {
