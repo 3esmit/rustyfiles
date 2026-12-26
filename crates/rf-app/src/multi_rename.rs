@@ -5,7 +5,7 @@
 //! other selected rows show the names they are getting, live. Every edit in the box (a character typed or deleted, a paste, a
 //! selection replaced) is made in the other names too, from their start or from their end (`rf_core::rename::carry_edit` says how it
 //! chooses), so Home, Delete takes the first character off all of them and typing at the end adds to all of them. With "the whole name
-//! is selected" on (the default) the box opens with the name selected instead, as File Explorer opens it: a typed name replaces the
+//! is selected" on (off by default) the box opens with the name selected instead, as File Explorer opens it: a typed name replaces the
 //! whole name in every one of them, and they are numbered when they end up the same (`rf_core::rename::number_same_names`). A right
 //! click in the box inserts, at the cursor, a number (each item its place in the view, from the top), today's date, or the item's own
 //! date of creation or change. Enter (or a click elsewhere) applies the names with the bulk rename's swap-safe plan, each one
