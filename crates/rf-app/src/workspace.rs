@@ -6657,6 +6657,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
         let popups_open = self.popups_open(cx);
+        // Maximized: the strip above the tabs is theirs (Settings > "Tabs reach the top of the screen"), so the pointer thrown to the top
+        // edge lands on a tab, as in browsers.
+        let reach_top = window.is_maximized() && cx.global::<crate::settings::Settings>().tabs_reach_top;
         let mut tabs = h_flex()
             .id("tabs")
             // (a screen reader reads the strip as a tab list, its tabs as tabs, the active one selected)
@@ -6665,7 +6668,9 @@ impl Workspace {
             // content-sized, shrinks (and scrolls) only when there is not enough room
             .flex_shrink(1.)
             .min_w_0()
-            .h_full()
+            // As high as the bar only while the room above the tabs is theirs. Otherwise the strip is as high as its tabs, and that room
+            // moves the window like the rest of the title bar: it was dead, with the setting off too (issue 4989).
+            .when(reach_top, |d| d.h_full())
             .items_end()
             .gap(px(control_margin))
             .pl(px(control_margin))
@@ -6721,9 +6726,7 @@ impl Workspace {
         // (the tab bar has the keyboard in Tab's round: the tab its Left and Right came to wears a ring)
         let ringed = (cx.global::<crate::settings::Settings>().tab_focus_cycle && self.tabbar_focus.is_focused(window))
             .then(|| self.tabbar_cursor.min(self.tabs.len().saturating_sub(1)));
-        // Maximized: the strip above the tabs is theirs (Settings > "Tabs reach the top of the screen"), so the pointer thrown to the top
-        // edge lands on a tab, as in browsers. How high that strip is: the row's height less the tab and the 2 px under it.
-        let reach_top = window.is_maximized() && cx.global::<crate::settings::Settings>().tabs_reach_top;
+        // (how high the strip above the tabs is: the row's height less the tab and the 2 px under it)
         let row_h = f32::from(theme::titlebar_h());
         // tabs of folders with the same name: each gets a folder above it that tells them apart (issue 243)
         let hints = tab_hints(&self.tabs.iter().map(|t| t.view().read(cx).location().path().map(Path::to_path_buf)).collect::<Vec<_>>());
