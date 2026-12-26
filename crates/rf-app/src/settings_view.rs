@@ -1918,6 +1918,8 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     // In a narrow pane the list of pages is a strip of icons (each with its name as a tip), so that the settings keep a readable
     // width; the title and the search box are the full list's.
     let strip = nav_is_strip(ui(cx).pane_w);
+    let pane_w = ui(cx).pane_w;
+    crate::settings_cards::set_page_width(if pane_w <= 0. { 0. } else { (pane_w - if strip { NAV_STRIP_W } else { NAV_W }).min(980.) });
     // (scrolls: the 13 entries need more than the 420 px the window may be as low as)
     let mut nav = v_flex().id("settings-nav").w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().overflow_y_scroll().px_3();
     // (no gap between the rows, or the pointer moving from one to the next is over neither: each row's hit area takes half of the
@@ -2161,19 +2163,17 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     h_flex()
         .size_full()
         .relative()
-        // (the pane's own width, measured at paint: when it crosses the limit the pane is drawn again with the other form of the list)
+        // (the pane's own width, measured at paint: the form of the list and the choice cards go by it)
         .child(
             canvas(
                 move |bounds, _, cx| {
                     let w = f32::from(bounds.size.width);
                     let u = ui(cx);
                     if (u.pane_w - w).abs() > 0.5 {
-                        let was = nav_is_strip(u.pane_w);
                         u.pane_w = w;
-                        if nav_is_strip(w) != was {
-                            // (after this paint: a window that is being drawn does not take a request to be drawn again)
-                            cx.defer(|cx| cx.refresh_windows());
-                        }
+                        // (the choice cards share the page's width too, so every change of it draws the pane once more. After this
+                        // paint: a window that is being drawn does not take a request to be drawn again)
+                        cx.defer(|cx| cx.refresh_windows());
                     }
                 },
                 |_, _, _, _| {},
@@ -4109,6 +4109,7 @@ fn glass_preset_card(p: &Palette, s: &Settings) -> AnyElement {
     use crate::glass_preset::Preset;
     use crate::settings_cards::{Card, cards, glass_preview, note_line, note_pick};
     let now = crate::glass_preset::of(s);
+    let pp = *p;
     // (cards with a window and the Dock in each look, design 4.7, M27; what each sets is the card's tip)
     let mut list: Vec<Card> = Preset::ALL
         .into_iter()
@@ -4121,7 +4122,7 @@ fn glass_preset_card(p: &Palette, s: &Settings) -> AnyElement {
             Card {
                 label: glass_preset_name(Some(preset)).into(),
                 tip: Some(line.into()),
-                preview: glass_preview(p, Some(preset)),
+                preview: Box::new(move |v| glass_preview(&pp, v, Some(preset))),
                 selected: now == Some(preset),
                 pick: Some(std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
                     let before = cx.global::<Settings>().clone();
@@ -4134,7 +4135,7 @@ fn glass_preset_card(p: &Palette, s: &Settings) -> AnyElement {
         .collect();
     // "Custom" only while the rows below make none of them: it says where the window stands and is not something to pick
     if now.is_none() {
-        list.push(Card { label: t!("Özel").into(), tip: Some(t!("Aşağıdaki ayarlar bunlardan birine uymuyor").into()), preview: glass_preview(p, None), selected: true, pick: None });
+        list.push(Card { label: t!("Özel").into(), tip: Some(t!("Aşağıdaki ayarlar bunlardan birine uymuyor").into()), preview: Box::new(move |v| glass_preview(&pp, v, None)), selected: true, pick: None });
     }
     let desc = t!("Camın nerede olacağını tek seçimle belirleyin; aşağıdaki ayarlar ince ayar için kalır.");
     shell(p)
@@ -5149,7 +5150,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             let tile = |id: usize, label: String, color: Option<u32>, selected: bool| {
                 v_flex()
                     .id(("tint", id))
-                    .w(px(96.))
+                    .min_w_0()
                     .gap_1()
                     .items_center()
                     .p_1()
@@ -5170,7 +5171,9 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     .child(div().text_xs().text_color(pp.text_secondary).child(label))
                     .on_click(move |_, _, cx| settings::update(cx, |s| s.tint = color))
             };
-            let mut grid = div().px_4().py_3().flex().flex_wrap().gap_2();
+            // (as many side by side as fit, over the whole row)
+            let cols = crate::settings_cards::columns(crate::settings_cards::room(), TINTS.len() + 1, 96.);
+            let mut grid = div().px_4().py_3().grid().grid_cols(cols as u16).gap_2();
             grid = grid.child(tile(0, t!("Varsayılan").to_string(), None, tint.is_none()));
             for (i, (name, c)) in TINTS.iter().enumerate() {
                 grid = grid.child(tile(i + 1, crate::i18n::t(name).to_string(), Some(*c), tint == Some(*c)));
@@ -8296,7 +8299,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 p,
                 opens,
                 SpaceOpens::ALL.iter().map(|o| (*o, o.name().to_string())).collect(),
-                |p, o| crate::settings_cards::icon_preview(p, o.icon()),
+                |p, _, o| crate::settings_cards::icon_preview(p, o.icon()),
                 true,
                 vec!["space_quicklook", "space_seer"],
                 |s, v| v.write(s),

@@ -2097,7 +2097,7 @@ fn both_on_line(e: &Entry, s: &Settings) -> Option<String> {
 }
 
 /// The rows whose choices are cards with a preview (design 4.7): the Dock style, its position, the taskbar layout.
-fn card_preview(e: &Entry) -> Option<fn(&Palette, u8) -> AnyElement> {
+fn card_preview(e: &Entry) -> Option<fn(&Palette, crate::settings_cards::View, u8) -> AnyElement> {
     match e.field {
         "dock_backdrop_always" => Some(crate::settings_cards::dock_style_preview),
         "dock_position" => Some(crate::settings_cards::position_preview),
