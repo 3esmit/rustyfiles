@@ -76,8 +76,7 @@ impl Workspace {
         let button = |id: &'static str, icon: L, tip: &'static str| {
             div()
                 .id((id, gi))
-                // (not over the rows beside the thin heading of the extra compact sidebar that comes out of the rail)
-                .size(px(if rail_peek && extra_compact { 14. } else { 20. }))
+                .size(px(20.))
                 .flex()
                 .flex_shrink_0()
                 .items_center()
