@@ -259,35 +259,39 @@ pub(crate) fn chips(p: &Palette, active: Option<Filter>, page: Option<Sub>) -> A
         .into_any_element()
 }
 
-/// The page's own "Changed N" chip, under its title (design 4.2; only while N > 0): opens the Changed view for this page.
-pub(crate) fn page_chip(p: &Palette, s: &Settings, look: &LookSettings, sub: Sub) -> Option<AnyElement> {
+/// The page's own "Changed N" chip, placed at the right of its title (issue 6083) so appearing never shifts rows down.
+/// When `active` is true it shows the filled state and clicking it returns to the full page.
+pub(crate) fn page_chip(p: &Palette, s: &Settings, look: &LookSettings, sub: Sub, active: bool) -> Option<AnyElement> {
     let n = changed_all_now(s, look).iter().filter(|c| c.sub == sub).count();
-    if n == 0 {
+    if n == 0 && !active {
         return None;
     }
     let pp = *p;
     Some(
-        h_flex()
-            .child(
-                div()
-                    .id("set-page-changed")
-                    .h(px(26.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(p.accent)
-                    .text_xs()
-                    .text_color(p.accent)
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(pp.pressed))
-                    .child(t!("Değiştirilenler: {n}").replace("{n}", &n.to_string()))
-                    .on_click(move |_, window, cx| {
-                        crate::settings_view::set_filter(Some(Filter::Changed), Some(sub), cx);
-                        window.refresh();
-                    }),
-            )
+        div()
+            .id("set-page-changed")
+            .flex_shrink_0()
+            .h(px(26.))
+            .px_3()
+            .flex()
+            .items_center()
+            .rounded_full()
+            .border_1()
+            .border_color(p.accent)
+            .when(active, |d| d.bg(p.accent.opacity(0.14)))
+            .text_xs()
+            .text_color(p.accent)
+            .cursor_pointer()
+            .hover(move |d| d.bg(pp.pressed))
+            .child(t!("Değiştirilenler: {n}").replace("{n}", &n.to_string()))
+            .on_click(move |_, window, cx| {
+                if active {
+                    crate::settings_view::set_filter(None, None, cx);
+                } else {
+                    crate::settings_view::set_filter(Some(Filter::Changed), Some(sub), cx);
+                }
+                window.refresh();
+            })
             .into_any_element(),
     )
 }
