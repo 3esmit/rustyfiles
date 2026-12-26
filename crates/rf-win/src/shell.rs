@@ -214,7 +214,9 @@ pub fn open(path: &Path) -> anyhow::Result<()> {
     // A file straight under `\\server` can only be a shared printer (disk shares are folders): connect it as File Explorer's double
     // click does (issue 2488).
     if path.parent().is_some_and(|p| crate::network::server_root(p).is_some()) && path.to_str().is_some_and(|s| s.starts_with(r"\\")) {
-        std::process::Command::new("rundll32.exe")
+        // (by its full path, as PowerShell is: by the name alone another rundll32.exe could be found first)
+        let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        std::process::Command::new(root.join(r"System32\rundll32.exe"))
             .arg("printui.dll,PrintUIEntry")
             .arg("/in")
             .arg(format!("/n{}", path.display()))

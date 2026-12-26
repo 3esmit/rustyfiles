@@ -3142,7 +3142,8 @@ pub mod git {
         c.args(["push", "--progress"]);
         if upstream_of(root, &branch).is_none() {
             let remote = remotes.iter().find(|r| *r == "origin").unwrap_or(&remotes[0]);
-            c.args(["-u", remote, &branch]);
+            // (after `--`: both names are the repository's, and one that starts with a dash was read as an option that names a program)
+            c.args(["-u", "--", remote, &branch]);
         }
         run_streaming(c, "git push", on_progress)
     }
@@ -3162,7 +3163,7 @@ pub mod git {
     pub fn remote_url(root: &Path) -> Option<String> {
         let r = remotes(root).ok()?;
         let name = r.iter().find(|n| *n == "origin").or_else(|| r.first())?;
-        let out = run_git(root, &["remote", "get-url", name]).ok()?;
+        let out = run_git(root, &["remote", "get-url", "--", name]).ok()?;
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         (out.status.success() && !s.is_empty()).then_some(s)
     }
@@ -3218,7 +3219,7 @@ pub mod git {
         }
         let last = url.trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next().unwrap_or("");
         let name = last.strip_suffix(".git").unwrap_or(last);
-        let name = if name.is_empty() { "repo" } else { name };
+        let name = if matches!(name, "" | "." | "..") { "repo" } else { name };
         std::fs::create_dir_all(dest_parent).map_err(|e| anyhow::Error::new(e).context("the destination folder could not be created"))?;
         let mut c = git_base(dest_parent).map_err(spawn_err)?;
         c.args(["clone", "--progress", "--", url, name]);
