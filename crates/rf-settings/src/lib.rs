@@ -1758,6 +1758,8 @@ pub struct Settings {
     /// The tiles of the Grid and the Cards share the whole width of the row instead of leaving a strip empty at its end (off; issue
     /// 3845).
     pub grid_fill_width: bool,
+    /// Center the Grid and Cards columns when they do not fill the row (issue 6027).
+    pub grid_center: bool,
     /// A small play mark on a video's thumbnail in the grid, so that it is told from a picture (issue 452).
     pub video_badge: bool,
     /// The play mark small, in the bottom-left corner of the video's picture instead of large in its middle (off). Discussion 928:
@@ -3083,6 +3085,7 @@ impl Default for Settings {
             tile_name_lines: 2,
             tile_size_line: false,
             grid_fill_width: false,
+            grid_center: false,
             video_badge: true,
             video_badge_corner: false,
             thumb_app_badge: false,
