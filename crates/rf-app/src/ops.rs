@@ -2098,13 +2098,16 @@ impl FolderView {
         let items = from_grabbed(self.selection_paths(), self.path_of(grabbed).as_ref());
         // Members of an archive: Windows' own ZIP folder would hand them over as virtual files, which our windows (and many programs)
         // cannot take, so a drop on the sidebar did nothing. Up to a size they are extracted first and dragged as real files, as WinRAR
-        // and 7-Zip do; dropping them anywhere then copies them there.
+        // and 7-Zip do; dropping them anywhere then copies them there. Larger ones are extracted only once they are dropped on one of our
+        // windows (issue 5153).
         if items.iter().any(|p| crate::archive_view::split(p).is_some() && !p.exists()) {
             let bytes: u64 = self.selected.iter().filter_map(|&i| self.entries.get(i as usize)).map(|e| e.size).sum();
             if bytes <= DRAG_EXTRACT_MAX {
                 drag_archive_items_out(items);
-                return;
+            } else {
+                drag_large_archive_items_out(items);
             }
+            return;
         }
         // An FTP server's items: Windows' FTP folder hands them over as virtual files too (and our own windows take none), so up to
         // the same size they are downloaded first and dragged as real files that may only be copied (issue 223).
@@ -2170,8 +2173,8 @@ fn drag_ftp_items_out(items: Vec<(String, bool)>) {
     });
 }
 
-/// The most a drag out of an archive extracts before it starts (the button is held meanwhile); a larger selection is dragged the old
-/// way, through Windows' own ZIP folder.
+/// The most a drag out of an archive extracts before anyone wants the files; of a larger selection, other programs get what Windows'
+/// own folder for the archive hands out ([`drag_large_archive_items_out`]).
 const DRAG_EXTRACT_MAX: u64 = 256 << 20;
 
 /// [`drag_paths_out`] for members of an archive: extracted on a thread of their own first (the window does not wait), then dragged
@@ -2270,6 +2273,24 @@ pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
     });
     rf_win::sta::run_drag(move |owner| {
         if let Err(e) = rf_win::dnd::drag_out_deferred(owner, ui_thread, members, handle, cancel) {
+            log::warn!("drag: {e:#}");
+        }
+    });
+}
+
+/// [`drag_archive_items_out`] for more than [`DRAG_EXTRACT_MAX`]: nothing is extracted before the drop (`rf_win::dnd::drag_out_large`).
+fn drag_large_archive_items_out(items: Vec<PathBuf>) {
+    #[cfg(windows)]
+    let ui_thread = unsafe {
+        let tid = windows::Win32::System::Threading::GetCurrentThreadId();
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        tid
+    };
+    #[cfg(not(windows))]
+    let ui_thread = 0u32;
+    rf_win::dnd::drag_asked();
+    rf_win::sta::run_drag(move |owner| {
+        if let Err(e) = rf_win::dnd::drag_out_large(owner, ui_thread, items) {
             log::warn!("drag: {e:#}");
         }
     });

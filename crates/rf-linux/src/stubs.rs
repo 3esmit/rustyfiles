@@ -442,6 +442,7 @@ pub mod dnd {
     ) -> anyhow::Result<DropEffect> {
         Ok(DropEffect(0))
     }
+    pub fn drag_out_large(_owner: isize, _ui_thread: u32, _members: Vec<PathBuf>) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
     pub fn is_invalid_drop(sources: &[PathBuf], dest: &Path) -> bool {
         if sources.is_empty() {
             return true;
