@@ -243,7 +243,7 @@ thread_local! {
 }
 
 /// The items as the shell's array (real item ids, so the command sees what Explorer would give it).
-fn item_array(items: &[PathBuf]) -> windows::core::Result<IShellItemArray> {
+pub(crate) fn item_array(items: &[PathBuf]) -> windows::core::Result<IShellItemArray> {
     let mut ids: Vec<*mut ITEMIDLIST> = Vec::new();
     for p in items {
         let w = crate::wide::wide(p);
@@ -516,11 +516,14 @@ pub fn for_items(items: &[PathBuf], background: bool) -> Vec<Shown> {
     let wanted: Vec<Declared> = declared()
         .into_iter()
         .filter(|d| applies(&d.types, items, background) && !is_terminal_here(&d.clsid) && !blocked.contains(&d.clsid))
+        // (one that did not answer the last time: issue 6238)
+        .filter(|d| !crate::menuskip::is_left_out(&d.clsid))
         .collect();
     let mut keep = Vec::new();
     let mut out = Vec::new();
     if !wanted.is_empty() && let Ok(array) = item_array(items) {
         for d in wanted {
+            let _watch = crate::menuskip::watch_command(&d.clsid, &d.package_full);
             let made: windows::core::Result<IExplorerCommand> = unsafe { CoCreateInstance(&d.clsid, None, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER) };
             match made {
                 Ok(cmd) => out.extend(shown(&cmd, &array, &d.package_full, &d.package_root, &mut keep, 0)),

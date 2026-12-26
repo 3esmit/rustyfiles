@@ -12,6 +12,10 @@
 //! own for that extension (`CoRegisterClassObject`), COM gives the shell that one, it makes nothing, and the shell goes on with the
 //! next extension.
 //!
+//! Windows 11's packaged commands (`crate::pkgverbs`) are asked by us, one after another and before the classic menu, so there the one
+//! that hangs is known at once: it is left out after [`SLOW`], and back in when it answers after all. (The same reporter's second one
+//! hid the commands for pictures only.)
+//!
 //! Windows' own extensions are not asked, and nothing is left out when Windows' own does not answer either: then it is not one
 //! extension that hangs.
 
@@ -25,7 +29,7 @@ use parking_lot::Mutex;
 use windows::Win32::Foundation::CLASS_E_CLASSNOTAVAILABLE;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoRegisterClassObject, CoRevokeClassObject, IClassFactory, IClassFactory_Impl, REGCLS_MULTIPLEUSE};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
-use windows::Win32::UI::Shell::{CMF_NORMAL, IContextMenu, IShellExtInit};
+use windows::Win32::UI::Shell::{CMF_NORMAL, IContextMenu, IExplorerCommand, IExplorerCommandState, IShellExtInit};
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu};
 use windows::core::{BOOL, GUID, IUnknown, Interface, Ref, implement};
 
@@ -105,12 +109,20 @@ fn leave_out() {
     });
 }
 
+/// What is being waited for.
+enum What {
+    /// Windows, for a whole classic menu.
+    Menu(ShellTarget),
+    /// One packaged command: its class and the package it is from.
+    Command(GUID, String),
+}
+
 enum Say {
-    Begin(u64, ShellTarget),
+    Begin(u64, What),
     End(u64),
 }
 
-/// A menu being built; dropped when Windows has answered.
+/// A menu being built or a command being asked; dropped when the answer is there.
 pub struct Watch(u64);
 
 impl Drop for Watch {
@@ -121,10 +133,24 @@ impl Drop for Watch {
 
 /// Call on the thread that builds the menu, right before Windows is asked for it.
 pub fn watch(target: &ShellTarget) -> Watch {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
     leave_out();
+    begin(What::Menu(target.clone()))
+}
+
+/// Call right before the packaged command `clsid` of `package` is asked for what it shows.
+pub fn watch_command(clsid: &GUID, package: &str) -> Watch {
+    begin(What::Command(*clsid, package.to_string()))
+}
+
+/// Whether the command or extension `clsid` did not answer and is left out of the menus.
+pub fn is_left_out(clsid: &GUID) -> bool {
+    LEFT_OUT.lock().contains(clsid)
+}
+
+fn begin(what: What) -> Watch {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let _ = watcher().send(Say::Begin(id, target.clone()));
+    let _ = watcher().send(Say::Begin(id, what));
     Watch(id)
 }
 
@@ -135,7 +161,9 @@ fn watcher() -> Sender<Say> {
         .get_or_init(|| {
             let (tx, rx) = channel::<Say>();
             let started = std::thread::Builder::new().name("rf-menu-watch".into()).spawn(move || {
-                let mut open: Vec<(u64, Instant, ShellTarget)> = Vec::new();
+                let mut open: Vec<(u64, Instant, What)> = Vec::new();
+                // the packaged commands left out while they are still being asked
+                let mut silent: Vec<(u64, GUID, String)> = Vec::new();
                 let mut last: Option<Instant> = None;
                 loop {
                     let next = match open.first() {
@@ -143,15 +171,31 @@ fn watcher() -> Sender<Say> {
                         None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
                     };
                     match next {
-                        Ok(Say::Begin(id, target)) => open.push((id, Instant::now(), target)),
-                        Ok(Say::End(id)) => open.retain(|(i, ..)| *i != id),
-                        Err(RecvTimeoutError::Timeout) => {
-                            let (_, _, target) = open.remove(0);
-                            if last.is_none_or(|t| t.elapsed() >= AGAIN) {
-                                look_for_the_one(&target);
-                                last = Some(Instant::now());
+                        Ok(Say::Begin(id, what)) => open.push((id, Instant::now(), what)),
+                        Ok(Say::End(id)) => {
+                            open.retain(|(i, ..)| *i != id);
+                            if let Some(k) = silent.iter().position(|(i, ..)| *i == id) {
+                                let (_, clsid, package) = silent.remove(k);
+                                LEFT_OUT.lock().retain(|c| *c != clsid);
+                                log::warn!("menus: the packaged command of {package} answered after all and is back in the menus");
                             }
                         }
+                        Err(RecvTimeoutError::Timeout) => match open.remove(0) {
+                            (id, _, What::Command(clsid, package)) => {
+                                log::warn!("menus: the packaged command {{{clsid:?}}} of {package} does not answer and is left out of the menus until rustyfiles is started again");
+                                let mut out = LEFT_OUT.lock();
+                                if !out.contains(&clsid) {
+                                    out.push(clsid);
+                                }
+                                silent.push((id, clsid, package));
+                            }
+                            (_, _, What::Menu(target)) => {
+                                if last.is_none_or(|t| t.elapsed() >= AGAIN) {
+                                    look_for_the_one(&target);
+                                    last = Some(Instant::now());
+                                }
+                            }
+                        },
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
                 }
@@ -224,6 +268,20 @@ fn ask(clsid: &GUID, target: &ShellTarget) {
         tests::stand_in_that_hangs();
         let run = || -> anyhow::Result<()> {
             let made: IUnknown = CoCreateInstance(clsid, None, CLSCTX_INPROC_SERVER)?;
+            // (a verb's own handler, not a menu extension: asked whether the verb shows)
+            if made.cast::<IContextMenu>().is_err() {
+                let array = match target {
+                    ShellTarget::Items(items) => crate::pkgverbs::item_array(items)?,
+                    ShellTarget::One(item) => crate::pkgverbs::item_array(std::slice::from_ref(item))?,
+                    ShellTarget::Background(dir) => crate::pkgverbs::item_array(std::slice::from_ref(dir))?,
+                };
+                if let Ok(c) = made.cast::<IExplorerCommand>() {
+                    let _ = c.GetState(&array, true);
+                } else if let Ok(c) = made.cast::<IExplorerCommandState>() {
+                    let _ = c.GetState(&array, true);
+                }
+                return Ok(());
+            }
             if let Ok(init) = made.cast::<IShellExtInit>() {
                 match target {
                     ShellTarget::Items(items) => init.Initialize(None, &crate::ctxmenu::data_object_for(items)?, None)?,
@@ -278,18 +336,39 @@ fn class_id(s: &str) -> Option<GUID> {
     GUID::try_from(s.trim().strip_prefix('{')?.strip_suffix('}')?).ok()
 }
 
+/// The classes a menu key names: (name, class id) of its extensions, then of its verbs that ask a class whether they show.
+fn named_in(class: &str) -> Vec<(String, GUID)> {
+    let root = windows_registry::CLASSES_ROOT;
+    let mut out = Vec::new();
+    if let Ok(handlers) = root.open(format!(r"{class}\shellex\ContextMenuHandlers")) {
+        for name in handlers.keys().into_iter().flatten() {
+            // the id is the key's value, or the key's own name
+            let value = handlers.open(&name).and_then(|k| k.get_string("")).unwrap_or_default();
+            if let Some(clsid) = class_id(&value).or_else(|| class_id(&name)) {
+                out.push((name, clsid));
+            }
+        }
+    }
+    if let Ok(verbs) = root.open(format!(r"{class}\shell")) {
+        for name in verbs.keys().into_iter().flatten() {
+            let Ok(verb) = verbs.open(&name) else { continue };
+            for value in ["ExplorerCommandHandler", "CommandStateHandler"] {
+                if let Some(clsid) = verb.get_string(value).ok().and_then(|v| class_id(&v)) {
+                    out.push((name.clone(), clsid));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The menu extensions of `target` that are not Windows' own.
 fn extensions(target: &ShellTarget) -> Vec<Extension> {
     let root = windows_registry::CLASSES_ROOT;
     let windows = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
     let mut out: Vec<Extension> = Vec::new();
     for class in classes(target) {
-        let Ok(handlers) = root.open(format!(r"{class}\shellex\ContextMenuHandlers")) else { continue };
-        let Ok(names) = handlers.keys() else { continue };
-        for name in names {
-            // the id is the key's value, or the key's own name
-            let value = handlers.open(&name).and_then(|k| k.get_string("")).unwrap_or_default();
-            let Some(clsid) = class_id(&value).or_else(|| class_id(&name)) else { continue };
+        for (name, clsid) in named_in(&class) {
             if out.iter().any(|x| x.clsid == clsid) {
                 continue;
             }
@@ -366,6 +445,20 @@ mod tests {
         let one = named(0x6238_0003);
         let hung = silent(std::slice::from_ref(&one), Duration::from_millis(100), |_| std::thread::sleep(Duration::from_millis(400)));
         assert!(hung.is_empty() && !LEFT_OUT.lock().contains(&one.clsid));
+    }
+
+    #[test]
+    fn a_packaged_command_is_left_out_while_it_does_not_answer() {
+        let slow = GUID::from_u128(0x6238_0010);
+        let quick = GUID::from_u128(0x6238_0011);
+        drop(watch_command(&quick, "Quick"));
+        let asked = watch_command(&slow, "Slow");
+        assert!(!is_left_out(&slow), "not at once");
+        std::thread::sleep(SLOW + Duration::from_millis(500));
+        assert!(is_left_out(&slow) && !is_left_out(&quick));
+        drop(asked);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!is_left_out(&slow), "it answered late: back in");
     }
 
     #[test]
