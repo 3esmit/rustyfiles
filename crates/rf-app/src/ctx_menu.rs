@@ -2853,6 +2853,14 @@ fn pin_kind(items: &[PathBuf], single_dir: bool) -> Option<bool> {
     }
 }
 
+/// The path "Pin to sidebar" keeps for a selection in a shell folder: a single computer of the Network folder (`\\nas`), which opens as
+/// a path. A device there (a router) is no folder and has no such path, so it gets no row (issue 4348). Pure.
+fn computer_to_pin(items: &[rf_win::shellfolder::ShellChild]) -> Option<PathBuf> {
+    let [item] = items else { return None };
+    let path = PathBuf::from(&item.parsing);
+    (item.is_folder && rf_win::network::server_root(&path).is_some()).then_some(path)
+}
+
 /// A title without a one-letter access key in brackets at its end ("Bandizip (B)" -> "Bandizip"), with the `&` already gone. Pure.
 fn strip_bracket_key(title: &str) -> &str {
     let t = title.trim_end();
@@ -3441,6 +3449,10 @@ impl FolderView {
         let mut menu = Menu::default();
         if !background {
             menu.quick.push(Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))));
+            // (Windows' own "Pin to quick access" pins into File Explorer, not into our sidebar: issue 4348)
+            if cx.global::<crate::settings::Settings>().menu.pin && let Some(computer) = computer_to_pin(&self.selection_shell()) {
+                menu.items.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(&me, move |v, _, cx| v.pin(computer.clone(), cx))));
+            }
             menu.items.push(Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
         } else {
             // view, sort and group on the folder background, as in a disk folder (issue 1084: a phone's folder had no way to sort)
@@ -3712,6 +3724,32 @@ mod pin_tests {
         assert_eq!(pin_kind(&p(r"C:\Users\me\Desktop\Projects.LNK"), false), Some(true));
         assert_eq!(pin_kind(&p(r"C:\Users\me\Desktop\notes.txt"), false), None);
         assert_eq!(pin_kind(&[PathBuf::from("a.lnk"), PathBuf::from("b.lnk")], false), None);
+    }
+
+    /// Issue 4348: a computer in the Network folder had no "Pin to sidebar". One computer gets it; a router, a share and several
+    /// computers do not.
+    #[cfg(windows)]
+    #[test]
+    fn a_single_network_computer_can_be_pinned() {
+        use super::computer_to_pin;
+        use rf_win::shellfolder::ShellChild;
+        let item = |parsing: &str, is_folder: bool| ShellChild {
+            name: String::new(),
+            parsing: parsing.into(),
+            is_folder,
+            fs_path: None,
+            size: None,
+            modified_ms: None,
+            created_ms: None,
+        };
+        let pc = item(r"\\tsclient", true);
+        let router = item(r"::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}\Provider\Microsoft.Networking.SSDP//uuid:0", false);
+        assert_eq!(computer_to_pin(std::slice::from_ref(&pc)), Some(PathBuf::from(r"\\tsclient")));
+        assert_eq!(computer_to_pin(&[router]), None);
+        assert_eq!(computer_to_pin(&[item(r"\\nas", false)]), None, "not a folder");
+        assert_eq!(computer_to_pin(&[item(r"\\nas\media", true)]), None, "a share is not a computer");
+        assert_eq!(computer_to_pin(&[pc.clone(), pc]), None);
+        assert_eq!(computer_to_pin(&[]), None);
     }
 }
 
