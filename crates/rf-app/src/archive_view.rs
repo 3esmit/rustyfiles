@@ -907,6 +907,29 @@ pub fn clean_temp() {
 /// folder alone, whichever running rustyfiles cleans. The age limit does not: a mark left by a crash must not keep it for ever.
 pub(crate) const CUT_WAITS: &str = ".rustyfiles-cut-waits";
 
+/// A file beside the temp copies that were put on the clipboard, holding the clipboard's sequence number at that moment. While the
+/// number is still the same they can be pasted, and the size limit leaves them alone, whichever running rustyfiles cleans.
+///
+/// WHY (issue 5138): with more than the limit copied out of an archive, the next extraction (the preview pane showing another member
+/// is one) deleted the copies before they were pasted.
+const ON_CLIPBOARD: &str = ".rustyfiles-on-clipboard";
+
+/// Marks the temp folders of `copies`, just put on the clipboard (see [`ON_CLIPBOARD`]).
+pub(crate) fn mark_on_clipboard(copies: &[PathBuf]) {
+    let sequence = rf_win::clipboard::sequence().to_string();
+    let root = temp_root();
+    let folders: std::collections::HashSet<_> = copies.iter().filter_map(|p| p.strip_prefix(&root).ok()?.components().next()).collect();
+    for folder in folders {
+        if let Err(e) = std::fs::write(root.join(folder).join(ON_CLIPBOARD), &sequence) {
+            log::warn!("clipboard: the copies could not be marked: {e}");
+        }
+    }
+}
+
+fn on_clipboard(folder: &Path) -> bool {
+    std::fs::read_to_string(folder.join(ON_CLIPBOARD)).is_ok_and(|s| s == rf_win::clipboard::sequence().to_string())
+}
+
 fn clean_temp_in(root: &Path, max_bytes: u64) {
     let Ok(rd) = std::fs::read_dir(root) else { return };
     let old = std::time::Duration::from_secs(2 * 24 * 3600);
@@ -919,7 +942,7 @@ fn clean_temp_in(root: &Path, max_bytes: u64) {
         let made = m.created().or_else(|_| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
         if made.elapsed().is_ok_and(|a| a > old) {
             let _ = std::fs::remove_dir_all(e.path());
-        } else if !e.path().join(CUT_WAITS).exists() {
+        } else if !e.path().join(CUT_WAITS).exists() && !on_clipboard(&e.path()) {
             folders.push((made, e.path(), folder_bytes(&e.path())));
         }
     }
@@ -1045,7 +1068,7 @@ pub fn copy_items(cx: &mut gpui::App, paths: Vec<PathBuf>) {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         rf_win::sta::run_clipboard(move |owner| {
-            let _ = tx.send(rf_win::clipboard::set_files(owner, &real, rf_win::fileops::Transfer::Copy));
+            let _ = tx.send(rf_win::clipboard::set_files(owner, &real, rf_win::fileops::Transfer::Copy).map(|()| mark_on_clipboard(&real)));
         });
         rx.recv().map_err(|_| anyhow::anyhow!("pano"))??;
         Ok(true)
@@ -1656,6 +1679,26 @@ mod tests {
         std::fs::remove_file(base.join("cut").join(CUT_WAITS)).unwrap();
         clean_temp_in(&base, 40);
         assert!(!base.join("cut").exists(), "an ended cut is cleaned as before");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue 5138: copies out of a large archive were cleaned up before they were pasted.
+    #[test]
+    fn temp_clean_leaves_the_copies_on_the_clipboard() {
+        let base = std::env::temp_dir().join(format!("rf-av-clean-clip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for name in ["pasted-over", "copied", "newest"] {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+            std::fs::write(base.join(name).join("copy.bin"), vec![7u8; 40]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let now = rf_win::clipboard::sequence();
+        std::fs::write(base.join("copied").join(ON_CLIPBOARD), now.to_string()).unwrap();
+        std::fs::write(base.join("pasted-over").join(ON_CLIPBOARD), now.wrapping_sub(1).to_string()).unwrap();
+        clean_temp_in(&base, 40);
+        assert!(base.join("copied").join("copy.bin").exists());
+        assert!(!base.join("pasted-over").exists(), "something else was copied since: cleaned as before");
+        assert!(base.join("newest").join("copy.bin").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
