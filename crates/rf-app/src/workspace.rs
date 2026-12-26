@@ -772,6 +772,12 @@ fn main_sidebar_visible(sidebar_open: bool, compact_mode: bool, viewport_width: 
     sidebar_open && !compact_mode && viewport_width >= sidebar_width + vertical_tabs_width + rf_core::previewpane::LIST_MIN_W
 }
 
+/// Whether the window is too narrow to dock the main sidebar beside the file list, so the corner button toggles a floating sidebar
+/// drawer on left-click and opens the tab-actions menu on right-click.
+fn narrow_sidebar_mode(compact_mode: bool, viewport_width: f32, sidebar_width: f32, vertical_tabs_width: f32) -> bool {
+    !compact_mode && !main_sidebar_visible(true, false, viewport_width, sidebar_width, vertical_tabs_width)
+}
+
 fn vertical_tabs_layout(setting_width: f32, setting_collapsed: bool, viewport_width: f32) -> (f32, bool, bool) {
     let full_width = vertical_tabs_width(setting_width, false);
     let room_for_full = viewport_width >= full_width + rf_core::previewpane::LIST_MIN_W;
@@ -1001,6 +1007,8 @@ pub struct Workspace {
     rail_peek_open: bool,
     /// In-window dropdown listing all open tabs (with close buttons and "New tab") in very narrow windows.
     tab_dropdown_open: bool,
+    /// Temporary floating sidebar drawer toggled by the corner button when the window is too narrow to dock the sidebar.
+    narrow_sidebar_open: bool,
     rail_peek_closing: bool,
     rail_peek_serial: u64,
     /// The pointer is on the rail, and where it has been resting: the full sidebar opens only once it rests there (the Dock's rule,
@@ -3527,6 +3535,7 @@ impl Workspace {
             rail_peek_bg: None,
             rail_peek_open: false,
             tab_dropdown_open: false,
+            narrow_sidebar_open: false,
             rail_peek_closing: false,
             rail_peek_serial: 0,
             rail_hovering: false,
@@ -4431,6 +4440,7 @@ impl Workspace {
     /// A tab the user opens in this window, shown at once (`front`) or left behind, with `select` selected in it. "New tabs open
     /// beside the current one" puts it right after the tab in front instead of at the end (#1783).
     fn open_tab_beside(&mut self, loc: Location, select: Option<String>, front: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.narrow_sidebar_open = false;
         let (from, count) = (self.active, self.tabs.len());
         let me = self.tabs.get(from).map(|t| t.left.entity_id());
         let openers: Vec<Option<EntityId>> = self.tabs.iter().map(|t| t.opener).collect();
@@ -5642,6 +5652,7 @@ impl Workspace {
     /// Opens the palette listing what `mode` says, or closes it when it is open.
     fn toggle_palette(&mut self, mode: crate::command_palette::PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
         use crate::command_palette::{CommandPalette, PaletteEvent, PaletteMode};
+        self.narrow_sidebar_open = false;
         self.quick_jump = None;
         self._quick_jump_sub = None;
         if self.palette.take().is_some() {
@@ -6026,6 +6037,7 @@ impl Workspace {
     }
 
     fn navigate(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        self.narrow_sidebar_open = false;
         if matches!(loc, Location::Settings) && let Some(ix) = self.settings_tab_elsewhere(cx) {
             self.activate(ix, window, cx);
             return;
@@ -6130,6 +6142,7 @@ impl Workspace {
     /// split / arrange / close panes — plus the sidebar toggle that used to live there.
     fn tab_actions_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item, Menu, MenuIcon};
+        self.narrow_sidebar_open = false;
         let me = cx.entity().downgrade();
         let with = |f: fn(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
             let me = me.clone();
@@ -7433,6 +7446,7 @@ impl Workspace {
             (Some(tabs), Some(plus))
         };
 
+        let narrow_sidebar = narrow_sidebar_mode(self.compact.is_some(), self.viewport_w, if self.sidebar_rail { RAIL_W } else { self.sidebar_w }, vtab_w);
         p.title_bar(
             theme::titlebar_h(),
             h_flex()
@@ -7448,7 +7462,7 @@ impl Workspace {
                             div()
                                 .id("tab-actions")
                                 .role(Role::Button)
-                                .aria_label(t!("Sekme eylemleri"))
+                                .aria_label(if narrow_sidebar { t!("Kenar çubuğu") } else { t!("Sekme eylemleri") })
                                 .ml(px(-2.))
                                 .mb(px(2.))
                                 .size(px(28.))
@@ -7457,11 +7471,31 @@ impl Workspace {
                                 .justify_center()
                                 .rounded(theme::RADIUS_SM)
                                 .text_color(p.text_secondary)
+                                .when(narrow_sidebar && self.narrow_sidebar_open, |d| d.bg(p.hover))
                                 .hover(|s| s.bg(p.hover))
-                                .when(!popups_open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Sekme eylemleri"), cx)))
+                                .when(!popups_open, |d| {
+                                    d.tooltip(move |_, cx| {
+                                        rf_ui::tooltip::label(if narrow_sidebar { t!("Kenar çubuğu") } else { t!("Sekme eylemleri") }, cx)
+                                    })
+                                })
                                 .child(Icon::new(if self.compact.is_some() { L::PictureInPicture2 } else { L::PanelLeft }).size(icon::MD))
+                                .occlude()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, window, cx| this.tab_actions_menu(window, cx))),
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if narrow_sidebar {
+                                        this.narrow_sidebar_open = !this.narrow_sidebar_open;
+                                        cx.notify();
+                                    } else {
+                                        this.tab_actions_menu(window, cx);
+                                    }
+                                }))
+                                .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if narrow_sidebar {
+                                        this.tab_actions_menu(window, cx);
+                                    }
+                                }))
+                                .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation()),
                         ),
                     )
                     .children(session_label)
@@ -13996,6 +14030,10 @@ impl Render for Workspace {
         // hiding the preview, then the sidebar. The settings themselves are not changed.
         let side_w = if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
         let show_sidebar = main_sidebar_visible(self.sidebar_open, self.compact.is_some(), self.viewport_w, side_w, vtab_w);
+        let narrow_sidebar = narrow_sidebar_mode(self.compact.is_some(), self.viewport_w, side_w, vtab_w);
+        if !narrow_sidebar {
+            self.narrow_sidebar_open = false;
+        }
         // (at the right this is the old rule, `viewport_w >= preview_w + LIST_MIN + sidebar`; at the bottom the height decides)
         let preview_bottom = self.preview_at_bottom(cx);
         let side_used = if show_sidebar { side_w } else { 0. };
@@ -14121,6 +14159,45 @@ impl Render for Workspace {
                 .into_any_element()
         });
         let glass_peek = glass_on && peek.is_some();
+        let narrow_drawer = (narrow_sidebar && self.narrow_sidebar_open).then(|| {
+            let was_rail = self.sidebar_rail;
+            self.sidebar_rail = false;
+            let full = self.render_sidebar(&p, cx);
+            self.sidebar_rail = was_rail;
+            let drawer_w = self.sidebar_w.min((self.viewport_w - vtab_w - 32.0).max(160.0));
+            let rtl = gpui::layout_rtl();
+            let panel = from_rail_edge(div().id("narrow-sidebar-drawer").absolute().top_0(), 0., rtl)
+                .h_full()
+                .w(px(drawer_w))
+                .overflow_hidden()
+                .bg(rail_peek_bg_color(glass_on, self.rail_peek_bg.filter(|c| rail_peek_color_matches(*c, p.dark)), p.content_bg))
+                .map(|d| if rtl { d.border_l_1().rounded_l(theme::RADIUS) } else { d.border_r_1().rounded_r(theme::RADIUS) })
+                .border_color(p.border)
+                .shadow_lg()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(div().h_full().w(px(drawer_w)).flex_shrink_0().child(full));
+            div()
+                .id("narrow-sidebar-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.narrow_sidebar_open = false;
+                    cx.notify();
+                }))
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.narrow_sidebar_open = false;
+                    cx.notify();
+                }))
+                .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(panel)
+                .into_any_element()
+        });
         // (the status bar is the content panel's: the window less the sidebar when it is shown, and the panel's margin)
         let strip_bar_w = (surface == crate::transfer_view::Surface::Strip).then(|| (f32::from(window.viewport_size().width) - content_side_used - 10.0).max(0.0));
         let cards = (surface == crate::transfer_view::Surface::Card)
@@ -14884,6 +14961,7 @@ impl Render for Workspace {
                 // The column of tabs (issue 1790) stands beside the toolbar and the file list, from the top of the window: a
                 // browser's vertical tabs. With the strip at the top it is the window it always was.
                 let content_area = h_flex()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ResizePreview>, _, cx| {
@@ -15072,6 +15150,7 @@ impl Render for Workspace {
                             content_card.into_any_element()
                         }
                     })
+                    .children(narrow_drawer)
                 ;
                 let right = v_flex()
                     .flex_1()
@@ -15913,7 +15992,7 @@ mod responsive_chrome_tests {
     use super::{
         CONTENT_BORDER_W, CONTENT_CARD_RIGHT_MARGIN_W, NARROW_PREVIEW_LIST_MIN_W, SESSION_LABEL_MAX_W, SHELF_MIN_W,
         SHELF_W, STATUS_CENTER_BUTTON_W, TAB_MIN_W, TITLEBAR_LEAD, TITLEBAR_NEW_TAB_SIZE, TITLEBAR_WINDOW_BUTTONS_W, VTAB_COLLAPSED_W,
-        PREVIEW_MIN, preview_drag_max, docked_right_preview_width, narrow_tab_dropdown, normal_narrow_preview_fits, session_label_max_width, session_text_width, shelf_width,
+        PREVIEW_MIN, preview_drag_max, docked_right_preview_width, narrow_sidebar_mode, narrow_tab_dropdown, normal_narrow_preview_fits, session_label_max_width, session_text_width, shelf_width,
         should_scroll_active_tab, TAB_DROPDOWN_MAX_W, titlebar_content_width, TITLEBAR_DRAG_W, titlebar_session_label_max_width, titlebar_tabs_width, toolbar_chrome,
     };
 
@@ -15924,6 +16003,14 @@ mod responsive_chrome_tests {
         assert!(narrow_tab_dropdown(titlebar_tabs_width(400., None, 4.), 3));
         assert!(!narrow_tab_dropdown(TAB_DROPDOWN_MAX_W, 3));
         assert!(!narrow_tab_dropdown(titlebar_tabs_width(700., None, 4.), 3));
+    }
+
+    #[test]
+    fn narrow_sidebar_mode_activates_when_docked_sidebar_no_longer_fits() {
+        assert!(narrow_sidebar_mode(false, 320., 220., 0.));
+        assert!(narrow_sidebar_mode(false, 420., 220., 0.));
+        assert!(!narrow_sidebar_mode(false, 900., 220., 0.));
+        assert!(!narrow_sidebar_mode(true, 320., 220., 0.), "compact overlay mode keeps its own corner button");
     }
 
     #[test]
