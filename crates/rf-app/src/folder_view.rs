@@ -3630,7 +3630,8 @@ impl FolderView {
     /// What the List adds to an item's width for the sync icon beside the name (issue 2198): without it a long name in a cloud
     /// folder was cut off.
     fn sync_room(&self) -> f32 {
-        self.entries.iter().map(sync_width).find(|&w| w > 0.).unwrap_or(0.)
+        // (asked on every frame: a folder without a sync program is not walked to its end, however big it is)
+        self.entries.iter().take(LIST_MEASURE_MOST).map(sync_width).find(|&w| w > 0.).unwrap_or(0.)
     }
 
     fn active_column_width(&self) -> Pixels {
