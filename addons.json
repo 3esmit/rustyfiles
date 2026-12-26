@@ -353,6 +353,33 @@
       "description": "RGB lighting for Windows with built-in effects. It writes to the hardware of motherboards, memory and graphics cards you switch on; memory lighting needs PawnIO (a kernel driver you install) and administrator rights. It uses the network only when you ask Studio to make an effect: the text you type goes to Gemini, or to Claude Code if you choose that.",
       "usage": "Open it, then switch devices on in Devices. Settings are in %LOCALAPPDATA%\\WaveOpen.",
       "screenshots": ["https://raw.githubusercontent.com/itszspikey-dotcom/wave/main/assets/screenshot.jpg"]
+    },
+    {
+      "id": "rustynotes",
+      "name": "RustyNotes",
+      "version": "0.1.3",
+      "license": "MIT",
+      "by": "community",
+      "author": "nilcasane",
+      "experimental": true,
+      "source": "https://github.com/nilcasane/rustynotes",
+      "icon": "https://github.com/nilcasane/rustynotes/releases/download/v0.1.3/rustynotes-256.png",
+      "files": {
+        "x64": {
+          "size": 5527931,
+          "url": "https://github.com/nilcasane/rustynotes/releases/download/v0.1.3/rustynotes-0.1.3-x64.zip",
+          "sha256": "b982e7d55bd55813217edb4833ea7dc35a44990b73f0c4ab0f275c41a5fa1ece"
+        },
+        "arm64": {
+          "sha256": "34b696d8b60dee8f08abd3162fc9e2d83b2cdbaf5c2ba7160a09d4555911498b",
+          "size": 5270402,
+          "url": "https://github.com/nilcasane/rustynotes/releases/download/v0.1.3/rustynotes-0.1.3-arm64.zip"
+        }
+      },
+      "uninstall": "--uninstall",
+      "summary": "Write plain text and Markdown notes in a floating editor with instant search.",
+      "description": "Search local notes by title or content, edit Markdown tables and links, or use the simple editor. Auto-save applies only to the notes folder. RustyNotes follows the RustyFiles appearance, including HyperGlass. Windows startup is optional. The app is unsigned and sends no telemetry or notes over the network.",
+      "usage": "Select Open, then press Win+Shift+N to hide or show RustyNotes. Use Ctrl+O to open a file, Ctrl+S to save, Ctrl+K for commands and Ctrl+, for Preferences. To exit, choose Quit from the tray menu."
     }
   ]
 }
