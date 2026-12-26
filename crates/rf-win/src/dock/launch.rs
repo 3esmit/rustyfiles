@@ -481,7 +481,14 @@ pub fn minimize(hwnd: isize) {
                 if should_fallback_minimize(form_min, owner_min) {
                     unsafe {
                         let _ = PostMessageW(Some(owner), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
-                        let _ = ShowWindowAsync(form, SW_MINIMIZE);
+                    }
+                    // Wait until the owner is no longer iconic before minimizing the form, because
+                    // ShowWindowAsync can run ahead of the posted SC_RESTORE and bring the form back up.
+                    wait_restored(owner, limit);
+                    if unsafe { IsWindow(Some(form)).as_bool() } {
+                        unsafe {
+                            let _ = ShowWindowAsync(form, SW_MINIMIZE);
+                        }
                     }
                 }
             });
