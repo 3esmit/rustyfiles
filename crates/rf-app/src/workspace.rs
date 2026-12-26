@@ -2939,6 +2939,12 @@ fn should_reuse_tab(loc: &Location, reuse_existing_tab: bool) -> bool {
     one_tab_per_window(loc) || (!matches!(loc, Location::Home) && reuse_existing_tab)
 }
 
+/// Whether `path` is a drive as the sidebar and Home list them. On Linux a drive is a mount point ("/mnt/data"), which has a parent
+/// folder, unlike "C:\" and "/": asked by the parent alone, only "/" counted as one there (issue 6260).
+fn is_drive_root(path: &Path, drives: &[rf_win::Drive]) -> bool {
+    path.parent().is_none() || drives.iter().any(|d| d.root == path && !d.no_media)
+}
+
 /// Where a new tab asked for by the user starts: Home, or the place of the tab in front when the setting says "the current
 /// folder". Settings and the Recycle Bin are one tab per window, so "the same place again" would only go back to that tab and
 /// no tab would open (issue 358): from them a new tab starts at Home. A search place is not copied either: opening it would
@@ -8380,7 +8386,7 @@ impl Workspace {
             }));
         }
         // a drive's disk usage, in a tab of its own (it was offered only on Home: a Discord report)
-        if path.parent().is_none() && !rf_win::localized::is_network(&path) {
+        if is_drive_root(&path, &self.places.read(cx).drives) && !rf_win::localized::is_network(&path) {
             items.push(Item::action(t!("Disk kullanımını göster"), MenuIcon::Lucide(L::ChartPie), with(|ws, p, w, cx| ws.open_tab_beside(Location::DiskUsage(p), None, true, w, cx))));
         }
         // Windows' own Map / Disconnect network drive, on a drive's row (discussion 1063: they were in the command palette only, and
@@ -15255,6 +15261,30 @@ mod tests {
     use crate::workspace::tab_terminal_dir;
     use rf_core::Location;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_mounted_drive_is_a_drive_in_the_sidebars_menu() {
+        let drive = |root: &str, no_media: bool| rf_win::Drive {
+            root: root.into(),
+            letter: 'A',
+            label: String::new(),
+            kind: rf_win::DriveKind::Fixed,
+            total: 1,
+            free: 1,
+            fs: String::new(),
+            external: false,
+            no_media,
+        };
+        let drives = [drive("/", false), drive("/mnt/data", false), drive("/media/card", true)];
+        assert!(super::is_drive_root(Path::new("/"), &drives));
+        assert!(super::is_drive_root(Path::new("/mnt/data"), &drives));
+        // a plain folder, a folder on the drive, and a drive with nothing in it have no usage to show
+        assert!(!super::is_drive_root(Path::new("/mnt"), &drives));
+        assert!(!super::is_drive_root(Path::new("/mnt/data/photos"), &drives));
+        assert!(!super::is_drive_root(Path::new("/media/card"), &drives));
+        // the root counts before the drives have been read, as it did
+        assert!(super::is_drive_root(Path::new("/"), &[]));
+    }
 
     #[test]
     fn the_sidebars_devices_have_their_own_switch() {
