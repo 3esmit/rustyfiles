@@ -33,6 +33,8 @@ pub struct LeftIsland {
     city: String,
     /// The weather is for the PC's position (the city is the fallback).
     location: bool,
+    /// Show the temperature in Fahrenheit instead of Celsius (issue 3632).
+    fahrenheit: bool,
     weather: Option<Observation>,
     /// The display has room for the condition line under the temperature (see `plan::condition_line_fits`); on a narrow display it is
     /// the first thing to go.
@@ -121,6 +123,7 @@ impl LeftIsland {
             search: content.search,
             city: String::new(),
             location: false,
+            fahrenheit: cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_weather_fahrenheit),
             weather: None,
             condition_room: true,
             weather_gen: 0,
@@ -156,7 +159,7 @@ impl LeftIsland {
             // (no weather here: it is the primary monitor's)
             return plan::left_width_secondary(self.search);
         }
-        let temp = self.weather.map(|o| o.text());
+        let temp = self.weather.map(|o| o.text_in(self.fahrenheit));
         plan::left_width_lines(temp.as_deref(), self.condition_text())
     }
 
@@ -278,7 +281,7 @@ impl LeftIsland {
         let Some(o) = self.weather else { return false };
         let Some(label) = weather_text::code_label(o.code) else { return false };
         let Some((display, right, middle)) = super::host::weather_room(cx) else { return false };
-        let fits = plan::condition_line_fits(display, right, middle, plan::left_width_lines(Some(&o.text()), Some(label)));
+        let fits = plan::condition_line_fits(display, right, middle, plan::left_width_lines(Some(&o.text_in(self.fahrenheit)), Some(label)));
         std::mem::replace(&mut self.condition_room, fits) != fits
     }
 
@@ -446,6 +449,17 @@ impl LeftIsland {
     fn sync_content(&mut self, cx: &App) -> bool {
         let search = super::host::content_on(self.mon, cx).search;
         std::mem::replace(&mut self.search, search) != search
+    }
+
+    /// The temperature unit changed (Celsius / Fahrenheit, issue 3632): recompute width and repaint without re-fetching.
+    pub fn set_weather_fahrenheit(&mut self, fahrenheit: bool, cx: &mut Context<Self>) {
+        if self.fahrenheit == fahrenheit {
+            return;
+        }
+        self.fahrenheit = fahrenheit;
+        self.sync_room(cx);
+        self.report_width(cx);
+        cx.notify();
     }
 
     /// The weather's source changed (or is set for the first time): the city, or the switch for the PC's position. With neither, no
@@ -799,16 +813,17 @@ impl Render for LeftIsland {
         let weather = self.weather.map(|o| {
             // the text column is exactly as wide as the plan says (the island's width is the sum), whatever the real font makes of the
             // words: a longer one is cut with an ellipsis inside the column and never pushes into the search field
-            let column = px(plan::weather_text_width(&o.text(), words) * k);
+            let temp = o.text_in(self.fahrenheit);
+            let column = px(plan::weather_text_width(&temp, words) * k);
             let text = match words {
                 Some(words) => v_flex()
                     .w(column)
                     .flex_shrink_0()
                     .overflow_hidden()
-                    .child(text_14(div(), k).line_height(px(17. * k)).child(o.text()))
+                    .child(text_14(div(), k).line_height(px(17. * k)).child(temp))
                     .child(div().text_size(px(11. * k)).line_height(px(14. * k)).text_color(secondary).truncate().child(words))
                     .into_any_element(),
-                None => text_14(div(), k).child(o.text()).into_any_element(),
+                None => text_14(div(), k).child(temp).into_any_element(),
             };
             h_flex()
                 .when(!vertical, |d| d.ml(px(plan::WEATHER_GAP * k)).gap(px(plan::WEATHER_TEXT_GAP * k)))
