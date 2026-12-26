@@ -521,6 +521,18 @@ fn panel_limits(st: &TrayState, cx: &App) -> ts::OvfLimits {
     st.ovf.at_least(island)
 }
 
+/// The click targets are larger than the visual strip cells and chevron.
+fn source_hit_rect(src: Source, cx: &App) -> Option<Rect> {
+    let st = cx.try_global::<TrayState>()?;
+    let (glass, unit) = glass_and_unit(cx)?;
+    let edge = host::dock_edge(cx).upright();
+    let axes = |r| rf_win::dock::layout::edge_axes(r, edge);
+    match src {
+        Source::Strip(j) => (j < st.lay.visible.len()).then(|| axes(ts::hit_cell_rect(axes(glass), unit, j))),
+        Source::Chevron => st.lay.chevron.then(|| axes(ts::hit_chevron_rect(axes(glass), unit, st.lay.visible.len()))),
+        Source::Overflow(_) => source_rect(src, cx),
+    }
+}
 /// Where a source is on the screen now, device px.
 fn source_rect(src: Source, cx: &App) -> Option<Rect> {
     let st = cx.try_global::<TrayState>()?;
@@ -678,12 +690,13 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
     let target = st.drag.as_ref().map(|d| d.target);
     let vertical = host::vertical(cx);
     let shadow = super::icon_shadow::opacity(pal, cx);
-    let mut row = div().id("tray-strip").relative().flex_shrink_0().when(!vertical, |d| d.w(px(st.lay.block_width() * k)).h(px(ts::strip_h() * k))).when(vertical, |d| d.h(px(st.lay.block_width() * k)).w(px(ts::strip_h() * k)));
+    let mut row = div().id("tray-strip").relative().flex_shrink_0().when(!vertical, |d| d.w(px(st.lay.block_width() * k)).h(px(rf_win::dock::layout::SIDE_HEIGHT * k))).when(vertical, |d| d.h(px(st.lay.block_width() * k)).w(px(rf_win::dock::layout::SIDE_HEIGHT * k)));
     for (j, &i) in st.lay.visible.iter().enumerate() {
         let key = st.icons()[i].key;
         let hot = dragging.is_none() && st.hover == Some(Source::Strip(j));
         let on_cursor = st.kb.as_ref().is_some_and(|k| k.cursor == j);
         let [bx, by, bw, bh] = ts::cell_box(j);
+        let by = by + (rf_win::dock::layout::SIDE_HEIGHT - ts::strip_h()) / 2.0;
         let cell = div()
             .id(("tray-cell", j))
             .absolute()
@@ -700,7 +713,9 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
             .when(pressed == Some(Source::Strip(j)), |d| d.bg(press_bg))
             .when(dragging == Some(key), |d| d.opacity(0.35))
             .child(picture_of(st, i, ts::ICON * k, host::monitor_work(cx).map_or(1.0, |(s, _)| s), pal, shadow));
-        row = row.child(wire(cell, Source::Strip(j)));
+        let [hx, hy, hw, hh] = ts::hit_cell_box(j);
+        let hit = div().id(("tray-hit", j)).absolute().when(!vertical, |d| d.left(px(hx * k)).top(px(hy * k)).w(px(hw * k)).h(px(hh * k))).when(vertical, |d| d.top(px(hx * k)).left(px(hy * k)).h(px(hw * k)).w(px(hh * k))).cursor_pointer();
+        row = row.child(cell).child(wire(hit, Source::Strip(j)));
     }
     // where a dragged icon would land
     // (an icon from the overflow panel over the rest of the island goes to the strip's end: the mark says so there)
@@ -713,6 +728,7 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
     if let Some(drop_at) = mark {
         // (at the cell it goes before; after the last cell, at that cell's right edge)
         let [bx, by, bw, bh] = if drop_at < n { ts::cell_box(drop_at) } else { n.checked_sub(1).map(ts::cell_box).map_or([0.0, 0.0, 0.0, ts::CELL], |b| [b[0] + b[2], b[1], 0.0, b[3]]) };
+        let by = by + (rf_win::dock::layout::SIDE_HEIGHT - ts::strip_h()) / 2.0;
         let _ = bw;
         row = row.child(div().absolute().when(!vertical, |d| d.left(px(bx * k - 1.0)).top(px((by + 2.) * k)).w(px(2.)).h(px((bh - 4.) * k))).when(vertical, |d| d.top(px(bx * k - 1.0)).left(px((by + 2.) * k)).h(px(2.)).w(px((bh - 4.) * k))).rounded_full().bg(ring));
     }
@@ -723,8 +739,8 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
         let chevron = div()
             .id("tray-chevron")
             .absolute()
-            .when(!vertical, |d| d.left(px(ts::chevron_x(n) * k)).top(px((ts::strip_h() - ts::CELL) / 2.0 * k)).w(px(ts::CHEVRON_W * k)).h(px(ts::CELL * k)))
-            .when(vertical, |d| d.top(px(ts::chevron_x(n) * k)).left(px((ts::strip_h() - ts::CELL) / 2.0 * k)).h(px(ts::CHEVRON_W * k)).w(px(ts::CELL * k)))
+            .when(!vertical, |d| d.left(px(ts::chevron_x(n) * k)).top(px((rf_win::dock::layout::SIDE_HEIGHT - ts::CELL) / 2.0 * k)).w(px(ts::CHEVRON_W * k)).h(px(ts::CELL * k)))
+            .when(vertical, |d| d.top(px(ts::chevron_x(n) * k)).left(px((rf_win::dock::layout::SIDE_HEIGHT - ts::CELL) / 2.0 * k)).h(px(ts::CHEVRON_W * k)).w(px(ts::CELL * k)))
             .flex()
             .items_center()
             .justify_center()
@@ -735,7 +751,9 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
             .when(chevron_hot, |d| d.bg(if target == Some(DropTarget::Chevron) { drop_bg } else { hover_bg }))
             .when(pressed == Some(Source::Chevron), |d| d.bg(press_bg))
             .child(Icon::new(if host::dock_edge(cx) == rf_win::dock::layout::DockEdge::Top { L::ChevronDown } else { L::ChevronUp }).size(px(14. * k)).text_color(pal.text_secondary().hsla()));
-        row = row.child(wire(chevron, Source::Chevron));
+        let [hx, hy, hw, hh] = ts::hit_chevron_box(n);
+        let hit = div().id(("tray-chevron-hit", n)).absolute().when(!vertical, |d| d.left(px(hx * k)).top(px(hy * k)).w(px(hw * k)).h(px(hh * k))).when(vertical, |d| d.top(px(hx * k)).left(px(hy * k)).h(px(hw * k)).w(px(hh * k))).cursor_pointer();
+        row = row.child(chevron).child(wire(hit, Source::Chevron));
     }
     Some(
         div()
@@ -971,7 +989,7 @@ fn poll_once(cx: &mut App) -> bool {
         if down {
             return true;
         }
-        let inside = source_rect(Source::Chevron, cx).is_some_and(|r| r.contains(cursor.0, cursor.1));
+        let inside = source_hit_rect(Source::Chevron, cx).is_some_and(|r| r.contains(cursor.0, cursor.1));
         end_press(cx);
         if inside && ps.press.button == PointerButton::Left {
             super::panel::toggle_overflow(cx);
@@ -1070,7 +1088,7 @@ fn finish_click(ps: &PressState, cursor: (i32, i32), cx: &mut App) {
     if cx.try_global::<TrayState>().and_then(|s| s.icons().get(icon)).map(|i| &i.id) != ps.id.as_ref() {
         return;
     }
-    if !source_rect(ps.source, cx).is_some_and(|r| r.contains(cursor.0, cursor.1)) {
+    if !source_hit_rect(ps.source, cx).is_some_and(|r| r.contains(cursor.0, cursor.1)) {
         return;
     }
     let kind = ts::pointer_click(ps.press.button, ps.press.count);

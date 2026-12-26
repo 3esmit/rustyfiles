@@ -63,9 +63,9 @@ pub fn right_controls_with(clock_width: f32, tray: Option<TrayShape>, tray_extra
     let mut x = plan::SIDE_PAD;
     if let Some(t) = tray {
         for j in 0..t.visible {
-            // (one or two rows: `ts::cell_box`, in a block `ts::strip_h()` high centred in the island)
-            let [bx, by, bw, bh] = ts::cell_box(j);
-            out.push([x + bx, y(ts::strip_h()) + by, bw, bh]);
+            // The hit cells include the padding around the visible icons.
+            let [bx, by, bw, bh] = ts::hit_cell_box(j);
+            out.push([x + bx, by, bw, bh]);
         }
         if t.chevron {
             out.push([x + ts::chevron_x(t.visible), y(ts::CELL), ts::CHEVRON_W, ts::CELL]);
