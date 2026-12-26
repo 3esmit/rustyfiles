@@ -442,6 +442,12 @@ fn wait_restored(h: HWND, limit: std::time::Duration) {
     }
 }
 
+/// Whether an owned Delphi form's `SC_MINIMIZE` sent to its `TApplication` owner ended up minimizing only the hidden owner
+/// while leaving the form itself on screen (issue 5987, MobaXterm 23.2).
+pub(crate) fn should_fallback_minimize(form_minimized: bool, owner_minimized: bool) -> bool {
+    !form_minimized && owner_minimized
+}
+
 /// Minimises a task window, without waiting for it.
 pub fn minimize(hwnd: isize) {
     let h = HWND(hwnd as *mut _);
@@ -449,8 +455,36 @@ pub fn minimize(hwnd: isize) {
         return;
     }
     if let Some(app) = delphi_app_window(h) {
+        let app_id = app.0 as isize;
         unsafe {
             let _ = PostMessageW(Some(app), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+        }
+        if app != h {
+            // Issue 5987: if only the hidden TApplication owner minimized (as MobaXterm 23.2 does), restore the owner and
+            // minimize the form directly, off the Dock thread so clicking stays non-blocking.
+            std::thread::spawn(move || {
+                let form = HWND(hwnd as *mut _);
+                let owner = HWND(app_id as *mut _);
+                let start = std::time::Instant::now();
+                let limit = std::time::Duration::from_millis(250);
+                while start.elapsed() < limit {
+                    if !unsafe { IsWindow(Some(form)).as_bool() } || unsafe { IsIconic(form).as_bool() } {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if !unsafe { IsWindow(Some(form)).as_bool() } || !unsafe { IsWindow(Some(owner)).as_bool() } {
+                    return;
+                }
+                let form_min = unsafe { IsIconic(form).as_bool() };
+                let owner_min = unsafe { IsIconic(owner).as_bool() };
+                if should_fallback_minimize(form_min, owner_min) {
+                    unsafe {
+                        let _ = PostMessageW(Some(owner), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+                        let _ = ShowWindowAsync(form, SW_MINIMIZE);
+                    }
+                }
+            });
         }
         return;
     }
@@ -618,6 +652,14 @@ mod tests {
         // Ordinary Win32 windows keep ShowWindowAsync on themselves.
         assert_eq!(plan_restore(30, "Notepad", None, true), (RestorePlan::ShowWindow(30), true));
         assert_eq!(plan_restore(40, "Dialog", Some((30, "Notepad", true)), false), (RestorePlan::ShowWindow(40), false));
+    }
+
+    #[test]
+    fn delphi_minimize_falls_back_only_when_owner_minimized_without_the_form() {
+        assert!(should_fallback_minimize(false, true));
+        assert!(!should_fallback_minimize(true, true));
+        assert!(!should_fallback_minimize(true, false));
+        assert!(!should_fallback_minimize(false, false));
     }
 }
 
