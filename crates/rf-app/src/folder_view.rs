@@ -887,6 +887,19 @@ struct Marquee {
     toggle: bool,
 }
 
+/// The columns of a Grid row that a selection box from `x0` to `x1` touches (first, last), `None` when it is beside them. `width`: of the
+/// list, `pad`: the room before its first column. `rtl`: the engine mirrors the rows, so column 0 is at the right edge, while the
+/// pointer's coordinates stay as they are (issue 6126: a box over the items on the right selected the ones on the left).
+fn marquee_cols(x0: f32, x1: f32, pad: f32, width: f32, cw: f32, cols: usize, rtl: bool) -> Option<(usize, usize)> {
+    let (from, to) = if rtl { (width - pad - x1, width - pad - x0) } else { (x0 - pad, x1 - pad) };
+    if to < 0. || cw <= 0. || cols == 0 {
+        return None;
+    }
+    let first = (from.max(0.) / cw) as usize;
+    let last = ((to / cw) as usize).min(cols - 1);
+    (first <= last).then_some((first, last))
+}
+
 /// The selection a box gives: the items under it (`band`) join `base`, or with Ctrl (`toggle`) flip against it (issue 4633).
 fn marquee_selection(base: &HashSet<u32>, band: HashSet<u32>, toggle: bool) -> HashSet<u32> {
     // With no initial selection the box's set is already the result, with or without Ctrl.
@@ -919,6 +932,22 @@ fn marquee_pitch(contents_h: Option<f32>, lines: usize, nominal: f32) -> f32 {
 mod marquee_ctrl_tests {
     use super::{marquee_pitch, marquee_selection, tail_lines};
     use std::collections::HashSet;
+
+    #[test]
+    fn a_selection_box_takes_the_columns_under_it_in_a_mirrored_grid_too() {
+        // 500 wide, 6 of room on each side, four columns of 104
+        let cols = |x0, x1, rtl| super::marquee_cols(x0, x1, 6., 500., 104., 4, rtl);
+        assert_eq!(cols(10., 90., false), Some((0, 0)));
+        assert_eq!(cols(100., 120., false), Some((0, 1)));
+        assert_eq!(cols(0., 4., false), None, "in the room before the first column");
+        assert_eq!(cols(430., 480., false), None, "in the empty space after the last one");
+        assert_eq!(cols(400., 480., true), Some((0, 0)), "the first column is the one on the right");
+        assert_eq!(cols(350., 420., true), Some((0, 1)));
+        assert_eq!(cols(90., 170., true), Some((3, 3)));
+        assert_eq!(cols(20., 70., true), None);
+        assert_eq!(cols(495., 500., true), None);
+        assert_eq!((cols(0., 500., false), cols(0., 500., true)), (Some((0, 3)), Some((0, 3))));
+    }
 
     #[test]
     fn a_box_with_no_initial_selection_keeps_just_the_items_it_touches() {
@@ -7162,6 +7191,14 @@ impl FolderView {
         if self.list_rows > 0 { self.list_rows as isize } else { 1 }
     }
 
+    /// The step of the Left (`dir` -1) or Right (1) arrow in the Grid. In a right-to-left interface the engine mirrors the rows, so
+    /// the next item is to the LEFT (issue 6126). Not in the List filled column by column nor in Photos: they place their items
+    /// themselves, and those are not mirrored.
+    fn arrow_step(&self, dir: isize) -> isize {
+        let mirrored = gpui::layout_rtl() && self.list_rows == 0 && !self.photos();
+        if mirrored { -dir } else { dir * self.side_step() }
+    }
+
     /// Whether the folder shows the List layout filled column by column (Settings: `list_columns_first`; issue 170: "an optional
     /// Explorer-style List view that fills each column from top to bottom before starting the next column to the right").
     fn column_list(&self, cx: &App) -> bool {
@@ -9048,15 +9085,15 @@ impl FolderView {
                                 sel.insert(ei);
                             }
                         }
-                    } else if self.grid_grouped() && y1 >= pt && x1 >= pl {
+                    } else if self.grid_grouped() && y1 >= pt {
                         // lines one slice high: every row of tiles a slice of the band touches
                         let units = self.grid_units_now();
                         let unit = marquee_pitch(contents_h, units.0.len() + self.tail, f32::from(self.grid_slices().1));
                         let u0 = ((y0 - pt).max(0.0) / unit) as usize;
                         let u1 = (((y1 - pt) / unit) as usize).min(units.0.len().saturating_sub(1));
-                        let c0 = ((x0 - pl).max(0.0) / cw) as usize;
-                        let c1 = (((x1 - pl) / cw) as usize).min(cols - 1);
+                        let touched = marquee_cols(x0, x1, pl, f32::from(self.content_width), cw, cols, gpui::layout_rtl());
                         for u in u0..=u1 {
+                            let Some((c0, c1)) = touched else { break };
                             if let Some(GridUnit::Tiles { start, len, .. }) = units.0.get(u) {
                                 for c in c0..=c1.min(len - 1) {
                                     if let Some(&ei) = self.visible.get(start + c) {
@@ -9065,13 +9102,13 @@ impl FolderView {
                                 }
                             }
                         }
-                    } else if y1 >= pt && x1 >= pl {
+                    } else if y1 >= pt {
                         let rh = marquee_pitch(contents_h, n.div_ceil(cols) + self.tail, rh);
                         let r0 = ((y0 - pt).max(0.0) / rh) as usize;
                         let r1 = ((y1 - pt) / rh) as usize;
-                        let c0 = ((x0 - pl).max(0.0) / cw) as usize;
-                        let c1 = (((x1 - pl) / cw) as usize).min(cols - 1);
+                        let touched = marquee_cols(x0, x1, pl, f32::from(self.content_width), cw, cols, gpui::layout_rtl());
                         for r in r0..=r1 {
+                            let Some((c0, c1)) = touched else { break };
                             for c in c0..=c1 {
                                 let vi = r * cols + c;
                                 if vi < n {
@@ -9199,8 +9236,8 @@ impl FolderView {
             let delta = match ev.keystroke.key.as_str() {
                 "down" => Some(self.row_step()),
                 "up" => Some(-self.row_step()),
-                "left" if self.view_mode == ViewMode::Grid => Some(-self.side_step()),
-                "right" if self.view_mode == ViewMode::Grid => Some(self.side_step()),
+                "left" if self.view_mode == ViewMode::Grid => Some(self.arrow_step(-1)),
+                "right" if self.view_mode == ViewMode::Grid => Some(self.arrow_step(1)),
                 "home" => Some(isize::MIN / 2),
                 "end" => Some(isize::MAX / 2),
                 "pagedown" => Some(PAGE_STEP),
@@ -12636,7 +12673,7 @@ impl FolderView {
         let shape: Vec<(usize, usize)> = self.home_groups.iter().map(|g| (g.cols, g.items.len())).collect();
         let rows = home_page_rows(f32::from(self.home_scroll.bounds().size.height), self.home_tile_h);
         // The engine mirrors the tiles, but keyboard actions still report physical directions.
-        let step = match (crate::i18n::active().is_rtl(), step) {
+        let step = match (gpui::layout_rtl(), step) {
             (true, HomeMove::Left) => HomeMove::Right,
             (true, HomeMove::Right) => HomeMove::Left,
             _ => step,
@@ -15568,7 +15605,7 @@ impl Render for FolderView {
                 _ if matches!(this.location(), Location::Home) => {
                     this.home_arrow(HomeMove::Left, cx);
                 }
-                ViewMode::Grid => this.key_move(-this.side_step(), cx),
+                ViewMode::Grid => this.key_move(this.arrow_step(-1), cx),
                 ViewMode::Columns => this.up(cx),
                 ViewMode::Details => {}
             }
@@ -15583,7 +15620,7 @@ impl Render for FolderView {
                 _ if matches!(this.location(), Location::Home) => {
                     this.home_arrow(HomeMove::Right, cx);
                 }
-                ViewMode::Grid => this.key_move(this.side_step(), cx),
+                ViewMode::Grid => this.key_move(this.arrow_step(1), cx),
                 ViewMode::Columns => {
                     if let Some(ei) = this.cursor_entry().filter(|&ei| this.entries[ei as usize].is_dir()) {
                         this.open_entry(ei, cx);
@@ -15595,13 +15632,13 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| {
                 if this.bin_key_move(-1, true, cx) {
                 } else if this.renaming.is_none() && this.view_mode == ViewMode::Grid {
-                    this.move_cursor(-this.side_step(), true, cx);
+                    this.move_cursor(this.arrow_step(-1), true, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ExtendRight, _, cx| {
                 if this.bin_key_move(1, true, cx) {
                 } else if this.renaming.is_none() && this.view_mode == ViewMode::Grid {
-                    this.move_cursor(this.side_step(), true, cx);
+                    this.move_cursor(this.arrow_step(1), true, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| {
