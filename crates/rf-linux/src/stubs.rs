@@ -823,8 +823,8 @@ pub mod localized {
     pub fn is_known(_p: &Path) -> bool { false }
     // (a network place GVfs connected is "docs on nas" in the breadcrumb and the tab title, not its mount folder's
     // "smb-share:server=nas,share=docs")
-    pub fn folder_label(p: &Path, _attrs: Option<u32>) -> Option<std::sync::Arc<str>> { crate::gvfs::mount_label(p).map(Into::into) }
-    pub fn label_if_known(p: &Path) -> Option<std::sync::Arc<str>> { crate::gvfs::mount_label(p).map(Into::into) }
+    pub fn folder_label(p: &Path, _attrs: Option<u32>) -> Option<std::sync::Arc<str>> { crate::gvfs::mount_label(p).or_else(|| crate::kio::mount_label(p)).map(Into::into) }
+    pub fn label_if_known(p: &Path) -> Option<std::sync::Arc<str>> { crate::gvfs::mount_label(p).or_else(|| crate::kio::mount_label(p)).map(Into::into) }
     pub fn warm<I: IntoIterator<Item = PathBuf>>(_dirs: I) -> usize { 0 }
 }
 
@@ -902,7 +902,7 @@ pub mod network {
         assert_eq!(wifi_rate("Not connected.\n"), None);
     }
     /// Linux: the network places GVfs has connected ("docs on nas"), in the sidebar's Network section.
-    pub fn network_shortcuts() -> Vec<(String, PathBuf)> { crate::gvfs::mounts() }
+    pub fn network_shortcuts() -> Vec<(String, PathBuf)> { [crate::gvfs::mounts(), crate::kio::mounts()].concat() }
     pub fn map_drive_dialog(_owner: isize) {}
     pub fn disconnect_drive_dialog(_owner: isize) {}
     /// The Windows windows the Network menu starts. Linux has none of them: the menu's items do nothing here.

@@ -18,6 +18,7 @@ mod inotify;
 pub mod indexer;
 pub mod lockers;
 pub mod gvfs;
+pub mod kio;
 // SFTP (issue 1379), camera embedded thumbnails, and the translator of the shared crates' texts (issue 1225):
 // the Windows build's own pure-Rust code, shared directly on Linux.
 #[path = "../../rf-win/src/embedded_thumb.rs"]
