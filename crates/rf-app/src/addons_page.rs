@@ -1049,6 +1049,10 @@ fn logo(info: &AddonInfo, cx: &mut App) -> Option<Arc<RenderImage>> {
 
 /// Where an add-on's logo is kept: beside the add-ons, by its id and the address's kind of file.
 fn logo_path(id: &str, url: &str) -> Option<std::path::PathBuf> {
+    // (an id with a path in it would name a file elsewhere)
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) || id.starts_with('.') {
+        return None;
+    }
     let ext = url.rsplit('.').next().filter(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "ico" | "svg")).unwrap_or("png");
     Some(addons::root()?.join("logos").join(format!("{id}.{}", ext.to_ascii_lowercase())))
 }
@@ -1688,7 +1692,8 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     if let Some(s) = stats {
         meta = meta.child(stats_marks(p, s, true));
     }
-    if !info.source.is_empty() {
+    // (a web page only: Windows would start a program or open a network folder named here)
+    if info.source.starts_with("https://") {
         let source = info.source.clone();
         meta = meta.child(
             h_flex()

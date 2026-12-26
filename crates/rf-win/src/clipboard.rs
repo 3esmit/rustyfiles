@@ -350,7 +350,8 @@ pub fn get_files(owner: HWND) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>
 pub fn set_image(owner: HWND, w: u32, h: u32, rgba: &[u8], png: &[u8]) -> anyhow::Result<()> {
     use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
     use windows::Win32::System::Ole::CF_DIB;
-    anyhow::ensure!(rgba.len() == (w * h * 4) as usize, "picture size");
+    let size = w.checked_mul(h).and_then(|n| n.checked_mul(4));
+    anyhow::ensure!(size.is_some_and(|n| rgba.len() == n as usize) && w <= i32::MAX as u32 && h <= i32::MAX as u32, "picture size");
     let header = BITMAPINFOHEADER {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
         biWidth: w as i32,
@@ -359,7 +360,7 @@ pub fn set_image(owner: HWND, w: u32, h: u32, rgba: &[u8], png: &[u8]) -> anyhow
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB.0,
-        biSizeImage: w * h * 4,
+        biSizeImage: size.unwrap_or(0),
         ..Default::default()
     };
     let mut dib = Vec::with_capacity(std::mem::size_of::<BITMAPINFOHEADER>() + rgba.len());
