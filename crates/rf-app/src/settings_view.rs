@@ -8981,7 +8981,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 Kid::of(sub(
                     &pp,
                     t!("Aç / Kaydet penceresi açık rustyfiles klasöründe başlasın"),
-                    Some(t!("When on, dialogs open in the last active rustyfiles tab's folder unless a folder is pinned for the app. Pre-filled file names in Save dialogs are preserved.")),
+                    Some(t!("Açıkken pencere, son etkin rustyfiles sekmesinin klasöründe açılır; program için sabitlenmiş bir klasör varsa o öne geçer. Kaydet pencerelerindeki dosya adı korunur.")),
                     switch("dialog-auto-jump", &pp, auto_jump, move |_, cx| settings::update(cx, |s| s.dialog_auto_jump = !auto_jump)),
                 )),
             ];
