@@ -443,9 +443,10 @@ fn wait_restored(h: HWND, limit: std::time::Duration) {
 }
 
 /// Whether an owned Delphi form's `SC_MINIMIZE` sent to its `TApplication` owner ended up minimizing only the hidden owner
-/// while leaving the form itself on screen (issue 5987, MobaXterm 23.2).
-pub(crate) fn should_fallback_minimize(form_minimized: bool, owner_minimized: bool) -> bool {
-    !form_minimized && owner_minimized
+/// while leaving the form itself on screen (issue 5987, MobaXterm 23.2). `form_shown`: other Delphi programs hide the form with its
+/// owner without making it iconic, and there nothing is left to do.
+pub(crate) fn should_fallback_minimize(form_shown: bool, form_minimized: bool, owner_minimized: bool) -> bool {
+    form_shown && !form_minimized && owner_minimized
 }
 
 /// Minimises a task window, without waiting for it.
@@ -476,9 +477,10 @@ pub fn minimize(hwnd: isize) {
                 if !unsafe { IsWindow(Some(form)).as_bool() } || !unsafe { IsWindow(Some(owner)).as_bool() } {
                     return;
                 }
+                let form_shown = unsafe { IsWindowVisible(form).as_bool() };
                 let form_min = unsafe { IsIconic(form).as_bool() };
                 let owner_min = unsafe { IsIconic(owner).as_bool() };
-                if should_fallback_minimize(form_min, owner_min) {
+                if should_fallback_minimize(form_shown, form_min, owner_min) {
                     unsafe {
                         let _ = PostMessageW(Some(owner), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
                     }
@@ -663,10 +665,11 @@ mod tests {
 
     #[test]
     fn delphi_minimize_falls_back_only_when_owner_minimized_without_the_form() {
-        assert!(should_fallback_minimize(false, true));
-        assert!(!should_fallback_minimize(true, true));
-        assert!(!should_fallback_minimize(true, false));
-        assert!(!should_fallback_minimize(false, false));
+        assert!(should_fallback_minimize(true, false, true));
+        assert!(!should_fallback_minimize(true, true, true));
+        assert!(!should_fallback_minimize(true, true, false));
+        assert!(!should_fallback_minimize(true, false, false));
+        assert!(!should_fallback_minimize(false, false, true), "hidden with its owner: it is minimized already");
     }
 }
 
