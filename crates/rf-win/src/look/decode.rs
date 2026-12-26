@@ -445,12 +445,21 @@ fn tiff_previews(file: &mut std::fs::File, header: &[u8; 16]) -> Option<(Vec<(u3
     Some((previews, orientation))
 }
 
+// Some DNGs have a 960px screen JPEG and a small EXIF thumbnail (#4856).
+// Prefer the usual candidates and keep the screen JPEG as a last resort.
+fn raw_preview_rank(dng: bool, w: u32, h: u32) -> Option<(bool, u64)> {
+    let pixels = u64::from(w) * u64::from(h);
+    let small = w.max(h) < 1024;
+    (pixels <= 100_000_000 && (!small || (dng && w.max(h) >= 960))).then_some((small, pixels))
+}
+
 /// Prefer a bounded read of the JPEG over developing the RAW for a screen preview.
 pub fn decode_raw_preview(path: &Path, max_side: u32) -> Option<Decoded> {
     camera_jpeg(path, max_side, None)
 }
 
 fn camera_jpeg(path: &Path, max_side: u32, detail: Option<(u8, (u32, u32))>) -> Option<Decoded> {
+    let dng = detail.is_none() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dng"));
     let mut file = std::fs::File::open(path).ok()?;
     let mut header = [0; 16];
     file.read_exact(&mut header).ok()?;
@@ -475,7 +484,7 @@ fn camera_jpeg(path: &Path, max_side: u32, detail: Option<(u8, (u32, u32))>) -> 
         }
         let reader = image::ImageReader::with_format(Cursor::new(head), image::ImageFormat::Jpeg);
         if let Ok((w, h)) = reader.into_dimensions() {
-            if w.max(h) >= 1024 && u64::from(w) * u64::from(h) <= 100_000_000 {
+            if let Some(rank) = raw_preview_rank(dng, w, h) {
                 if let Some((orientation, size)) = detail {
                     let dims = if (5..=8).contains(&orientation) { (h, w) } else { (w, h) };
                     // Avoid trading full detail for a second small preview or a different crop.
@@ -483,7 +492,7 @@ fn camera_jpeg(path: &Path, max_side: u32, detail: Option<(u8, (u32, u32))>) -> 
                         continue;
                     }
                 }
-                candidates.push((u64::from(w) * u64::from(h), offset, len));
+                candidates.push((rank, offset, len));
             }
         }
     }
@@ -1089,6 +1098,15 @@ mod tests {
         assert!(crop.is_none() && small.is_none() && rejected.is_none());
         let recovered = recovered.unwrap();
         assert_eq!((recovered.width, recovered.height, recovered.orientation), (1600, 2400, 6));
+    }
+
+    #[test]
+    fn dng_screen_preview_is_a_fallback_only() {
+        let fallback = raw_preview_rank(true, 720, 960).unwrap();
+        assert!(raw_preview_rank(true, 1024, 768).unwrap() < fallback);
+        assert!(raw_preview_rank(false, 960, 720).is_none());
+        assert!(raw_preview_rank(true, 256, 160).is_none());
+        assert!(raw_preview_rank(true, 30000, 30000).is_none());
     }
 
     #[test]
