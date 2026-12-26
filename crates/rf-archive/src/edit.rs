@@ -101,7 +101,7 @@ pub fn add_clashes(archive: &Path, sources: &[PathBuf], inner_dir: &str, opts: &
                 break;
             }
             if found.is_none() && n.starts_with(&below) {
-                found = Some(crate::ArchiveEntry { path: join(&inner, &top), size: 0, packed: 0, is_dir: true, modified_ms: 0, encrypted: false });
+                found = Some(crate::ArchiveEntry { path: join(&inner, &top), size: 0, packed: 0, is_dir: true, modified_ms: 0, encrypted: false, is_link: false });
             }
         }
         if let Some(e) = found {

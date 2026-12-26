@@ -4,7 +4,7 @@
 use crate::t;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -1994,6 +1994,30 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     // the folder holding the result, when it is a new one: opened afterwards if the user wants
     let made = Arc::new(parking_lot::Mutex::new(None::<std::path::PathBuf>));
     let made2 = made.clone();
+    // links extraction had to skip, for the notice after it ends (issue 5103)
+    let links = Arc::new(AtomicU64::new(0));
+    let links_work = links.clone();
+    let links_done = links.clone();
+    // Archive-internal name collisions are asked on the UI thread while the extraction thread waits
+    // (issue 5103); the question goes to a main window, since the context menu's own window closes.
+    let (ask_tx, mut ask_rx) = futures::channel::mpsc::unbounded::<crate::archive_collision::Ask>();
+    let mains = crate::workspace::main_windows(cx);
+    let ask_window = cx.active_window().filter(|a| mains.iter().any(|m| m.window_id() == a.window_id())).or_else(|| mains.first().copied());
+    cx.spawn(async move |cx| {
+        while let Some(q) = ask_rx.next().await {
+            let answer = if let Some(w) = ask_window {
+                match w.update(cx, |_, window, cx| crate::archive_collision::prompt(&q.conflicts, window, cx)) {
+                    Ok(rx) => rx.await.ok().and_then(crate::archive_collision::choice),
+                    Err(_) => crate::archive_collision::choice_when_no_window(),
+                }
+            } else {
+                // (no main window could show the question: extract as before, keeping both)
+                crate::archive_collision::choice_when_no_window()
+            };
+            let _ = q.reply.send(answer);
+        }
+    })
+    .detach();
     let (taken, recycle) = {
         let s = cx.global::<crate::settings::Settings>();
         (s.extract_taken, s.recycle_after_extract)
@@ -2042,8 +2066,23 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
             skipped = answers.iter().flatten().any(|a| *a == rf_archive::Taken::Skip);
             answers
         };
-        match rf_archive::extract_asking(&archive, &into, place, &opts, &mut ask, &mut prog, &stop) {
+        let col_cancel = t.cancel.clone();
+        let mut resolve = |found: &[rf_archive::CaseConflict]| -> Option<rf_archive::CollisionChoice> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if ask_tx.unbounded_send(crate::archive_collision::Ask { conflicts: found.to_vec(), reply: tx }).is_err() {
+                return None;
+            }
+            loop {
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(answer) => break answer,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !col_cancel.load(Ordering::Relaxed) => {}
+                    Err(_) => break None,
+                }
+            }
+        };
+        match rf_archive::extract_asking_planned(&archive, &into, place, &opts, &mut ask, &mut resolve, &mut prog, &stop) {
             Ok((stats, result)) => {
+                links_work.store(stats.skipped, Ordering::Relaxed);
                 *made2.lock() = (result != parent).then_some(result);
                 if recycle && own_file {
                     *spent2.lock() = extracted_to_recycle(&archive, skipped || stats.skipped > 0, &rf_win::fastrecycle::bin_refuses_any);
@@ -2072,6 +2111,9 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         let spent = std::mem::take(&mut *spent.lock());
         if ok && !spent.is_empty() {
             delete(cx, spent, false);
+        }
+        if ok {
+            crate::archive_collision::notify_skipped_links(links_done.load(Ordering::Relaxed), cx);
         }
     });
     start_with(cx, title, work, Some(done));

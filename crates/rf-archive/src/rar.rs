@@ -54,6 +54,7 @@ pub fn extract(
     path: &Path,
     dest: &Path,
     opts: &Options,
+    collision: &crate::collision::CollisionFilter,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
@@ -64,7 +65,7 @@ pub fn extract(
         }
         a.verify_password().map_err(crate::own::map_err)?;
     }
-    crate::own::extract(a, true, dest, &crate::Only::new(opts), progress, cancelled)
+    crate::own::extract(a, true, dest, &crate::Only::new(opts), collision, progress, cancelled)
 }
 
 #[cfg(test)]

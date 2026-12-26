@@ -94,6 +94,12 @@ struct Shared<'a> {
     links: Mutex<links::Links>,
     /// The folders of the archive that were not in `dest` before: only these get their permissions.
     new_dirs: std::collections::HashSet<PathBuf>,
+    /// Members left out by the collision choice made before extraction (issue 5103).
+    collision: crate::collision::CollisionFilter,
+    /// The archive's entry slice, so each sink call can recover the member's archive position.
+    /// `extract_parallel` hands `begin` references into this same slice from any worker thread.
+    entry_base: usize,
+    entry_len: usize,
 }
 
 /// A progress callback that has not come back for this long is holding the work: the card was paused (issue 5267).
@@ -242,6 +248,17 @@ impl rarchive::Sink for DiskSink<'_> {
                 return Ok(true);
             }
             self.sh.stats.lock().unwrap().skipped += 1;
+            return Ok(false);
+        }
+        let order = {
+            let addr = e as *const rarchive::Entry as usize;
+            let stride = std::mem::size_of::<rarchive::Entry>();
+            addr.checked_sub(self.sh.entry_base)
+                .filter(|off| off % stride == 0)
+                .map(|off| off / stride)
+                .filter(|&i| i < self.sh.entry_len)
+        };
+        if !self.sh.collision.admits(&rel, e.is_dir, order) {
             return Ok(false);
         }
         let mode = links::mode_of(attributes);
@@ -409,6 +426,9 @@ mod hold_tests {
             current: Default::default(),
             error: Default::default(),
             relinked: Default::default(),
+            collision: Default::default(),
+            entry_base: 0,
+            entry_len: 0,
             reporting: Default::default(),
             born: Instant::now() - Duration::from_secs(10),
             links: Default::default(),
@@ -468,6 +488,7 @@ pub(crate) fn extract(
     rar: bool,
     dest: &Path,
     only: &crate::Only,
+    collision: &crate::collision::CollisionFilter,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
@@ -523,6 +544,9 @@ pub(crate) fn extract(
         born: std::time::Instant::now(),
         links: Mutex::default(),
         new_dirs,
+        collision: collision.clone(),
+        entry_base: a.entries().as_ptr() as usize,
+        entry_len: a.entries().len(),
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
         let current = sh.current.lock().unwrap().clone();
@@ -581,4 +605,3 @@ pub(crate) fn extract(
     sh.links.into_inner().unwrap().make(dest, only, &sh.mark, &mut sh.relinked.into_inner().unwrap(), &mut stats)?;
     Ok(stats)
 }
-

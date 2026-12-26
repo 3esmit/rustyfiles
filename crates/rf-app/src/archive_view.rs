@@ -1283,7 +1283,7 @@ mod tests {
     #[test]
     fn archived_folder_size_counts_descendants_from_the_listing() {
         let item = |path: &str, size, is_dir| rf_archive::ArchiveEntry {
-            path: path.into(), size, is_dir, packed: 0, modified_ms: 0, encrypted: false,
+            path: path.into(), size, is_dir, packed: 0, modified_ms: 0, encrypted: false, is_link: false,
         };
         let entries = [
             item("album/photos/", 0, true),
@@ -1702,7 +1702,7 @@ mod search_tests {
 
     #[test]
     fn a_search_finds_files_and_unlisted_folders_below_the_place_searched() {
-        let e = |path: &str, is_dir| rf_archive::ArchiveEntry { path: path.into(), size: 3, packed: 0, is_dir, modified_ms: 0, encrypted: false };
+        let e = |path: &str, is_dir| rf_archive::ArchiveEntry { path: path.into(), size: 3, packed: 0, is_dir, modified_ms: 0, encrypted: false, is_link: false };
         let list = [e("top/in/INSTALL.txt", false), e("top/in/other.dll", false), e("top/install_dir/a.bin", false), e("elsewhere/install.txt", false)];
         let found = |max| -> Vec<(String, bool, String)> {
             matching(&list, "top/", Path::new(r"C:\a.zip\top"), &|n| n.to_lowercase().contains("in"), max)
