@@ -540,7 +540,18 @@ fn save_shortcut_com(path: &Path, d: &crate::ShortcutDetails) -> windows::core::
         // Startup folder at every sign-in). The pipe takes requests from any program of this user, so a change of what it starts is
         // never made silently: this helper asks in its own window, which runs with administrator rights, so that no program of the
         // user can press its buttons (Windows keeps a lower program's input away from it). Reported privately.
-        if new_target != old_target || d.args != old_args || d.working_dir != old_dir {
+        let mut icon_buf = vec![0u16; 32768];
+        let mut old_index = 0i32;
+        let _ = link.GetIconLocation(&mut icon_buf, &mut old_index);
+        let old_icon = from_wide(&icon_buf);
+        // An icon on another computer makes every user who sees the shortcut sign in there: not through this helper (reported
+        // privately). One that is there already may stay.
+        if d.icon != old_icon && crate::is_remote_path(&d.icon) {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_ACCESSDENIED, "an icon on another computer is not set through the helper"));
+        }
+        // (a hotkey starts the shortcut, for every user, without it being clicked: asked about too)
+        let old_hotkey = link.GetHotkey().unwrap_or(0);
+        if new_target != old_target || d.args != old_args || d.working_dir != old_dir || (d.hotkey != old_hotkey && d.hotkey != 0) {
             if !confirm_shortcut_change(path, &old_target, &old_args, &new_target, &d.args, &d.working_dir) {
                 return Err(windows::core::Error::new(windows::Win32::Foundation::E_ACCESSDENIED, "the change was not confirmed"));
             }
