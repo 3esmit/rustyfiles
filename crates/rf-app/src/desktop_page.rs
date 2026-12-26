@@ -35,8 +35,8 @@ impl Section {
 
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Section::General => t!("GENEL"),
-            Section::Icons => t!("SİMGELER"),
+            Section::General => t!("Genel"),
+            Section::Icons => t!("Masaüstü simgeleri"),
         }
     }
 }

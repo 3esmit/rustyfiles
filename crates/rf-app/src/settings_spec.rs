@@ -1086,7 +1086,7 @@ pub(crate) fn card_for(p: &Palette, row: RowMenu, changed: bool, body: impl Into
         })
         // (the … button stands outside the row's body, so a dimmed row's opacity does not reach it: the one way to reset a row
         // whose parent is off stays readable)
-        .child(h_flex().w_full().items_center().child(div().flex_1().min_w_0().child(body)).child(menu_button(p, row.clone())))
+        .child(h_flex().relative().w_full().child(div().flex_1().min_w_0().child(body)).child(menu_button(p, row.clone())))
         .when(changed, |d| d.child(modified_bar(p, &row)))
 }
 
@@ -1111,17 +1111,22 @@ fn modified_bar(p: &Palette, row: &RowMenu) -> AnyElement {
     }
 }
 
-/// The … button at the row's end: drawn on hover only (it keeps its room, so nothing moves when it comes), 32 px to hit. Hidden,
+/// The row's menu button, three dots in the card's right margin: drawn on hover only, so nothing moves when it comes, and the row's
+/// control ends where those of the pages without the menu end (the button kept 40 px of its own beside the control). Hidden,
 /// not see-through, until then: GPUI paints no listener of a hidden element, so an unseen button cannot be clicked where it sits
 /// (it was `opacity(0.)`, which still took the click). Tab does not reach it yet (design 4.12, step M24).
 fn menu_button(p: &Palette, row: RowMenu) -> AnyElement {
     let pressed = p.pressed;
     div()
         .id(ElementId::Name(format!("{}-menu", row.id).into()))
-        .flex_shrink_0()
-        .size(px(32.))
-        .mr(rf_ui::tokens::space::SM)
+        .absolute()
+        .right_0()
+        .top_0()
+        .bottom_0()
+        .w(rf_ui::tokens::space::LG)
         .flex()
+        .flex_col()
+        .gap(px(2.))
         .items_center()
         .justify_center()
         .rounded(crate::theme::RADIUS_SM)
@@ -1130,7 +1135,7 @@ fn menu_button(p: &Palette, row: RowMenu) -> AnyElement {
         .group_hover(ROW_GROUP, |s| s.visible())
         .hover(move |s| s.bg(pressed))
         .tooltip(|_, cx| rf_ui::tooltip::text(t!("Diğer seçenekler"), cx))
-        .child(rf_ui::Icon::new(rf_ui::IconName::Ellipsis).size(rf_ui::tokens::icon::SM).text_color(p.text_secondary))
+        .children((0..3).map(|_| div().size(px(3.)).rounded_full().bg(p.text_secondary)))
         .on_click(move |ev: &ClickEvent, window, cx| {
             open_row_menu(&row, ev.position(), window, cx);
             cx.stop_propagation();
