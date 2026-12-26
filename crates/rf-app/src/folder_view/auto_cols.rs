@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use gpui::*;
 use rf_core::format;
+use rf_ui::tokens::icon;
 
 use super::FolderView;
 use crate::icons;
@@ -57,6 +58,15 @@ const KINDS: usize = 48;
 /// next column (none for a right-aligned column, whose text ends at the column's end). Pure.
 pub(super) fn fit(content: f32, heading: f32, air: f32) -> f32 {
     ((content + air).max(heading + ARROW) + PAD).ceil().clamp(NARROWEST, WIDEST)
+}
+
+/// The width of the sync column: for its icons or for its heading, whichever needs more. The heading decides in most languages, so
+/// what stands around it is counted as the header draws it: the padding (`px_2`) and the gap (`gap_1`) grow with the text size, and
+/// the arrow has a `number` beside it once more than one column sorts (issue 2198). Pure.
+fn fit_sync(heading: f32, number: f32, rem: f32) -> f32 {
+    let icons = SYNC_ICONS * f32::from(icon::SM) + (SYNC_ICONS - 1.) * rem * 0.375;
+    let sorted = heading + rem * 0.25 + f32::from(icon::XS) + number;
+    ((icons + AIR).max(sorted) + rem).ceil().clamp(NARROWEST, WIDEST)
 }
 
 /// Whether the column at `ix` (of `FolderView::col_widths`) is automatic, from its stored width. Pure.
@@ -244,8 +254,7 @@ impl FolderView {
             (Some(g), Some(d)) => rf_win::git::states_in(g, d).into_iter().map(|s| width(super::git_label(s), sm)).fold(0., f32::max),
             _ => 0.,
         };
-        // sync: icons only, with the cell's gap (`gap_1p5`) between them
-        let sync_w = SYNC_ICONS * f32::from(rf_ui::tokens::icon::SM) + (SYNC_ICONS - 1.) * rem * 0.375;
+        let sort_number = ["1", "2", "3"].iter().map(|n| width(n, px(10.))).fold(0., f32::max);
         let tags_any = dir.is_none() || !tagged.is_empty();
 
         let fit_explorer = |width: f32, minimum: f32| if explorer_look { width.max(minimum) } else { width };
@@ -257,7 +266,7 @@ impl FolderView {
                 Some(fit_explorer(fit(size_w, heading(t!("Boyut")), 0.), EXPLORER_MIN[3])),
                 (!tagged.is_empty()).then(|| fit(tag_w, heading(t!("Dosya etiketi")), AIR)),
                 (key.git != 0).then(|| fit(git_w, heading(t!("Git durumu")), AIR)),
-                Some(fit(sync_w, heading(t!("Eşitleme durumu")), AIR)),
+                Some(fit_sync(heading(t!("Eşitleme durumu")), sort_number, rem)),
             ],
             // (a place that is not a folder, and a search, keep the column as it was: its items are not "this folder's")
             tags_any,
@@ -270,7 +279,7 @@ impl FolderView {
 mod tests {
     use std::sync::Arc;
 
-    use super::{AIR, ARROW, AutoCols, KINDS, Key, Kinds, NARROWEST, PAD, PROBE_TIME_MS, STOCK_W, WIDEST, automatic, fit, folder_tagged, kept, kinds, probes};
+    use super::{AIR, ARROW, AutoCols, KINDS, Key, Kinds, NARROWEST, PAD, PROBE_TIME_MS, STOCK_W, WIDEST, automatic, fit, fit_sync, folder_tagged, kept, kinds, probes};
 
     fn sample_key(date_format: crate::settings::DatePref) -> Key {
         Key {
@@ -307,6 +316,18 @@ mod tests {
         assert_eq!(fit(0., 0., AIR), NARROWEST);
         assert_eq!(fit(900., 40., AIR), WIDEST);
         assert_eq!(fit(100.2, 0., AIR), (100.2f32 + AIR + PAD).ceil(), "whole pixels");
+    }
+
+    /// Issue 2198: at a larger text size, or with a second sort column, the heading was cut ("Sync sta…").
+    #[test]
+    fn the_sync_column_has_room_for_its_icons_and_its_sorted_heading() {
+        // a short heading: three icons of 14 px and two gaps of 6 decide
+        assert_eq!(fit_sync(20., 6., 16.), 54. + AIR + 16.);
+        // the heading, a gap of 4, the arrow of 12 and the sort number
+        assert_eq!(fit_sync(60., 6., 16.), 60. + 4. + 12. + 6. + 16.);
+        // the largest text size: the padding is 20 and the gap 5
+        assert_eq!(fit_sync(75., 6., 20.), 75. + 5. + 12. + 6. + 20.);
+        assert_eq!(fit_sync(900., 6., 16.), WIDEST);
     }
 
     #[test]
