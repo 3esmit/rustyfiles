@@ -943,6 +943,17 @@ pub fn sound_device_text(s: &AudioSnapshot, w: Words) -> String {
     if s.device.trim().is_empty() { (w.tr)("Ses aygıtı").to_string() } else { s.device.clone() }
 }
 
+/// How long the media card stays when its session goes away. Chrome ends its session at every change of track on some sites and
+/// starts the next one a moment later (one to four seconds in a video on Discord, 2026-12-26): the card went and came back, and the
+/// whole panel shrank and grew with it.
+pub const MEDIA_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the media card is left as it is for [`MEDIA_WAIT`] now that `new` came in: only when it showed a session (`had`) and there
+/// is none left. A machine with no media service has nothing to wait for.
+pub fn waits_for_media(had: bool, new: &rf_win::sysstatus::media::MediaSnapshot) -> bool {
+    had && new.available && new.session.is_none()
+}
+
 /// The three lines of the media card: the program, the title, the artist. A session without a title shows the program's name
 /// there and nothing under it.
 pub fn media_lines(s: &MediaSession, w: Words) -> (String, String, String) {
@@ -1851,6 +1862,17 @@ mod tests {
         assert_eq!(battery_text(&bat(Some(18), false, false, true), EN).subtitle, "18% · Battery saver");
         assert_eq!(battery_text(&bat(None, false, true, false), TR).subtitle, "Prize takılı");
         assert_eq!(battery_text(&bat(None, false, false, false), TR).subtitle, "");
+    }
+
+    #[test]
+    fn the_media_card_waits_for_the_next_track() {
+        use rf_win::sysstatus::media::MediaSnapshot;
+        let none = MediaSnapshot { available: true, ..Default::default() };
+        let some = MediaSnapshot { available: true, session: Some(MediaSession { app: "Chrome".into(), title: "Song".into(), artist: "Artist".into(), playing: true, can_previous: true, can_next: true, can_toggle: true, can_seek: true, artwork: None }), ..Default::default() };
+        assert!(waits_for_media(true, &none), "the session ended: the next track's comes in a moment");
+        assert!(!waits_for_media(true, &some), "the next track is there: shown at once");
+        assert!(!waits_for_media(false, &none), "nothing was shown: nothing to keep");
+        assert!(!waits_for_media(true, &MediaSnapshot::default()), "no media service");
     }
 
     #[test]
