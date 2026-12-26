@@ -587,6 +587,8 @@ pub mod clipboard {
         SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+    /// Nothing to hand to the desktop's clipboard on exit: the copied files stay in this process.
+    pub fn flush_on_exit() {}
     pub fn has_files() -> bool { files().is_some() }
     pub fn can_paste() -> bool { has_files() }
     pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> { Ok(files().clone()) }
