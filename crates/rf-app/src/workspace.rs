@@ -14131,7 +14131,10 @@ impl Render for Workspace {
                         });
                         div()
                             .flex_none()
-                            .h(px(24.))
+                            // (as high as the list's column titles under it; the 2 px at the top are the line of the pane in front, kept
+                            // free in both panes so the names stand in the middle of what is left: issue 5089)
+                            .h(if windows_theme { px(32.) } else { theme::ROW_H })
+                            .pt(px(2.))
                             .px_2()
                             .flex()
                             .items_center()
