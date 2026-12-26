@@ -1205,6 +1205,8 @@ holds it; on the others its app is a running app like any other. It stays one li
 its own (not connected, the main one, or the other monitors' docks are off) stands on the main dock and goes back when the monitor
 does. The row acts on the pin that surely is the app's (`ownpins::sure_in`), never on another pin of the same program. A launcher
 of the left island is given to a screen by the same row, and a pin that moves between the left island and the middle keeps its screen.
+With "Sabit uygulamalar yalnızca ana ekranda" on (`dock_pins_main_only`, issue 1644) that setting says where the pins are: all of them
+stand on the main dock, the ones given to another screen too, and the two rows are not offered; the screens stay in the file.
 
 ### The hover previews (setting "Simge üzerinde pencere önizlemesi", on by default for the dock; the dock itself is opt-in)
 

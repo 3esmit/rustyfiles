@@ -498,10 +498,10 @@ impl MiddleIsland {
         // A pin given to one screen is on that screen's dock only, and so is a launcher of the left island. On the other docks it
         // is left out before the merge, so a window of its app there is a running app like any other and not the pin. `self.pins`
         // stays the whole list: a drop is told in that list's places (`reorder::pin_places`).
-        let (given, elsewhere) = self.screen_pins(cx);
+        let (_, elsewhere) = self.screen_pins(cx);
         let pins = pins_here(&self.pins, &elsewhere);
-        let left_own = left_here(&self.left_own, &given, &elsewhere, !self.mon.is_home() && pins_main_only);
-        let own_n = left_own.len();
+        let left_own = pins_here(&self.left_own, &elsewhere);
+        let own_n = if !self.mon.is_home() && pins_main_only { 0 } else { left_own.len() };
         let (mut items, mut left) = if own_n == 0 {
             (model::merge(&pins, groups, foreground), Vec::new())
         } else {
@@ -529,12 +529,7 @@ impl MiddleIsland {
         if !left.is_empty() {
             items.retain(|i| !matches!(i, DockItem::App(a) if !a.pinned && !a.running() && left.iter().any(|l| l.key == a.key || l.launch == a.launch)));
         }
-        // (a pin given to this screen is this dock's own: it stays where the main screen only takes the other idle pins away)
-        let keeps_own = !self.mon.is_home() && pins_main_only && !given.is_empty();
-        if keeps_own {
-            drop_idle_pins_but(&mut items, &given);
-        }
-        left.extend(split_idle_pins(&mut items, self.mon.is_home(), pins_left, pins_main_only && !keeps_own));
+        left.extend(split_idle_pins(&mut items, self.mon.is_home(), pins_left, pins_main_only));
         self.set_left_pins(left, cx);
         let wanting = wanting_attention(&items);
         let attention_changed = wanting != self.wanting;
@@ -931,14 +926,14 @@ impl MiddleIsland {
     fn screen_pins(&self, cx: &App) -> (Vec<PinnedApp>, Vec<PinnedApp>) {
         // (a dock that is still being made is not in the host's list and has no name yet: until it is, it holds none of them)
         let name = host::monitor_name_on(self.mon, cx);
-        let (here, elsewhere): (Vec<_>, Vec<_>) = self.given.iter().cloned().partition(|(_, dock)| if self.mon.is_home() { dock.is_none() } else { dock.is_some() && *dock == name });
-        (here.into_iter().map(|(pin, _)| pin).collect(), elsewhere.into_iter().map(|(pin, _)| pin).collect())
+        split_given(&self.given, self.mon.is_home(), name.as_deref(), pins_main_only(cx))
     }
 
-    /// What the app's menu offers about this dock's screen (`appmenu::with_screen_row`): nothing with one dock only;
-    /// else whether the app's pin, or its launcher on the left island, is this screen's.
+    /// What the app's menu offers about this dock's screen (`appmenu::with_screen_row`): nothing with one dock only, or with the
+    /// pins on the main screen only (a screen's own pin would be nowhere to see: issue 1644); else whether the app's pin, or its
+    /// launcher on the left island, is this screen's.
     pub(super) fn pin_screen(&self, app: &rf_win::dock::DockApp, cx: &App) -> Option<bool> {
-        if host::dock_count(cx) <= 1 {
+        if host::dock_count(cx) <= 1 || pins_main_only(cx) {
             return None;
         }
         // (only a pin's own app: a running app that merely has a launcher's name and start, a browser's site window beside the
@@ -2584,21 +2579,26 @@ fn pins_here<'a>(pins: &'a [PinnedApp], elsewhere: &[PinnedApp]) -> std::borrow:
     if elsewhere.is_empty() { pins.into() } else { pins.iter().filter(|p| !elsewhere.contains(p)).cloned().collect() }
 }
 
-/// The left island's own launchers a dock shows: all but those another screen's dock holds (`elsewhere`). On another monitor's dock
-/// with the pins on the main screen only (`only_given`, issue 1644) none of them, but for the ones given to that screen (`given`).
-fn left_here<'a>(left: &'a [PinnedApp], given: &[PinnedApp], elsewhere: &[PinnedApp], only_given: bool) -> std::borrow::Cow<'a, [PinnedApp]> {
-    if only_given { left.iter().filter(|p| given.contains(p)).cloned().collect() } else { pins_here(left, elsewhere) }
+/// Settings › Dock › "Pinned apps on the main screen only" (`dock_pins_main_only`, issue 1644).
+fn pins_main_only(cx: &App) -> bool {
+    cx.try_global::<Settings>().is_some_and(|s| s.dock_pins_main_only)
+}
+
+/// The pins given to one screen (`given`, each with the dock that holds it), told apart for one dock, the main one (`home`) or the
+/// one on the monitor `name`: the ones it holds, and the ones another dock holds. With the pins on the main screen only
+/// (`main_only`, issue 1644) none of either: that setting says where every pin is, the ones given to another screen too, so the
+/// main dock has the whole list and the others have no idle pin. The screens stay in the file for when it is switched off.
+fn split_given(given: &[(PinnedApp, Option<String>)], home: bool, name: Option<&str>, main_only: bool) -> (Vec<PinnedApp>, Vec<PinnedApp>) {
+    if main_only {
+        return (Vec::new(), Vec::new());
+    }
+    let (here, elsewhere): (Vec<_>, Vec<_>) = given.iter().cloned().partition(|(_, dock)| if home { dock.is_none() } else { dock.is_some() && dock.as_deref() == name });
+    (here.into_iter().map(|(pin, _)| pin).collect(), elsewhere.into_iter().map(|(pin, _)| pin).collect())
 }
 
 /// Whether an app of the island is this pin's (`model::merge` gives a pin's app the pin's name and what it starts).
 fn is_pin(app: &rf_win::dock::DockApp, pin: &PinnedApp) -> bool {
     app.name == pin.name && app.launch.as_ref() == Some(&pin.launch)
-}
-
-/// What "the pins on the main screen only" (issue 1644) does on another monitor's dock that has pins of its own: the idle pins go,
-/// but for the ones given to that screen (`given`).
-fn drop_idle_pins_but(items: &mut Vec<DockItem>, given: &[PinnedApp]) {
-    items.retain(|i| !matches!(i, DockItem::App(a) if a.pinned && !a.running() && !given.iter().any(|p| is_pin(a, p))));
 }
 
 /// Separates idle pinned apps from `items` for one monitor's middle island. On a monitor other than the main one,
@@ -2755,29 +2755,34 @@ mod tests {
         assert_eq!(apps(&model::merge(&pins_here(&pins, &elsewhere), open, 0)), [("a".to_string(), true), ("c".to_string(), true), ("b".to_string(), false)]);
         // with no such pin the list is the island's own
         assert!(matches!(pins_here(&pins, &[]), std::borrow::Cow::Borrowed(_)));
-
-        // "a" is this screen's own: with the pins on the main screen only it stays here, the other idle pins do not
-        let mut sec = model::merge(&pins, vec![("c".to_string(), vec![task(3, "c")])], 0);
-        super::drop_idle_pins_but(&mut sec, &[pin("a")]);
-        assert_eq!(apps(&sec), [("a".to_string(), true), ("c".to_string(), true)]);
-        // and with the idle pins on the left it goes on to this dock's left island
-        assert_eq!(split_idle_pins(&mut sec, false, true, false).iter().map(|a| a.key.as_str()).collect::<Vec<_>>(), ["a"]);
-        assert_eq!(apps(&sec), [("c".to_string(), true)]);
     }
 
     #[test]
-    fn a_launcher_of_the_left_island_given_to_one_screen_is_only_on_that_screens_dock() {
+    fn the_pins_on_the_main_screen_only_are_all_on_the_main_dock_whatever_screen_they_were_given_to() {
         use rf_win::dock::{IconSource, Launch, PinnedApp};
         let pin = |id: &str| PinnedApp { name: id.into(), aumid: Some(id.into()), exe: None, launch: Launch::Packaged(id.into()), icon: IconSource::Packaged(id.into()) };
-        let names = |l: std::borrow::Cow<[PinnedApp]>| l.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
-        // "b" is another screen's, "c" this one's, "a" every dock's
-        let (left, given, elsewhere) = ([pin("a"), pin("b"), pin("c")], [pin("c")], [pin("b")]);
-        assert_eq!(names(super::left_here(&left, &given, &elsewhere, false)), ["a", "c"]);
-        // with the pins on the main screen only, another monitor's dock has the one given to it and no other
-        assert_eq!(names(super::left_here(&left, &given, &elsewhere, true)), ["c"]);
-        // nothing given to a screen: as it always was, all of them or (the main screen only) none
-        assert!(matches!(super::left_here(&left, &[], &[], false), std::borrow::Cow::Borrowed(_)));
-        assert!(super::left_here(&left, &[], &[], true).is_empty());
+        let apps = |items: &[DockItem]| items.iter().filter_map(|i| match i { DockItem::App(a) => Some(a.key.clone()), _ => None }).collect::<Vec<_>>();
+        // "a" is every dock's, "b" the left monitor's, "c" the main one's
+        let pins = vec![pin("a"), pin("b"), pin("c")];
+        let given = [(pin("b"), Some("left".to_string())), (pin("c"), None)];
+        // what a dock shows with nothing running: the pins it merges, less the idle ones the setting takes from another monitor's
+        let shown = |home: bool, name: Option<&str>, main_only: bool| {
+            let (_, elsewhere) = super::split_given(&given, home, name, main_only);
+            let mut items = model::merge(&pins_here(&pins, &elsewhere), Vec::new(), 0);
+            let _ = split_idle_pins(&mut items, home, false, main_only);
+            apps(&items)
+        };
+        // off: every monitor has its own and the shared one
+        assert_eq!(shown(true, None, false), ["a", "c"]);
+        assert_eq!(shown(false, Some("left"), false), ["a", "b"]);
+        assert_eq!(shown(false, Some("right"), false), ["a"]);
+        // on: all of them on the main dock, in the list's order, and none on another, the left monitor's own included
+        assert_eq!(shown(true, None, true), ["a", "b", "c"]);
+        assert!(shown(false, Some("left"), true).is_empty());
+        assert!(shown(false, Some("right"), true).is_empty());
+        // and no pin counts as this screen's while it is on: the menu's screen rows have nothing to say
+        assert_eq!(super::split_given(&given, false, Some("left"), true), (Vec::new(), Vec::new()));
+        assert_eq!(super::split_given(&given, false, Some("left"), false), (vec![pin("b")], vec![pin("c")]));
     }
 
     #[test]
