@@ -155,7 +155,12 @@ pub fn list(route: ComRoute, opts: Options) -> Listing {
         .map(|c| {
             let f = &facts[c.index];
             let pid = source::app_process(f.hwnd, &f.class, f.pid);
-            let (exe, app_id) = exes.entry(pid).or_insert_with(|| (source::exe_of(pid), crate::dock::identity::process_aumid(pid))).clone();
+            let (exe, mut app_id) = exes.entry(pid).or_insert_with(|| (source::exe_of(pid), crate::dock::identity::process_aumid(pid))).clone();
+            // A full-screen Store app parked in an immersive band may expose no CoreWindow child, so `app_process`
+            // falls back to ApplicationFrameHost.exe; read the frame's own AppUserModelID for its icon and group.
+            if app_id.is_none() && f.class.eq_ignore_ascii_case("ApplicationFrameWindow") {
+                app_id = crate::tasklist::window_app_id(f.hwnd);
+            }
             SwitchItem {
                 hwnd: f.hwnd,
                 title: f.title.clone(),
