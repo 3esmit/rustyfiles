@@ -445,12 +445,7 @@ pub fn key_for(path: &Path, px: u32, fit: u32, kind: u8) -> Option<(Arc<Store>, 
         return Some((store, Key::new(path, bytes, newest, px, fit, kind)));
     }
     let mtime = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-    let mut key = Key::new(path, m.len(), mtime.as_nanos().min(u64::MAX as u128) as u64, px, fit, kind);
-    // A replacement can keep the original size and last-write time (#4192).
-    if matches!(kind, 1 | 2) && let Some(created) = m.created().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()) {
-        key.text.push_str(&format!("\n{}", created.as_nanos()));
-    }
-    Some((store, key))
+    Some((store, Key::new(path, m.len(), mtime.as_nanos().min(u64::MAX as u128) as u64, px, fit, kind)))
 }
 
 /// What a folder's own picture is drawn from: the bytes its entries hold, and the newest time among them and the folder.

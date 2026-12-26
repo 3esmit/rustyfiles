@@ -99,7 +99,7 @@ pub struct Preview {
     player: Option<PlayerUi>,
     /// The file whose playback was last stopped part way, where (seconds) and its length: Play on it goes on from there (`left_at`).
     resume: Option<(PathBuf, f64, f64)>,
-    /// Briefly keep a poster while the next video loads, but never show another photo under the new name.
+    /// Keep a picture briefly between files of one kind, until the target is refreshed.
     last_thumb: Option<(std::sync::Arc<RenderImage>, u32)>,
     /// An item inside an archive and its extracted copy (thumbnails come from the copy).
     archive_copy: Option<(PathBuf, PathBuf)>,
@@ -369,13 +369,14 @@ fn pane_ask_px(e: &Entry, want: u32) -> u32 {
     if icons::has_own_icon(e) { want.min(256) } else { want }
 }
 
-/// Keep the same-kind hold (issue 3667), except when changing photos: the name and properties
-/// can already belong to the next photo while its pixels are still loading.
+/// Avoid flashing a type icon between photos or videos (issue 3667). A new export
+/// at the same path must not keep the picture it replaced (#4192).
 fn hold_between_same_kind(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathBuf, Entry)>) -> bool {
     match (shown, next) {
         (Some((old, a)), Some((new, b))) => {
             let kind = icons::category(a);
-            kind == icons::category(b) && (kind != Category::Image || (old == new && a.size == b.size && a.modified_ms == b.modified_ms && a.created_ms == b.created_ms))
+            kind == icons::category(b) && (kind != Category::Image || old != new
+                || (a.size == b.size && a.modified_ms == b.modified_ms && a.created_ms == b.created_ms))
         }
         _ => false,
     }
@@ -1341,6 +1342,13 @@ impl Preview {
         // A video poster must not stand in for a document while its handler is being looked up.
         if !hold_between_same_kind(&self.target, &target) {
             self.last_thumb = None;
+        } else if let (Some((_, generation)), Some((path, entry))) = (&mut self.last_thumb, &target)
+            && self.target.as_ref().is_some_and(|(old, _)| old != path)
+            && let Some(dir) = path.parent()
+        {
+            // A named refresh belongs to one file. Compare future refreshes with the
+            // incoming file's generation, never with its neighbour's.
+            *generation = hold_generation(dir, entry);
         }
         if should_reset_scroll(&self.target, &target) {
             self.scroll.set_offset(point(px(0.), px(0.)));
@@ -2472,7 +2480,7 @@ mod tests {
     }
 
     #[test]
-    fn a_video_poster_can_stand_in_but_a_different_photo_cannot() {
+    fn a_picture_stands_in_only_for_the_next_file_of_its_kind() {
         use std::path::PathBuf;
         let file = |name: &str| Some((PathBuf::from(name), Entry::new(name, EntryKind::File, 64, 0, 0, 0)));
         let video = file("clip.mp4");
@@ -2483,9 +2491,9 @@ mod tests {
         assert!(!super::hold_between_same_kind(&photo, &video));
         assert!(!super::hold_between_same_kind(&photo, &pdf));
         assert!(!super::hold_between_same_kind(&photo, &None));
-        assert!(!super::hold_between_same_kind(&photo, &file("two.png")));
-        assert!(!super::hold_between_same_kind(&photo, &file("two.jpg")));
-        assert!(!super::hold_between_same_kind(&photo, &file("other/one.jpg")));
+        assert!(super::hold_between_same_kind(&photo, &file("two.png")));
+        assert!(super::hold_between_same_kind(&photo, &file("two.jpg")));
+        assert!(super::hold_between_same_kind(&photo, &file("other/one.jpg")));
         assert!(super::hold_between_same_kind(&photo, &photo));
         let changed = |size, time| Some((PathBuf::from("one.jpg"), Entry::new("one.jpg", EntryKind::File, size, time, 0, 0)));
         assert!(!super::hold_between_same_kind(&photo, &changed(65, 0)));
@@ -2495,13 +2503,29 @@ mod tests {
         replaced.as_mut().unwrap().1.created_ms = 1;
         assert!(!super::hold_between_same_kind(&photo, &replaced));
         assert_eq!(super::target_decision(&photo, &replaced), super::TargetDecision::New);
-        let dir = PathBuf::from("preview-hold-refresh");
-        let generation = |item: &Option<(PathBuf, Entry)>| super::hold_generation(&dir, &item.as_ref().unwrap().1);
+        assert!(super::hold_between_same_kind(&video, &file("other.mkv")));
+    }
+
+    #[test]
+    fn refreshing_a_photo_expires_its_hold() {
+        let dir = std::path::PathBuf::from("preview-hold-refresh");
+        let file = |name: &str| Some((dir.join(name), Entry::new(name, EntryKind::File, 64, 0, 0, 0)));
+        let photo = file("one.jpg");
+        let video = file("clip.mp4");
+        let generation = |item: &Option<(std::path::PathBuf, Entry)>| super::hold_generation(&dir, &item.as_ref().unwrap().1);
+        #[cfg(windows)]
+        {
+            let other = file("two.jpg");
+            let previous = generation(&other);
+            rf_win::thumbs::refresh_named_pictures(&dir, &["one.jpg".into()]);
+            assert_ne!(generation(&photo), previous);
+            assert_eq!(generation(&other), previous);
+            assert!(super::hold_between_same_kind(&photo, &other));
+        }
         let before = generation(&photo);
         rf_win::thumbs::refresh_pictures_of(&dir);
         assert_ne!(before, generation(&photo));
         assert_eq!(generation(&video), 0);
-        assert!(super::hold_between_same_kind(&video, &file("other.mkv")));
     }
 
     #[test]

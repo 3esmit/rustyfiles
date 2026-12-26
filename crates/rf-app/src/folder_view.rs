@@ -1528,7 +1528,7 @@ fn patch_entries(old: &[Entry], found: Vec<(String, Option<Entry>)>, old_ranks: 
             if !e.is_dir() && !e.is_cloud_placeholder() && !e.link && !e.is_symlink()
                 && matches!(&*e.ext, "jpg" | "jpeg" | "jfif" | "tif" | "tiff")
             {
-                pictures.insert(&e.name, (e.size, e.modified_ms, e.created_ms));
+                pictures.insert(&e.name, (e.size, e.modified_ms));
             }
             if let Some(r) = old_ranks {
                 gone_ranks.insert(folded(&e.name, &mut buf).to_string(), r[i]);
@@ -1547,10 +1547,10 @@ fn patch_entries(old: &[Entry], found: Vec<(String, Option<Entry>)>, old_ranks: 
     }
     // An editor can remove the original and move its temporary file into place in a
     // later notification (#4192). Retire the old key while we still know the name.
-    // No image is requested for a deletion. Changed timestamps already give a new key.
+    // Only size and last-write time are part of the disk key, not creation time.
     for e in &fresh[kept..] {
         if let Some(old) = pictures.get(&e.name)
-            && (*old != (e.size, e.modified_ms, e.created_ms) || e.is_dir() || e.is_cloud_placeholder() || e.link || e.is_symlink())
+            && (*old != (e.size, e.modified_ms) || e.is_dir() || e.is_cloud_placeholder() || e.link || e.is_symlink())
         {
             pictures.remove(&e.name);
         }
@@ -18478,6 +18478,11 @@ mod view_cost_tests {
         assert_eq!(patch.overwritten.len(), 2);
         assert!(patch.overwritten.iter().any(|n| &**n == "a.JPG"));
         assert!(patch.overwritten.iter().any(|n| &**n == "gone.jpeg"));
+        let mut replaced = file("a.JPG");
+        replaced.created_ms += 1;
+        let recreated = super::patch_entries(&old, vec![("a.jpg".into(), Some(replaced))], None);
+        assert_eq!(recreated.overwritten.len(), 1);
+        assert_eq!(&*recreated.overwritten[0], "a.JPG");
         let next = super::patch_entries(&patch.fresh, vec![("gone.jpeg".into(), Some(file("gone.jpeg")))], None);
         assert!(next.overwritten.is_empty());
         for name in ["a.xmp", "a.acr"] {
