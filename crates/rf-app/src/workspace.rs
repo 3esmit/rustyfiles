@@ -5523,11 +5523,26 @@ impl Workspace {
     fn release_drive(&mut self, letter: char, cx: &mut Context<Self>) {
         let views: Vec<Entity<FolderView>> =
             self.tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+        let now = std::time::Instant::now();
+        // Refresh the timestamp of panes still sitting on Home from an earlier release of this drive,
+        // and drop entries whose pane moved elsewhere so repeated locks do not expire them (issue 5738).
+        self.moved_off.retain_mut(|(l, weak, _, at)| {
+            if *l != letter {
+                return true;
+            }
+            let Some(v) = weak.upgrade() else { return false };
+            if *v.read(cx).location() == Location::Home {
+                *at = now;
+                true
+            } else {
+                false
+            }
+        });
         let mut moved = false;
         for v in views {
             let here = v.read(cx).location().path().is_some_and(|p| on_drive(p, letter));
             if here {
-                self.moved_off.push((letter, v.downgrade(), v.read(cx).location().clone(), std::time::Instant::now()));
+                self.moved_off.push((letter, v.downgrade(), v.read(cx).location().clone(), now));
                 v.update(cx, |v, cx| v.navigate(Location::Home, cx));
                 moved = true;
             }
