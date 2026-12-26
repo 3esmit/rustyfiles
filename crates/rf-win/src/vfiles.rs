@@ -41,8 +41,9 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::Ole::{CF_HDROP, OleGetClipboard, OleInitialize, OleUninitialize, ReleaseStgMedium};
-use windows::core::w;
+use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, OleGetClipboard, OleInitialize, OleUninitialize, ReleaseStgMedium};
+use windows::Win32::UI::Shell::{DragQueryFileW, HDROP, IDataObjectAsyncCapability};
+use windows::core::{Interface, w};
 
 // ------------------------------------------------------------------ pure: the list, the names, the plan
 
@@ -123,9 +124,7 @@ fn parse_group_as(bytes: &[u8], descriptor: usize, name: impl Fn(&[u8]) -> Strin
 
 /// Names Windows keeps for devices: a file of such a name is the device, whatever its extension.
 fn is_device_name(stem: &str) -> bool {
-    let s = stem.trim_end().to_ascii_uppercase();
-    matches!(s.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (s.len() == 4 && (s.starts_with("COM") || s.starts_with("LPT")) && s.as_bytes()[3].is_ascii_digit() && s.as_bytes()[3] != b'0')
+    rf_core::rename::is_device_name(stem)
 }
 
 /// An item's name as a path under the folder pasted into: its parts, each a name a file can have. `None` for a name that tries to
@@ -201,11 +200,19 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
     let mut folders: HashMap<String, Option<String>> = HashMap::new();
     let mut used: HashSet<String> = HashSet::new();
     let (mut out, mut tops) = (Vec::new(), Vec::new());
+    // (an item that another one is under can only be a folder, whatever its attributes say: issue 5524's list is "PasteFile\x7f" and
+    // a file in it)
+    let parents: HashSet<String> = items
+        .iter()
+        .filter_map(|i| safe_rel(&i.name))
+        .flat_map(|rel| rel.ancestors().skip(1).map(|p| p.to_string_lossy().to_lowercase()).collect::<Vec<_>>())
+        .collect();
     for (index, item) in items.iter().enumerate() {
         let Some(rel) = safe_rel(&item.name) else { continue };
+        let is_dir = item.is_dir || parents.contains(&rel.to_string_lossy().to_lowercase());
         let mut parts: Vec<String> = rel.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         let first = parts[0].clone();
-        let folder = item.is_dir || parts.len() > 1;
+        let folder = is_dir || parts.len() > 1;
         let known = if folder { folders.get(&first.to_lowercase()).cloned() } else { None };
         let name = known.unwrap_or_else(|| {
             let there = !used.contains(&first.to_lowercase()) && taken(&dest.join(&first));
@@ -229,7 +236,7 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
         out.push(Planned {
             index,
             path: parts.iter().fold(dest.to_path_buf(), |p, s| p.join(s)),
-            is_dir: item.is_dir,
+            is_dir,
             size: item.size,
             modified: item.modified,
             replace: clash == Clash::Replace,
@@ -946,9 +953,58 @@ fn listed(data: &IDataObject) -> Option<Vec<Item>> {
     listed_result(data).ok()
 }
 
+// WHY (issue 5774: an attachment dragged out of the new Outlook was not taken, File Explorer takes it). Such a drag comes from a
+// web view and has its paths in `CF_HDROP` like any other, but the file is downloaded only when asked for: the list is refused
+// while the button is held, and after the drop it is still refused until the target says it will take it the asynchronous way
+// (`IDataObjectAsyncCapability::StartOperation`). The drop target read it at once both times and got nothing.
+
+/// The source of a drag that makes its files at the drop, when `data` is one.
+fn delayed_source(data: &IDataObject) -> Option<IDataObjectAsyncCapability> {
+    let later: IDataObjectAsyncCapability = data.cast().ok()?;
+    let f = hdrop_format();
+    // SAFETY: COM calls on the drag's live data object
+    unsafe { (data.QueryGetData(&f).0 == 0 && later.GetAsyncMode().is_ok_and(|a| a.as_bool())).then_some(later) }
+}
+
+fn hdrop_format() -> FORMATETC {
+    FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }
+}
+
+/// The files of such a drag. While it is over a window their names are not known yet: one stand-in path under `root`, so that the
+/// drop is taken. At the drop (`fetch`) the source makes the files (this waits for its download) and names them.
+fn delayed_paths(data: &IDataObject, later: &IDataObjectAsyncCapability, fetch: bool, root: &Path) -> Option<Vec<PathBuf>> {
+    if !fetch {
+        return Some(vec![root.join("attachment")]);
+    }
+    // SAFETY: COM calls on the drag's live data object; the medium says its union holds a global block with a `DROPFILES`
+    unsafe {
+        if let Err(e) = later.StartOperation(None) {
+            log::warn!("a drop of files made at the drop: {e}");
+            return None;
+        }
+        let got = ask(data, CF_HDROP.0, -1, TYMED_HGLOBAL.0 as u32).map(|m| {
+            let drop = HDROP(m.0.u.hGlobal.0);
+            (0..DragQueryFileW(drop, u32::MAX, None))
+                .map(|i| {
+                    let mut buf = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
+                    let len = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                    PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+                })
+                .collect::<Vec<_>>()
+        });
+        let result = got.as_ref().map_or_else(|e| e.code(), |_| windows::core::HRESULT(0));
+        let _ = later.EndOperation(result, None, DROPEFFECT_COPY.0);
+        got.inspect_err(|e| log::warn!("a drop of files made at the drop: {e}")).ok().filter(|paths| !paths.is_empty())
+    }
+}
+
 /// The paths of a drag of virtual files under `root`: with `fetch` false the paths its files will have (nothing is written), with
 /// `fetch` true the files are written and their real paths given. `None`: the drag lists no virtual file, or none could be written.
 pub fn drag_paths_under(data: &IDataObject, fetch: bool, root: &Path) -> Option<Vec<PathBuf>> {
+    // (first: a web page's drag also lists a ".url" shortcut to itself as a virtual file, which is not what was dragged)
+    if let Some(later) = delayed_source(data) {
+        return delayed_paths(data, &later, fetch, root);
+    }
     let items = listed(data)?;
     let mut slot = DROP_DIR.lock().unwrap_or_else(|e| e.into_inner());
     if !fetch {
@@ -1056,7 +1112,6 @@ fn link_tree(from: &Path, to: &Path, budget: &mut u32) -> std::io::Result<()> {
 
 /// [`drag_paths_under`] the drops' folder, for the GPUI fork's drop target: `data` is the drag's `IDataObject`, borrowed.
 pub fn drag_paths(data: *mut c_void, fetch: bool) -> Option<Vec<PathBuf>> {
-    use windows::core::Interface;
     // SAFETY: the drop target hands over its data object for the length of the call
     let data = unsafe { IDataObject::from_raw_borrowed(&data) }?;
     drag_paths_under(data, fetch, &drops_root())
@@ -1102,7 +1157,7 @@ mod tests {
     use windows::Win32::Foundation::{DV_E_FORMATETC, DV_E_LINDEX, E_NOTIMPL, E_OUTOFMEMORY, OLE_E_ADVISENOTSUPPORTED, S_OK};
     use windows::Win32::System::Com::{IAdviseSink, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM_0, STREAM_SEEK_END};
     use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc};
-    use windows::Win32::UI::Shell::SHCreateMemStream;
+    use windows::Win32::UI::Shell::{IDataObjectAsyncCapability_Impl, SHCreateMemStream};
     use windows::core::{BOOL, HRESULT, Ref, implement};
 
     /// (name, size told, a folder, time told)
@@ -1202,6 +1257,34 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("rapor.pdf")).unwrap(), b"hello");
         assert!(dir.join("Klasor").is_dir());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What OTi's SmartData offers (issue 5524): a folder, then the file in it, and contents for the second only. The folder is one
+    /// even without the attribute: another entry is under it.
+    #[test]
+    fn a_folder_entry_and_the_file_in_it_are_written() {
+        for (n, folder) in [true, false].into_iter().enumerate() {
+            let dir = scratch(&format!("oti-{n}"));
+            let told: [Told; 2] = [("PasteFile\x7f", None, folder, None), ("PasteFile\x7f\\\x7f", Some(3), false, None)];
+            let files = vec![None, Some(b"one".to_vec())];
+            let data: IDataObject = Source { formats: formats(), ansi: true, group: group_ansi(&told), files, streams: true, storages: false }.into();
+            let got = write_all(&data, &dir, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+            assert_eq!(got.failed, 0, "attribute {folder}: {:?}", got.first_error);
+            assert_eq!(got.arrived, vec![dir.join("PasteFile\x7f")], "attribute {folder}");
+            assert_eq!(std::fs::read(dir.join("PasteFile\x7f").join("\x7f")).unwrap(), b"one");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Issue 5524: an item that another is under is a folder, at any depth and whatever the case.
+    #[test]
+    fn an_item_with_others_under_it_is_planned_as_a_folder() {
+        let item = |name: &str| Item { name: name.into(), is_dir: false, size: None, modified: None };
+        let dest = Path::new(r"D:\hedef");
+        let (planned, tops) = plan(&[item("A"), item(r"a\B"), item(r"a\b\c.txt"), item("d")], dest, &|_| false);
+        assert_eq!(planned.iter().map(|p| p.is_dir).collect::<Vec<_>>(), [true, true, false, false]);
+        assert_eq!(planned[2].path, dest.join(r"A\b\c.txt"), "under the folder's name, not beside it");
+        assert_eq!(tops, [dest.join("A"), dest.join("d")]);
     }
 
     #[test]
@@ -1558,6 +1641,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A drag like a web view's: the paths are refused until the target starts the asynchronous operation.
+    #[implement(IDataObject, IDataObjectAsyncCapability)]
+    struct DelayedSource {
+        path: String,
+        started: std::sync::Arc<AtomicBool>,
+    }
+
+    #[allow(non_snake_case)]
+    impl IDataObject_Impl for DelayedSource_Impl {
+        fn GetData(&self, f: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+            if unsafe { (*f).cfFormat } != CF_HDROP.0 || !self.started.load(Ordering::Relaxed) {
+                return Err(DV_E_FORMATETC.into());
+            }
+            // a DROPFILES: the offset of the names (20), a point, two flags (the second: wide names), the names, two zeros
+            let mut bytes = 20u32.to_le_bytes().to_vec();
+            bytes.extend([0u8; 12]);
+            bytes.extend(1u32.to_le_bytes());
+            bytes.extend(self.path.encode_utf16().chain([0, 0]).flat_map(u16::to_le_bytes));
+            global_medium(&bytes)
+        }
+        fn GetDataHere(&self, _: *const FORMATETC, _: *mut STGMEDIUM) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn QueryGetData(&self, f: *const FORMATETC) -> HRESULT {
+            if unsafe { (*f).cfFormat } == CF_HDROP.0 { S_OK } else { DV_E_FORMATETC }
+        }
+        fn GetCanonicalFormatEtc(&self, _: *const FORMATETC, _: *mut FORMATETC) -> HRESULT {
+            E_NOTIMPL
+        }
+        fn SetData(&self, _: *const FORMATETC, _: *const STGMEDIUM, _: BOOL) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn EnumFormatEtc(&self, _: u32) -> windows::core::Result<IEnumFORMATETC> {
+            Err(E_NOTIMPL.into())
+        }
+        fn DAdvise(&self, _: *const FORMATETC, _: u32, _: Ref<IAdviseSink>) -> windows::core::Result<u32> {
+            Err(OLE_E_ADVISENOTSUPPORTED.into())
+        }
+        fn DUnadvise(&self, _: u32) -> windows::core::Result<()> {
+            Err(OLE_E_ADVISENOTSUPPORTED.into())
+        }
+        fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
+            Err(OLE_E_ADVISENOTSUPPORTED.into())
+        }
+    }
+
+    #[allow(non_snake_case)]
+    impl IDataObjectAsyncCapability_Impl for DelayedSource_Impl {
+        fn SetAsyncMode(&self, _: BOOL) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetAsyncMode(&self) -> windows::core::Result<BOOL> {
+            Ok(true.into())
+        }
+        fn StartOperation(&self, _: Ref<windows::Win32::System::Com::IBindCtx>) -> windows::core::Result<()> {
+            self.started.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+        fn InOperation(&self) -> windows::core::Result<BOOL> {
+            Ok(self.started.load(Ordering::Relaxed).into())
+        }
+        fn EndOperation(&self, _: HRESULT, _: Ref<windows::Win32::System::Com::IBindCtx>, _: u32) -> windows::core::Result<()> {
+            self.started.store(false, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// Issue 5774: an attachment of the new Outlook is taken while over, and asked for the asynchronous way at the drop.
+    #[test]
+    fn a_drag_whose_files_are_made_at_the_drop_is_taken_and_asked_for() {
+        let started = std::sync::Arc::new(AtomicBool::new(false));
+        let data: IDataObject = DelayedSource { path: r"C:\Temp\chrome_drag1\Teklif.pdf".into(), started: started.clone() }.into();
+        let root = PathBuf::from(r"C:\Temp\rustyfiles-drop");
+        assert_eq!(drag_paths_under(&data, false, &root), Some(vec![root.join("attachment")]));
+        assert!(!started.load(Ordering::Relaxed), "nothing is asked for while the drag is only over the window");
+        assert_eq!(drag_paths_under(&data, true, &root), Some(vec![PathBuf::from(r"C:\Temp\chrome_drag1\Teklif.pdf")]));
+        assert!(!started.load(Ordering::Relaxed), "the operation is ended");
+    }
+
     /// An `IStream` that yields `first_chunk` on the first `Read`, then blocks on `gate` until released (simulating a
     /// stalled remote-desktop clipboard provider, issue #4795).
     #[implement(IStream)]
@@ -1711,11 +1873,14 @@ mod tests {
         let stalled = std::sync::Arc::new(AtomicBool::new(false));
         let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        // (cancelled only once the first file is done: on a busy PC the stall came before it was written)
+        let first_done = std::sync::Arc::new(AtomicBool::new(false));
+        let first_wait = first_done.clone();
         let stalled_wait = stalled.clone();
         let cancel_trigger = cancel.clone();
         let canceller = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !stalled_wait.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            while !(stalled_wait.load(Ordering::Acquire) && first_wait.load(Ordering::Acquire)) && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             assert!(stalled_wait.load(Ordering::Acquire), "mock stream never entered its stalled Read");
@@ -1725,7 +1890,7 @@ mod tests {
         let stalled_src = stalled.clone();
         let gate_src = gate.clone();
         let started = std::time::Instant::now();
-        let got = paste_from_sta_source(&dir, Clash::KeepBoth, &mut |_| {}, &cancel, move || {
+        let got = paste_from_sta_source(&dir, Clash::KeepBoth, &mut |p| first_done.store(p.files.0 >= 1, Ordering::Release), &cancel, move || {
             let told: [Told; 2] = [("done.txt", Some(8), false, None), ("stalled.pptx", Some(200_000), false, None)];
             let src: IDataObject = StallingSource {
                 formats: formats(),
