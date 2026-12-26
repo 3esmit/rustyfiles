@@ -59,6 +59,7 @@ mod hyperdrive;
 mod hd_history;
 mod downloads_view;
 mod archive_dialog;
+mod archive_collision;
 mod new_folders;
 mod tc_confirm;
 mod archive_view;

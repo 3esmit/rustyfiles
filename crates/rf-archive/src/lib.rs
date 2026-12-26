@@ -44,6 +44,9 @@
 //!   leaves no drive prefix (`C:`) or alternate data stream (`file:stream`) to be written.
 //! * **Existing files are never overwritten** unless [`Options::taken`] says so: a colliding file is auto-renamed to
 //!   `name (2).ext`, `name (3).ext`, ... Directories merge into existing directories.
+//! * Before extraction, [`extract_asking_planned`] checks the listing for names that collide under the destination's
+//!   case rules (issue 5103); the UI asks once per archive and can keep both, first or last. ZIP/7z/RAR/ISO are
+//!   preflighted; tar streams stay one pass. Existing `extract_with` / `extract_asking` behavior is unchanged.
 //! * Off Windows, symbolic links of zip / 7z / tar and of a rar up to version 4 are made after all files, and only when they stay inside
 //!   the destination (see `links`). Other links, and every link on Windows, are skipped (counted in [`ExtractStats::skipped`]).
 //! * File times are restored from the entry time. Directory times are not. The created time
@@ -56,6 +59,7 @@
 mod names;
 mod timeconv;
 mod convert;
+mod collision;
 mod edit;
 mod iso;
 mod links;
@@ -81,6 +85,7 @@ pub use edit::{EditStats, add, add_clashes, add_with, create_dir, delete, is_edi
 pub use names::set_name_guess;
 pub use volume::volume_set;
 pub use winrar::{compress_rar, rar_exe};
+pub use collision::{CaseConflict, CollisionChoice, ConflictEntry, plan as plan_case_conflicts};
 use volume::{open_source, source_len};
 
 use std::cell::Cell;
@@ -281,6 +286,8 @@ pub struct ArchiveEntry {
     pub modified_ms: i64,
     /// The member's content is encrypted (a password is needed to read it).
     pub encrypted: bool,
+    /// The member is a symbolic / hard link (a redirection record, not file content).
+    pub is_link: bool,
 }
 
 /// Progress report. For zip / 7z the unit is uncompressed bytes. For tar-family streams and
@@ -516,6 +523,12 @@ fn unique_path(p: &Path, keep_ext: bool) -> PathBuf {
     if fs::symlink_metadata(p).is_err() {
         return p.to_path_buf();
     }
+    numbered_path(p, keep_ext)
+}
+
+/// First free numbered name `dir\name (2)`, `dir\name (3)`, ... even if the bare `p` is still free.
+/// Used when a file must yield the bare name to a folder that extraction has not made yet.
+fn numbered_path(p: &Path, keep_ext: bool) -> PathBuf {
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (stem, ext) = if keep_ext { split_name(&name) } else { (name.as_str(), "") };
     let dir = p.parent().unwrap_or(Path::new(""));
@@ -783,7 +796,7 @@ pub fn list(path: &Path) -> Result<Vec<ArchiveEntry>> {
 /// [`list`] with options (password). Zip names are never encrypted, so a zip lists without a
 /// password; a 7z with encrypted headers fails with [`PasswordError`] when none / a wrong one is given.
 pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
-    list_stored(path, opts).map(without_dot_root)
+    list_stored(path, opts).map(|stored| without_dot_root(stored.into_iter().map(|(_, e)| e).collect()))
 }
 
 /// Drops the leading "./" of member names, and the bare "./" root entry. Windows' `tar -a -cf x.zip .` writes a zip whose every
@@ -809,7 +822,11 @@ fn without_dot_root(entries: Vec<ArchiveEntry>) -> Vec<ArchiveEntry> {
 }
 
 /// [`list_with`] with the names as the archive stores them.
-fn list_stored(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
+///
+/// Each member comes with its position in the archive's full listing. Extraction uses the same
+/// position to pick the archive-first / archive-last entry among identical duplicate names
+/// (issue 5103), independent of parallel decoder scheduling.
+fn list_stored(path: &Path, opts: &Options) -> Result<Vec<(usize, ArchiveEntry)>> {
     let kind = kind_of(path).with_context(|| crate::tr::tr("Desteklenmeyen arşiv türü: {path}").replace("{path}", &path.display().to_string()))?;
     // opened once: each open reads the archive's whole directory
     let opened = match kind {
@@ -820,7 +837,7 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
     match kind {
         Kind::Zip if opened.is_some() => {
             // our own reader lists anything with a readable directory (split sets too)
-            Ok(own_entries(&opened.unwrap()))
+            Ok(own_entries(&opened.unwrap()).into_iter().enumerate().collect())
         }
         Kind::Zip => {
             let mut za = zip::ZipArchive::new(BufReader::new(open_source(path)?)).context(crate::tr::tr("Zip dosyası okunamadı"))?;
@@ -828,36 +845,48 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
             let mut out = Vec::with_capacity(za.len());
             for i in 0..za.len() {
                 let f = za.by_index_raw(i).context(crate::tr::tr("Zip girdisi okunamadı"))?;
-                out.push(ArchiveEntry {
-                    path: f.name().map(|n| names.name(f.name_raw(), n).into_owned()).unwrap_or_default(),
-                    size: f.size(),
-                    packed: f.compressed_size(),
-                    is_dir: f.is_dir(),
-                    modified_ms: zip_mtime(f.last_modified()).map_or(0, mtime_ms),
-                    encrypted: f.encrypted(),
-                });
+                out.push((
+                    i,
+                    ArchiveEntry {
+                        path: f.name().map(|n| names.name(f.name_raw(), n).into_owned()).unwrap_or_default(),
+                        size: f.size(),
+                        packed: f.compressed_size(),
+                        is_dir: f.is_dir(),
+                        modified_ms: zip_mtime(f.last_modified()).map_or(0, mtime_ms),
+                        encrypted: f.encrypted(),
+                        is_link: f.is_symlink(),
+                    },
+                ));
             }
             Ok(out)
         }
-        Kind::SevenZ if opened.is_some() => Ok(own_entries(&opened.unwrap())),
+        Kind::SevenZ if opened.is_some() => Ok(own_entries(&opened.unwrap()).into_iter().enumerate().collect()),
         Kind::SevenZ => {
             let ar = open_7z_archive(path, opts)?;
             Ok(ar
                 .files
                 .iter()
-                .filter(|e| !e.is_anti_item)
-                .map(|e| ArchiveEntry {
-                    path: e.name.clone(),
-                    size: if e.is_directory { 0 } else { e.size },
-                    packed: e.compressed_size,
-                    is_dir: e.is_directory,
-                    modified_ms: nt_mtime(e).map_or(0, mtime_ms),
-                    encrypted: false,
+                .enumerate()
+                .filter(|(_, e)| !e.is_anti_item)
+                .map(|(i, e)| {
+                    let attributes = if e.has_windows_attributes { e.windows_attributes } else { 0 };
+                    (
+                        i,
+                        ArchiveEntry {
+                            path: e.name.clone(),
+                            size: if e.is_directory { 0 } else { e.size },
+                            packed: e.compressed_size,
+                            is_dir: e.is_directory,
+                            modified_ms: nt_mtime(e).map_or(0, mtime_ms),
+                            encrypted: false,
+                            is_link: attributes & REPARSE_POINT != 0 || links::is_link(attributes.into()),
+                        },
+                    )
                 })
                 .collect())
         }
-        Kind::Rar => rar::list(path, opts),
-        Kind::Iso => iso::list(path, opts),
+        Kind::Rar => Ok(rar::list(path, opts)?.into_iter().enumerate().collect()),
+        Kind::Iso => Ok(iso::list(path, opts)?.into_iter().enumerate().collect()),
         k if is_tar(k) => {
             let mut out = Vec::new();
             let counter = Rc::new(Cell::new(0));
@@ -878,14 +907,19 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
                 if name.is_empty() || name == "." {
                     continue;
                 }
-                out.push(ArchiveEntry {
-                    path: name.to_string(),
-                    size: if t.is_dir() { 0 } else { h.size().unwrap_or(0) },
-                    packed: 0,
-                    is_dir: t.is_dir(),
-                    modified_ms: h.mtime().ok().and_then(tar_mtime).map_or(0, mtime_ms),
-                    encrypted: false,
-                });
+                let i = out.len();
+                out.push((
+                    i,
+                    ArchiveEntry {
+                        path: name.to_string(),
+                        size: if t.is_dir() { 0 } else { h.size().unwrap_or(0) },
+                        packed: 0,
+                        is_dir: t.is_dir(),
+                        modified_ms: h.mtime().ok().and_then(tar_mtime).map_or(0, mtime_ms),
+                        encrypted: false,
+                        is_link: false,
+                    },
+                ));
             }
             Ok(out)
         }
@@ -901,14 +935,18 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
                     if n > LIST_DECODE_MAX { 0 } else { n }
                 }
             };
-            Ok(vec![ArchiveEntry {
-                path: single_name(path),
-                size,
-                packed,
-                is_dir: false,
-                modified_ms: meta.modified().map_or(0, mtime_ms),
-                encrypted: false,
-            }])
+            Ok(vec![(
+                0,
+                ArchiveEntry {
+                    path: single_name(path),
+                    size,
+                    packed,
+                    is_dir: false,
+                    modified_ms: meta.modified().map_or(0, mtime_ms),
+                    encrypted: false,
+                    is_link: false,
+                },
+            )])
         }
     }
 }
@@ -1021,6 +1059,8 @@ struct Extractor<'a> {
     /// relative to `dest`): see [`Extractor::unlinked`].
     relinked: std::collections::HashMap<PathBuf, PathBuf>,
     links: links::Links,
+    /// Members left out by the collision choice made before extraction (issue 5103).
+    collision: collision::CollisionFilter,
 }
 
 impl<'a> Extractor<'a> {
@@ -1048,6 +1088,7 @@ impl<'a> Extractor<'a> {
             written_all: 0,
             relinked: std::collections::HashMap::new(),
             links: links::Links::default(),
+            collision: collision::CollisionFilter::default(),
         }
     }
 
@@ -1058,6 +1099,11 @@ impl<'a> Extractor<'a> {
 
     fn only(mut self, only: Only) -> Self {
         self.only = only;
+        self
+    }
+
+    fn collision(mut self, collision: collision::CollisionFilter) -> Self {
+        self.collision = collision;
         self
     }
 
@@ -1073,9 +1119,9 @@ impl<'a> Extractor<'a> {
         if (self.cancelled)() { Err(Cancelled.into()) } else { Ok(()) }
     }
 
-    fn dir(&mut self, rel: &Path, display: &str, mode: Option<u32>) -> Result<()> {
+    fn dir(&mut self, rel: &Path, display: &str, order: Option<usize>, mode: Option<u32>) -> Result<()> {
         self.check_cancel()?;
-        if !self.only.wants(rel) {
+        if !self.only.wants(rel) || !self.collision.admits(rel, true, order) {
             return Ok(());
         }
         let target = self.dest.join(self.unlinked(rel, true)?);
@@ -1120,9 +1166,17 @@ impl<'a> Extractor<'a> {
         Ok(self.stats)
     }
 
-    fn file(&mut self, rel: &Path, display: &str, r: &mut dyn Read, mtime: Option<SystemTime>, mode: Option<u32>) -> Result<()> {
+    fn file(
+        &mut self,
+        rel: &Path,
+        display: &str,
+        r: &mut dyn Read,
+        mtime: Option<SystemTime>,
+        order: Option<usize>,
+        mode: Option<u32>,
+    ) -> Result<()> {
         self.check_cancel()?;
-        if !self.only.wants(rel) {
+        if !self.only.wants(rel) || !self.collision.admits(rel, false, order) {
             // Read past it in chunks. Some readers expect each member to be consumed.
             // WHY (issue 1951): one copy to the sink never asked about cancel. Copying
             // one member out of a solid archive could decode a huge skipped member
@@ -1142,13 +1196,15 @@ impl<'a> Extractor<'a> {
             quarantine::create_dir_all(&self.mark, parent).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &parent.display().to_string()))?;
         }
         // Never overwrite: pick a free name; create_new closes the race window.
-        let mut target = unique_path(&wanted, true);
+        let yields_name = self.collision.file_yields_name(rel);
+        let next_free = |p: &Path| if yields_name { numbered_path(p, true) } else { unique_path(p, true) };
+        let mut target = next_free(&wanted);
         let mut file = loop {
             match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
                 Ok(f) => break f,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     // (every free name taken: the same one again would loop for ever, a private security report)
-                    let next = unique_path(&wanted, true);
+                    let next = next_free(&wanted);
                     if next == target {
                         return Err(e).with_context(|| crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string()));
                     }
@@ -1235,6 +1291,18 @@ pub fn extract_with(
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
+    extract_with_plan(archive, dest_dir, opts, &collision::CollisionFilter::default(), progress, cancelled)
+}
+
+/// [`extract_with`] leaving out the members the caller's collision choice dropped (issue 5103).
+fn extract_with_plan(
+    archive: &Path,
+    dest_dir: &Path,
+    opts: &Options,
+    collision: &collision::CollisionFilter,
+    progress: &mut dyn FnMut(Progress),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ExtractStats> {
     let kind = kind_of(archive).with_context(|| crate::tr::tr("Desteklenmeyen arşiv türü: {path}").replace("{path}", &archive.display().to_string()))?;
     let mark = zone::of(archive, dest_dir);
     quarantine::create_dir_all(&mark, dest_dir).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &dest_dir.display().to_string()))?;
@@ -1248,10 +1316,10 @@ pub fn extract_with(
     }
     let _limit = Limit(MAX_BYTES.with(|m| m.replace(opts.max_bytes.unwrap_or(u64::MAX))), MARK.with(|m| m.replace(mark)));
     match kind {
-        Kind::Zip => extract_zip(archive, dest_dir, opts, progress, cancelled),
-        Kind::SevenZ => extract_7z(archive, dest_dir, opts, progress, cancelled),
-        Kind::Rar => rar::extract(archive, dest_dir, opts, progress, cancelled),
-        Kind::Iso => iso::extract(archive, dest_dir, opts, progress, cancelled),
+        Kind::Zip => extract_zip(archive, dest_dir, opts, collision, progress, cancelled),
+        Kind::SevenZ => extract_7z(archive, dest_dir, opts, collision, progress, cancelled),
+        Kind::Rar => rar::extract(archive, dest_dir, opts, collision, progress, cancelled),
+        Kind::Iso => iso::extract(archive, dest_dir, opts, collision, progress, cancelled),
         k if is_tar(k) => extract_tar(k, archive, dest_dir, opts, progress, cancelled),
         k => extract_single(k, archive, dest_dir, progress, cancelled),
     }
@@ -1286,7 +1354,65 @@ pub fn extract_asking(
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(ExtractStats, PathBuf)> {
+    extract_asking_inner(archive, into, place, opts, ask, None, progress, cancelled)
+}
+
+/// [`extract_asking`] with a question before extraction about archive members that the destination
+/// treats as the same name (issue 5103). `resolve` gets the collisions once, before anything is
+/// written; its choice applies to the whole archive, and `None` cancels without writing.
+///
+/// Formats whose listing is cheap (zip, 7z, rar, iso) are preflighted; tar streams keep their old
+/// single pass (nothing is overwritten there either). The password and existing-file questions
+/// keep their old order and behavior.
+pub fn extract_asking_planned(
+    archive: &Path,
+    into: &Path,
+    place: Place,
+    opts: &Options,
+    ask: Ask,
+    resolve: &mut dyn FnMut(&[CaseConflict]) -> Option<CollisionChoice>,
+    progress: &mut dyn FnMut(Progress),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(ExtractStats, PathBuf)> {
+    extract_asking_inner(archive, into, place, opts, ask, Some(resolve), progress, cancelled)
+}
+
+fn extract_asking_inner(
+    archive: &Path,
+    into: &Path,
+    place: Place,
+    opts: &Options,
+    ask: Ask,
+    mut resolve: Option<&mut dyn FnMut(&[CaseConflict]) -> Option<CollisionChoice>>,
+    progress: &mut dyn FnMut(Progress),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(ExtractStats, PathBuf)> {
     let kind = kind_of(archive).with_context(|| crate::tr::tr("Desteklenmeyen arşiv türü: {path}").replace("{path}", &archive.display().to_string()))?;
+    // Issue 5103: ask about archive-internal name collisions before writing anything. The listing is
+    // reused for the existing-file question below; tar and single-file streams stay single-pass.
+    let mut listed: Option<Vec<ArchiveEntry>> = None;
+    let mut filter = collision::CollisionFilter::default();
+    if let Some(resolve) = resolve.as_deref_mut()
+        && !is_tar(kind)
+        && !matches!(kind, Kind::Gz | Kind::Xz | Kind::Zst | Kind::Bz2)
+        && let Ok(stored) = list_stored(archive, opts)
+    {
+        let only = Only::new(opts);
+        let related: Vec<(usize, &ArchiveEntry)> = stored
+            .iter()
+            .filter_map(|(order, e)| {
+                (!e.is_link && sanitize(&e.path).ok().flatten().is_some_and(|rel| only.wants(&rel))).then_some((*order, e))
+            })
+            .collect();
+        // The filter needs the same destination case rule `plan_ordered` used for its keys.
+        let case_insensitive = cfg!(windows);
+        let conflicts = collision::plan_ordered(&related, case_insensitive);
+        if !conflicts.is_empty() {
+            let choice = resolve(&conflicts).ok_or(Cancelled)?;
+            filter = collision::CollisionFilter::for_choice(&conflicts, choice, case_insensitive);
+        }
+        listed = Some(without_dot_root(stored.into_iter().map(|(_, e)| e).collect()));
+    }
     let own = own_dir(archive, into);
     let one_file = matches!(kind, Kind::Gz | Kind::Xz | Kind::Zst | Kind::Bz2);
     // nothing there that could hold a name: no need to look into the archive first
@@ -1298,14 +1424,14 @@ pub fn extract_asking(
     };
     if free {
         let dest = if place == Place::Named { own } else { into.to_path_buf() };
-        return Ok((extract_with(archive, &dest, opts, progress, cancelled)?, dest));
+        return Ok((extract_with_plan(archive, &dest, opts, &filter, progress, cancelled)?, dest));
     }
     // a tar's listing decodes all of it: a second pass as long as the extraction, with no progress and no cancel
     if is_tar(kind) || one_file {
-        return extract_aside(archive, into, place, opts, ask, progress, cancelled);
+        return extract_aside(archive, into, place, opts, &filter, ask, progress, cancelled);
     }
     // (a wrong password and the like: the extraction below reports it)
-    let entries = list_with(archive, opts).unwrap_or_default();
+    let entries = listed.unwrap_or_else(|| list_with(archive, opts).unwrap_or_default());
     let (dest, result) = match place {
         Place::Folder => (into.to_path_buf(), into.to_path_buf()),
         Place::Named => (own.clone(), own.clone()),
@@ -1318,9 +1444,9 @@ pub fn extract_asking(
     let taken = answers(found, ask)?;
     if dest == own && taken.is_empty() {
         let dest = named_dir(archive, into);
-        return Ok((extract_with(archive, &dest, opts, progress, cancelled)?, dest));
+        return Ok((extract_with_plan(archive, &dest, opts, &filter, progress, cancelled)?, dest));
     }
-    Ok((extract_with(archive, &dest, &Options { taken, ..opts.clone() }, progress, cancelled)?, result))
+    Ok((extract_with_plan(archive, &dest, &Options { taken, ..opts.clone() }, &filter, progress, cancelled)?, result))
 }
 
 /// A real folder, not a link to one.
@@ -1431,6 +1557,7 @@ fn extract_aside(
     into: &Path,
     place: Place,
     opts: &Options,
+    collision: &collision::CollisionFilter,
     ask: Ask,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
@@ -1446,7 +1573,7 @@ fn extract_aside(
             Err(e) => return Err(e).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &w.display().to_string())),
         }
     };
-    let res = extract_with(archive, &work, opts, progress, cancelled).and_then(|mut stats| {
+    let res = extract_with_plan(archive, &work, opts, collision, progress, cancelled).and_then(|mut stats| {
         let result = place_work(&work, archive, into, place, ask, &mut stats)?;
         Ok((stats, result))
     });
@@ -1610,6 +1737,7 @@ fn extract_zip(
     archive: &Path,
     dest: &Path,
     opts: &Options,
+    collision: &collision::CollisionFilter,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
@@ -1618,7 +1746,7 @@ fn extract_zip(
         if a.needs_password() {
             a.verify_password().map_err(own::map_err)?;
         }
-        return own::extract(a, false, dest, &Only::new(opts), progress, cancelled);
+        return own::extract(a, false, dest, &Only::new(opts), collision, progress, cancelled);
     }
     let mut za = zip::ZipArchive::new(BufReader::new(open_source(archive)?)).context(crate::tr::tr("Zip dosyası okunamadı"))?;
     let names = names::Names::of_zip(&mut za);
@@ -1639,7 +1767,7 @@ fn extract_zip(
         let Some(pw) = pw else { return Err(PasswordError::Required.into()) };
         zip_open(&mut za, i, Some(pw))?;
     }
-    let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(Only::new(opts));
+    let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(Only::new(opts)).collision(collision.clone());
     for i in 0..za.len() {
         let mut f = zip_open(&mut za, i, pw)?;
         let name = names.name(f.name_raw(), f.name().context(crate::tr::tr("Zip girdi adı çözülemedi"))?).into_owned();
@@ -1650,10 +1778,10 @@ fn extract_zip(
             let size = f.size();
             ex.link(&rel, &name, size, &mut f)
         } else if f.is_dir() {
-            ex.dir(&rel, &name, mode)
+            ex.dir(&rel, &name, Some(i), mode)
         } else {
             let mt = zip_mtime(f.last_modified());
-            ex.file(&rel, &name, &mut f, mt, mode)
+            ex.file(&rel, &name, &mut f, mt, Some(i), mode)
         };
         if let Err(e) = r {
             // ZipCrypto's check byte lets 1 in 256 wrong passwords through: the CRC then fails.
@@ -1685,6 +1813,7 @@ fn own_entries(a: &rarchive::Archive) -> Vec<ArchiveEntry> {
             is_dir: e.is_dir,
             modified_ms: own::mtime(e).map_or(0, mtime_ms),
             encrypted: e.encrypted,
+            is_link: e.is_link,
         })
         .collect()
 }
@@ -1718,6 +1847,7 @@ fn extract_7z(
     archive: &Path,
     dest: &Path,
     opts: &Options,
+    collision: &collision::CollisionFilter,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
@@ -1725,7 +1855,7 @@ fn extract_7z(
         if a.needs_password() {
             a.verify_password().map_err(own::map_err)?;
         }
-        return own::extract(a, false, dest, &Only::new(opts), progress, cancelled);
+        return own::extract(a, false, dest, &Only::new(opts), collision, progress, cancelled);
     }
     let ar = open_7z_archive(archive, opts)?;
     let encrypted = sz_is_encrypted(&ar);
@@ -1733,6 +1863,16 @@ fn extract_7z(
         return Err(PasswordError::Required.into());
     }
     let mut reader = sevenz_rust2::ArchiveReader::from_archive(ar, open_source(archive)?, sz_password(opts));
+    // The callback visits blocks (then empty members), not necessarily in listing order. Its
+    // entry points into `archive.files`, so recover the archive position there for
+    // KeepFirst / KeepLast among identical duplicate names (issue 5103).
+    let file_order: std::collections::HashMap<usize, usize> = reader
+        .archive()
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e as *const _ as usize, i))
+        .collect();
     let mut total = 0u64;
     for e in &reader.archive().files {
         sanitize(&e.name)?;
@@ -1740,7 +1880,7 @@ fn extract_7z(
             total += e.size;
         }
     }
-    let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(Only::new(opts));
+    let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(Only::new(opts)).collision(collision.clone());
     let mut failure: Option<anyhow::Error> = None;
     let res = reader.for_each_entries(|e, r| {
         let mut step = || -> Result<()> {
@@ -1748,6 +1888,7 @@ fn extract_7z(
                 return Ok(());
             }
             let Some(rel) = sanitize(&e.name)? else { return Ok(()) };
+            let order = file_order.get(&(e as *const _ as usize)).copied();
             let attributes = if e.has_windows_attributes { e.windows_attributes } else { 0 };
             let mode = links::mode_of(attributes.into());
             if attributes & REPARSE_POINT != 0 {
@@ -1755,9 +1896,9 @@ fn extract_7z(
             } else if cfg!(not(windows)) && links::is_link(attributes.into()) {
                 ex.link(&rel, &e.name, e.size, r)?;
             } else if e.is_directory {
-                ex.dir(&rel, &e.name, mode)?;
+                ex.dir(&rel, &e.name, order, mode)?;
             } else {
-                ex.file(&rel, &e.name, r, nt_mtime(e), mode)?;
+                ex.file(&rel, &e.name, r, nt_mtime(e), order, mode)?;
             }
             Ok(())
         };
@@ -1800,7 +1941,7 @@ fn extract_tar(
             let mode = e.header().mode().ok().filter(|_| cfg!(not(windows)));
             if t.is_dir() {
                 if let Some(rel) = sanitize(&name)? {
-                    ex.dir(&rel, &name, mode)?;
+                    ex.dir(&rel, &name, None, mode)?;
                 }
             } else if t.is_file() || t.is_contiguous() {
                 let Some(rel) = sanitize(&name)? else { continue };
@@ -1827,7 +1968,7 @@ fn extract_tar(
                     ex.emit(&name, false);
                     pw.submit(dest.join(ex.unlinked(&rel, false)?), data, mt, mode)?;
                 } else {
-                    ex.file(&rel, &name, &mut e, mt, mode)?;
+                    ex.file(&rel, &name, &mut e, mt, None, mode)?;
                 }
             } else if t.is_symlink() || t.is_hard_link() {
                 let Some(rel) = sanitize(&name)? else { continue };
@@ -1864,7 +2005,7 @@ fn extract_single(
     let mut s = open_stream(kind, archive, counter)?;
     let name = single_name(archive);
     let rel = sanitize(&name)?.context(crate::tr::tr("Geçersiz dosya adı"))?;
-    ex.file(&rel, &name, &mut s, meta.modified().ok(), None)?;
+    ex.file(&rel, &name, &mut s, meta.modified().ok(), None, None)?;
     ex.emit("", true);
     Ok(ex.stats)
 }
@@ -2586,7 +2727,7 @@ mod tests {
     }
 
     fn ent(path: &str, is_dir: bool) -> ArchiveEntry {
-        ArchiveEntry { path: path.into(), size: 1, packed: 0, is_dir, modified_ms: 0, encrypted: false }
+        ArchiveEntry { path: path.into(), size: 1, packed: 0, is_dir, modified_ms: 0, encrypted: false, is_link: false }
     }
 
     #[test]

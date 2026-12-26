@@ -94,6 +94,12 @@ struct Shared<'a> {
     links: Mutex<links::Links>,
     /// The folders of the archive that were not in `dest` before: only these get their permissions.
     new_dirs: std::collections::HashSet<PathBuf>,
+    /// Members left out by the collision choice made before extraction (issue 5103).
+    collision: crate::collision::CollisionFilter,
+    /// The archive's entry slice, so each sink call can recover the member's archive position.
+    /// `extract_parallel` hands `begin` references into this same slice from any worker thread.
+    entry_base: usize,
+    entry_len: usize,
 }
 
 /// A progress callback that has not come back for this long is holding the work: the card was paused (issue 5267).
@@ -244,6 +250,17 @@ impl rarchive::Sink for DiskSink<'_> {
             self.sh.stats.lock().unwrap().skipped += 1;
             return Ok(false);
         }
+        let order = {
+            let addr = e as *const rarchive::Entry as usize;
+            let stride = std::mem::size_of::<rarchive::Entry>();
+            addr.checked_sub(self.sh.entry_base)
+                .filter(|off| off % stride == 0)
+                .map(|off| off / stride)
+                .filter(|&i| i < self.sh.entry_len)
+        };
+        if !self.sh.collision.admits(&rel, e.is_dir, order) {
+            return Ok(false);
+        }
         let mode = links::mode_of(attributes);
         let at = {
             let mut relinked = self.sh.relinked.lock().unwrap_or_else(|p| p.into_inner());
@@ -265,8 +282,13 @@ impl rarchive::Sink for DiskSink<'_> {
             self.sh.stats.lock().unwrap().dirs += 1;
             return Ok(false);
         }
+        // A file that meets a folder at its name yields the bare name to the folder even if
+        // the folder has not been created yet (issue 5103, KeepBoth). Other files keep the old
+        // rule: the bare name when free, a number when something is already there.
+        let yields_name = self.sh.collision.file_yields_name(&rel);
+        let next_free = |p: &Path| if yields_name { super::numbered_path(p, true) } else { super::unique_path(p, true) };
         // the pool only makes new files: one that takes another's place is written below
-        if self.pool.is_some() && !over && e.size <= parwrite::SMALL {
+        if self.pool.is_some() && !over && !yields_name && e.size <= parwrite::SMALL {
             *self.sh.current.lock().unwrap() = name;
             self.small = Some(SmallFile { wanted, mtime: mtime(e), mode, data: Vec::with_capacity(e.size as usize) });
             return Ok(true);
@@ -277,13 +299,13 @@ impl rarchive::Sink for DiskSink<'_> {
         }
         // Never overwrite: pick a free name; create_new closes the race window (other
         // threads may be creating files in the same folder).
-        let mut target = super::unique_path(&wanted, true);
+        let mut target = next_free(&wanted);
         let file = loop {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
                 Ok(f) => break f,
                 // (every free name taken: the same one again would loop for ever, a private security report)
-                Err(x) if x.kind() == io::ErrorKind::AlreadyExists && super::unique_path(&wanted, true) != target => {
-                    target = super::unique_path(&wanted, true)
+                Err(x) if x.kind() == io::ErrorKind::AlreadyExists && next_free(&wanted) != target => {
+                    target = next_free(&wanted)
                 }
                 Err(x) => {
                     return Err(self.fail(anyhow::Error::new(x).context(crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string()))));
@@ -409,6 +431,9 @@ mod hold_tests {
             current: Default::default(),
             error: Default::default(),
             relinked: Default::default(),
+            collision: Default::default(),
+            entry_base: 0,
+            entry_len: 0,
             reporting: Default::default(),
             born: Instant::now() - Duration::from_secs(10),
             links: Default::default(),
@@ -468,6 +493,7 @@ pub(crate) fn extract(
     rar: bool,
     dest: &Path,
     only: &crate::Only,
+    collision: &crate::collision::CollisionFilter,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
@@ -523,6 +549,9 @@ pub(crate) fn extract(
         born: std::time::Instant::now(),
         links: Mutex::default(),
         new_dirs,
+        collision: collision.clone(),
+        entry_base: a.entries().as_ptr() as usize,
+        entry_len: a.entries().len(),
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
         let current = sh.current.lock().unwrap().clone();
@@ -581,4 +610,3 @@ pub(crate) fn extract(
     sh.links.into_inner().unwrap().make(dest, only, &sh.mark, &mut sh.relinked.into_inner().unwrap(), &mut stats)?;
     Ok(stats)
 }
-

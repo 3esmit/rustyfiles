@@ -3596,6 +3596,18 @@ pub const EN: &[(&str, &str)] = &[
     ("Güvensiz arşiv girdisi (yol geçişi): {name}", "Unsafe archive entry (path traversal): {name}"),
     ("Güvensiz arşiv girdisi (bağlantı): {name}", "Unsafe archive entry (link): {name}"),
     ("Güvensiz arşiv girdisi (geçersiz ad): {name}", "Unsafe archive entry (invalid name): {name}"),
+    ("Arşivde ad çakışması", "Name clash in the archive"),
+    ("İlkini tut", "Keep first"),
+    ("Sonunkini tut", "Keep last"),
+    (
+        "{list}\n\nİkisini de tut: ikisi de çıkarılır, biri adına \" (2)\" eklenir.\nİlkini tut: yalnız ilk girdi çıkarılır.\nSonunkini tut: yalnız son girdi çıkarılır.\nİptal için Esc.",
+        "{list}\n\nKeep both: both are extracted, one gets \" (2)\" added to its name.\nKeep first: only the first entry is extracted.\nKeep last: only the last entry is extracted.\nPress Esc to cancel.",
+    ),
+    ("Arşivdeki bağlantılar", "Links in the archive"),
+    (
+        "Windows bu arşivdeki sembolik bağlantıları yeniden oluşturamıyor; atlanan bağlantı: {n}.",
+        "Windows cannot recreate the symbolic links in this archive; links skipped: {n}.",
+    ),
     ("Desteklenmeyen arşiv türü: {path}", "Unsupported archive type: {path}"),
     ("Tar arşivinde çok fazla girdi var", "The tar archive has too many entries"),
     ("Sıkıştırılmış dosya okunamadı", "Could not read the compressed file"),
