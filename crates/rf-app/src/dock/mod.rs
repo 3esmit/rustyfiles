@@ -109,7 +109,7 @@ mod task_feed;
 mod tone;
 mod tray_overflow;
 pub(crate) mod tray_feed;
-mod tray_source;
+pub(crate) mod tray_source;
 mod tray_strip;
 mod tray_tip;
 // the weather's condition in words, and Settings' card for the weather from the PC's position
