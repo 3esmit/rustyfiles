@@ -3238,7 +3238,7 @@ impl FolderView {
         }
     }
 
-    /// The folder being returned to (Back, Up) gets its remembered place, and the folder one came out of (`reselect`) is brought to
+    /// The folder being returned to (Back, Up, Forward) gets its remembered place, and the folder one came out of (`reselect`) is brought to
     /// the middle when there is none. The place is kept also with "Select the previous folder when going up" off, when nothing is
     /// selected there (issue 668: back in a long folder, the list started at the top again).
     fn return_to_place(&mut self, to: &Location) {
@@ -3246,7 +3246,7 @@ impl FolderView {
         if self.view_mode == ViewMode::Columns {
             return;
         }
-        self.fold_again(to);
+        self.fold_back = to.path().and_then(|p| self.fold_memory.of(p).map(|(group, folded)| (p.to_path_buf(), group, folded)));
         let remembered = to.path().and_then(|p| self.scroll_memory.iter().rev().find(|(q, _)| q == p)).map(|(_, y)| *y);
         self.place_row = to.path().and_then(|p| self.row_memory.iter().rev().find(|(q, ..)| q == p)).map(|(_, name, at)| (name.clone(), *at));
         if self.reselect.is_some() {
@@ -3255,12 +3255,6 @@ impl FolderView {
             self.place_back = to.path().map(Path::to_path_buf).zip(remembered);
         }
         self.center_reselect = self.reselect.is_some() && remembered.is_none();
-    }
-
-    /// The groups that were folded in `to` are folded again once it is loaded. For Forward too, which returns to a folder left by
-    /// Back or Up (issue 5895: fold, Back, Forward, and every group was open again).
-    fn fold_again(&mut self, to: &Location) {
-        self.fold_back = to.path().and_then(|p| self.fold_memory.of(p).map(|(group, folded)| (p.to_path_buf(), group, folded)));
     }
 
     /// After going back: the folder one came out of is selected in the folder it is in and scrolled into view, as it is after
@@ -3286,8 +3280,9 @@ impl FolderView {
         if self.history.forward().is_some() {
             self.arm_nav_anim(Some(crate::nav_anim::NavTransition::RightToLeft));
             let to = self.location().clone();
-            self.fold_again(&to);
-            self.col_start.went_back_to(self.history.current().path());
+            // Forward returns to a folder just like Back does, so keep its folded groups and scroll place (issue 5895).
+            self.return_to_place(&to);
+            self.col_start.went_back_to(to.path());
             self.load(cx);
         }
     }
@@ -3301,13 +3296,11 @@ impl FolderView {
             self.arm_nav_anim(Some(if back { crate::nav_anim::NavTransition::LeftToRight } else { crate::nav_anim::NavTransition::RightToLeft }));
             if back {
                 self.select_where_i_came_from(&from, cx);
-                let to = self.location().clone();
-                self.return_to_place(&to);
-            } else {
-                let to = self.location().clone();
-                self.fold_again(&to);
             }
-            self.col_start.went_back_to(self.history.current().path());
+            // Forward jumps return to a folder just like Back jumps do, so keep its folded groups and scroll place (issue 5895).
+            let to = self.location().clone();
+            self.return_to_place(&to);
+            self.col_start.went_back_to(to.path());
             self.load(cx);
         }
     }
