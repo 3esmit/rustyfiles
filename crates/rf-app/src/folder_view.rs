@@ -2139,7 +2139,7 @@ pub struct FolderView {
     /// The sideways bar: its track's left edge and width (measured where it is drawn) and where in the thumb the pointer took it.
     hbar_track: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
     hbar_grab: std::rc::Rc<std::cell::Cell<f32>>,
-    /// At the start of a column drag: the Name column's width and the room left over at the right end.
+    /// At the start of a property column's drag: the Name column's width and the room left over at the right end.
     drag_room: (f32, f32),
     /// The columns dragged since the last save, one bit each: only these get a stored width (the others stay automatic).
     col_dragged: u16,
@@ -11126,8 +11126,6 @@ impl FolderView {
         } else {
             self.col_widths(cx)[ix]
         };
-        // (not rounded: a held Name column stands exactly where it was)
-        self.drag_room = (self.name_now(cx), self.spare_width(cx));
         self.col_drag = Some((ix, f32::from(ev.position.x), cur));
     }
 
@@ -11231,7 +11229,9 @@ impl FolderView {
                 // double click on an edge left the names at that width for good. (a Name column that takes the spare room is held for
                 // the drag alone, issue 5977)
                 if ix != NAME_COL && this.name_fixed(cx).is_none() {
-                    this.name_live = Some(this.drag_room.0);
+                    // (rounded, as it is saved; for the drag alone it stands exactly where it was)
+                    let name = this.name_now(cx);
+                    this.name_live = Some(if cx.global::<crate::settings::Settings>().name_column_fills { name } else { name.round() });
                 }
                 // The columns after Name scroll sideways (issues 342, 372): a column may grow past the pane's edge, and the Name column
                 // may take the pane up to a strip of the others. Nothing is hidden any more for being too wide.
