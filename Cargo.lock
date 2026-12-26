@@ -6638,6 +6638,7 @@ dependencies = [
  "velopack",
  "windows",
  "windows-registry",
+ "zeroize",
  "zstd",
 ]
 

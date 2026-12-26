@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rf_core::{Entry, EntryKind};
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::t;
 
@@ -97,7 +98,8 @@ pub fn winrar() -> Option<PathBuf> {
 
 // ---------- passwords (remembered for this session only, never written to disk) ----------
 
-static PASSWORDS: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
+// (`Zeroizing`: a removed password is overwritten, not only freed, issue 6264)
+static PASSWORDS: Mutex<Option<HashMap<PathBuf, Zeroizing<String>>>> = Mutex::new(None);
 /// Whether encrypted archive passwords stay in memory for the session (issue 3484).
 static REMEMBER_PASSWORDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -152,7 +154,7 @@ pub fn set_password(archive: &Path, pw: Option<String>) {
         let m = g.get_or_insert_with(HashMap::new);
         match pw {
             Some(p) => {
-                m.insert(kept, p);
+                m.insert(kept, Zeroizing::new(p));
             }
             None => {
                 m.remove(&kept);
@@ -165,10 +167,33 @@ pub fn set_password(archive: &Path, pw: Option<String>) {
     }
 }
 
-pub fn options(archive: &Path) -> rf_archive::Options {
+/// The options for one operation, with the archive's password. It overwrites its copy of the password when dropped: one only freed
+/// would outlive the wipe of the kept one (issue 6264).
+pub struct WipedOptions(rf_archive::Options);
+
+impl std::ops::Deref for WipedOptions {
+    type Target = rf_archive::Options;
+    fn deref(&self) -> &rf_archive::Options {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for WipedOptions {
+    fn deref_mut(&mut self) -> &mut rf_archive::Options {
+        &mut self.0
+    }
+}
+
+impl Drop for WipedOptions {
+    fn drop(&mut self) {
+        self.0.password.zeroize();
+    }
+}
+
+pub fn options(archive: &Path) -> WipedOptions {
     let kept = kept_by(archive);
-    let password = PASSWORDS.lock().unwrap().as_ref().and_then(|m| m.get(&kept).cloned());
-    rf_archive::Options { password, ..Default::default() }
+    let password = PASSWORDS.lock().unwrap().as_ref().and_then(|m| m.get(&kept).map(|p| p.to_string()));
+    WipedOptions(rf_archive::Options { password, ..Default::default() })
 }
 
 /// Prefix of a listing error that asks for the archive's password.

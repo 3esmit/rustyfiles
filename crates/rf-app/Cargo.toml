@@ -55,6 +55,8 @@ raw-window-handle.workspace = true
 chrono.workspace = true
 unicode-bidi = "0.3"
 unicode-segmentation = "1"
+# overwrites archive passwords when they are dropped (already in the tree through the archive crates, issue 6264)
+zeroize = "1.9.2"
 
 [target.'cfg(windows)'.dependencies]
 crossbeam-channel.workspace = true
