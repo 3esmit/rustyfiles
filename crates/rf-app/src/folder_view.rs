@@ -3227,7 +3227,7 @@ impl FolderView {
         if self.view_mode == ViewMode::Columns {
             return;
         }
-        self.fold_back = to.path().and_then(|p| self.fold_memory.of(p).map(|(group, folded)| (p.to_path_buf(), group, folded)));
+        self.fold_again(to);
         let remembered = to.path().and_then(|p| self.scroll_memory.iter().rev().find(|(q, _)| q == p)).map(|(_, y)| *y);
         self.place_row = to.path().and_then(|p| self.row_memory.iter().rev().find(|(q, ..)| q == p)).map(|(_, name, at)| (name.clone(), *at));
         if self.reselect.is_some() {
@@ -3236,6 +3236,12 @@ impl FolderView {
             self.place_back = to.path().map(Path::to_path_buf).zip(remembered);
         }
         self.center_reselect = self.reselect.is_some() && remembered.is_none();
+    }
+
+    /// The groups that were folded in `to` are folded again once it is loaded. For Forward too, which returns to a folder left by
+    /// Back or Up (issue 5895: fold, Back, Forward, and every group was open again).
+    fn fold_again(&mut self, to: &Location) {
+        self.fold_back = to.path().and_then(|p| self.fold_memory.of(p).map(|(group, folded)| (p.to_path_buf(), group, folded)));
     }
 
     /// After going back: the folder one came out of is selected in the folder it is in and scrolled into view, as it is after
@@ -3260,6 +3266,8 @@ impl FolderView {
         self.remember_scroll();
         if self.history.forward().is_some() {
             self.arm_nav_anim(Some(crate::nav_anim::NavTransition::RightToLeft));
+            let to = self.location().clone();
+            self.fold_again(&to);
             self.col_start.went_back_to(self.history.current().path());
             self.load(cx);
         }
@@ -3276,6 +3284,9 @@ impl FolderView {
                 self.select_where_i_came_from(&from, cx);
                 let to = self.location().clone();
                 self.return_to_place(&to);
+            } else {
+                let to = self.location().clone();
+                self.fold_again(&to);
             }
             self.col_start.went_back_to(self.history.current().path());
             self.load(cx);
