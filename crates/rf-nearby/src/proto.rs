@@ -6,7 +6,12 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL: u32 = 1;
 /// The largest frame accepted (an offer of a great many files is the biggest one).
-const MAX_FRAME: usize = 64 << 20;
+pub const MAX_FRAME: usize = 64 << 20;
+/// The largest first message taken from a device that is not trusted: an offer of tens of thousands of files fits. Unpacked it takes a
+/// few times its size, and anyone on the network can send several at once (reported privately).
+pub const MAX_STRANGER_HELLO: usize = 8 << 20;
+/// The longest device name kept from a peer, in characters.
+const MAX_NAME: usize = 128;
 /// How much of a frame is read (and set aside) at a time.
 const READ_STEP: usize = 64 << 10;
 
@@ -103,11 +108,21 @@ pub async fn write_frame<T: Serialize>(send: &mut quinn::SendStream, value: &T) 
     Ok(())
 }
 
+/// A device's name as a peer gave it, cut to a sane length (it is kept while a question waits for the user, and drawn).
+pub fn device_name(name: &str) -> String {
+    name.chars().take(MAX_NAME).collect()
+}
+
 pub async fn read_frame<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream) -> anyhow::Result<T> {
+    read_frame_within(recv, MAX_FRAME).await
+}
+
+/// [`read_frame`] with a limit of its own.
+pub async fn read_frame_within<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream, max: usize) -> anyhow::Result<T> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await?;
     let len = u32::from_be_bytes(len) as usize;
-    anyhow::ensure!(len <= MAX_FRAME, "a frame of {len} bytes is too large");
+    anyhow::ensure!(len <= max, "a frame of {len} bytes is too large");
     // The memory grows with what actually arrives, not with what the peer announced: a peer that announced 64 MiB and sent nothing
     // made the whole 64 MiB be set aside before any trust was checked (a private security report).
     let mut buf = Vec::with_capacity(len.min(READ_STEP));

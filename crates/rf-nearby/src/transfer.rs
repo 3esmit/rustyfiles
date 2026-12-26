@@ -267,14 +267,17 @@ pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming, before_hello
     let fp = crate::tls::peer_fingerprint(&conn).ok_or_else(|| anyhow!("no certificate"))?;
     let (mut ctl_send, mut ctl_recv) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await??;
     // the hello within a time too (a private security report: a peer that opened a stream and sent nothing kept the connection forever)
-    let hello: Hello = tokio::time::timeout(Duration::from_secs(30), proto::read_frame(&mut ctl_recv)).await??;
+    let max = if inner.trusts(&fp) { proto::MAX_FRAME } else { proto::MAX_STRANGER_HELLO };
+    let mut hello: Hello = tokio::time::timeout(Duration::from_secs(30), proto::read_frame_within(&mut ctl_recv, max)).await??;
+    hello.name = proto::device_name(&hello.name);
     // one of the few connections that may be waiting for their hello at once (`lib.rs`): this one is past it
     drop(before_hello);
     if hello.proto != proto::PROTOCOL || hello.id != crate::identity::id_of(&fp) {
         conn.close(1u32.into(), b"bad hello");
         bail!("a peer sent a hello that does not match its certificate");
     }
-    match hello.purpose.clone() {
+    // (taken out, not copied: an offer can be large)
+    match std::mem::replace(&mut hello.purpose, Purpose::Speed) {
         Purpose::Send { items } => {
             let tid = inner.next_id();
             inner.track(tid, conn.clone());
@@ -289,6 +292,13 @@ pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming, before_hello
         Purpose::Pair => pair(&inner, &conn, &mut ctl_send, &mut ctl_recv, &hello.id, &hello.name, &fp, false).await,
         Purpose::Speed => speed_serve(&inner, &conn, &mut ctl_send, &mut ctl_recv, &hello.id, &fp).await,
     }
+}
+
+/// The first part of every item's path, each once, in the offer's order. (With a set: looking through the list for every item took
+/// hours for an offer made for it, on one of the few threads everything here runs on; reported privately.)
+fn top_names(items: &[Item]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    items.iter().map(|i| i.path.split('/').next().unwrap_or_default()).filter(|top| seen.insert(*top)).map(String::from).collect()
 }
 
 /// An offer this side said no to (or the user did, or nobody answered): nothing to report as a failed transfer.
@@ -329,13 +339,7 @@ async fn receive(
         return Err(Declined.into());
     }
     // the destination: a trusted device's files go straight to the inbox when the app says so; everything else is asked
-    let mut names: Vec<String> = Vec::new();
-    for i in &items {
-        let top = i.path.split('/').next().unwrap_or_default().to_string();
-        if !names.contains(&top) {
-            names.push(top);
-        }
-    }
+    let names = top_names(&items);
     let dest = if trusted && inner.cfg.auto_accept_trusted {
         let offer = Offer {
             id: 0,
@@ -582,15 +586,16 @@ fn keep_attributes(target: &Path, item: &Item) {
     if let Some(ms) = item.mtime
         && let Ok(f) = std::fs::OpenOptions::new().write(true).open(target)
     {
-        let when = std::time::UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64);
-        if let Err(e) = f.set_modified(when) {
+        // (the sender's number: one past what a time can hold was a panic, which ends the program; reported privately)
+        let when = std::time::UNIX_EPOCH.checked_add(Duration::from_millis(ms.max(0) as u64));
+        if let Some(Err(e)) = when.map(|w| f.set_modified(w)) {
             log::info!("nearby: cannot set the time of {}: {e}", target.display());
         }
     }
     #[cfg(unix)]
     if let Some(mode) = item.mode {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode & 0o7777));
+        let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode & 0o777));
     }
 }
 
@@ -915,7 +920,7 @@ async fn pair(
     }
     let code = crate::tls::pairing_code(conn).ok_or_else(|| anyhow!("no pairing code"))?;
     let Some((ticket, rx)) = inner.ask_pairing(peer_id, outgoing) else {
-        log::info!("nearby: pairing with {peer_id} started both ways at once; the other one goes on");
+        log::info!("nearby: pairing with {peer_id} is not asked: it started both ways at once, or too many are waiting");
         conn.close(3u32.into(), b"pairing crossed");
         return Ok(());
     };

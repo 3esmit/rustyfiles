@@ -36,6 +36,9 @@ const LINK_MARGIN: f64 = 0.85;
 /// Offers waiting for the user at once, from all devices together (one each).
 const MAX_WAITING_OFFERS: usize = 4;
 
+/// Pairings other devices started that wait for the user at once (anyone on the network can ask; reported privately).
+const MAX_WAITING_PAIRINGS: usize = 4;
+
 /// What the app tells the crate once, at start.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -605,7 +608,7 @@ impl Inner {
 
     /// Waits for this side's user on a pairing with `peer` over a connection this side opened (`outgoing`) or the peer did. `None`
     /// when another pairing with the same device is waiting already and wins over this one (see [`crossing_winner`]); a waiting one
-    /// that loses gets no answer (its receiver ends) and steps back quietly.
+    /// that loses gets no answer (its receiver ends) and steps back quietly. `None` too for a peer's when enough of them wait already.
     pub(crate) fn ask_pairing(&self, peer: &str, outgoing: bool) -> Option<(u64, oneshot::Receiver<bool>)> {
         let mut map = self.pairings.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = map.get(peer)
@@ -616,6 +619,10 @@ impl Inner {
             if !new_wins {
                 return None;
             }
+        }
+        let others = map.iter().filter(|(p, w)| p.as_str() != peer && !w.outgoing && !w.tx.is_closed()).count();
+        if !outgoing && others >= MAX_WAITING_PAIRINGS {
+            return None;
         }
         let (tx, rx) = oneshot::channel();
         let ticket = self.next_id();
