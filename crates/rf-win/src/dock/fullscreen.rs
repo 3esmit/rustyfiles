@@ -86,7 +86,10 @@ pub struct Foreground {
 /// borderless topmost window on every monitor, seen on a user's PC where Print Screen closed the open panel), and the capture tools
 /// people bind to it in its place (issue 2819: PixPin's shortcut took the foreground while its overlay was up, and the dock went out
 /// of the picture with the area the user was picking).
-pub const CAPTURE_EXES: [&str; 9] = [
+///
+/// Click to Do (`ClickToDo.exe`, Copilot+ PCs) is the same kind of overlay: Windows lays it over every monitor for a moment at each
+/// press of the Windows key, and the docks of the other monitors blinked with it (issue 6110, found by the reporter).
+pub const CAPTURE_EXES: [&str; 10] = [
     "SnippingTool.exe",
     "ScreenClippingHost.exe",
     "ScreenSketch.exe",
@@ -96,6 +99,7 @@ pub const CAPTURE_EXES: [&str; 9] = [
     "Lightshot.exe",
     "flameshot.exe",
     "PixPin.exe",
+    "ClickToDo.exe",
 ];
 
 /// Whether `path` (a program's path or file name) is one of [`CAPTURE_EXES`].
@@ -719,6 +723,8 @@ mod tests {
         assert!(is_capture_exe("sharex.exe"));
         // (issue 2819: PixPin's screenshot shortcut)
         assert!(is_capture_exe(r"C:\Program Files\PixPin\PixPin.exe"));
+        // (issue 6110: Windows' Click to Do overlay at the Windows key)
+        assert!(is_capture_exe("ClickToDo.exe"));
         assert!(!is_capture_window(0));
     }
 
