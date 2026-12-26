@@ -118,9 +118,26 @@ pub fn clear_passwords() {
     }
 }
 
+/// The path a password is kept by: the archive's own, and for the copy of an archive inside another archive its place in the outer one
+/// (`A.zip\B.zip`, issue 2973), whichever level it is on. The copy's own path changes whenever it is taken out again, and the password
+/// kept by it was lost then (issue 6211).
+fn kept_by(archive: &Path) -> PathBuf {
+    let mut path = archive.to_path_buf();
+    let mut inside = PathBuf::new();
+    let copies = NESTED_COPIES.lock().unwrap();
+    // (a copy is always newer than the archive it came out of, so this ends; the limit is for a map that says otherwise)
+    for _ in 0..32 {
+        let Some(((outer, _, inner), _)) = copies.as_ref().and_then(|m| m.iter().find(|(_, real)| **real == path)) else { break };
+        inside = if inside.as_os_str().is_empty() { inner.clone() } else { inner.join(&inside) };
+        path = outer.clone();
+    }
+    if inside.as_os_str().is_empty() { path } else { path.join(inside) }
+}
+
 /// Drops the password for `archive` once an operation has read it when session retention is off (issue 3484).
 pub fn forget_if_not_remembered(archive: &Path) {
     if !remember_passwords() {
+        let archive = &kept_by(archive);
         if let Some(m) = PASSWORDS.lock().unwrap().as_mut() {
             m.remove(archive);
         }
@@ -129,14 +146,15 @@ pub fn forget_if_not_remembered(archive: &Path) {
 
 pub fn set_password(archive: &Path, pw: Option<String>) {
     {
+        let kept = kept_by(archive);
         let mut g = PASSWORDS.lock().unwrap();
         let m = g.get_or_insert_with(HashMap::new);
         match pw {
             Some(p) => {
-                m.insert(archive.to_path_buf(), p);
+                m.insert(kept, p);
             }
             None => {
-                m.remove(archive);
+                m.remove(&kept);
             }
         }
     }
@@ -147,15 +165,8 @@ pub fn set_password(archive: &Path, pw: Option<String>) {
 }
 
 pub fn options(archive: &Path) -> rf_archive::Options {
-    let direct = PASSWORDS.lock().unwrap().as_ref().and_then(|m| m.get(archive).cloned());
-    // the copy of an archive inside another archive (issue 2973) also answers to the password
-    // remembered for its place inside the outer archive: the extract menu asks by that place
-    let password = direct.or_else(|| {
-        let member = NESTED_COPIES.lock().unwrap().as_ref().and_then(|m| {
-            m.iter().find(|(_, real)| real.as_path() == archive).map(|((outer, _, inner), _)| outer.join(inner))
-        })?;
-        PASSWORDS.lock().unwrap().as_ref().and_then(|m| m.get(&member).cloned())
-    });
+    let kept = kept_by(archive);
+    let password = PASSWORDS.lock().unwrap().as_ref().and_then(|m| m.get(&kept).cloned());
     rf_archive::Options { password, ..Default::default() }
 }
 
@@ -1729,8 +1740,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// The tests that keep passwords: one of them switches keeping off, which drops the others'.
+    static PASSWORD_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Issue 6211: the password of an archive inside an archive was kept by the path of its copy in TEMP. The copy goes when TEMP is
+    /// over its limit (a big Ctrl+C out of the archive is enough), the next one has another path, and the password was gone.
+    #[test]
+    fn a_nested_archives_password_outlives_its_copy() {
+        let _one = PASSWORD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        set_remember_passwords(true);
+        let base = std::env::temp_dir().join(format!("rf-av-nested-pw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let pack = |file: &Path, to: &Path| rf_archive::compress(&[file.to_path_buf()], to, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
+        let (c, b, a) = (base.join("Cpw.zip"), base.join("Bpw.zip"), base.join("Apw.zip"));
+        std::fs::write(base.join("x.txt"), b"x").unwrap();
+        pack(&base.join("x.txt"), &c);
+        pack(&c, &b);
+        pack(&b, &a);
+        let copy = |place: &str| resolved(a.clone(), PathBuf::from(place)).0;
+        for place in ["Bpw.zip", "Bpw.zip/Cpw.zip"] {
+            let first = copy(place);
+            set_password(&first, Some("pw".into()));
+            assert_eq!(options(&first).password.as_deref(), Some("pw"));
+            // TEMP is cleaned: every copy on the way goes
+            for gone in [copy("Bpw.zip"), first.clone()] {
+                std::fs::remove_dir_all(gone.parent().unwrap()).unwrap_or_default();
+            }
+            let second = copy(place);
+            assert_ne!(first, second);
+            assert_eq!(options(&second).password.as_deref(), Some("pw"), "{place}");
+            // and by its place, as the extract menu asks
+            assert_eq!(options(&a.join(place.replace('/', "\\"))).password.as_deref(), Some("pw"), "{place}");
+            set_password(&second, None);
+            assert_eq!(options(&second).password, None, "a wrong password is forgotten");
+            let _ = std::fs::remove_dir_all(second.parent().unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn disabling_password_retention_clears_and_forgets_passwords() {
+        let _one = PASSWORD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let p = PathBuf::from("secret_test_3484.zip");
         set_remember_passwords(true);
         set_password(&p, Some("hunter2".into()));
