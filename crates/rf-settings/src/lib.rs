@@ -628,7 +628,7 @@ pub enum DeletePref {
 pub enum ClickPref {
     #[default]
     Never,
-    /// Only the folder tiles on Home open on one click; folder views keep the double click (issue 3544).
+    /// Only the items on Home open on one click, its recent files too; folder views keep the double click (issue 3544).
     Home,
     Folders,
     Always,

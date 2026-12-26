@@ -2066,6 +2066,12 @@ fn home_tile_opens_on_single_click(pref: crate::settings::ClickPref) -> bool {
     !matches!(pref, crate::settings::ClickPref::Never)
 }
 
+/// Whether a recent item on Home opens on one click: at Home only every one does, files too, as the tiles above them (the hand is
+/// over them all, issue 3544); the other choices are the list's own.
+fn home_recent_opens_on_single_click(pref: crate::settings::ClickPref, is_dir: bool) -> bool {
+    pref == crate::settings::ClickPref::Home || hand_cursor(pref, is_dir)
+}
+
 /// Where a folder's list stood ([`FolderView::kept_place`]): the pixels, and in Details the row that stood there.
 #[derive(Clone)]
 pub(crate) struct KeptPlace {
@@ -13668,11 +13674,7 @@ impl FolderView {
                         }
                         // as a row of the list (issue 440): a click selects, a double click opens, unless "Open items with a
                         // single click" says otherwise; the Open dialog keeps its own rules below
-                        let single = match cx.global::<crate::settings::Settings>().single_click {
-                            crate::settings::ClickPref::Never | crate::settings::ClickPref::Home => false,
-                            crate::settings::ClickPref::Folders => is_dir,
-                            crate::settings::ClickPref::Always => true,
-                        };
+                        let single = home_recent_opens_on_single_click(cx.global::<crate::settings::Settings>().single_click, is_dir);
                         if !this.picking && !single && ev.click_count() < 2 {
                             this.home_selected = Some(target.clone());
                             this.home_tile = None;
@@ -13690,7 +13692,8 @@ impl FolderView {
                                 this.set_reselect(name.to_string_lossy().into_owned());
                                 this.navigate(Location::Path(dir.to_path_buf()), cx);
                             }
-                        } else {
+                        } else if !(single && is_second_click(ev.click_count())) {
+                            // (the first click has opened it already: a double click out of habit must not open it twice, as in the list)
                             open_in_background(target.clone(), cx);
                         }
                     })),
@@ -16650,7 +16653,7 @@ mod rename_column_tests {
 
 #[cfg(test)]
 mod filter_enter_tests {
-    use super::{FilterEnter, filter_enter_target, hand_cursor, home_tile_opens_on_single_click};
+    use super::{FilterEnter, filter_enter_target, hand_cursor, home_recent_opens_on_single_click, home_tile_opens_on_single_click};
     use crate::settings::ClickPref;
     use std::collections::HashSet;
 
@@ -16718,6 +16721,17 @@ mod filter_enter_tests {
         assert!(home_tile_opens_on_single_click(ClickPref::Folders));
         assert!(home_tile_opens_on_single_click(ClickPref::Always));
         assert!(!home_tile_opens_on_single_click(ClickPref::Never));
+    }
+
+    #[test]
+    fn home_only_opens_recent_files_and_folders_with_one_click() {
+        for is_dir in [true, false] {
+            assert!(home_recent_opens_on_single_click(ClickPref::Home, is_dir));
+            // the other choices treat a recent item as the list does
+            for pref in [ClickPref::Never, ClickPref::Folders, ClickPref::Always] {
+                assert_eq!(home_recent_opens_on_single_click(pref, is_dir), hand_cursor(pref, is_dir));
+            }
+        }
     }
 
     #[test]
