@@ -2,8 +2,8 @@
 //! window without either pays only for the surface and keyboard navigation.
 
 use gpui::{
-    AnyView, AnyWindowHandle, App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
-    KeyBinding, KeyContext, Keystroke, ParentElement, Render, Styled, Window, WindowOptions, div,
+    AnyView, AnyWindowHandle, App, AppContext, Bounds, Context, Div, Entity, InteractiveElement, IntoElement,
+    KeyBinding, KeyContext, Keystroke, ParentElement, Pixels, Point, Render, Styled, Window, WindowOptions, div,
 };
 use crate::Theme;
 
@@ -53,6 +53,18 @@ pub fn open<V: Render>(
         cx.new(|_| Root(view.into()))
     })?;
     Ok((handle.into(), content.expect("a successfully opened window has content")))
+}
+
+/// Where the content of `window` stands, in the window's coordinates (those of the pointer). With a frame of our own on Linux
+/// that is less than `viewport_size`, which counts the shadow around the window too.
+pub fn content_bounds(window: &Window) -> Bounds<Pixels> {
+    let whole = Bounds::new(Point::default(), window.viewport_size());
+    // (only a window of `open` has the frame, and only the frame sets the inset)
+    #[cfg(any(target_os = "linux", test))]
+    if let gpui::Decorations::Client { tiling } = window.window_decorations() && window.client_inset().is_some() {
+        return frame::content(whole, tiling);
+    }
+    whole
 }
 
 fn surface(theme: &Theme) -> Div {

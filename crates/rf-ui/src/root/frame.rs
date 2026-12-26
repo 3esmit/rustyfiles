@@ -11,6 +11,15 @@ fn margins(tiled: Tiling, width: Pixels) -> Edges<Pixels> {
     Edges { top: side(tiled.top), bottom: side(tiled.bottom), left: side(tiled.left), right: side(tiled.right) }
 }
 
+// The room inside the shadow and the border, in the surface's coordinates.
+pub(super) fn content(surface: Bounds<Pixels>, tiled: Tiling) -> Bounds<Pixels> {
+    let (gap, line) = (margins(tiled, INSET), margins(tiled, BORDER));
+    Bounds::from_corners(
+        point(surface.left() + gap.left + line.left, surface.top() + gap.top + line.top),
+        point(surface.right() - gap.right - line.right, surface.bottom() - gap.bottom - line.bottom),
+    )
+}
+
 // A line for each free side and a point for each free corner. Expand them
 // equally in both directions so the cursor and the click use the same band.
 fn handles(bounds: Bounds<Pixels>, tiled: Tiling) -> [Option<(ResizeEdge, Bounds<Pixels>)>; 8] {
@@ -120,6 +129,15 @@ mod tests {
         assert_eq!(hit(298., 100.), Some(ResizeEdge::Right));
         assert_eq!(hit(300., 10.), None);
         assert!(handles(rect, Tiling::tiled()).into_iter().all(|zone| zone.is_none()));
+    }
+
+    #[test]
+    fn the_content_ends_inside_the_shadow_and_the_border() {
+        let surface = Bounds::new(point(px(0.), px(0.)), size(px(300.), px(200.)));
+        assert_eq!(content(surface, Tiling::default()), surface.inset(INSET + BORDER));
+        assert_eq!(content(surface, Tiling::tiled()), surface);
+        let left = content(surface, Tiling { left: true, ..Default::default() });
+        assert_eq!((left.left(), left.right()), (px(0.), px(300.) - INSET - BORDER));
     }
 
     #[test]
