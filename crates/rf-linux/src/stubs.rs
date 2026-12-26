@@ -321,6 +321,8 @@ pub mod default_fm {
             .map_err(|e| anyhow::anyhow!("xdg-mime (xdg-utils) could not be started: {e}"))?
             .success();
         anyhow::ensure!(ok, "xdg-mime could not set the default file manager");
+        let _ = crate::dbus::filemanager1::install_service(launch);
+        crate::dbus::filemanager1::sync_registration(true);
         Ok(())
     }
 
@@ -344,6 +346,8 @@ pub mod default_fm {
     }
 
     pub fn disable(_classes: &str) -> anyhow::Result<()> {
+        crate::dbus::filemanager1::remove_service();
+        crate::dbus::filemanager1::sync_registration(false);
         let Some(path) = dirs::config_dir().map(|d| d.join("mimeapps.list")) else { return Ok(()) };
         let Ok(text) = std::fs::read_to_string(&path) else { return Ok(()) };
         let new = without_us(&text);

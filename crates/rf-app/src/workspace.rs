@@ -1660,6 +1660,10 @@ pub const SELECT_HERE_PREFIX: &str = "\u{1}select-here:";
 /// even with "open folders from other programs in a new window" on, which is about other programs (HyperDownload issue 1).
 pub const SELECT_TAB_PREFIX: &str = "\u{1}select-tab:";
 
+/// Paths whose Properties window was asked for over `org.freedesktop.FileManager1.ShowItemProperties` (#5412).
+#[cfg(target_os = "linux")]
+pub const PROPERTIES_PREFIX: &str = "\u{1}properties:";
+
 /// A second launch on a shell folder (a phone, Network…) reaches the running window as this
 /// prefix plus the folder's parsing name (and, in a saved session, a tab and its name).
 pub const SHELL_PREFIX: &str = "rustyfiles-shell:";
@@ -2580,6 +2584,18 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
             return route_ipc_step(format!("{SELECT_PREFIX}{file}"), cx);
         }
         return RouteStep::Done(true);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(rest) = msg.strip_prefix(PROPERTIES_PREFIX) {
+        let paths: Vec<PathBuf> = rest.split('\0').filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+        if !paths.is_empty() {
+            let images = cx
+                .try_global::<OpenWorkspaces>()
+                .and_then(|g| g.0.iter().rev().find_map(|(_, ws)| ws.upgrade().map(|w| w.read(cx).images.clone())))
+                .unwrap_or_else(|| crate::look::LookManager::images(cx));
+            crate::properties_view::open(paths, images, cx);
+        }
+        return true;
     }
     if msg.trim() == rf_win::jumplist::NEW_WINDOW_ARG {
         let start = untargeted_launch_tab(cx.global::<crate::settings::Settings>());

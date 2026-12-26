@@ -9,6 +9,7 @@
 mod ops;
 pub mod collate;
 pub mod convert_documents;
+pub mod dbus;
 mod devices;
 pub mod ffmpeg_video;
 mod inotify;
@@ -33,6 +34,7 @@ mod thumbnails;
 
 pub use platform::*;
 pub use stubs::*;
+pub use dbus::filemanager1;
 
 pub use platform::drives::{Drive, DriveKind, list_drives};
 pub use platform::known::{KnownFolder, known_folders};

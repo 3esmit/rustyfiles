@@ -95,6 +95,14 @@ fn open_window_for(key: &[String], locked: Lock, cx: &mut App) -> Option<AnyWind
     found
 }
 
+/// Whether any Properties window is open (e.g. opened via `org.freedesktop.FileManager1.ShowItemProperties`
+/// in a `--no-window` D-Bus-activated process, #5412).
+#[cfg(target_os = "linux")]
+pub(crate) fn window_open(cx: &App) -> bool {
+    let open = cx.windows();
+    OPEN.with(|o| o.borrow().iter().any(|(_, _, h)| open.iter().any(|w| w.window_id() == h.window_id())))
+}
+
 /// Opens a Properties window for `paths`, on the display of the window in front. One window per item (or per set of items): asked
 /// again for what a window already shows, that window comes to the front instead of a second one opening over it (issue 337:
 /// every click on Properties opened another window, and the earlier ones lay behind the main window).
