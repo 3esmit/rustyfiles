@@ -145,8 +145,8 @@ struct Searched {
 }
 
 /// The pane's width under which the list of pages is a strip of icons, and the widths of the list in its two forms.
-const NAV_STRIP_BELOW: f32 = 640.0;
-const NAV_W: f32 = 232.0;
+const NAV_STRIP_BELOW: f32 = 656.0;
+const NAV_W: f32 = 248.0;
 const NAV_STRIP_W: f32 = 60.0;
 
 /// Where the search box is drawn: (at the top of the list of pages, in the page). It stands at the top of the list on every page,
@@ -156,7 +156,7 @@ fn search_box_places(strip: bool, sub: Option<Sub>) -> (bool, bool) {
     (!strip, strip && sub == Some(Sub::Overview))
 }
 
-/// Whether the list of pages is drawn as a strip of icons: the pane is narrow, and the full list (232 px) would leave the settings
+/// Whether the list of pages is drawn as a strip of icons: the pane is narrow, and the full list (248 px) would leave the settings
 /// themselves a column too thin to read (the user's pictures: the app's sidebar and this list took 464 px of a 736 px window, and the
 /// settings had 200). A pane that has not been measured yet gets the full list.
 pub(crate) fn nav_is_strip(pane_w: f32) -> bool {
@@ -2005,6 +2005,9 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                                 div()
                                     .id(("set-nav-fold", i))
                                     .flex_shrink_0()
+                                    // (nearer to the name and to the edge than the row's own spacing: "rustyfiles and Windows" was cut)
+                                    .ml(px(-8.))
+                                    .mr(px(-6.))
                                     .size(px(22.))
                                     .flex()
                                     .items_center()
