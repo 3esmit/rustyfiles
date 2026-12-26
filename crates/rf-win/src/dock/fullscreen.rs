@@ -587,6 +587,57 @@ pub fn exclusive_d3d() -> bool {
     unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
 }
 
+/// Windows Z-order band (`GetWindowBand`) for ordinary desktop windows.
+pub const ZBID_DESKTOP: u32 = 1;
+/// Z-order band for an inactive full-screen Store (UWP) app.
+pub const ZBID_IMMERSIVE_INACTIVEMOBODY: u32 = 8;
+/// Z-order band for an active full-screen Store (UWP) app.
+pub const ZBID_IMMERSIVE_ACTIVEMOBODY: u32 = 10;
+
+/// Whether a Z-order band belongs to a full-screen Microsoft Store (UWP) app.
+/// Windows moves full-screen Store apps out of `ZBID_DESKTOP` into these bands, where `EnumWindows`
+/// from a desktop process omits them and a desktop-band `HWND_TOPMOST` window cannot paint over them.
+pub const fn is_immersive_app_band(band: u32) -> bool {
+    matches!(band, ZBID_IMMERSIVE_INACTIVEMOBODY | ZBID_IMMERSIVE_ACTIVEMOBODY)
+}
+
+type GetWindowBandFn = unsafe extern "system" fn(windows::Win32::Foundation::HWND, *mut u32) -> windows::core::BOOL;
+
+/// `GetWindowBand` of user32, found by name once: exported since Windows 8, not in the import library.
+fn get_window_band_fn() -> Option<GetWindowBandFn> {
+    static CALL: std::sync::OnceLock<Option<GetWindowBandFn>> = std::sync::OnceLock::new();
+    *CALL.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows::core::{s, w};
+        // SAFETY: user32 is loaded in every process with a window; GetWindowBand takes (HWND, *mut u32) -> BOOL.
+        unsafe {
+            let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+            let p = GetProcAddress(user32, s!("GetWindowBand"))?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, GetWindowBandFn>(p))
+        }
+    })
+}
+
+/// The window's Z-order band (`ZBID_*`), or `None` when `GetWindowBand` is unavailable or fails.
+pub fn window_band(h: windows::Win32::Foundation::HWND) -> Option<u32> {
+    let f = get_window_band_fn()?;
+    let mut band = 0u32;
+    // SAFETY: `h` is queried read-only and `band` is a valid out-pointer.
+    unsafe { f(h, &mut band) }.as_bool().then_some(band)
+}
+
+/// Whether the foreground window is a full-screen Store (UWP) app in an immersive Z-order band.
+/// A `ZBID_DESKTOP` overlay (even `HWND_TOPMOST`) cannot render above it, so the Alt+Tab hook stands
+/// down and lets Windows' own `ZBID_SYSTEM_TOOLS` switcher take over.
+pub fn foreground_is_immersive_fullscreen() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return false;
+    }
+    window_band(fg).is_some_and(is_immersive_app_band)
+}
+
 /// Whether a full-screen application is in front on the primary monitor right now. Cheap (a few window calls): fine to call every
 /// half second or on every foreground change.
 pub fn on_primary() -> bool {
@@ -742,6 +793,15 @@ mod tests {
         assert!(!is_fullscreen(Some(&fg(Rect::new(1920, 0, 3840, 1080))), MON));
         // a degenerate monitor never makes everything full screen
         assert!(!is_fullscreen(Some(&fg(MON)), Rect::new(0, 0, 0, 0)));
+    }
+
+    #[test]
+    fn immersive_app_bands_are_recognized() {
+        assert!(is_immersive_app_band(ZBID_IMMERSIVE_INACTIVEMOBODY));
+        assert!(is_immersive_app_band(ZBID_IMMERSIVE_ACTIVEMOBODY));
+        assert!(!is_immersive_app_band(ZBID_DESKTOP));
+        assert!(!is_immersive_app_band(3));
+        assert!(!is_immersive_app_band(16));
     }
 
     #[test]

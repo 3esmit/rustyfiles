@@ -14,11 +14,11 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_PARENT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetDesktopWindow, GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_ALPHA, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowExW, GA_PARENT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetDesktopWindow, GetLayeredWindowAttributes, GetWindow,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_ALPHA, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, PWSTR, w};
 
 /// One taskbar button's window.
 #[derive(Clone, Debug)]
@@ -130,9 +130,33 @@ pub fn is_helper(title: &str, width: i32, height: i32, minimized: bool, seen_rea
     !minimized && (crate::switcher::rules::is_speck(width, height) && !seen_real || title.is_empty() && (width <= 0 || height <= 0))
 }
 
-pub(crate) fn cloaked(h: HWND) -> bool {
+fn cloak_bits(h: HWND) -> u32 {
     let mut v: u32 = 0;
-    unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4) }.is_ok() && v != 0
+    if unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4) }.is_ok() { v } else { 0 }
+}
+
+pub(crate) fn cloaked(h: HWND) -> bool {
+    cloak_bits(h) != 0
+}
+
+fn class_of(h: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// Whether a shell-cloaked window is an unfocused full-screen Microsoft Store (UWP) app rather than a hidden shell frame
+/// or a leftover closed frame. When a Store app is full screen and loses focus, Windows parks its `ApplicationFrameWindow`
+/// in an immersive band (`ZBID_IMMERSIVE_INACTIVEMOBODY` / `ZBID_IMMERSIVE_ACTIVEMOBODY`) with `DWM_CLOAKED_SHELL` and
+/// `WS_EX_TOPMOST`, while Explorer's hidden shell frames sit in bands 1 or 3 without a title (or with `WS_EX_NOACTIVATE`).
+pub fn is_immersive_uwp_cloak_ok(class: &str, band: Option<u32>, ex_style: u32, title: &str, minimized: bool, cloak: u32) -> bool {
+    cloak == crate::switcher::rules::CLOAKED_SHELL
+        && !minimized
+        && class.eq_ignore_ascii_case("ApplicationFrameWindow")
+        && band.is_some_and(crate::dock::fullscreen::is_immersive_app_band)
+        && ex_style & WS_EX_TOPMOST.0 != 0
+        && ex_style & (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) == 0
+        && !title.trim().is_empty()
 }
 
 /// Whether the window is top-level: its parent chain ends at the desktop. A program that embeds a browser view into its own window
@@ -205,6 +229,11 @@ fn identity_of(h: HWND) -> (Option<String>, Option<Relaunch>) {
     }
 }
 
+/// The window's `System.AppUserModel.ID` from its property store, when set.
+pub(crate) fn window_app_id(h: isize) -> Option<String> {
+    (h != 0).then(|| identity_of(HWND(h as *mut _)).0).flatten()
+}
+
 fn task_of(h: HWND) -> Option<Task> {
     unsafe {
         if !IsWindowVisible(h).as_bool() || !top_level(h) {
@@ -212,15 +241,25 @@ fn task_of(h: HWND) -> Option<Task> {
         }
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
         let has_owner = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
-        if !style_is_task(has_owner, ex) || cloaked(h) || fully_see_through(h, ex) {
+        if !style_is_task(has_owner, ex) || fully_see_through(h, ex) {
             return None;
+        }
+        let cloak = cloak_bits(h);
+        let title = title(h);
+        let minimized = IsIconic(h).as_bool();
+        if cloak != 0 {
+            let class = class_of(h);
+            let band = crate::dock::fullscreen::window_band(h);
+            if !is_immersive_uwp_cloak_ok(&class, band, ex, &title, minimized, cloak)
+                || !crate::switcher::source::is_on_current_virtual_desktop(h.0 as isize)
+            {
+                return None;
+            }
         }
         let mut r = RECT::default();
         let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut r);
         let mut pid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut pid));
-        let title = title(h);
-        let minimized = IsIconic(h).as_bool();
         let seen_real = crate::switcher::rules::seen_at_real_size(h.0 as isize, r.right - r.left, r.bottom - r.top);
         if is_helper(&title, r.right - r.left, r.bottom - r.top, minimized, seen_real) {
             return None;
@@ -304,6 +343,22 @@ pub fn tasks() -> Vec<Task> {
     let mut out: Vec<Task> = Vec::new();
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut Vec<Task> as isize));
+    }
+    // Full-screen Microsoft Store (UWP) apps live in higher Z-order bands (`ZBID_IMMERSIVE_*`), which `EnumWindows`
+    // omits for a desktop-band process. `FindWindowExW` still sees their `ApplicationFrameWindow` frames.
+    let mut cur: Option<HWND> = None;
+    for _ in 0..4096 {
+        let Ok(next) = (unsafe { FindWindowExW(None, cur, w!("ApplicationFrameWindow"), None) }) else { break };
+        if next.0.is_null() {
+            break;
+        }
+        let raw = next.0 as isize;
+        if !out.iter().any(|t| t.hwnd == raw) {
+            if let Some(t) = task_of(next) {
+                out.push(t);
+            }
+        }
+        cur = Some(next);
     }
     // The windows seen before, and the one in front, that the enumeration did not give: still tasks while they pass the same rules.
     // WHY (issue 60): a game behind Easy Anti-Cheat showed in the dock only while it had the focus, and left it about a minute after;
@@ -645,6 +700,24 @@ mod helper_tests {
         assert!(!is_helper("Game", 2, 2, true, false), "a minimized window's size is not its own");
         // issue 4520: League of Legends shrinks its full-screen window to 1 x 1 when it loses focus, without minimizing
         assert!(!is_helper("League of Legends (TM) Client", 1, 1, false, true), "a real window that shrank stays a task");
+    }
+
+    #[test]
+    fn unfocused_fullscreen_store_app_cloak_is_accepted_and_hidden_shell_frames_are_not() {
+        use crate::dock::fullscreen::{ZBID_DESKTOP, ZBID_IMMERSIVE_ACTIVEMOBODY, ZBID_IMMERSIVE_INACTIVEMOBODY};
+        use crate::switcher::rules::{CLOAKED_APP, CLOAKED_SHELL};
+        let topmost = super::WS_EX_TOPMOST.0;
+        let noact = super::WS_EX_NOACTIVATE.0;
+        // Unfocused full-screen Store app: Band=8, DWM_CLOAKED_SHELL, WS_EX_TOPMOST, titled
+        assert!(super::is_immersive_uwp_cloak_ok("ApplicationFrameWindow", Some(ZBID_IMMERSIVE_INACTIVEMOBODY), topmost, "Store App", false, CLOAKED_SHELL));
+        assert!(super::is_immersive_uwp_cloak_ok("ApplicationFrameWindow", Some(ZBID_IMMERSIVE_ACTIVEMOBODY), topmost, "Store App", false, CLOAKED_SHELL));
+        // Explorer's hidden Band=1 / Band=3 frames and leftover closed Band=1 frames must stay rejected
+        assert!(!super::is_immersive_uwp_cloak_ok("ApplicationFrameWindow", Some(ZBID_DESKTOP), topmost, "Leftover", false, CLOAKED_SHELL));
+        assert!(!super::is_immersive_uwp_cloak_ok("ApplicationFrameWindow", Some(3), topmost | noact, "", false, CLOAKED_SHELL));
+        assert!(!super::is_immersive_uwp_cloak_ok("ApplicationFrameWindow", Some(ZBID_IMMERSIVE_INACTIVEMOBODY), topmost, "  ", false, CLOAKED_SHELL));
+        assert!(!super::is_immersive_uwp_cloak_ok("ApplicationFrameWindow", Some(ZBID_IMMERSIVE_INACTIVEMOBODY), topmost | noact, "Store App", false, CLOAKED_SHELL));
+        assert!(!super::is_immersive_uwp_cloak_ok("ApplicationFrameWindow", Some(ZBID_IMMERSIVE_INACTIVEMOBODY), topmost, "Store App", false, CLOAKED_APP));
+        assert!(!super::is_immersive_uwp_cloak_ok("Notepad", Some(ZBID_IMMERSIVE_INACTIVEMOBODY), topmost, "Notes", false, CLOAKED_SHELL));
     }
 }
 
