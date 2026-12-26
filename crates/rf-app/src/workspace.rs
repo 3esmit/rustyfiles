@@ -11135,7 +11135,8 @@ impl Workspace {
                 );
             }
         }
-        let pins_apart = self.shows_tree(rail) && !explorer_look;
+        // (in the sidebar that comes out of the rail they scroll with the list, as on the rail: no icon moves, issue 5330)
+        let pins_apart = self.shows_tree(rail) && !explorer_look && !rail_peek;
         // (not on the rail: there every section after the pins starts with a line of its own, its heading, and this one made two
         // lines between the pins and the drives; Discord thread 1583420830069690378, the Open / Save dialog's sidebar)
         if explorer_look && !pins_apart && !rail_layout {
@@ -14108,6 +14109,7 @@ impl Render for Workspace {
                 self.side_tree.sync_peek_from_rail();
             } else {
                 self.side_tree.sync_rail_from_peek();
+                self.tree_leaves_with_peek(window, cx);
             }
             self.rail_peek_serial += 1;
             self.rail_peek_closing = !peek_wanted && crate::settings::animations();
