@@ -780,6 +780,12 @@ fn picture_only_shell(path: &Path, size: u32) -> Option<Bgra> {
     r
 }
 
+/// How many bytes a 32-bit picture takes; `None` for one past 1 GB. A thumbnail handler can hand over any size, and in 32 bits the
+/// product wrapped to a small buffer that Windows then wrote past (reported privately).
+pub(crate) fn bgra_bytes(w: u32, h: u32) -> Option<usize> {
+    (w as usize).checked_mul(h as usize)?.checked_mul(4).filter(|n| *n <= 1 << 30)
+}
+
 fn hbitmap_to_bgra(hbmp: HBITMAP, icon_or_folder: bool) -> anyhow::Result<Bgra> {
     unsafe {
         let mut ds = DIBSECTION::default();
@@ -792,7 +798,7 @@ fn hbitmap_to_bgra(hbmp: HBITMAP, icon_or_folder: bool) -> anyhow::Result<Bgra> 
         // Let GDI hand the rows over top-down: the DIB's own row order can't be trusted (for
         // EXIF-rotated photos the shell returns a top-down section that GetObject reports as
         // bottom-up, which turned those thumbnails upside down).
-        let mut data = vec![0u8; (w * h * 4) as usize];
+        let mut data = vec![0u8; bgra_bytes(w, h).ok_or_else(|| anyhow::anyhow!("picture of {w} x {h}"))?];
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -1485,6 +1491,14 @@ impl ThumbPool {
 
 #[cfg(test)]
 mod tests {
+    /// A size that wraps in 32 bits is refused, not read into a buffer of what is left of it.
+    #[test]
+    fn a_picture_too_big_for_its_size_to_be_counted_is_refused() {
+        assert_eq!(super::bgra_bytes(256, 256), Some(262_144));
+        assert_eq!(super::bgra_bytes(65_536, 16_385), None, "in 32 bits this came to 262144");
+        assert_eq!(super::bgra_bytes(u32::MAX, u32::MAX), None);
+    }
+
     /// Issue 1342: the tiles of a folder just opened are made at normal priority, and asking for them a frame at a time
     /// (which empties the queue between frames) must not end that early.
     #[test]
