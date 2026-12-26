@@ -3260,7 +3260,10 @@ impl FolderView {
         self.remember_scroll();
         if self.history.forward().is_some() {
             self.arm_nav_anim(Some(crate::nav_anim::NavTransition::RightToLeft));
-            self.col_start.went_back_to(self.history.current().path());
+            let to = self.location().clone();
+            // Forward returns to a folder just like Back does, so keep its folded groups and scroll place (issue 5895).
+            self.return_to_place(&to);
+            self.col_start.went_back_to(to.path());
             self.load(cx);
         }
     }
@@ -3274,10 +3277,11 @@ impl FolderView {
             self.arm_nav_anim(Some(if back { crate::nav_anim::NavTransition::LeftToRight } else { crate::nav_anim::NavTransition::RightToLeft }));
             if back {
                 self.select_where_i_came_from(&from, cx);
-                let to = self.location().clone();
-                self.return_to_place(&to);
             }
-            self.col_start.went_back_to(self.history.current().path());
+            // Forward jumps return to a folder just like Back jumps do, so keep its folded groups and scroll place (issue 5895).
+            let to = self.location().clone();
+            self.return_to_place(&to);
+            self.col_start.went_back_to(to.path());
             self.load(cx);
         }
     }
