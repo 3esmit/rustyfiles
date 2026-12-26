@@ -350,6 +350,13 @@ impl NotifView {
             return;
         }
         let app = AppEntry { name: t.app.clone(), id: t.app_id.clone() };
+        // A notification that was clicked is done with and leaves the list, as in Windows' own (Discord, 2026-12-26). The reader
+        // takes it out before it ends with the panel: it works through what it was asked in order.
+        if self.can_remove()
+            && let Some(l) = &self.live
+        {
+            l.remove(id);
+        }
         self.closing = true;
         cx.background_executor()
             .spawn(async move {
