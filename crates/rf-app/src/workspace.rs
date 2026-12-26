@@ -2939,6 +2939,12 @@ fn should_reuse_tab(loc: &Location, reuse_existing_tab: bool) -> bool {
     one_tab_per_window(loc) || (!matches!(loc, Location::Home) && reuse_existing_tab)
 }
 
+/// Whether `path` is a drive as the sidebar and Home list them. On Linux a drive is a mount point ("/mnt/data"), which has a parent
+/// folder, unlike "C:\" and "/": asked by the parent alone, only "/" counted as one there (issue 6260).
+fn is_drive_root(path: &Path, drives: &[rf_win::Drive]) -> bool {
+    path.parent().is_none() || drives.iter().any(|d| d.root == path)
+}
+
 /// Where a new tab asked for by the user starts: Home, or the place of the tab in front when the setting says "the current
 /// folder". Settings and the Recycle Bin are one tab per window, so "the same place again" would only go back to that tab and
 /// no tab would open (issue 358): from them a new tab starts at Home. A search place is not copied either: opening it would
@@ -8283,7 +8289,8 @@ impl Workspace {
         }
         let me = cx.entity().downgrade();
         let is_pinned = self.current_pins(cx).contains(&path);
-        let root = path.parent().is_none();
+        // (a mounted drive on Linux too: it got a folder's menu, with Cut, Rename and Delete, in another order than "/")
+        let root = is_drive_root(&path, &self.places.read(cx).drives);
         let with = |f: fn(&mut Workspace, PathBuf, &mut Window, &mut Context<Workspace>)| {
             let (me, path) = (me.clone(), path.clone());
             move |w: &mut Window, cx: &mut App| {
@@ -8324,9 +8331,10 @@ impl Workspace {
                 crate::settings::update(cx, |s| crate::folder_history::leave_out(&mut s.history_excluded, &p));
             })));
         }
-        // a folder of the user's own in the Drives section (issue 408); a drive is there already
-        if !root {
-            let listed = cx.global::<crate::settings::Settings>().drive_places.contains(&path);
+        // a folder of the user's own in the Drives section (issue 408); a drive is there already (one that was added
+        // while its menu still offered that can be taken out again)
+        let listed = cx.global::<crate::settings::Settings>().drive_places.contains(&path);
+        if !root || listed {
             let label = if listed { t!("Sürücüler bölümünden kaldır") } else { t!("Sürücüler bölümüne ekle") };
             items.push(Item::action(label, MenuIcon::Lucide(L::HardDrive), with(|_, p, _, cx| crate::places::toggle_drive_place(p, cx))));
             // its picture there (issue 408)
@@ -8380,12 +8388,12 @@ impl Workspace {
             }));
         }
         // a drive's disk usage, in a tab of its own (it was offered only on Home: a Discord report)
-        if path.parent().is_none() && !rf_win::localized::is_network(&path) {
+        if root && !rf_win::localized::is_network(&path) {
             items.push(Item::action(t!("Disk kullanımını göster"), MenuIcon::Lucide(L::ChartPie), with(|ws, p, w, cx| ws.open_tab_beside(Location::DiskUsage(p), None, true, w, cx))));
         }
         // Windows' own Map / Disconnect network drive, on a drive's row (discussion 1063: they were in the command palette only, and
-        // were looked for here, as in File Explorer's This PC)
-        if path.parent().is_none() {
+        // were looked for here, as in File Explorer's This PC). Not on Linux, where there is no such window and the row did nothing.
+        if !cfg!(target_os = "linux") && path.parent().is_none() {
             items.push(Item::action(t!("Ağ sürücüsüne bağlan…"), MenuIcon::Lucide(L::Network), with(|_, _, w, _| {
                 let owner = Self::hwnd(w).unwrap_or(0);
                 std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
@@ -8398,7 +8406,7 @@ impl Workspace {
             }
         }
         // Flatten folder, as in the file list's menu (Discord: looked for in the folder tree too); not for a drive's root
-        if cx.global::<crate::settings::Settings>().show_flatten && path.parent().is_some() {
+        if cx.global::<crate::settings::Settings>().show_flatten && !root {
             items.push(Item::action(
                 t!("Klasörü düzleştir"),
                 MenuIcon::Lucide(L::FolderTree),
@@ -15255,6 +15263,29 @@ mod tests {
     use crate::workspace::tab_terminal_dir;
     use rf_core::Location;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_mounted_drive_is_a_drive_in_the_sidebars_menu() {
+        let drive = |root: &str| rf_win::Drive {
+            root: root.into(),
+            letter: 'A',
+            label: String::new(),
+            kind: rf_win::DriveKind::Fixed,
+            total: 1,
+            free: 1,
+            fs: String::new(),
+            external: false,
+            no_media: false,
+        };
+        let drives = [drive("/"), drive("/mnt/data")];
+        assert!(super::is_drive_root(Path::new("/"), &drives));
+        assert!(super::is_drive_root(Path::new("/mnt/data"), &drives));
+        // a plain folder and a folder on the drive keep a folder's menu
+        assert!(!super::is_drive_root(Path::new("/mnt"), &drives));
+        assert!(!super::is_drive_root(Path::new("/mnt/data/photos"), &drives));
+        // the root counts before the drives have been read, as it did
+        assert!(super::is_drive_root(Path::new("/"), &[]));
+    }
 
     #[test]
     fn the_sidebars_devices_have_their_own_switch() {
