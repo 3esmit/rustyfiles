@@ -496,7 +496,8 @@ mod com {
             crate::log(&format!("show: {:?} picked {} item(s), {} event sink(s)", req.mode, resp.paths.len(), self.st.borrow().sinks.len()));
             {
                 let mut st = self.st.borrow_mut();
-                st.type_index = resp.filter_index.max(1);
+                // (an app that set no file types gets 0, as from Windows' dialog: Flutter reads 1 as the first entry of its empty list, issue 5705)
+                st.type_index = if st.filters.is_empty() { 0 } else { resp.filter_index.max(1) };
                 st.file_name = std::path::Path::new(&resp.paths[0]).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 st.result = Some(resp.paths.clone());
             }
@@ -1352,6 +1353,28 @@ mod com {
             }
             fn OnOverwrite(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<FDE_OVERWRITE_RESPONSE> {
                 Ok(FDEOR_DEFAULT)
+            }
+        }
+
+        /// Issue 5705 (Reqable, a Flutter app): Windows' dialog answers type 0 after a pick when the app set no file types, and the
+        /// app takes 1 for the first entry of a list that is empty.
+        #[test]
+        fn a_pick_without_file_types_has_type_zero() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let types = [COMDLG_FILTERSPEC { pszName: w!("Text"), pszSpec: w!("*.txt") }, COMDLG_FILTERSPEC { pszName: w!("All"), pszSpec: w!("*.*") }];
+            let picked = std::env::temp_dir().join("export.har").to_string_lossy().into_owned();
+            for (types, answered, expected) in [(&types[..0], 1, 0), (&types[..], 0, 1), (&types[..], 2, 2)] {
+                let dialog: IFileSaveDialog = Dialog::new(true).unwrap().into();
+                CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: true, paths: vec![picked.clone()], filter_index: answered, windows: false }));
+                unsafe {
+                    if !types.is_empty() {
+                        dialog.SetFileTypes(types).unwrap();
+                    }
+                    dialog.Show(None).unwrap();
+                    assert_eq!(dialog.GetFileTypeIndex().unwrap(), expected, "{} types, {answered} answered", types.len());
+                }
             }
         }
 
