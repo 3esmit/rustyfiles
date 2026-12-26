@@ -7153,8 +7153,15 @@ impl FolderView {
     /// share of the row, so that no empty strip is left at the right until one more tile fits (issue 3845).
     fn grid_cell_w(&self, cx: &App) -> Pixels {
         let w = self.grid_tile_w();
-        let fill = matches!(self.grid_style, GridStyle::Tiles | GridStyle::Cards) && cx.global::<crate::settings::Settings>().grid_fill_width;
+        let fill = matches!(self.grid_style, GridStyle::Tiles | GridStyle::Cards) && cx.global::<crate::settings::Settings>().grid_fill_width && !cx.global::<crate::settings::Settings>().grid_center;
         if fill { px(filled_tile_w(f32::from(w), f32::from(self.content_width) - 12., self.grid_cols.max(1), f32::from(GRID_GAP))) } else { w }
+    }
+    fn grid_center_offset(&mut self, cx: &App) -> Pixels {
+        if !matches!(self.grid_style, GridStyle::Tiles | GridStyle::Cards) || !cx.global::<crate::settings::Settings>().grid_center { return px(0.); }
+        // Keep columns aligned, centering the widest occupied row.
+        let units = self.grid_grouped().then(|| self.grid_units_now());
+        let cols = occupied_grid_cols(self.visible.len(), self.grid_cols.max(1), units.as_ref().map(|u| u.0.as_slice()));
+        px(centered_grid_offset(f32::from(self.content_width) - 12., f32::from(self.grid_cell_w(cx)), cols, f32::from(GRID_GAP)))
     }
     /// How many tiles the Grid puts in a row at the width the list has now.
     fn grid_cols_now(&self) -> usize {
@@ -7741,6 +7748,7 @@ impl FolderView {
         let ext = ExtDisplay::from_settings(cx.global::<crate::settings::Settings>());
         let renamed = self.renamed.clone();
         let units = self.grid_grouped().then(|| self.grid_units_now());
+        let center_offset = self.grid_center_offset(cx);
         // (the empty lines after the last one draw nothing: see `tail_lines`)
         let lines = units.as_ref().map_or_else(|| self.visible.len().div_ceil(cols), |u| u.0.len());
         let range = range.start.min(lines)..range.end.min(lines);
@@ -7778,6 +7786,7 @@ impl FolderView {
             let mut r = h_flex()
                 .relative()
                 .w_full()
+                .px(center_offset)
                 .h(self.grid_row_h())
                 .gap(GRID_GAP)
                 .items_start()
@@ -9221,7 +9230,7 @@ impl FolderView {
                     }
                 }
                 ViewMode::Grid => {
-                    let (pt, pl) = (8.0, 6.0);
+                    let (pt, pl) = (8.0, 6.0 + f32::from(self.grid_center_offset(cx)));
                     let cw = f32::from(self.grid_cell_w(cx) + GRID_GAP);
                     let rh = f32::from(self.grid_row_h());
                     let cols = self.grid_cols.max(1);
@@ -14068,6 +14077,22 @@ fn filled_tile_w(w: f32, avail: f32, cols: usize, gap: f32) -> f32 {
     ((avail - gap * (cols as f32 - 1.)) / cols as f32).floor().max(w)
 }
 
+/// The widest occupied row sets the grid width, including grouped rows.
+fn occupied_grid_cols(visible: usize, capacity: usize, units: Option<&[GridUnit]>) -> usize {
+    let Some(units) = units else { return visible.min(capacity); };
+    let mut widest = 0;
+    for unit in units {
+        if let GridUnit::Tiles { len, .. } = unit { widest = widest.max(*len); }
+        if widest >= capacity { return capacity; }
+    }
+    widest
+}
+
+fn centered_grid_offset(avail: f32, width: f32, cols: usize, gap: f32) -> f32 {
+    if cols == 0 { return 0.; }
+    (avail - width * cols as f32 - gap * (cols - 1) as f32).max(0.) / 2.
+}
+
 /// A group of tiles on Home as the arrow keys see it (issue 2072): its grid's columns (1 for the recent list) and, for each tile,
 /// what it opens and whether that is a folder.
 struct HomeGroup {
@@ -14467,6 +14492,30 @@ mod tile_tests {
             let row = (filled_tile_w(100., avail, cols, 4.) + 4.) * cols as f32 - 4.;
             assert!(row <= avail && avail - row < cols as f32, "{cols} tiles: {row} of {avail} px");
         }
+    }
+    #[test]
+    fn centered_grid_accounts_for_gaps_and_marquee() {
+        use super::{centered_grid_offset, marquee_cols};
+        let offset = centered_grid_offset(500., 100., 3, 4.);
+        assert_eq!(offset, 96.);
+        assert_eq!(centered_grid_offset(80., 100., 1, 4.), 0.);
+        assert_eq!(centered_grid_offset(500., 100., 0, 4.), 0.);
+        let pad = 6. + offset;
+        assert_eq!(marquee_cols(103., 110., pad, 512., 104., 3, false), Some((0, 0)));
+        assert_eq!(marquee_cols(403., 410., pad, 512., 104., 3, true), Some((0, 0)));
+        assert_eq!(marquee_cols(10., 90., pad, 512., 104., 3, false), None);
+        assert_eq!(marquee_cols(422., 500., pad, 512., 104., 3, true), None);
+    }
+    #[test]
+    fn centered_grid_uses_widest_occupied_row() {
+        use super::{GridUnit, occupied_grid_cols};
+        assert_eq!(occupied_grid_cols(0, 5, None), 0);
+        assert_eq!(occupied_grid_cols(2, 5, None), 2);
+        assert_eq!(occupied_grid_cols(9, 5, None), 5);
+        let units = [GridUnit::Header("group".into(), 3), GridUnit::Tiles { start: 0, len: 2, part: 0 }, GridUnit::Tiles { start: 2, len: 1, part: 0 }];
+        assert_eq!(occupied_grid_cols(3, 5, Some(&units)), 2);
+        assert_eq!(occupied_grid_cols(3, 1, Some(&units)), 1);
+        assert_eq!(occupied_grid_cols(0, 5, Some(&[])), 0);
     }
 
     #[test]

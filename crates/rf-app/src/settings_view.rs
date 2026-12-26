@@ -5101,8 +5101,9 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             L::MoveHorizontal,
             t!("Döşemeler satırı doldurur"),
             Some(t!("Izgara ve Kartlar'da döşemeler pencereyle genişler; sağda boş yer kalmaz")),
-            sw("grid-fill-width", p, s.grid_fill_width, |s, v| s.grid_fill_width = v),
+            sw("grid-fill-width", p, s.grid_fill_width, |s, v| { s.grid_fill_width = v; if v { s.grid_center = false; } }),
         )),
+        (ag(AppearanceGroup::Files), card(p, L::MoveHorizontal, t!("Döşemeleri ortala"), None, sw("grid-center", p, s.grid_center, |s, v| { s.grid_center = v; if v { s.grid_fill_width = false; } }))),
         (ag(AppearanceGroup::Window), card(
             p,
             L::Image,

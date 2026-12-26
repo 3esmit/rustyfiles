@@ -547,6 +547,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("tile_name_lines", Some(FilesView), Top),
     p("tile_size_line", Some(FilesView), Top),
     p("grid_fill_width", Some(FilesView), Top),
+    p("grid_center", Some(FilesView), Top),
     p("heatmap", Some(FilesView), Top),
     p("heatmap_style", Some(FilesView), Child),
     // 1.4 files/layout
@@ -1371,6 +1372,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("tile_name_lines", "Izgarada ad satırları", Shown::Name),
     ("tile_size_line", "Izgarada adın altında boyut", Shown::Switch),
     ("grid_fill_width", "Döşemeler satırı doldurur", Shown::Switch),
+    ("grid_center", "Döşemeleri ortala", Shown::Switch),
     ("video_badge", "Videolarda oynat işareti", Shown::Name),
     ("video_badge_corner", "Videolarda oynat işareti", Shown::Name),
     ("tile_flip", "Videoların üzerinde kaydırarak gezin", Shown::Switch),
