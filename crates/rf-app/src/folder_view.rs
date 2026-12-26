@@ -11106,13 +11106,7 @@ impl FolderView {
                             }
                             return;
                         }
-                        // from the first drag on, the Name column keeps its width and the columns stand from the left: a column that
-                        // grows then pushes the ones after it instead of eating into the names
                         let name = this.name_now(cx).round();
-                        // (a Name column that takes the spare room is held for the drag alone, from its first move on)
-                        if this.name_fixed(cx).is_none() && !cx.global::<crate::settings::Settings>().name_column_fills {
-                            this.name_live = Some(name);
-                        }
                         let cur = if ix == NAME_COL {
                             name
                         } else if ix == LOCATION_COL {
@@ -11184,8 +11178,11 @@ impl FolderView {
                     return;
                 }
                 let dx = crate::rtl::widened(sx, f32::from(e.event.position.x), gpui::layout_rtl());
-                // the edge stays under the pointer while it moves; let go, the Name column takes the spare room again (issue 5977)
-                if ix != NAME_COL && this.name_live.is_none() && cx.global::<crate::settings::Settings>().name_column_fills {
+                // from the first drag on, the Name column keeps its width and the columns stand from the left: a column that grows then
+                // pushes the ones after it instead of eating into the names. Held from the first move, not from the press: a click or a
+                // double click on an edge left the names at that width for good. (a Name column that takes the spare room is held for
+                // the drag alone, issue 5977)
+                if ix != NAME_COL && this.name_fixed(cx).is_none() {
                     this.name_live = Some(this.drag_room.0);
                 }
                 // The columns after Name scroll sideways (issues 342, 372): a column may grow past the pane's edge, and the Name column

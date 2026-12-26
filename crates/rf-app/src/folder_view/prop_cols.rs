@@ -362,12 +362,11 @@ impl FolderView {
                                         });
                                         return;
                                     }
-                                    // as the other columns: from the first drag the Name column keeps its width (see `render_header`)
+                                    // as the other columns: from the first move the Name column keeps its width (see `render_header`),
+                                    // and then no room is left at the right end
                                     let name = this.name_now(cx).round();
-                                    if this.name_fixed(cx).is_none() && !cx.global::<crate::settings::Settings>().name_column_fills {
-                                        this.name_live = Some(name);
-                                    }
-                                    this.drag_room = (name, this.spare_width(cx));
+                                    let held = this.name_fixed(cx).is_none() && !cx.global::<crate::settings::Settings>().name_column_fills;
+                                    this.drag_room = (name, if held { 0. } else { this.spare_width(cx) });
                                     let cur = this.props_chosen(cx).get(ix).map_or(pc::DEFAULT_WIDTH, |c| c.width);
                                     this.props.drag = Some((ix, f32::from(ev.position.x), cur));
                                 }),
