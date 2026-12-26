@@ -1280,6 +1280,25 @@ fn cut_at(widths: &[f32], edge: f32) -> Vec<f32> {
         .collect()
 }
 
+/// How far past a column's line its edge can still be taken hold of: within the room the next column leaves before its name.
+const GRIP_W: f32 = 5.;
+
+/// The place of a column's width among the widths of the header (the Type column's is not among them: it can be the Location column).
+fn header_col_ix(key: ColKey) -> usize {
+    match key {
+        ColKey::Modified => 0,
+        ColKey::Created => 1,
+        ColKey::Kind => 2,
+        ColKey::Size => 3,
+        ColKey::Tags => 4,
+        ColKey::Git => 5,
+        ColKey::Sync => 6,
+        ColKey::ModifiedAge => AGE_COL,
+        ColKey::Duration => DURATION_COL,
+        key => 7 + (0..4).find(|i| ColKey::commit(*i) == key).unwrap_or(0),
+    }
+}
+
 /// Cells (or header cells) in the order of `order`, `props` being the property columns' in their own order; a column without a cell
 /// here (switched off, or not shown here) is skipped.
 fn in_col_order(order: &[ColPlace], cells: Vec<(ColKey, AnyElement)>, props: Vec<AnyElement>) -> Vec<AnyElement> {
@@ -1292,6 +1311,20 @@ fn in_col_order(order: &[ColPlace], cells: Vec<(ColKey, AnyElement)>, props: Vec
         }
     }
     out
+}
+
+#[cfg(test)]
+mod header_col_tests {
+    use super::{ColKey, header_col_ix};
+
+    /// Each column's edge sizes that column and no other (issue 5994).
+    #[test]
+    fn every_column_has_a_place_of_its_own_among_the_widths() {
+        let mut places: Vec<usize> = ColKey::DEFAULT.iter().map(|k| header_col_ix(*k)).collect();
+        places.sort();
+        assert_eq!(places, (0..13).collect::<Vec<_>>());
+        assert_eq!((0..4).map(|i| header_col_ix(ColKey::commit(i))).collect::<Vec<_>>(), [7, 8, 9, 10]);
+    }
 }
 
 #[cfg(test)]
@@ -11073,6 +11106,37 @@ impl FolderView {
         (f32::from(self.content_width) - self.name_fixed(cx).unwrap_or(180.) - 24. - self.gutter() - used).max(0.)
     }
 
+    /// A press on the edge between two columns, on the line or just beside it: a drag from here sizes column `ix`, a double click fits it.
+    fn col_edge_pressed(&mut self, ix: usize, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if ev.click_count >= 2 {
+            // a double click on the edge fits the column to its content (as Explorer does)
+            if ix == NAME_COL {
+                self.fit_name_col(window, cx);
+            } else {
+                self.reset_col_width(ix, window, cx);
+            }
+            return;
+        }
+        // from the first drag on, the Name column keeps its width and the columns stand from the left: a column that
+        // grows then pushes the ones after it instead of eating into the names
+        let name = self.name_now(cx).round();
+        // (a Name column that takes the spare room is held for the drag alone, from its first move on)
+        if self.name_fixed(cx).is_none() && !cx.global::<crate::settings::Settings>().name_column_fills {
+            self.name_live = Some(name);
+        }
+        let cur = if ix == NAME_COL {
+            name
+        } else if ix == LOCATION_COL {
+            f32::from(self.type_col_w(cx))
+        } else {
+            self.col_widths(cx)[ix]
+        };
+        // (not rounded: a held Name column stands exactly where it was)
+        self.drag_room = (self.name_now(cx), self.spare_width(cx));
+        self.col_drag = Some((ix, f32::from(ev.position.x), cur));
+    }
+
     fn render_header(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let drawn = self.drawn_widths(cx);
         let (w, cut) = (drawn.cols, drawn.cut);
@@ -11093,40 +11157,24 @@ impl FolderView {
                 .justify_end()
                 .cursor_col_resize()
                 .child(div().w(px(1.)).h_full().bg(p.divider))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        if ev.click_count >= 2 {
-                            // a double click on the edge fits the column to its content (as Explorer does)
-                            if ix == NAME_COL {
-                                this.fit_name_col(window, cx);
-                            } else {
-                                this.reset_col_width(ix, window, cx);
-                            }
-                            return;
-                        }
-                        // from the first drag on, the Name column keeps its width and the columns stand from the left: a column that
-                        // grows then pushes the ones after it instead of eating into the names
-                        let name = this.name_now(cx).round();
-                        // (a Name column that takes the spare room is held for the drag alone, from its first move on)
-                        if this.name_fixed(cx).is_none() && !cx.global::<crate::settings::Settings>().name_column_fills {
-                            this.name_live = Some(name);
-                        }
-                        let cur = if ix == NAME_COL {
-                            name
-                        } else if ix == LOCATION_COL {
-                            f32::from(this.type_col_w(cx))
-                        } else {
-                            this.col_widths(cx)[ix]
-                        };
-                        // (not rounded: a held Name column stands exactly where it was)
-                        this.drag_room = (this.name_now(cx), this.spare_width(cx));
-                        this.col_drag = Some((ix, f32::from(ev.position.x), cur));
-                    }),
-                )
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.col_edge_pressed(ix, ev, window, cx)))
                 .on_drag(ColumnResize(cx.entity_id()), |_, _, _, cx| cx.new(|_| ColumnGhost))
         };
+        // The same edge, just past its line (issue 5994: a press there was the next column's, which sorted by it). Drawn over the header
+        // cells, after all of them, so that it takes the press.
+        let grip = |ix: usize, cx: &mut Context<Self>| {
+            div()
+                .id(("col-grip", ix))
+                .absolute()
+                .top_0()
+                .h_full()
+                .w(px(GRIP_W))
+                .cursor_col_resize()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.col_edge_pressed(ix, ev, window, cx)))
+                .on_drag(ColumnResize(cx.entity_id()), |_, _, _, cx| cx.new(|_| ColumnGhost))
+        };
+        let name_grip = (!cx.global::<crate::settings::Settings>().name_column_fills && cut != Some(NAME_COL))
+            .then(|| crate::rtl::at_leading_edge(grip(NAME_COL, cx), gpui::layout_rtl()));
         let vis = self.visible_cols(cx);
         let (show_tags, show_git, show_sync) = (vis.tags, vis.git, vis.sync);
         // columns that don't sort: plain label + resize handle
@@ -11226,7 +11274,7 @@ impl FolderView {
                     }),
             )
             // the columns after Name: clipped to what the pane shows and scrolled sideways as the rows are (issues 342, 372)
-            .child(div().h_full().flex().flex_shrink(1.).min_w_0().overflow_hidden().child(h_flex().h_full().flex_shrink_0().relative().left(px(-self.h_off))
+            .child(div().h_full().flex().flex_shrink(1.).min_w_0().relative().overflow_hidden().child(h_flex().h_full().flex_shrink_0().relative().left(px(-self.h_off))
             .children({
                 // in the order the user dragged them to; a header is picked up and dropped on another one to take its place
                 let mut cells: Vec<(ColKey, Stateful<Div>)> = Vec::new();
@@ -11267,6 +11315,20 @@ impl FolderView {
                     cells.push((ColKey::Duration, plain("h-duration", t!("Süre"), w[DURATION_COL]).child(handle(DURATION_COL, cx))));
                 }
                 let accent = p.accent;
+                let grips: Vec<(ColKey, AnyElement)> = cells
+                    .iter()
+                    .map(|(key, _)| {
+                        let (ix, width) = match *key {
+                            ColKey::Kind => (if search { LOCATION_COL } else { 2 }, f32::from(drawn.kind)),
+                            key => {
+                                let ix = header_col_ix(key);
+                                (ix, w[ix])
+                            }
+                        };
+                        let place = div().h_full().w(px(width)).flex_shrink_0().relative();
+                        (*key, place.when(cut != Some(ix), |d| d.child(crate::rtl::past_trailing_edge(grip(ix, cx), GRIP_W, gpui::layout_rtl()))).into_any_element())
+                    })
+                    .collect();
                 let cells: Vec<(ColKey, AnyElement)> = cells
                     .into_iter()
                     .map(|(key, cell)| {
@@ -11278,8 +11340,14 @@ impl FolderView {
                     })
                     .collect();
                 let props = self.props_header_cells(p, cx);
-                in_col_order(&self.col_places(cx), cells, props)
-            })))
+                let places = self.col_places(cx);
+                let mut out = in_col_order(&places, cells, props);
+                let grips = in_col_order(&places, grips, self.props_header_grips(cx));
+                out.push(h_flex().absolute().top_0().left_0().h_full().children(grips).into_any_element());
+                out
+            }))
+            // (the Name column's: its edge is where this part begins, however far the columns are scrolled)
+            .children(name_grip))
             // (the room left over, once the Name column has a width of its own)
             .when(self.name_fixed(cx).is_some(), |d| d.child(div().flex_1()))
     }

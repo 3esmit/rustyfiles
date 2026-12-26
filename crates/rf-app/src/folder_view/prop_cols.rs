@@ -348,36 +348,61 @@ impl FolderView {
                             .justify_end()
                             .cursor_col_resize()
                             .child(div().w(px(1.)).h_full().bg(p.divider))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    if ev.click_count >= 2 {
-                                        // a double click gives the column its usual width back
-                                        this.props.drag = None;
-                                        this.update_cols(cx, move |cols| {
-                                            let mut c = ChosenColumns::from_setting(&cols.properties);
-                                            c.set_width(ix, pc::DEFAULT_WIDTH);
-                                            cols.properties = c.to_setting();
-                                        });
-                                        return;
-                                    }
-                                    // as the other columns: from the first drag the Name column keeps its width (see `render_header`)
-                                    let name = this.name_now(cx).round();
-                                    if this.name_fixed(cx).is_none() && !cx.global::<crate::settings::Settings>().name_column_fills {
-                                        this.name_live = Some(name);
-                                    }
-                                    this.drag_room = (name, this.spare_width(cx));
-                                    let cur = this.props_chosen(cx).get(ix).map_or(pc::DEFAULT_WIDTH, |c| c.width);
-                                    this.props.drag = Some((ix, f32::from(ev.position.x), cur));
-                                }),
-                            )
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.prop_edge_pressed(ix, ev, cx)))
                             .on_drag(PropResize(cx.entity_id()), |_, _, _, cx| cx.new(|_| ColumnGhost)),
                     )
                     .into_any_element(),
             );
         }
         out
+    }
+
+    /// The edges of the property columns just past their lines, one per header cell and as wide as it (see `render_header`, issue 5994).
+    pub(super) fn props_header_grips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let drawn = self.drawn_widths(cx).props;
+        let mut out = Vec::new();
+        for (n, (ix, col)) in self.props_visible(cx).into_iter().enumerate() {
+            let width = drawn.get(n).copied().unwrap_or(f32::from(col.width));
+            let grip = div()
+                .id(("prop-grip", ix))
+                .absolute()
+                .top_0()
+                .h_full()
+                .w(px(super::GRIP_W))
+                .cursor_col_resize()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.prop_edge_pressed(ix, ev, cx)))
+                .on_drag(PropResize(cx.entity_id()), |_, _, _, cx| cx.new(|_| ColumnGhost));
+            let place = div().h_full().w(px(width)).flex_shrink_0().relative();
+            out.push(
+                place
+                    .when(width >= f32::from(col.width), |d| d.child(crate::rtl::past_trailing_edge(grip, super::GRIP_W, gpui::layout_rtl())))
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    /// A press on the edge of a property column: a drag from here sizes it, a double click gives it its usual width back.
+    fn prop_edge_pressed(&mut self, ix: usize, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if ev.click_count >= 2 {
+            // a double click gives the column its usual width back
+            self.props.drag = None;
+            self.update_cols(cx, move |cols| {
+                let mut c = ChosenColumns::from_setting(&cols.properties);
+                c.set_width(ix, pc::DEFAULT_WIDTH);
+                cols.properties = c.to_setting();
+            });
+            return;
+        }
+        // as the other columns: from the first drag the Name column keeps its width (see `render_header`)
+        let name = self.name_now(cx).round();
+        if self.name_fixed(cx).is_none() && !cx.global::<crate::settings::Settings>().name_column_fills {
+            self.name_live = Some(name);
+        }
+        self.drag_room = (name, self.spare_width(cx));
+        let cur = self.props_chosen(cx).get(ix).map_or(pc::DEFAULT_WIDTH, |c| c.width);
+        self.props.drag = Some((ix, f32::from(ev.position.x), cur));
     }
 
     /// The mouse moves while a property column's edge is dragged.
