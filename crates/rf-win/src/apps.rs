@@ -361,11 +361,23 @@ fn package_app_id(full_name: &str, relative: &str, xml: &str) -> Option<String> 
 pub(crate) fn manifest_app_id(full_name: &str, relative: &str, xml: &str, unique: bool) -> Option<String> {
     let family = package_family(full_name)?;
     let doc = roxmltree::Document::parse(&xml).ok()?;
-    let mut entries = doc.descendants().filter(|n| {
+    let entries: Vec<_> = doc.descendants().filter(|n| {
         n.is_element() && n.tag_name().name() == "Application" && n.attribute("Executable").is_some_and(|exe| exe.replace('/', "\\").eq_ignore_ascii_case(&relative))
-    });
-    let app_id = entries.next()?.attribute("Id")?;
-    if unique && (app_id.is_empty() || entries.next().is_some()) {
+    }).collect();
+    let entry = if unique && entries.len() > 1 {
+        // ChatGPT has a second entry for the same program that Start does not show (issue 6251): the one that it shows is the app
+        let hidden = |n: &roxmltree::Node| n.descendants().any(|v| v.attribute("AppListEntry").is_some_and(|a| a.eq_ignore_ascii_case("none")));
+        let mut shown = entries.iter().filter(|n| !hidden(n));
+        let first = shown.next()?;
+        if shown.next().is_some() {
+            return None;
+        }
+        first
+    } else {
+        entries.first()?
+    };
+    let app_id = entry.attribute("Id")?;
+    if unique && app_id.is_empty() {
         return None;
     }
     Some(format!("{family}!{app_id}"))

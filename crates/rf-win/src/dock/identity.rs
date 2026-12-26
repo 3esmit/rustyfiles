@@ -342,6 +342,24 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// Asks this PC's own packages: the first Store app with a program of its own is found again through a version that is not installed.
+    #[test]
+    #[ignore = "reads this PC's installed Store apps"]
+    fn live_a_pin_of_an_older_version_finds_the_app() {
+        let family = std::env::var("RF_STORE_FAMILY").unwrap_or_else(|_| "OpenAI.Codex_2p2nqsd0c76g0".into());
+        let dir = crate::dock::iconload::package_dir(&family).expect("the app is installed");
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        let parts: Vec<&str> = name.split('_').collect();
+        let old = dir.with_file_name(format!("{}_0.0.0.1_{}_{}_{}", parts[0], parts[2], parts[3], parts[4]));
+        let xml = std::fs::read_to_string(dir.join("AppxManifest.xml")).unwrap();
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let exe = doc.descendants().find_map(|n| (n.tag_name().name() == "Application").then(|| n.attribute("Executable")).flatten()).unwrap();
+        let (now, then) = (store_id(&dir.join(exe)), repair_store_id(&old.join(exe)));
+        eprintln!("{exe}: {now:?}");
+        assert!(now.is_some());
+        assert_eq!(now, then);
+    }
+
     fn task(hwnd: isize, pid: u32, exe: &str, id: Option<&str>) -> Task {
         Task { hwnd, title: String::new(), pid, exe: Some(PathBuf::from(exe)), app_id: id.map(String::from), minimized: false, relaunch: None }
     }
@@ -428,6 +446,11 @@ mod tests {
         let full = "Sample.App_1.2.3.4_x64__publisherid";
         assert_eq!(crate::apps::manifest_app_id(full, r"app\host.exe", xml, true), None);
         assert_eq!(crate::apps::manifest_app_id(full, r"other\host.exe", xml, true), None);
+        // the second entry is not in Start (ChatGPT, issue 6251): the first is the app, whichever comes first
+        let hidden = r#"<Package xmlns:uap="u"><Applications><Application Id="Two" Executable="app/host.exe"><uap:VisualElements AppListEntry="none"/></Application><Application Id="App" Executable="app/host.exe"><uap:VisualElements/></Application></Applications></Package>"#;
+        assert_eq!(crate::apps::manifest_app_id(full, r"app\host.exe", hidden, true).as_deref(), Some("Sample.App_publisherid!App"));
+        let both = hidden.replace("<uap:VisualElements/>", r#"<uap:VisualElements AppListEntry="none"/>"#);
+        assert_eq!(crate::apps::manifest_app_id(full, r"app\host.exe", &both, true), None);
     }
 
     #[test]
