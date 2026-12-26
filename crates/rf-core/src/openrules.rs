@@ -175,6 +175,16 @@ mod tests {
     }
 
     #[test]
+    fn a_dotfile_name_is_its_own_extension() {
+        assert_eq!(ext_of(Path::new(".gitignore")), Some("gitignore".into()));
+        assert_eq!(ext_of(Path::new(".GITIGNORE")), Some("gitignore".into()));
+        assert_eq!(ext_of(Path::new(".env.local")), Some("local".into()));
+        assert_eq!(ext_of(Path::new("README")), None);
+        assert_eq!(ext_of(Path::new(".")), None);
+        assert_eq!(ext_of(Path::new("..")), None);
+    }
+
+    #[test]
 
     #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
     fn a_files_extension() {
@@ -183,6 +193,7 @@ mod tests {
         assert_eq!(ext_of(Path::new(r"C:\a\README")), None);
         assert_eq!(ext_of(Path::new("a/.gitignore")).as_deref(), Some("gitignore"), "Windows' type of such a name (issue 6187)");
         assert_eq!(ext_of(Path::new("a/name.")), None);
+        assert_eq!(ext_of(Path::new(r"C:\a\.gitignore")), Some("gitignore".into()));
     }
 
     #[test]

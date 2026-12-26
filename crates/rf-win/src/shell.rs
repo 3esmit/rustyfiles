@@ -279,6 +279,12 @@ fn is_app_missing(hr: u32) -> bool {
     matches!(hr, 0x8004_01F5 | 0x8007_0483)
 }
 
+/// The extension Windows' association lookup uses for `path`: `.txt`, or `.gitignore` for a name that is only a dotfile (issue
+/// 6187: it has its own type, not an empty one).
+fn assoc_ext(path: &Path) -> String {
+    format!(".{}", rf_core::openrules::type_ext(path).unwrap_or_default())
+}
+
 /// Whether `path` is a file of a type Windows knows nothing about: no program name, no command line and no delegate for "open"
 /// (asked without Windows' fallback for unknown types), and no class of its own. Anything that is not a file (a folder, an
 /// address) keeps the shell's own "open".
@@ -292,7 +298,7 @@ fn no_app_opens(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
-    let ext = format!(".{}", rf_core::openrules::type_ext(path).unwrap_or_default());
+    let ext = assoc_ext(path);
     let ext_w = wide(&ext);
     let has = |what: ASSOCSTR| {
         let mut buf = [0u16; 1024];
@@ -1215,6 +1221,14 @@ mod tests {
             assert_eq!(mask, windows::Win32::UI::Shell::SEE_MASK_HMONITOR);
             assert!(!unsafe { mon.hMonitor }.is_invalid());
         }
+    }
+
+    /// Issue 6187: a name that is only a dot and a word (`.gitignore`) asks Windows for its own type, not for an empty one.
+    #[test]
+    fn a_dotfile_is_looked_up_by_its_own_extension() {
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\notes.txt")), ".txt");
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\.gitignore")), ".gitignore");
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\README")), ".");
     }
 
     /// Issue 5595: only what SmartScreen can ask about lets the shell show its own window on a plain open; a plain

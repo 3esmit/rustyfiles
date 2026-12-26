@@ -231,6 +231,8 @@ mod tests {
         assert_eq!(ext_for_items(&[PathBuf::from(r"C:\a\b.glb"), PathBuf::from(r"C:\a\c.glb")]).as_deref(), Some(".glb"));
         assert_eq!(ext_for_items(&[PathBuf::from(r"C:\a\b.glb"), PathBuf::from(r"C:\a\c.mkv")]), None);
         assert_eq!(ext_for_items(&[PathBuf::from(r"C:\a\b")]), None);
+        assert_eq!(ext_for_items(&[PathBuf::from(r"C:\a\.gitignore")]).as_deref(), Some(".gitignore"));
+        assert_eq!(ext_for_items(&[PathBuf::from(".gitignore")]).as_deref(), Some(".gitignore"));
         assert_eq!(ext_for_items(&[]), None);
     }
 
