@@ -2638,6 +2638,9 @@ pub struct Settings {
     /// With a dock on every monitor: the Recycle Bin and Downloads on the main screen's dock only, so they are not repeated on
     /// every screen. The two hide switches above still apply to the main dock. Off by default.
     pub dock_places_main_only: bool,
+    /// With a dock on every monitor: the window of an app started from a dock is moved to that dock's screen when it opens on
+    /// another one (issue 5627). Off by default: a program that remembers its place keeps it, and issue 1644 asked for that.
+    pub dock_open_on_clicked_monitor: bool,
     /// The Dock also shows the windows of the other virtual desktops, as Windows' taskbar can (issue 5261); a click goes to the
     /// window's desktop. Off by default: only the desktop the user is on.
     pub dock_all_desktops: bool,
@@ -3411,6 +3414,7 @@ impl Default for Settings {
             dock_apps_where: DockAppsWhere::All,
             dock_pins_main_only: false,
             dock_places_main_only: false,
+            dock_open_on_clicked_monitor: false,
             dock_all_desktops: false,
             // (the parts' own values: true, so the one switch `dock_enabled` brings them all; see `dock/parts.rs`)
             shell_desktop_cover: true,

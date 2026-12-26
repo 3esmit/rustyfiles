@@ -172,19 +172,19 @@ fn addon_launch(path: std::path::PathBuf, lang: &str, theme: crate::settings::Th
 
 /// A click on an app: start, bring forward or minimise, as `rf_win::dock::model::click_action` decides.
 pub fn click_app(app: &DockApp, foreground: isize) {
-    perform(rf_win::dock::model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground)), app.launch.clone(), |_| {});
+    perform(rf_win::dock::model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground)), app.launch.clone(), None, |_| {});
 }
 
 /// [`click_app`] that says how it went: `done` is called from the worker thread when the action is over, with `None` when it worked and
 /// with the sentence for the user (`shellless::start_failure_text`, the one the Start panel shows) when it failed. The dock's icon shakes
-/// on it.
-pub fn click_app_reporting(app: &DockApp, foreground: isize, done: impl FnOnce(Option<String>) + Send + 'static) {
-    perform(rf_win::dock::model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground)), app.launch.clone(), done);
+/// on it. `here` is the clicked dock's screen when a started app's window is to open there (`open_here::wish`).
+pub fn click_app_reporting(app: &DockApp, foreground: isize, here: Option<super::open_here::Wish>, done: impl FnOnce(Option<String>) + Send + 'static) {
+    perform(rf_win::dock::model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground)), app.launch.clone(), here, done);
 }
 
-/// A middle click on an app: another instance.
-pub fn middle_click_app(app: &DockApp) {
-    perform(rf_win::dock::model::middle_click_action(), app.launch.clone(), |_| {});
+/// A middle click on an app: another instance. `here` as for [`click_app_reporting`].
+pub fn middle_click_app(app: &DockApp, here: Option<super::open_here::Wish>) {
+    perform(rf_win::dock::model::middle_click_action(), app.launch.clone(), here, |_| {});
 }
 
 /// A middle click on an app with `dock_middle_click_end_task` on: the app's task ends without being asked, as the app menu's "End
@@ -206,13 +206,21 @@ pub fn close_last_window(app: &DockApp) {
     }
 }
 
-fn perform(action: ClickAction, launch: Option<Launch>, done: impl FnOnce(Option<String>) + Send + 'static) {
+fn perform(action: ClickAction, launch: Option<Launch>, here: Option<super::open_here::Wish>, done: impl FnOnce(Option<String>) + Send + 'static) {
     // Every action talks to another program: starting it, or sending a window of it a show / minimise request. A program that
     // hangs would hold up whichever thread asks, so none of it runs on the UI thread. Any thread of this process may bring a window
     // forward: what lets it is that the process has just received the user's click, not which thread handles it.
     std::thread::spawn(move || {
+        // (issue 5627: only a start has a new window to wait for; the windows that are there are noted before it)
+        let follow = here.filter(|_| action == ClickAction::Start && launch.is_some()).map(super::open_here::Wish::begin);
         match rf_win::dock::launch::perform(action, launch.as_ref()) {
-            Ok(()) => done(None),
+            Ok(()) => {
+                done(None);
+                // (this thread, which has nothing else to do, waits for the window and moves it)
+                if let Some(follow) = follow {
+                    follow.run();
+                }
+            }
             Err(e) => {
                 log::warn!("dock: {action:?} failed: {e:#}");
                 done(Some(crate::shellless::start_failure_text(&e)));

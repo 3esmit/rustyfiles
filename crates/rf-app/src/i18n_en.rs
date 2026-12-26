@@ -3337,6 +3337,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Her ekranda bir Dock varken sabitlenmiş ama o ekranda çalışmayan uygulamalar yalnızca ana ekranın Dock'unda durur; diğer ekranlardaki Dock'lar yalnızca çalışan uygulamaları gösterir.", "With a Dock on every monitor, pinned apps that aren't running there stay on the main screen's Dock; other monitors' Docks show only running apps."),
     ("Geri Dönüşüm Kutusu ve İndirilenler yalnızca ana ekranda", "Show the Recycle Bin and Downloads only on the main monitor's Dock"),
     ("Her ekranda bir Dock varken Geri Dönüşüm Kutusu ve İndirilenler yalnızca ana ekranın Dock'unda gösterilir.", "With a Dock on every monitor, the Recycle Bin and Downloads are shown on the main screen's Dock only."),
+    ("Sabit uygulamaları Dock'larının ekranında aç", "Open pinned apps on their Dock's screen"),
+    ("Her ekranda bir Dock varken bir uygulama, başlatıldığı Dock'un ekranında açılır; başka bir yeri hatırlasa bile.", "With a Dock on every screen, an app opens on the screen of the Dock you start it from, even if it remembers another place."),
     ("Yüklü uygulamalar", "Installed apps"),
     ("Güç seçenekleri", "Power options"),
     ("Aygıt Yöneticisi", "Device Manager"),

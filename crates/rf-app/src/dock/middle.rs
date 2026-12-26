@@ -1396,7 +1396,8 @@ impl MiddleIsland {
             feedback::Answer::Start => {
                 // the start tells how it went from its own thread; a failure shakes the icon
                 let (tx, rx) = futures::channel::oneshot::channel::<Option<String>>();
-                super::actions::click_app_reporting(&app, foreground, move |result| {
+                let here = super::open_here::wish_with(self.mon, &app, || self.pin_of(&app), cx);
+                super::actions::click_app_reporting(&app, foreground, here, move |result| {
                     let _ = tx.send(result);
                 });
                 let failed = key.clone();
@@ -1633,8 +1634,14 @@ impl MiddleIsland {
         let close = cx.global::<Settings>().dock_middle_click_close;
         match model::icon_middle_click(!app.windows.is_empty(), close) {
             model::IconMiddleClick::CloseLast => super::actions::close_last_window(app),
-            model::IconMiddleClick::NewInstance => super::actions::middle_click_app(app),
+            model::IconMiddleClick::NewInstance => super::actions::middle_click_app(app, super::open_here::wish_with(self.mon, app, || self.pin_of(app), cx)),
         }
+    }
+
+    /// The pin an app of this dock is started by, when it has one: what tells the app's windows from others (`model::pin_matches`).
+    pub(super) fn pin_of(&self, app: &rf_win::dock::DockApp) -> Option<PinnedApp> {
+        let launch = app.launch.as_ref()?;
+        self.left_own.iter().chain(&self.pins).find(|p| p.launch == *launch).cloned()
     }
 }
 
