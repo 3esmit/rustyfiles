@@ -57,6 +57,10 @@ const TONE_EVERY: Duration = Duration::from_millis(250);
 
 /// How often a full-screen program on a secondary monitor is looked for (the home dock's is the system watcher's, which looks as often).
 const SECONDARY_FULLSCREEN_EVERY: Duration = Duration::from_millis(500);
+/// How long a full-screen program has to be there before a secondary monitor's dock hides for it. WHY: something of Windows' own
+/// covers the monitors for 50 to 150 ms as the Windows key opens our Start, and both secondary docks went away and came back at
+/// every press (issue 6110). A game or a video stays longer than that.
+const FULLSCREEN_SETTLES: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -417,6 +421,8 @@ struct Dock {
     left_pins: usize,
     /// A full-screen program is in front on this monitor: the islands are hidden.
     fullscreen: bool,
+    /// Since when a full-screen program has been seen on this secondary monitor ([`settled_fullscreen`]).
+    fullscreen_since: Option<Instant>,
     /// The dock was brought up over a full-screen program for the Start panel ([`peek_over_fullscreen`]): until then it stays up
     /// whatever is said about the program in front.
     peek_until: Option<Instant>,
@@ -1998,6 +2004,7 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
         content: Content { primary: false, search: Search::Field, bell: true },
         left_pins: 0,
         fullscreen: rf_win::dock::fullscreen::on_monitor(d.info.rect),
+        fullscreen_since: None,
         peek_until: None,
         tucked: false,
         slide_gen: 0,
@@ -2766,11 +2773,19 @@ fn look_for_fullscreen(cx: &mut App) -> bool {
     let verdicts: Vec<(MonId, bool)> =
         host.docks.iter().filter(|d| !d.id.is_home()).map(|d| (d.id, hidden_for_fullscreen(rf_win::dock::fullscreen::on_monitor(d.monitor.rect), d.peek_until, now))).collect();
     let mut changed = Vec::new();
+    let mut again = false;
     if let Some(h) = host_mut(cx) {
         for (id, on) in verdicts {
-            if let Some(d) = h.dock_mut(id)
-                && d.fullscreen != on
-            {
+            let Some(d) = h.dock_mut(id) else { continue };
+            let seen_before = d.fullscreen_since.is_some();
+            let on = settled_fullscreen(on, d.fullscreen, &mut d.fullscreen_since, now);
+            if !seen_before && !on && d.fullscreen_since.is_some() {
+                again = true;
+                if log::log_enabled!(log::Level::Info) {
+                    log::info!("dock: full screen for now on {}: {}", d.name.as_deref().unwrap_or("the main monitor"), rf_win::dock::fullscreen::seen_on(d.monitor.rect));
+                }
+            }
+            if d.fullscreen != on {
                 d.fullscreen = on;
                 changed.push(id);
             }
@@ -2779,7 +2794,26 @@ fn look_for_fullscreen(cx: &mut App) -> bool {
     for id in changed {
         apply_visibility(id, cx);
     }
+    if again {
+        // (the watch looks twice a second: a program that did come to stay is not kept waiting for its next turn)
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(FULLSCREEN_SETTLES + Duration::from_millis(10)).await;
+            cx.update(look_for_fullscreen);
+        })
+        .detach();
+    }
     true
+}
+
+/// Whether a secondary dock hides now: at once when it is hidden already, else only when the full-screen program seen on its monitor
+/// has been there for [`FULLSCREEN_SETTLES`]. A look that finds none starts the wait over, and brings the dock back at once.
+fn settled_fullscreen(seen: bool, hidden: bool, since: &mut Option<Instant>, now: Instant) -> bool {
+    if !seen {
+        *since = None;
+        return false;
+    }
+    let first = *since.get_or_insert(now);
+    hidden || now.duration_since(first) >= FULLSCREEN_SETTLES
 }
 
 // ---------------------------------------------------------------- the settings
@@ -3291,6 +3325,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         content: Content::HOME,
         left_pins: 0,
         fullscreen: false,
+        fullscreen_since: None,
         peek_until: None,
         tucked: false,
         slide_gen: 0,
@@ -3576,6 +3611,23 @@ mod tests {
         assert!(!super::hidden_for_fullscreen(true, Some(until), now + Duration::from_millis(1499)));
         assert!(super::hidden_for_fullscreen(true, Some(until), until), "the moment is over");
         assert!(!super::hidden_for_fullscreen(false, Some(until), now), "nothing full-screen in front: shown either way");
+    }
+
+    /// A window that covers a secondary monitor for a moment does not take its dock away; one that stays does (issue 6110).
+    #[test]
+    fn a_moment_of_full_screen_does_not_hide_a_secondary_dock() {
+        use super::{FULLSCREEN_SETTLES, settled_fullscreen};
+        use std::time::{Duration, Instant};
+        let (t, ms) = (Instant::now(), Duration::from_millis);
+        let mut since = None;
+        assert!(!settled_fullscreen(true, false, &mut since, t), "just seen: not yet");
+        assert!(!settled_fullscreen(true, false, &mut since, t + ms(150)));
+        assert!(!settled_fullscreen(false, false, &mut since, t + ms(160)), "it was gone again");
+        assert!(!settled_fullscreen(true, false, &mut since, t + ms(300)), "the next one waits its own time");
+        assert!(settled_fullscreen(true, false, &mut since, t + ms(300) + FULLSCREEN_SETTLES), "a game stays");
+        assert!(settled_fullscreen(true, true, &mut since, t + ms(600)));
+        assert!(!settled_fullscreen(false, true, &mut since, t + ms(610)), "the dock comes back at once");
+        assert!(settled_fullscreen(true, true, &mut None, t), "a dock that is hidden already stays so");
     }
 
     /// The space the layout is given between the left island and the apps (issue 3158): the chosen one with the apps on the left as
