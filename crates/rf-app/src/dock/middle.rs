@@ -163,6 +163,9 @@ pub struct MiddleIsland {
     /// The left island's own launchers (apps dropped on that island, `ownpins::PinFile::left`), read with the pins. Their apps,
     /// running or not, stand on the left island and are not among this island's items.
     left_own: Vec<PinnedApp>,
+    /// The pins and left launchers given to one screen, each with the dock that holds it (`own_pins::screen_pins`), read with the pins. Every
+    /// island has them all; `apply` leaves out the ones another dock holds.
+    given: Vec<(PinnedApp, Option<String>)>,
     /// The running apps' group keys in the order they were first seen: an icon keeps its place when its app is clicked.
     seen_order: Vec<String>,
     items: Vec<DockItem>,
@@ -299,8 +302,9 @@ impl MiddleIsland {
         let (pins, pins_loaded) = if mon.is_home() {
             cx.spawn(async move |this, cx| {
                 loop {
-                    let (pins, left) = cx.background_executor().spawn(async { (super::own_pins::effective_pins(), super::own_pins::left_launchers()) }).await;
-                    let alive = this.update(cx, |me, cx| me.take_pins(pins, left, cx));
+                    let Ok(docks) = this.update(cx, |_, cx| host::secondary_dock_monitors(cx)) else { break };
+                    let (pins, left, given) = cx.background_executor().spawn(async move { (super::own_pins::effective_pins(), super::own_pins::left_launchers(), super::own_pins::screen_pins(&docks)) }).await;
+                    let alive = this.update(cx, |me, cx| me.take_pins(pins, left, given, cx));
                     if alive.is_err() {
                         break;
                     }
@@ -314,12 +318,14 @@ impl MiddleIsland {
             host::middle_island_on(MonId::HOME, cx).map(|home| home.read(cx).pins_shared()).unwrap_or_default()
         };
         let left_own = if mon.is_home() { Vec::new() } else { host::middle_island_on(MonId::HOME, cx).map(|home| home.read(cx).left_own.clone()).unwrap_or_default() };
+        let given = if mon.is_home() { Vec::new() } else { host::middle_island_on(MonId::HOME, cx).map(|home| home.read(cx).given.clone()).unwrap_or_default() };
         let mut me = MiddleIsland {
             glass,
             mon,
             pins,
             pins_loaded,
             left_own,
+            given,
             items: Vec::new(),
             slots: Vec::new(),
             icon_srcs: Vec::new(),
@@ -489,11 +495,17 @@ impl MiddleIsland {
         // running windows by the pins' rules, and are then taken out again: running or not they stand on the left island and are not
         // this island's. Not on another monitor's dock while the pins are the main dock's only (`dock_pins_main_only`): there their
         // windows show as any running app's.
-        let own_n = if !self.mon.is_home() && pins_main_only { 0 } else { self.left_own.len() };
+        // A pin given to one screen is on that screen's dock only, and so is a launcher of the left island. On the other docks it
+        // is left out before the merge, so a window of its app there is a running app like any other and not the pin. `self.pins`
+        // stays the whole list: a drop is told in that list's places (`reorder::pin_places`).
+        let (given, elsewhere) = self.screen_pins(cx);
+        let pins = pins_here(&self.pins, &elsewhere);
+        let left_own = left_here(&self.left_own, &given, &elsewhere, !self.mon.is_home() && pins_main_only);
+        let own_n = left_own.len();
         let (mut items, mut left) = if own_n == 0 {
-            (model::merge(&self.pins, groups, foreground), Vec::new())
+            (model::merge(&pins, groups, foreground), Vec::new())
         } else {
-            let all: Vec<PinnedApp> = self.left_own.iter().chain(&self.pins).cloned().collect();
+            let all: Vec<PinnedApp> = left_own.iter().chain(pins.iter()).cloned().collect();
             split_own_left(model::merge(&all, groups, foreground), own_n)
         };
         // what the user left out of the island or wants a line in (Settings › Dock)
@@ -503,7 +515,12 @@ impl MiddleIsland {
         }
         // the apps used last that are neither pinned nor running, behind a line of their own (Settings › Dock, off by default)
         if cx.try_global::<Settings>().is_some_and(|s| s.dock_recent_apps) {
-            items = super::recent_apps::with_recents(items, &self.running_everywhere, cx);
+            // (a pin that another screen's dock holds is pinned, not recent: it was left out above, so it is named here)
+            let mut skip = std::borrow::Cow::Borrowed(&self.running_everywhere[..]);
+            if !elsewhere.is_empty() {
+                skip.to_mut().extend(elsewhere.iter().flat_map(|p| p.aumid.clone().into_iter().chain(p.exe.clone())));
+            }
+            items = super::recent_apps::with_recents(items, &skip, cx);
         }
         // the pinned apps that are not running go to the left island when the setting says so, on every dock (issue 3072: the other
         // docks kept them in the middle island, so the setting worked on the main monitor only)
@@ -512,7 +529,12 @@ impl MiddleIsland {
         if !left.is_empty() {
             items.retain(|i| !matches!(i, DockItem::App(a) if !a.pinned && !a.running() && left.iter().any(|l| l.key == a.key || l.launch == a.launch)));
         }
-        left.extend(split_idle_pins(&mut items, self.mon.is_home(), pins_left, pins_main_only));
+        // (a pin given to this screen is this dock's own: it stays where the main screen only takes the other idle pins away)
+        let keeps_own = !self.mon.is_home() && pins_main_only && !given.is_empty();
+        if keeps_own {
+            drop_idle_pins_but(&mut items, &given);
+        }
+        left.extend(split_idle_pins(&mut items, self.mon.is_home(), pins_left, pins_main_only && !keeps_own));
         self.set_left_pins(left, cx);
         let wanting = wanting_attention(&items);
         let attention_changed = wanting != self.wanting;
@@ -861,38 +883,67 @@ impl MiddleIsland {
         }
     }
 
+    /// The set of docks changed: which dock holds a pin given to one screen is worked out again. Nothing is read while there is no
+    /// such pin.
+    pub(super) fn docks_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.given.is_empty() {
+            self.reload_pins(cx);
+        }
+    }
+
     /// Reads the pins again now (the dock's own list was just changed from the app menu), off the UI thread. The home dock's island
     /// reads and hands the list to the others; asked of another island it does nothing.
     pub fn reload_pins(&mut self, cx: &mut Context<Self>) {
         if !self.mon.is_home() {
             return;
         }
+        let docks = host::secondary_dock_monitors(cx);
         cx.spawn(async move |this, cx| {
-            let (pins, left) = cx.background_executor().spawn(async { (super::own_pins::effective_pins(), super::own_pins::left_launchers()) }).await;
-            let _ = this.update(cx, |me, cx| me.take_pins(pins, left, cx));
+            let (pins, left, given) = cx.background_executor().spawn(async move { (super::own_pins::effective_pins(), super::own_pins::left_launchers(), super::own_pins::screen_pins(&docks)) }).await;
+            let _ = this.update(cx, |me, cx| me.take_pins(pins, left, given, cx));
         })
         .detach();
     }
 
     /// The pin list just read (by the home dock's island): shown, and handed to the islands of the other docks.
-    fn take_pins(&mut self, pins: Vec<PinnedApp>, left: Vec<PinnedApp>, cx: &mut Context<Self>) {
+    fn take_pins(&mut self, pins: Vec<PinnedApp>, left: Vec<PinnedApp>, given: Vec<(PinnedApp, Option<String>)>, cx: &mut Context<Self>) {
         for (id, other) in host::middle_islands(cx) {
             if id != self.mon {
-                let (list, own) = (pins.clone(), left.clone());
-                other.update(cx, |o, cx| o.set_pins(list, own, cx));
+                let (list, own, given) = (pins.clone(), left.clone(), given.clone());
+                other.update(cx, |o, cx| o.set_pins(list, own, given, cx));
             }
         }
-        self.set_pins(pins, left, cx);
+        self.set_pins(pins, left, given, cx);
     }
 
     /// A new pin list: the island is rebuilt when it differs from the one it has (or it has none yet).
-    fn set_pins(&mut self, pins: Vec<PinnedApp>, left: Vec<PinnedApp>, cx: &mut Context<Self>) {
-        if !self.pins_loaded || self.pins != pins || self.left_own != left {
+    fn set_pins(&mut self, pins: Vec<PinnedApp>, left: Vec<PinnedApp>, given: Vec<(PinnedApp, Option<String>)>, cx: &mut Context<Self>) {
+        if !self.pins_loaded || self.pins != pins || self.left_own != left || self.given != given {
             self.pins = pins;
             self.left_own = left;
+            self.given = given;
             self.pins_loaded = true;
             self.refresh(cx);
         }
+    }
+
+    /// The pins given to one screen, told apart for this dock: the ones it holds, and the ones another dock holds.
+    fn screen_pins(&self, cx: &App) -> (Vec<PinnedApp>, Vec<PinnedApp>) {
+        // (a dock that is still being made is not in the host's list and has no name yet: until it is, it holds none of them)
+        let name = host::monitor_name_on(self.mon, cx);
+        let (here, elsewhere): (Vec<_>, Vec<_>) = self.given.iter().cloned().partition(|(_, dock)| if self.mon.is_home() { dock.is_none() } else { dock.is_some() && *dock == name });
+        (here.into_iter().map(|(pin, _)| pin).collect(), elsewhere.into_iter().map(|(pin, _)| pin).collect())
+    }
+
+    /// What the app's menu offers about this dock's screen (`appmenu::with_screen_row`): nothing with one dock only;
+    /// else whether the app's pin, or its launcher on the left island, is this screen's.
+    pub(super) fn pin_screen(&self, app: &rf_win::dock::DockApp, cx: &App) -> Option<bool> {
+        if host::dock_count(cx) <= 1 {
+            return None;
+        }
+        // (only a pin's own app: a running app that merely has a launcher's name and start, a browser's site window beside the
+        // browser, is offered "this screen only" like any app that is not pinned)
+        Some(app.pinned && self.screen_pins(cx).0.iter().any(|p| is_pin(app, p)))
     }
 
     /// The pin list and whether one was read yet: what an island opened later starts with.
@@ -2527,6 +2578,29 @@ fn split_own_left(mut items: Vec<DockItem>, n: usize) -> (Vec<DockItem>, Vec<rf_
     (rest, left)
 }
 
+/// The pins a dock merges its windows with: the whole list less the pins another screen's dock holds (`elsewhere`). The list itself when
+/// there are none, which is nearly always: this runs at every change of the windows.
+fn pins_here<'a>(pins: &'a [PinnedApp], elsewhere: &[PinnedApp]) -> std::borrow::Cow<'a, [PinnedApp]> {
+    if elsewhere.is_empty() { pins.into() } else { pins.iter().filter(|p| !elsewhere.contains(p)).cloned().collect() }
+}
+
+/// The left island's own launchers a dock shows: all but those another screen's dock holds (`elsewhere`). On another monitor's dock
+/// with the pins on the main screen only (`only_given`, issue 1644) none of them, but for the ones given to that screen (`given`).
+fn left_here<'a>(left: &'a [PinnedApp], given: &[PinnedApp], elsewhere: &[PinnedApp], only_given: bool) -> std::borrow::Cow<'a, [PinnedApp]> {
+    if only_given { left.iter().filter(|p| given.contains(p)).cloned().collect() } else { pins_here(left, elsewhere) }
+}
+
+/// Whether an app of the island is this pin's (`model::merge` gives a pin's app the pin's name and what it starts).
+fn is_pin(app: &rf_win::dock::DockApp, pin: &PinnedApp) -> bool {
+    app.name == pin.name && app.launch.as_ref() == Some(&pin.launch)
+}
+
+/// What "the pins on the main screen only" (issue 1644) does on another monitor's dock that has pins of its own: the idle pins go,
+/// but for the ones given to that screen (`given`).
+fn drop_idle_pins_but(items: &mut Vec<DockItem>, given: &[PinnedApp]) {
+    items.retain(|i| !matches!(i, DockItem::App(a) if a.pinned && !a.running() && !given.iter().any(|p| is_pin(a, p))));
+}
+
 /// Separates idle pinned apps from `items` for one monitor's middle island. On a monitor other than the main one,
 /// `pins_main_only` (issue 1644) drops them, so that dock shows only running apps. Otherwise `pins_left` moves them to the left
 /// island as launchers, on every dock (issue 3072).
@@ -2573,6 +2647,7 @@ fn shows_desktop(clicks: usize, glass: rf_win::dock::empty_spot::Box4, icons: &[
 mod tests {
     use super::format_task_title;
     use super::nth_app;
+    use super::pins_here;
     use super::split_idle_pins;
     use super::split_own_left;
     use super::take_idle_pins;
@@ -2665,6 +2740,44 @@ mod tests {
         assert_eq!(left.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(), ["a"], "a is pinned and not running");
         assert!(items.iter().any(|i| matches!(i, DockItem::App(a) if a.key == "b")), "b runs: it stays in the middle");
         assert!(!items.iter().any(|i| matches!(i, DockItem::App(a) if a.key == "a")));
+    }
+
+    #[test]
+    fn a_pin_given_to_one_screen_is_only_a_running_app_on_another_screens_dock() {
+        use rf_win::dock::{IconSource, Launch, PinnedApp};
+        let pin = |id: &str| PinnedApp { name: id.into(), aumid: Some(id.into()), exe: None, launch: Launch::Packaged(id.into()), icon: IconSource::Packaged(id.into()) };
+        let task = |hwnd: isize, id: &str| Task { hwnd, title: id.into(), pid: hwnd as u32, exe: None, app_id: Some(id.into()), minimized: false, relaunch: None };
+        let apps = |items: &[DockItem]| items.iter().filter_map(|i| match i { DockItem::App(a) => Some((a.key.clone(), a.pinned)), _ => None }).collect::<Vec<_>>();
+        let (pins, elsewhere) = (vec![pin("a"), pin("b"), pin("c")], [pin("b")]);
+        // "b" is another screen's: idle it is not on this dock; a window of it here is a running app after the pinned ones, not the pin
+        assert_eq!(apps(&model::merge(&pins_here(&pins, &elsewhere), Vec::new(), 0)), [("a".to_string(), true), ("c".to_string(), true)]);
+        let open = vec![("b".to_string(), vec![task(2, "b")])];
+        assert_eq!(apps(&model::merge(&pins_here(&pins, &elsewhere), open, 0)), [("a".to_string(), true), ("c".to_string(), true), ("b".to_string(), false)]);
+        // with no such pin the list is the island's own
+        assert!(matches!(pins_here(&pins, &[]), std::borrow::Cow::Borrowed(_)));
+
+        // "a" is this screen's own: with the pins on the main screen only it stays here, the other idle pins do not
+        let mut sec = model::merge(&pins, vec![("c".to_string(), vec![task(3, "c")])], 0);
+        super::drop_idle_pins_but(&mut sec, &[pin("a")]);
+        assert_eq!(apps(&sec), [("a".to_string(), true), ("c".to_string(), true)]);
+        // and with the idle pins on the left it goes on to this dock's left island
+        assert_eq!(split_idle_pins(&mut sec, false, true, false).iter().map(|a| a.key.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(apps(&sec), [("c".to_string(), true)]);
+    }
+
+    #[test]
+    fn a_launcher_of_the_left_island_given_to_one_screen_is_only_on_that_screens_dock() {
+        use rf_win::dock::{IconSource, Launch, PinnedApp};
+        let pin = |id: &str| PinnedApp { name: id.into(), aumid: Some(id.into()), exe: None, launch: Launch::Packaged(id.into()), icon: IconSource::Packaged(id.into()) };
+        let names = |l: std::borrow::Cow<[PinnedApp]>| l.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        // "b" is another screen's, "c" this one's, "a" every dock's
+        let (left, given, elsewhere) = ([pin("a"), pin("b"), pin("c")], [pin("c")], [pin("b")]);
+        assert_eq!(names(super::left_here(&left, &given, &elsewhere, false)), ["a", "c"]);
+        // with the pins on the main screen only, another monitor's dock has the one given to it and no other
+        assert_eq!(names(super::left_here(&left, &given, &elsewhere, true)), ["c"]);
+        // nothing given to a screen: as it always was, all of them or (the main screen only) none
+        assert!(matches!(super::left_here(&left, &[], &[], false), std::borrow::Cow::Borrowed(_)));
+        assert!(super::left_here(&left, &[], &[], true).is_empty());
     }
 
     #[test]

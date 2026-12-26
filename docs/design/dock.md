@@ -1199,6 +1199,13 @@ An app is found again among the pins by its AppUserModelID, then its program, th
 dock already shows it as pinned (a second build of the same app with the same name is not "pinned"). Not yet done: dragging to reorder
 or to pin.
 
+A PIN OF ONE SCREEN (issue 3636). With more than one dock, the app's menu offers "Yalnızca bu ekrana sabitle" / "Her ekrana sabitle":
+the pin gets the monitor's device path (`OwnPin::screen`, left out of the file for a pin of every dock) and only that monitor's dock
+holds it; on the others its app is a running app like any other. It stays one list in one order. A pin whose monitor has no dock of
+its own (not connected, the main one, or the other monitors' docks are off) stands on the main dock and goes back when the monitor
+does. The row acts on the pin that surely is the app's (`ownpins::sure_in`), never on another pin of the same program. A launcher
+of the left island is given to a screen by the same row, and a pin that moves between the left island and the middle keeps its screen.
+
 ### The hover previews (setting "Simge üzerinde pencere önizlemesi", on by default for the dock; the dock itself is opt-in)
 
 The pointer resting on a RUNNING app's icon for 400 ms opens a small glass preview above it: one card per window of the app (up to 6
