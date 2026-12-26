@@ -20,8 +20,10 @@ use crate::theme::Palette;
 
 /// The card's size (design 4.7). Its name has room for two lines: in 92 px one line of a name was cut at the bottom, and a longer
 /// name ("Everything at the left (like Windows 10)") showed a few words and "..." (Discord, 2026-12-25).
+/// The height is the least one: two lines need more than 112 px leave them, and more again with a larger text size or a taller font,
+/// so the card grows with its name instead of cutting the second line (Discord, 2026-12-26).
 const CARD_W: f32 = 132.;
-const CARD_H: f32 = 112.;
+const CARD_MIN_H: f32 = 112.;
 /// The room the preview has inside a card.
 const PREVIEW_W: f32 = 116.;
 const PREVIEW_H: f32 = 56.;
@@ -41,6 +43,8 @@ pub(crate) fn cards(id: &'static str, p: &Palette, cards: Vec<Card>, enabled: bo
     let pp = *p;
     h_flex()
         .flex_wrap()
+        // (the cards of a line are as tall as the tallest of them)
+        .items_stretch()
         .gap_2()
         .px_4()
         .pb_4()
@@ -53,7 +57,7 @@ pub(crate) fn cards(id: &'static str, p: &Palette, cards: Vec<Card>, enabled: bo
                 .id((id, i))
                 .relative()
                 .w(px(CARD_W))
-                .h(px(CARD_H))
+                .min_h(px(CARD_MIN_H))
                 .p(px(7.))
                 .gap_1()
                 .items_center()
@@ -61,7 +65,7 @@ pub(crate) fn cards(id: &'static str, p: &Palette, cards: Vec<Card>, enabled: bo
                 .when(selected, |d| d.border_2().border_color(pp.accent).bg(pp.accent.opacity(0.10)))
                 .when(!selected, |d| d.border_1().border_color(pp.border))
                 .child(div().w(px(PREVIEW_W)).h(px(PREVIEW_H)).flex_shrink_0().child(c.preview))
-                .child(div().w_full().text_xs().text_center().line_clamp(2).text_ellipsis().child(label.clone()))
+                .child(div().w_full().flex_shrink_0().text_xs().text_center().line_clamp(2).text_ellipsis().child(label.clone()))
                 .when(selected, |d| d.child(check_badge(&pp)))
                 .when_some(tip, |d, tip| d.tooltip(move |_, cx| rf_ui::tooltip::text(tip.clone(), cx)))
                 .when_some(c.pick.filter(|_| enabled && !selected), |d, pick| {
