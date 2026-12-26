@@ -27,7 +27,7 @@ pub(super) struct OpenFolder {
 }
 
 /// The open folder's card: tiles across and its widest.
-const FOLDER_COLS: usize = 4;
+pub(super) const FOLDER_COLS: usize = 4;
 const FOLDER_PAD: f32 = 16.0;
 const FOLDER_HEAD: f32 = 44.0;
 /// Breathing room between the open folder's card and the search field or footer.
@@ -175,11 +175,26 @@ impl StartView {
     /// Closes the open folder (its name is kept first).
     pub(super) fn close_folder(&mut self, cx: &mut Context<Self>) {
         if self.folder.is_some() {
+            if self.held_folder_app().is_some() {
+                self.cancel_drag(cx);
+            }
             self.commit_folder_name(cx);
             self.folder = None;
             self.app_menu = None;
             cx.notify();
         }
+    }
+
+    /// App at `from` inside folder tile `folder_tile` was let go at slot `to` of that folder (issue 3990).
+    pub(super) fn commit_folder_reorder(&mut self, folder_tile: usize, from: usize, to: usize, cx: &mut Context<Self>) {
+        if !self.pins_loaded || from == to {
+            return;
+        }
+        let perm = rules::apply_folder_move(self.pins.pins.len(), &self.pin_places, folder_tile, from, to);
+        self.pins.pins = rules::permuted(&self.pins.pins, &perm);
+        self.rebuild_pin_cells();
+        save_pins(self.pins.clone());
+        cx.notify();
     }
 
     /// The held app at tile `from` was let go on the middle of tile `onto`: the two are a folder, or the app joins `onto`'s folder.
@@ -213,16 +228,55 @@ impl StartView {
         cx.notify();
     }
 
+    /// One app tile inside the open folder: click starts it, left drag reorders it or takes it out of the folder (issue 3990), right
+    /// click opens its menu.
+    fn folder_app_tile(&mut self, folder_tile: usize, slot: usize, a: usize, app: &AppEntry, pal: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let hover = pal.hover_fill().hsla();
+        let icon = self.app_picture(app, page::TILE_ICON, pal, cx);
+        let (a1, a2, a3) = (app.clone(), app.clone(), app.clone());
+        v_flex()
+            .id(("folder-app", a))
+            .w(px(CELL_W))
+            .h(px(page::TILE_H))
+            .flex_shrink_0()
+            .items_center()
+            .pt(px(12.))
+            .gap(px(6.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(icon)
+            .child(div().w_full().min_w_0().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().overflow_hidden().line_clamp(2).text_ellipsis().child(app.name.clone()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.click_allowed() {
+                    this.launch_app(a1.clone(), cx)
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let origin = this.folder_tile_origin(slot);
+                    this.drag_press(drag::Picked::FolderApp { app: a3.clone(), folder_tile, slot }, ev.position, origin, cx)
+                }),
+            )
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_menu_in_folder(a2.clone(), ev.position, cx)
+            }))
+    }
+
     /// The open folder over the grid, with a backdrop that closes it on a press outside.
-    pub(super) fn render_folder(&mut self, pal: Palette, view_w: f32, view_h: f32, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn render_folder(&mut self, pal: Palette, view_w: f32, view_h: f32, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(f) = self.folder.as_ref() else { return Vec::new() };
         // (a search typed meanwhile shows its results: the folder gives way)
         if !self.query.trim().is_empty() || self.page != Page::Home {
             return Vec::new();
         }
-        let Some(folder) = self.folder_at(f.tile).cloned() else { return Vec::new() };
-        let input = f.input.clone();
+        let folder_tile = f.tile;
         let scroll = f.scroll.clone();
+        let Some(folder) = self.folder_at(folder_tile).cloned() else { return Vec::new() };
+        let input = f.input.clone();
         let (hover, border) = (pal.hover_fill().hsla(), pal.separator().hsla());
         let dark = pal.mix < 0.5;
         // HyperGlass: the card is the glass's own wash, as the panel's menus over the glass are, and the grid under it fades out while it
@@ -230,44 +284,43 @@ impl StartView {
         let plain = self.popup.as_ref().is_none_or(|g| g.fallback());
         let fill = glass_watch::dock_panel_fill(dark, plain);
         let lay = folder_card_layout(view_w, view_h, folder.apps.len(), crate::dock::grow_host::field_in_row(cx));
+        let held = self.held_folder_app().filter(|(t, _)| *t == folder_tile).map(|(_, s)| s);
         let mut grid_scroll = v_flex().id("start-folder-apps").w_full().h_full().overflow_y_scroll().track_scroll(&scroll);
-        for line in folder.apps.chunks(FOLDER_COLS) {
-            let mut row = h_flex().h(px(page::TILE_H)).flex_shrink_0();
-            for &a in line {
-                let Some(app) = self.apps.get(a).cloned() else { continue };
-                let icon = self.app_picture(&app, page::TILE_ICON, pal, cx);
-                let (a1, a2) = (app.clone(), app.clone());
-                row = row.child(
-                    v_flex()
-                        .id(("folder-app", a))
-                        .w(px(CELL_W))
-                        .h(px(page::TILE_H))
-                        .flex_shrink_0()
-                        .items_center()
-                        .pt(px(12.))
-                        .gap(px(6.))
-                        .rounded(px(8.))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .child(icon)
-                        .child(div().w_full().min_w_0().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().overflow_hidden().line_clamp(2).text_ellipsis().child(app.name.clone()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.click_allowed() {
-                                this.launch_app(a1.clone(), cx)
-                            }
-                        }))
-                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.open_menu_in_folder(a2.clone(), ev.position, cx)
-                        })),
-                );
+        if let Some(held_slot) = held {
+            let now = crate::dock::backdrop::now_ms();
+            if self.sliding(now) {
+                window.request_animation_frame();
             }
-            grid_scroll = grid_scroll.child(row);
+            let mut stage = div().relative().w_full().h(px(folder.apps.len().div_ceil(FOLDER_COLS).max(1) as f32 * page::TILE_H)).flex_shrink_0();
+            if let Some((col, row)) = self.folder_landing_cell() {
+                stage = stage.child(div().absolute().left(px(col * CELL_W)).top(px(row * page::TILE_H)).w(px(CELL_W)).h(px(page::TILE_H)).rounded(px(8.)).bg(hover));
+            }
+            for (slot, &a) in folder.apps.iter().enumerate() {
+                if slot == held_slot {
+                    continue;
+                }
+                let Some(app) = self.apps.get(a).cloned() else { continue };
+                let (col, row) = self.slide_cell(slot, now);
+                let tile = self.folder_app_tile(folder_tile, slot, a, &app, pal, cx);
+                stage = stage.child(tile.absolute().left(px(col * CELL_W)).top(px(row * page::TILE_H)));
+            }
+            grid_scroll = grid_scroll.child(stage);
+        } else {
+            for (r, line) in folder.apps.chunks(FOLDER_COLS).enumerate() {
+                let mut row = h_flex().h(px(page::TILE_H)).flex_shrink_0();
+                for (c, &a) in line.iter().enumerate() {
+                    let Some(app) = self.apps.get(a).cloned() else { continue };
+                    let slot = r * FOLDER_COLS + c;
+                    row = row.child(self.folder_app_tile(folder_tile, slot, a, &app, pal, cx));
+                }
+                grid_scroll = grid_scroll.child(row);
+            }
         }
         let grid = div()
             .relative()
             .w_full()
             .h(px(lay.grid_h))
+            .child(self.folder_grid_probe())
             .child(grid_scroll)
             .when(lay.scrollable && cx.global::<crate::settings::Settings>().show_scrollbar, |d| {
                 d.child(Scrollbar::vertical("start-folder-scrollbar", &scroll, crate::folder_view::scrollbar_mode()))
@@ -295,11 +348,12 @@ impl StartView {
             .rounded(theme::RADIUS)
             .bg(fill)
             .border_1()
-            .border_color(border)
+            .border_color(if self.dragging_out_of_folder() { border.opacity(0.45) } else { border })
             .shadow_lg()
             .occlude()
             // (a press in the card stays in it: the panel's own press would take the keyboard to the search field from the name)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.folder_card_probe())
             .child(h_flex().h(px(FOLDER_HEAD)).flex_shrink_0().items_center().px(px(12.)).child(name_field))
             .child(grid);
         vec![backdrop.into_any_element(), card.into_any_element()]
