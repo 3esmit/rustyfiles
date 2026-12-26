@@ -492,9 +492,15 @@ async fn receive(
     // links last: none exists while files are written, so no file can be written through one
     let mut tops: Vec<String> = Vec::new();
     if failure.is_none() {
-        let links: std::collections::HashSet<&str> = items.iter().filter(|i| i.link.is_some()).map(|i| i.path.as_str()).collect();
+        let links: std::collections::HashSet<String> = items.iter().filter(|i| i.link.is_some()).map(|i| folded(&i.path)).collect();
         for (index, item) in items.iter().enumerate() {
             if let Some(to) = &item.link {
+                // (one that had to take another name because its own was taken is left out: the checks go by the names sent, and
+                // another link could go through it by its new one; reported privately)
+                if !kept_its_name(&targets[index], &item.path) {
+                    log::warn!("nearby: the link {} has the name of another item; left out", item.path);
+                    continue;
+                }
                 make_link(&stages[index], to, &item.path, &links);
             }
         }
@@ -599,9 +605,23 @@ fn keep_attributes(target: &Path, item: &Item) {
     }
 }
 
+/// A path as the Mac's file system compares it: letter case and the two ways to write an accented letter make no difference. (By the
+/// letters alone, a link written the other way was not recognised and could be gone through; reported privately.)
+fn folded(path: &str) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    path.nfc().collect::<String>().to_lowercase().nfc().collect()
+}
+
+/// Whether an item's own name at `target` is the one it was sent with. (A top-level name taken before the transfer changes for
+/// everything under it alike, which moves nothing inside.)
+fn kept_its_name(target: &Path, rel: &str) -> bool {
+    let sent = rel.rsplit('/').next().unwrap_or_default();
+    target.file_name().is_some_and(|n| n.to_string_lossy() == proto::local_name(sent))
+}
+
 /// Makes a received symbolic link, when its target stays inside the item it came with (a bundle's own links do); one that points
 /// elsewhere, or absolutely, is left out. On Windows links are left out (making one needs a privilege most users don't have).
-fn make_link(target: &Path, to: &str, rel: &str, links: &std::collections::HashSet<&str>) {
+fn make_link(target: &Path, to: &str, rel: &str, links: &std::collections::HashSet<String>) {
     if !link_stays_inside_of(rel, to, links) {
         log::warn!("nearby: the link {rel} -> {to} points outside what was sent; left out");
         return;
@@ -639,7 +659,7 @@ pub fn link_stays_inside(rel: &str, to: &str) -> bool {
 ///
 /// The link's own place counts the same way: a link whose folder runs through another link of the transfer would be made
 /// wherever that one points, and its target followed from there (a private security report; macOS only).
-pub fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashSet<&str>) -> bool {
+pub fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashSet<String>) -> bool {
     if to.is_empty() || to.starts_with('/') || to.contains([':', '\\']) {
         return false;
     }
@@ -648,10 +668,7 @@ pub fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashS
     if at.is_empty() {
         return false;
     }
-    let is_link = |path: &str| {
-        let path = path.to_lowercase();
-        links.iter().any(|l| l.to_lowercase() == path)
-    };
+    let is_link = |path: &str| links.contains(&folded(path));
     if (1..=at.len()).any(|n| is_link(&at[..n].join("/"))) {
         return false;
     }
@@ -669,8 +686,7 @@ pub fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashS
                 // (a link on the way, not the last part: what lies after it is not where the text says;
                 // case-insensitive match for APFS/HFS+ on macOS)
                 if i + 1 < parts.len() {
-                    let joined = at.join("/").to_lowercase();
-                    if links.iter().any(|l| l.to_lowercase() == joined) {
+                    if is_link(&at.join("/")) {
                         return false;
                     }
                 }
@@ -1000,13 +1016,16 @@ mod tests {
         assert!(!link_stays_inside("App.app/x", "/etc/passwd"));
         assert!(!link_stays_inside("App.app/x", "C:/Windows"));
         // a private security report: through another link of the same transfer, then up
-        let links: std::collections::HashSet<&str> = ["App.app/a/l"].into_iter().collect();
+        let accented: std::collections::HashSet<String> = [folded("App/d/caf\u{e9}")].into();
+        assert!(!link_stays_inside_of("App/d/x", "cafe\u{301}/../..", &accented), "the same name written the other way");
+        assert!(kept_its_name(Path::new("in/App (2)/d/SUB"), "App/d/SUB") && !kept_its_name(Path::new("in/App/d/SUB (2)"), "App/d/SUB"));
+        let links: std::collections::HashSet<String> = [folded("App.app/a/l")].into();
         assert!(!link_stays_inside_of("App.app/x", "a/l/../../y", &links), "through the link a/l");
         assert!(!link_stays_inside_of("App.app/x", "a/L/../../y", &links), "case-variant through the link a/l");
         assert!(link_stays_inside_of("App.app/x", "a/l", &links), "a link to the link itself is fine");
         assert!(link_stays_inside_of("App.app/x", "a/m/../y", &links), "another folder on the way is fine");
         // the link's own folder runs through another link: it would be made wherever that one points
-        let chain: std::collections::HashSet<&str> = ["Top/x/l1", "Top/x/l1/l2"].into_iter().collect();
+        let chain: std::collections::HashSet<String> = ["Top/x/l1", "Top/x/l1/l2"].into_iter().map(folded).collect();
         assert!(link_stays_inside_of("Top/x/l1", "..", &chain), "the first link itself stays inside");
         assert!(!link_stays_inside_of("Top/x/l1/l2", "../..", &chain), "made through l1");
         assert!(!link_stays_inside_of("Top/X/L1/l2/l3", "a", &chain), "case-variant, deeper");
