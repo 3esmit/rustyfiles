@@ -5096,13 +5096,8 @@ pub mod recycle {
 }
 
 pub mod rotate {
-    use std::path::Path;
-
-    pub fn can_rotate(_p: &Path) -> bool { false }
-    pub fn next_orientation(cur: u16, _clockwise: bool) -> u16 { cur }
-    pub fn rotate(_path: &Path, _clockwise: bool) -> anyhow::Result<()> {
-        anyhow::bail!("rotate not implemented on Linux yet")
-    }
+    // Turning pictures 90 degrees is rotate_image.rs's.
+    pub use crate::rotate_image::{can_rotate, next_orientation, rotate};
 }
 
 pub mod runcmd {
