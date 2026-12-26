@@ -55,6 +55,8 @@ impl Workspace {
                 .gap_1p5()
                 .items_center()
                 .ml(px(-4.))
+                // Cancel py_0p5 so the heading keeps the same height and text baseline as when projects are off (issue 6141).
+                .my(px(-2.))
                 // (the heading spreads what it holds: the name stays at its left, the chevron at its right)
                 .mr_auto()
                 .px_1()

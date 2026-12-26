@@ -10601,7 +10601,8 @@ impl Workspace {
             if rail {
                 return rail_section_line(extra_compact, if explorer_look { section_divider } else { p.divider });
             }
-            let d = div().px_2().font_weight(FontWeight::SEMIBOLD).text_color(p.text_tertiary).child(t);
+            // Skip adding an empty text child so flex gap_1 doesn't shift the project button right (issue 6141).
+            let d = div().px_2().font_weight(FontWeight::SEMIBOLD).text_color(p.text_tertiary).when(!t.is_empty(), |d| d.child(t));
             if rail_peek {
                 return rail_peek_heading(d, extra_compact);
             }
