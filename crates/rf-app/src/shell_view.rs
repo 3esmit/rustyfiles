@@ -52,7 +52,12 @@ pub fn copy_items(cx: &mut gpui::App, items: Vec<ShellChild>, cut: bool) {
         let (tx, rx) = std::sync::mpsc::channel();
         let on_clip = real.clone();
         rf_win::sta::run_clipboard(move |owner| {
-            let _ = tx.send(rf_win::clipboard::set_files(owner, &on_clip, kind).map(|()| rf_win::clipboard::sequence()));
+            let _ = tx.send(rf_win::clipboard::set_files(owner, &on_clip, kind).map(|()| {
+                if kind == rf_win::fileops::Transfer::Copy {
+                    crate::archive_view::mark_on_clipboard(&on_clip);
+                }
+                rf_win::clipboard::sequence()
+            }));
         });
         let ours = rx.recv().map_err(|_| anyhow::anyhow!("clipboard"))??;
         if cut {
@@ -189,7 +194,12 @@ pub fn copy_ftp(cx: &mut gpui::App, items: Vec<(String, bool)>, cut: bool) {
         let (tx, rx) = std::sync::mpsc::channel();
         let on_clip = real.clone();
         rf_win::sta::run_clipboard(move |owner| {
-            let _ = tx.send(rf_win::clipboard::set_files(owner, &on_clip, kind).map(|()| rf_win::clipboard::sequence()));
+            let _ = tx.send(rf_win::clipboard::set_files(owner, &on_clip, kind).map(|()| {
+                if kind == rf_win::fileops::Transfer::Copy {
+                    crate::archive_view::mark_on_clipboard(&on_clip);
+                }
+                rf_win::clipboard::sequence()
+            }));
         });
         let ours = rx.recv().map_err(|_| anyhow::anyhow!("clipboard"))??;
         if cut {
