@@ -3195,6 +3195,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Gök gürültülü", "Thunderstorm"),
     ("Dolulu fırtına", "Thunderstorm with hail"),
     ("Konumumu kullan", "Use my location"),
+    ("Ayarlanmadı: hava durumu konumunuza göre gösterilir", "Not set: the weather is for your location"),
     ("Fahrenheit kullan", "Use Fahrenheit"),
     ("Bilgisayarın yaklaşık konumu (yaklaşık bir kilometreye yuvarlanmış) Windows'tan istenir ve hava durumunu almak için Open-Meteo'ya gönderilir; başka hiçbir yere gönderilmez.", "The PC's approximate position (rounded to about a kilometre) is asked from Windows and sent to Open-Meteo to get the forecast; nothing else is sent anywhere."),
     ("Konum Windows'ta kapalı ya da masaüstü uygulamalara izin verilmemiş; şehir adı yazılmışsa o kullanılır.", "Location is off in Windows, or desktop apps are not allowed to use it; the typed city is used if there is one."),

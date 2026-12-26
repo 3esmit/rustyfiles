@@ -1467,9 +1467,13 @@ pub(crate) fn group_heading(field: &str) -> Option<&'static str> {
     })
 }
 
-/// The text under the weather city: the city, or what happens without one.
-pub(crate) fn city_line(city: &str) -> String {
+/// The text under the weather city: the city, or what happens without one. With "Use my location" on there is weather without a city
+/// too, and the line said there was none (issue 6195).
+pub(crate) fn city_line(city: &str, location: bool) -> String {
     let city = city.trim();
+    if city.is_empty() && location {
+        return t!("Ayarlanmadı: hava durumu konumunuza göre gösterilir").to_string();
+    }
     if city.is_empty() { t!("Ayarlanmadı: hava durumu gösterilmez").to_string() } else { city.to_string() }
 }
 
@@ -1630,7 +1634,7 @@ fn row_state(e: &Entry, s: &Settings, shell_holds_dock: bool) -> RowState {
 fn row(p: &Palette, s: &Settings, e: &Entry, slider: Option<AnyElement>, shell_holds_dock: bool, changes: &Changes) -> AnyElement {
     let state = row_state(e, s, shell_holds_dock);
     let desc: Option<String> = match e.control {
-        Control::City(get, _) => Some(city_line(get(s))),
+        Control::City(get, _) => Some(city_line(get(s), s.dock_weather_location)),
         Control::Apps(get, _) => Some(get(s).trim().to_string()).filter(|v| !v.is_empty()),
         Control::Calendar(get, _) => {
             let feeds = crate::dock::cal_feed::parse_urls(get(s)).len();
@@ -3020,8 +3024,10 @@ mod tests {
                 assert!(!e.id.is_empty());
             }
             assert!(!intro().is_empty());
-            assert_eq!(city_line("  Erzincan "), "Erzincan");
-            assert!(!city_line("   ").is_empty() && city_line("   ") != "   ");
+            assert_eq!(city_line("  Erzincan ", false), "Erzincan");
+            assert_eq!(city_line("Erzincan", true), "Erzincan");
+            assert!(!city_line("   ", false).is_empty() && city_line("   ", false) != "   ");
+            assert_ne!(city_line("", true), city_line("", false), "the location gives the weather without a city");
         });
     }
 
