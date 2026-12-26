@@ -19,6 +19,7 @@ use rf_core::media_duration::MediaProbe;
 use rf_core::propcols::{PropCell, PropKind, PropValue};
 
 pub const COMMENT: &str = "System.Comment";
+pub const RATING: &str = "System.Rating";
 pub const LINK_TARGET: &str = "System.Link.TargetParsingPath";
 
 pub const DURATION: &str = "System.Media.Duration";
