@@ -4245,6 +4245,8 @@ impl Workspace {
             FolderEvent::PickerText(text) => crate::picker::pasted_text(this, text, window, cx),
             FolderEvent::SidebarMenu(path) => this.sidebar_menu(path.clone(), window, cx),
             FolderEvent::NetworkMenu => this.network_menu(window, cx),
+            #[cfg(target_os = "linux")]
+            FolderEvent::ConnectNetwork(uri) => this.connect_network_place(uri.clone(), None, window, cx),
             FolderEvent::ToOtherPane(kind, paths) => {
                 if let Some(other) = this.other_pane(emitter) {
                     let dest = match other.read(cx).location() {

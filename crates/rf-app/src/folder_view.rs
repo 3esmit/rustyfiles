@@ -1007,6 +1007,9 @@ pub enum FolderEvent {
     SidebarMenu(PathBuf),
     /// The menu of a right click on Home's "Network locations" heading (as the sidebar's Network entry has).
     NetworkMenu,
+    /// Linux: a computer of the Network view was opened: its `smb://` address is connected first.
+    #[cfg(target_os = "linux")]
+    ConnectNetwork(String),
     BulkRename(Vec<PathBuf>),
     AddToShelf(Vec<PathBuf>),
     /// Dual pane: copy/move the items into the other pane's folder.
@@ -10599,6 +10602,11 @@ impl FolderView {
     /// that are real files or folders (they go the ordinary way through `path_of`).
     fn open_shell_entry(&mut self, ei: u32, cx: &mut Context<Self>) -> bool {
         let Some(child) = self.shell_items.get(ei as usize).cloned() else { return true };
+        #[cfg(target_os = "linux")]
+        if rf_win::gvfs::is_uri(&child.parsing) {
+            cx.emit(FolderEvent::ConnectNetwork(child.parsing));
+            return true;
+        }
         let loc = if child.is_folder {
             match &child.fs_path {
                 Some(p) if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("library-ms")) => {

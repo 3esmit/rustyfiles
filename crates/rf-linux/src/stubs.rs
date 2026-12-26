@@ -1276,7 +1276,20 @@ pub mod shellfolder {
     pub fn display_name(_parsing: &str) -> Option<String> { None }
     pub fn parent(_parsing: &str) -> Option<Place> { None }
     pub fn devices() -> Vec<ShellChild> { Vec::new() }
-    pub fn list(_parsing: &str, _cancel: &dyn Fn() -> bool, _on_batch: &mut dyn FnMut(Vec<ShellChild>)) -> anyhow::Result<usize> { Ok(0) }
+    /// Linux has one shell folder: Network, the computers that announce themselves (discovery.rs). A computer's `parsing`
+    /// is its `smb://` address, which the app connects when it is opened.
+    pub fn list(parsing: &str, cancel: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<ShellChild>)) -> anyhow::Result<usize> {
+        if !parsing.eq_ignore_ascii_case(NETWORK) {
+            return Ok(0);
+        }
+        let found: Vec<ShellChild> = crate::discovery::computers(cancel)?
+            .into_iter()
+            .map(|c| ShellChild { name: c.name, parsing: c.uri, is_folder: true, fs_path: None, size: None, modified_ms: None, created_ms: None })
+            .collect();
+        let n = found.len();
+        on_batch(found);
+        Ok(n)
+    }
     pub fn to_lines(_children: &[ShellChild]) -> String { String::new() }
     pub fn from_lines(_s: &str) -> Vec<ShellChild> { Vec::new() }
     pub fn copy_out(_sources: &[String], _dest: &std::path::Path) -> anyhow::Result<bool> { Ok(false) }
