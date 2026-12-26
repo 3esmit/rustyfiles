@@ -92,6 +92,18 @@ pub fn cell_box_for(j: usize, rows: usize, cell_w: f32) -> [f32; 4] {
 pub fn cell_box(j: usize) -> [f32; 4] {
     cell_box_for(j, rows(), cell_w())
 }
+/// The cell's click target spans the island's cross-axis padding. Adjacent
+/// rows divide that space at their midpoint.
+pub fn hit_cell_box_for(j: usize, rows: usize, cell_w: f32) -> [f32; 4] {
+    let r = rows.max(1);
+    let h = super::layout::SIDE_HEIGHT / r as f32;
+    [(j / r) as f32 * cell_w, (j % r) as f32 * h, cell_w, h]
+}
+
+/// Cell `j`'s click target now.
+pub fn hit_cell_box(j: usize) -> [f32; 4] {
+    hit_cell_box_for(j, rows(), cell_w())
+}
 
 /// Where the chevron stands in the block (logical px from its left) after `visible` cells.
 pub fn chevron_x(visible: usize) -> f32 {
@@ -99,6 +111,12 @@ pub fn chevron_x(visible: usize) -> f32 {
 }
 /// The chevron's cell.
 pub const CHEVRON_W: f32 = 24.0;
+
+/// The chevron's click target spans the island's cross-axis padding.
+pub fn hit_chevron_box(visible: usize) -> [f32; 4] {
+    [chevron_x(visible), 0.0, CHEVRON_W, super::layout::SIDE_HEIGHT]
+}
+
 /// The most room the strip block (cells and chevron) may take, logical px.
 pub const MAX_STRIP_W: f32 = 240.0;
 /// The island's padding before its first item (the same number as `rf-app`'s `plan::SIDE_PAD`; a test there keeps them equal).
@@ -185,11 +203,25 @@ pub fn cell_rect(glass: Rect, scale: f32, j: usize) -> Rect {
     Rect::from_xywh(glass.left + px(SIDE_PAD, scale) + (j / r) as i32 * w, block_top + (j % r) as i32 * h, w, h)
 }
 
+/// Cell `j`'s click target in device pixels.
+pub fn hit_cell_rect(glass: Rect, scale: f32, j: usize) -> Rect {
+    let [x, y, w, h] = hit_cell_box(j);
+    let top = glass.top + (glass.height() - px(super::layout::SIDE_HEIGHT, scale)) / 2;
+    Rect::from_xywh(glass.left + px(SIDE_PAD, scale) + px(x, scale), top + px(y, scale), px(x + w, scale) - px(x, scale), px(y + h, scale) - px(y, scale))
+}
+
 /// The chevron's cell when `visible` cells stand before it: one ordinary cell high, centred in the island.
 pub fn chevron_rect(glass: Rect, scale: f32, visible: usize) -> Rect {
     let h = px(CELL, scale);
     let left = glass.left + px(SIDE_PAD, scale) + cols_for(visible, rows()) as i32 * px(cell_w(), scale);
     Rect::from_xywh(left, glass.top + (glass.height() - h) / 2, px(CHEVRON_W, scale), h)
+}
+
+/// The chevron's click target in device pixels.
+pub fn hit_chevron_rect(glass: Rect, scale: f32, visible: usize) -> Rect {
+    let [x, y, w, h] = hit_chevron_box(visible);
+    let top = glass.top + (glass.height() - px(super::layout::SIDE_HEIGHT, scale)) / 2;
+    Rect::from_xywh(glass.left + px(SIDE_PAD, scale) + px(x, scale), top + px(y, scale), px(x + w, scale) - px(x, scale), px(y + h, scale) - px(y, scale))
 }
 
 /// Where a dragged icon would land.
@@ -918,7 +950,14 @@ pub fn take_keyboard(hwnd: isize) -> bool {
 
 #[cfg(test)]
 mod tests {
-
+    #[test]
+    fn tray_hit_cells_cover_cross_padding_without_overlap() {
+        let height = crate::dock::layout::SIDE_HEIGHT;
+        assert_eq!(super::hit_cell_box_for(1, 1, 24.0), [24.0, 0.0, 24.0, height]);
+        assert_eq!(super::hit_cell_box_for(0, 2, 18.0), [0.0, 0.0, 18.0, height / 2.0]);
+        assert_eq!(super::hit_cell_box_for(1, 2, 18.0), [0.0, height / 2.0, 18.0, height / 2.0]);
+        assert_eq!(super::hit_cell_box_for(2, 2, 18.0), [18.0, 0.0, 18.0, height / 2.0]);
+    }
     #[test]
     fn two_rows_fill_column_by_column_and_take_half_the_width() {
         assert_eq!(super::cols_for(5, 2), 3);
@@ -1043,11 +1082,23 @@ mod tests {
     fn cells_stand_after_the_islands_padding_centred_in_its_height() {
         let r = cell_rect(glass(), 1.0, 0);
         assert_eq!(r, Rect::new(2156, 1346, 2180, 1370));
+        let hit = hit_cell_rect(glass(), 1.0, 0);
+        assert_eq!(hit, Rect::new(2156, 1334, 2180, 1382));
+        assert!(hit.contains(2160, 1335));
+        assert!(!r.contains(2160, 1335));
         assert_eq!(cell_rect(glass(), 1.0, 3).left, 2156 + 72);
         let c = chevron_rect(glass(), 1.0, 3);
         assert_eq!((c.left, c.width(), c.height()), (2156 + 72, 24, 24));
+        let chevron_hit = hit_chevron_rect(glass(), 1.0, 3);
+        assert_eq!(chevron_hit, Rect::new(2228, 1334, 2252, 1382));
+        assert!(chevron_hit.contains(2230, 1335));
+        assert!(chevron_hit.contains(2230, 1380));
+        assert!(!c.contains(2230, 1335));
+        assert!(!chevron_hit.contains(2227, 1358));
+        assert!(!chevron_hit.contains(2252, 1358));
         // 150 %: 36 px cells, 12 px padding
         let g = Rect::new(3000, 2000, 3600, 2072);
+        assert_eq!(hit_chevron_rect(g, 1.5, 3), Rect::new(3120, 2000, 3156, 2072));
         let r = cell_rect(g, 1.5, 2);
         assert_eq!((r.left, r.top, r.width()), (3000 + 12 + 72, 2000 + 18, 36));
     }
