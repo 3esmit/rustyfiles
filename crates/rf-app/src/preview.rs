@@ -1663,16 +1663,16 @@ fn read_text_head(path: &Path) -> Option<String> {
     let mut buf = vec![0u8; TEXT_LIMIT];
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
-    if buf.iter().take(4096).filter(|&&b| b == 0).count() > 2 {
-        return None; // binary
-    }
-    // UTF-16 LE BOM
-    if buf.starts_with(&[0xFF, 0xFE]) {
+    // UTF-16 LE BOM: check before the null-byte binary sniff because ASCII characters in UTF-16 LE have zero high bytes.
+    let s = if buf.starts_with(&[0xFF, 0xFE]) {
         let u: Vec<u16> = buf[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        return Some(String::from_utf16_lossy(&u));
-    }
-    // UTF-8 (with or without BOM), else the locale's legacy ANSI page (Turkish: Windows-1254)
-    let s = rf_win::encoding::decode_text(buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buf));
+        String::from_utf16_lossy(&u)
+    } else if buf.iter().take(4096).filter(|&&b| b == 0).count() > 2 {
+        return None; // binary
+    } else {
+        // UTF-8 (with or without BOM), else the locale's legacy ANSI page (Turkish: Windows-1254)
+        rf_win::encoding::decode_text(buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buf))
+    };
     // keep it light: at most 400 lines
     Some(s.lines().take(400).collect::<Vec<_>>().join("\n"))
 }
@@ -2624,6 +2624,27 @@ mod tests {
         assert!(super::should_reset_scroll(&None, &b));
         assert!(!super::should_reset_scroll(&a, &a_grown));
         assert!(!super::should_reset_scroll(&None, &None));
+    }
+
+    #[test]
+    fn read_text_head_decodes_utf16_le_and_caps_lines() {
+        let dir = std::env::temp_dir().join(format!("rf-preview-utf16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text: String = (0..500).map(|i| format!("line {i}\n")).collect();
+        let mut bytes = vec![0xFFu8, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let path = dir.join("sample.txt");
+        std::fs::write(&path, &bytes).unwrap();
+        let out = super::read_text_head(&path).expect("UTF-16 LE text should not be treated as binary");
+        assert_eq!(out.lines().count(), 400);
+        assert!(out.starts_with("line 0\n"));
+
+        let bin = dir.join("sample.bin");
+        std::fs::write(&bin, [0u8, 1, 0, 2, 0, 3, 4]).unwrap();
+        assert_eq!(super::read_text_head(&bin), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
