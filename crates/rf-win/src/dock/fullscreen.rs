@@ -67,7 +67,7 @@ pub struct Foreground {
     /// Has both the border and the dialog-frame style bits that make a title bar (`WS_CAPTION`).
     pub caption: bool,
     /// Is maximised (`WS_MAXIMIZE`) and has a sizing frame (`WS_THICKFRAME`): an ordinary maximised window, however it paints its
-    /// own title bar.
+    /// own title bar. Not one that belongs to another window ([`is_ordinary_maximized`]).
     pub maximized_frame: bool,
     /// A `WS_POPUP` window without a sizing frame (`WS_THICKFRAME`): games in borderless full-screen mode (such as SDL / Source 2)
     /// may keep `WS_CAPTION` bits in `GWL_STYLE` while covering the monitor as a borderless popup.
@@ -231,6 +231,13 @@ pub fn has_maximized_frame(style: u32) -> bool {
     style & (WS_MAXIMIZE | WS_THICKFRAME) == (WS_MAXIMIZE | WS_THICKFRAME)
 }
 
+/// Whether a maximised window with a sizing frame is an ordinary one. Not when it has no title bar and belongs to another window
+/// (`owned`): dandanplay shows a video full screen in a second window like that, over its own main window, which stays as it is
+/// (issue 5927). A program's main window has no owner, however it paints its title bar.
+pub fn is_ordinary_maximized(style: u32, owned: bool) -> bool {
+    has_maximized_frame(style) && (!owned || has_caption(style))
+}
+
 /// A `WS_POPUP` window without a sizing frame (`WS_THICKFRAME`) (see [`Foreground::borderless_popup`]).
 pub fn is_borderless_popup(style: u32) -> bool {
     (style & WS_POPUP) != 0 && (style & WS_THICKFRAME) == 0
@@ -317,7 +324,7 @@ fn has_shell_ancestor(h: windows::Win32::Foundation::HWND) -> bool {
 pub(crate) fn window_info(h: windows::Win32::Foundation::HWND) -> Option<Foreground> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::System::Threading::GetCurrentProcessId;
-    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId};
+    use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId};
     if h.0.is_null() {
         return None;
     }
@@ -340,7 +347,7 @@ pub(crate) fn window_info(h: windows::Win32::Foundation::HWND) -> Option<Foregro
             shell: is_shell_class(&class) || has_shell_ancestor(h) || crate::desktop::cover::is_cover(h.0 as isize) || crate::desktop::cover::is_marked_cover(h.0 as isize),
             own: pid == GetCurrentProcessId(),
             caption: has_caption(style),
-            maximized_frame: has_maximized_frame(style),
+            maximized_frame: is_ordinary_maximized(style, GetWindow(h, GW_OWNER).is_ok_and(|o| !o.0.is_null())),
             borderless_popup: is_borderless_popup(style),
             uwp_frame: class.eq_ignore_ascii_case(UWP_FRAME_CLASS),
             capture: is_capture_overlay(h.0 as isize),
@@ -785,6 +792,19 @@ mod tests {
         assert!(!is_fullscreen(Some(&max), MON));
         // a game's borderless window has no sizing frame, whatever else it has
         assert!(is_fullscreen(Some(&fg(Rect::new(0, 0, 1920, 1080))), MON));
+    }
+
+    /// Issue 5927: dandanplay's full-screen video, as the reporter measured it (style 0x170F0000, owned by the main window, 7 px past
+    /// every edge of the monitor).
+    #[test]
+    fn a_maximised_window_without_a_title_bar_that_belongs_to_another_is_full_screen() {
+        let video = 0x170F_0000u32;
+        assert!(has_maximized_frame(video) && !has_caption(video));
+        assert!(!is_ordinary_maximized(video, true));
+        assert!(is_ordinary_maximized(video, false), "a frameless program's own main window");
+        assert!(is_ordinary_maximized(video | WS_CAPTION_BITS, true), "a maximised dialog with a title bar");
+        let w = Foreground { maximized_frame: is_ordinary_maximized(video, true), ..fg(Rect::new(-7, -7, 1927, 1087)) };
+        assert!(is_fullscreen(Some(&w), MON));
     }
 
     #[test]
