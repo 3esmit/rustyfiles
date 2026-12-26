@@ -2126,6 +2126,8 @@ pub fn main() {
         // folder sizes survive a restart (shown at once, measured again when asked for)
         if let Some(d) = settings::local_data_dir() {
             rf_win::foldersize::shared_cache().persist(d.join("foldersizes.bin"));
+            // each drive's Recycle Bin size survives a restart (checked against the bin folder's time before use)
+            rf_win::fastrecycle::set_cache_file(d.join("recycle-bins.tsv"));
         }
         match pick.clone() {
             // started only to answer a dialog: no main window
