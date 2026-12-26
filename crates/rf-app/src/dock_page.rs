@@ -1420,7 +1420,7 @@ fn glass_rows() -> Vec<Entry> {
             dock,
             L::Gauge,
             t!("Dock performans kipi"),
-            Some(t!("Dock hareket etmez ve cam yerine düz zeminle çizilir: bir oyun ekran kartını meşgul ederken daha az iş yapar.")),
+            Some(t!("Dock cam yerine düz zeminle çizilir; simgeler büyümez ve üzerlerine gelindiğinde köşeli bir vurgu gösterilir. Animasyonlar ve ekran kartının yükü azalır.")),
             Control::Switch(|s| s.dock_performance, |s, v| s.dock_performance = v),
         ),
     ]

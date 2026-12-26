@@ -1856,7 +1856,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Dock performans kipi", "Dock performance mode"),
     ("Dosya adlarını türüne göre renklendir", "Colour file names by type"),
     ("Dosya adı, tema klasörünün theme.toml dosyasında uzantısına verdiği rengi alır ([[file_colors]], GitHub'da docs/themes.md). Klasörler olağan renginde kalır.", "A file's name takes the colour the theme folder gives its extension in theme.toml ([[file_colors]], see docs/themes.md on GitHub). Folders keep the usual colour."),
-    ("Dock hareket etmez ve cam yerine düz zeminle çizilir: bir oyun ekran kartını meşgul ederken daha az iş yapar.", "The Dock skips its motions and is drawn on a solid fill instead of glass: less work while a game keeps the graphics card busy."),
+    ("Dock cam yerine düz zeminle çizilir; simgeler büyümez ve üzerlerine gelindiğinde köşeli bir vurgu gösterilir. Animasyonlar ve ekran kartının yükü azalır.", "The Dock uses a solid fill instead of glass, does not magnify icons, and shows a plain, square-cornered hover highlight. It reduces animations and GPU work."),
     ("Explorer pencereleri rustyfiles'a taşınsın", "Move Explorer windows into rustyfiles"),
     ("Bir program bir klasörü Explorer'da açınca pencere kapanır ve klasör burada açılır. Bu Bilgisayar ve Denetim Masası Explorer'da kalır.", "When any program opens a folder in Explorer, the window closes and the folder opens here. This PC and Control Panel stay in Explorer."),
     // rustyfiles pinned to the taskbar with Windows' own question (issue 184)
