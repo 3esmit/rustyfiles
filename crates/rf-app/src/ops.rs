@@ -200,6 +200,8 @@ pub(crate) async fn settle_in_use(paths: Vec<PathBuf>, why: &'static str, skip: 
     let mut force = false;
     loop {
         let held = paths.clone();
+        #[cfg(windows)]
+        let asked = std::time::SystemTime::now();
         // (waited for a few seconds at most: the window must come even when Windows does not name the programs)
         let holdings = cx.background_spawn(async move { lockers::holdings_within(&held, std::time::Duration::from_secs(4)) }).await;
         // every program named for a file or for the folder as a whole can be asked to close
@@ -228,6 +230,9 @@ pub(crate) async fn settle_in_use(paths: Vec<PathBuf>, why: &'static str, skip: 
         if Some(ix) != close_ix {
             return false;
         }
+        // (the question may have stood open for long: a program that ended meanwhile left its number to another one)
+        #[cfg(windows)]
+        let closable: Vec<u32> = closable.into_iter().filter(|&p| !lockers::began_after(p, asked)).collect();
         if force {
             log::info!("in use: force closing {closable:?} for {paths:?}");
             cx.background_spawn(async move {
