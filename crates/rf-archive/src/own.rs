@@ -295,18 +295,22 @@ impl rarchive::Sink for DiskSink<'_> {
             self.small = Some(SmallFile { wanted, mtime: mtime(e), mode, data: Vec::with_capacity(e.size as usize) });
             return Ok(true);
         }
-        if let Some(parent) = wanted.parent() {
-            quarantine::create_dir_all(&self.sh.mark, parent)
-                .map_err(|x| self.fail(anyhow::Error::new(x).context(crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &parent.display().to_string()))))?;
-        }
-        // Never overwrite: pick a free name; create_new closes the race window (other
-        // threads may be creating files in the same folder).
-        let mut target = next_free(&wanted);
+        let mut folder_made = false;
+        // Never overwrite: `create_new` fails when the name is taken, and only then a free one is looked for. The folder is made
+        // when it turns out to be missing. (Asking for both before every file took 0.6 of 3.8 s over 10,000 small ones.)
+        let mut target = if yields_name { next_free(&wanted) } else { wanted.clone() };
         let file = loop {
             match crate::direct::Out::create_new(&target, e.size, self.sh.direct, 1 << 20) {
                 Ok(f) => break f,
+                Err(x) if x.kind() == io::ErrorKind::NotFound && !folder_made => {
+                    folder_made = true;
+                    if let Some(parent) = wanted.parent() {
+                        quarantine::create_dir_all(&self.sh.mark, parent)
+                            .map_err(|x| self.fail(anyhow::Error::new(x).context(crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &parent.display().to_string()))))?;
+                    }
+                }
                 // (every free name taken: the same one again would loop for ever, a private security report)
-                Err(x) if x.kind() == io::ErrorKind::AlreadyExists && next_free(&wanted) != target => {
+                Err(x) if crate::direct::Out::may_be_taken(&x) && next_free(&wanted) != target => {
                     target = next_free(&wanted)
                 }
                 Err(x) => {
@@ -365,8 +369,7 @@ impl rarchive::Sink for DiskSink<'_> {
         };
         crate::zone::put(&self.sh.mark, &target);
         if let Some(t) = o.mtime {
-            timeconv::set_created(&file, t);
-            let _ = file.set_modified(t);
+            timeconv::set_times(&file, t);
         }
         links::set_mode(&file, o.mode);
         drop(file);

@@ -78,7 +78,7 @@ pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, m
     let mut file = loop {
         match crate::direct::Out::create_new(&target, data.len() as u64, direct, data.len().clamp(1, 1 << 20)) {
             Ok(f) => break f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(e) if crate::direct::Out::may_be_taken(&e) => {
                 let next = unique_path(wanted, true);
                 if next == target {
                     // unique_path saw nothing there yet create_new did: someone else's race
@@ -95,8 +95,7 @@ pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, m
     let res = res.map(|f| {
         crate::zone::put(mark, &target);
         if let Some(t) = mtime {
-            timeconv::set_created(&f, t);
-            let _ = f.set_modified(t);
+            timeconv::set_times(&f, t);
         }
         super::links::set_mode(&f, mode);
     });

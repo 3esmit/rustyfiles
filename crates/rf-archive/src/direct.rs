@@ -7,7 +7,7 @@
 //! the disk as they are decoded. Measured figures are in the pull request.
 //!
 //! Small files too: an archive of many small files otherwise leaves the most write-back of all
-//! (Windows writes small files back slowly, one after another). Only on a local fixed drive;
+//! (Windows writes small files back slowly, one after another). The smallest are the exception, see [`IN_RECORD`]. Only on a local fixed drive;
 //! network and removable drives, and every other platform, are written as before.
 
 use std::fs::{File, OpenOptions};
@@ -19,6 +19,11 @@ const CHUNK: usize = 4 << 20;
 /// Writes past the cache must start on a sector and cover whole sectors; 4 KB is a whole number
 /// of 512-byte and 4 KB sectors (a disk with bigger sectors is written through the cache).
 const SECTOR: usize = 4096;
+/// A file smaller than this fits into its NTFS file record, so written through the cache it leaves no block of its own to write
+/// back. Past the cache it took a whole sector, and the cut to its length after it. Measured 2026-12-26: 10,000 files under 600 bytes 4.1 s
+/// past the cache, 3.8 s through it, the disk quiet within 3 s either way. Files of 1 to 4 KB gained as much, but
+/// the disk was then busy for 20 s more, so they stay past the cache.
+const IN_RECORD: u64 = 700;
 
 /// An extracted file being written: through the cache or past it.
 // (other platforms only ever make `Cached`)
@@ -33,7 +38,7 @@ impl Out {
     /// for a member of `size` bytes (`u64::MAX` when unknown); past the cache when `direct` allows it.
     pub(crate) fn create_new(path: &Path, size: u64, direct: bool, buffer: usize) -> io::Result<Out> {
         #[cfg(windows)]
-        if direct {
+        if direct && size >= IN_RECORD {
             use std::os::windows::fs::OpenOptionsExt;
             const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
             let file = OpenOptions::new().write(true).create_new(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(path)?;
@@ -44,8 +49,14 @@ impl Out {
             let cached = OpenOptions::new().write(true).open(path)?;
             return Ok(Out::Cached(BufWriter::with_capacity(buffer, cached)));
         }
-        let _ = (size, direct);
+        let _ = direct;
+        let buffer = if size < IN_RECORD { SECTOR } else { buffer };
         Ok(Out::Cached(BufWriter::with_capacity(buffer, OpenOptions::new().write(true).create_new(true).open(path)?)))
+    }
+
+    /// Whether `create_new` failed because of what holds the name: Windows answers "access denied" where that is a folder.
+    pub(crate) fn may_be_taken(e: &io::Error) -> bool {
+        matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied)
     }
 
     /// The file itself (to mark it before the first byte is written).
@@ -262,6 +273,23 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The smallest files go through the cache, and one that only said it was small still comes out whole.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_fits_its_record_goes_through_the_cache() {
+        let d = tmp("record");
+        let at = |name: &str, said: u64| Out::create_new(&d.join(name), said, true, 1 << 20).unwrap();
+        assert!(matches!(at("0", 0), Out::Cached(_)));
+        assert!(matches!(at("699", IN_RECORD - 1), Out::Cached(_)));
+        assert!(matches!(at("unknown", u64::MAX), Out::Direct(_)));
+        assert!(matches!(at("700", IN_RECORD), Out::Direct(_)));
+        let mut o = at("liar", 5);
+        o.write_all(&vec![7u8; 100_000]).unwrap();
+        drop(o.finish().unwrap());
+        assert_eq!(std::fs::read(d.join("liar")).unwrap(), vec![7u8; 100_000]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

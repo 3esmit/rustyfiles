@@ -1251,8 +1251,7 @@ impl<'a> Extractor<'a> {
             let file = out.finish().with_context(|| crate::tr::tr("Yazılamadı: {path}").replace("{path}", &target.display().to_string()))?;
             zone::put(&self.mark, &target);
             if let Some(t) = mtime {
-                timeconv::set_created(&file, t);
-                let _ = file.set_modified(t);
+                timeconv::set_times(&file, t);
             }
             links::set_mode(&file, mode);
             Ok(n)
@@ -3516,6 +3515,33 @@ mod tests {
         assert!(err.downcast_ref::<Cancelled>().is_some(), "{err:#}");
         assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&out);
+    }
+
+    /// The file is created without asking first (its folder, its name): what is in the way still stays as it is.
+    #[test]
+    fn names_that_are_taken_get_a_number_and_missing_folders_are_made() {
+        let d = tmp("taken");
+        let members = [("a.txt", "new a"), ("b.txt", "new b"), ("deep/er/c.txt", "new c")];
+        let arch = d.join("t.zip");
+        let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
+        for (name, text) in members {
+            zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(text.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+        // (a solid 7z's small members are written by the pool, `parwrite`)
+        let solid = solid_7z(&d, &members.map(|(n, t)| (n.to_string(), t.as_bytes().to_vec())));
+        for (arch, out) in [(arch, d.join("zip")), (solid, d.join("7z"))] {
+            fs::create_dir_all(out.join("a.txt")).unwrap(); // a folder holds the first name
+            fs::write(out.join("b.txt"), "old b").unwrap();
+            let stats = extract(&arch, &out, &mut |_| {}, &|| false).unwrap();
+            assert_eq!(stats.renamed, 2);
+            assert!(out.join("a.txt").is_dir());
+            for (name, text) in [("a (2).txt", "new a"), ("b.txt", "old b"), ("b (2).txt", "new b"), ("deep/er/c.txt", "new c")] {
+                assert_eq!(fs::read_to_string(out.join(name)).unwrap(), text, "{name}");
+            }
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// A private security report: a folder of the archive whose name a link already holds in the destination is
