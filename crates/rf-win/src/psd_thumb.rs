@@ -259,6 +259,11 @@ fn thumbnail_resource(d: &[u8], bgr: bool) -> Option<RgbaImage> {
     Some(img)
 }
 
+// An 8-bit step spans 257 values. Taking only the high byte biases shadows and highlights (#2171).
+fn to_byte(value: u16) -> u8 {
+    ((u32::from(value) + 128) / 257) as u8
+}
+
 /// The merged image, sampled down to about twice `size` (then resized smoothly to `size` by the caller).
 fn merged(f: &mut File, start: u64, hd: &Header, size: u32, profile: Option<&[u8]>) -> Option<RgbaImage> {
     let bytes = match hd.depth {
@@ -360,7 +365,7 @@ fn merged(f: &mut File, start: u64, hd: &Header, size: u32, profile: Option<&[u8
                 if wide {
                     out[i * 2..i * 2 + 2].copy_from_slice(&value.to_le_bytes());
                 } else {
-                    out[i] = (value >> (8 * (bytes - 1))) as u8;
+                    out[i] = if bytes == 2 { to_byte(value) } else { value as u8 };
                 }
             }
         }
@@ -377,10 +382,10 @@ fn merged(f: &mut File, start: u64, hd: &Header, size: u32, profile: Option<&[u8
         if let Some(rgba) = crate::pane_picture::profile_to_srgb(icc, ow as u32, oh as u32, &out, hd.depth) {
             return RgbaImage::from_raw(ow as u32, oh as u32, rgba);
         }
-        // A damaged profile should still show the original high-byte preview.
+        // A damaged profile should give the same preview as an untagged image.
         if wide {
             for i in 0..out.len() / 2 {
-                out[i] = out[2 * i + 1];
+                out[i] = to_byte(u16::from_le_bytes([out[2 * i], out[2 * i + 1]]));
             }
             out.truncate(out.len() / 2);
         }
@@ -615,9 +620,14 @@ mod tests {
                     // Same high byte, distinct low bytes. Truncating before a linear-to-sRGB
                     // transform would incorrectly produce black for both samples.
                     let first = v.len() - 36;
-                    v[first..first + 4].copy_from_slice(&[0, 0, 0, 255]);
+                    v[first..first + 6].copy_from_slice(&[0, 0, 0, 255, 255, 0]);
                 }
                 let img = decode(&v).unwrap();
+                if depth == 16 && untagged {
+                    assert_eq!(img.get_pixel(0, 0)[0], 0);
+                    assert_eq!(img.get_pixel(1, 0)[0], 1);
+                    assert_eq!(img.get_pixel(2, 0)[0], 254);
+                }
                 if depth == 16 && !untagged {
                     assert!(img.get_pixel(0, 0)[0] <= 2);
                     assert!(img.get_pixel(1, 0)[0].abs_diff(13) <= 2);
