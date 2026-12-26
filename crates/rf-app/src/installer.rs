@@ -36,6 +36,11 @@ pub fn window_app_id() -> &'static str {
 /// the updater's own hooks, which never apply anything). The update is not lost: the next such start applies it, and so does the
 /// button in Settings and in the status bar.
 ///
+/// WHY NOT A SHELL PLACE (issue 6154, this PC, 2026-12-24, beside Explorer with the dock on): rustyfiles is the default folder handler, so
+/// opening Fonts starts it with `::{CLSID}\1\Fonts`. That start applied the waiting 1.3.4 update, Velopack ended the dock and the
+/// guard, then restarted rustyfiles with the same Fonts argument. The new process handed Fonts to Explorer and exited, and the
+/// dock did not come back. A shell place is handed to Explorer and this process ends, so it must not apply an update.
+///
 /// WHY NOT A `packaged` ONE (the update of issue 1711): started by a program inside an MSIX package, we can run inside that package too
 /// (an Open/Save dialog there starts us with `--pick`, and with no rustyfiles running yet that process stays as the main app). Windows
 /// can send what it writes under %LOCALAPPDATA% to the package's private folder while what it deletes there is really deleted: the
@@ -53,6 +58,7 @@ pub fn applies_update_at_start(first_arg: Option<&str>, packaged: bool, pending:
     match first_arg {
         None => true,
         Some(a) if a.starts_with("--settings=") => true,
+        Some(a) if rf_win::default_fm::is_shell_place(a) => false,
         Some(a) => !a.starts_with("--"),
     }
 }
@@ -1227,6 +1233,16 @@ mod start_apply_tests {
         }
         for side in ["--pick", "--dock", "--shell", "--quick-search", "--no-window", "--update-splash", "--bar-preview", "--shell-probe", "--veloapp-updated", "--veloapp-obsolete", "--open-with-folder"] {
             assert!(!applies_update_at_start(Some(side), false, Some("1.2.2"), None), "{side}");
+        }
+        // a Fonts / Control Panel start is handed to Explorer and this process ends: applying there killed the dock and
+        // Velopack restarted with the same argument (issue 6154)
+        for place in [
+            r"::{26EE0668-A00A-44D7-9371-BEB064C98683}\1\Fonts",
+            "::{26EE0668-A00A-44D7-9371-BEB064C98683}",
+            "shell:Fonts",
+            "Shell:ControlPanelFolder",
+        ] {
+            assert!(!applies_update_at_start(Some(place), false, Some("1.2.2"), None), "{place}");
         }
     }
 }
