@@ -9960,7 +9960,7 @@ impl Workspace {
         let row_h = sidebar_row_height(sidebar_row_base_height(metrics, windows_theme, rail, from_rail), compact, medium, extra_compact);
         let gap = if windows_theme { 4. } else { 8. };
         // the text's width in the sidebar that comes out of the rail: what stands beside it there is the icon, the gap and the insets
-        let peek_text_w = (self.sidebar_w - (RAIL_W + icon_px) / 2. - gap - if windows_theme { 16. } else { crate::settings::text_rem() }).max(0.);
+        let peek_text_w = (self.sidebar_w - (RAIL_W + icon_px) / 2. - gap - if windows_theme { 8. + crate::settings::text_rem() / 2. } else { crate::settings::text_rem() }).max(0.);
         let pin_target = if pin_indicator && !rail && windows_theme && (target.path().is_some() || matches!(target, Location::RecycleBin)) {
             Some(target.clone())
         } else {
@@ -12040,11 +12040,12 @@ fn rail_section_line(extra_compact: bool, color: Hsla) -> Div {
     div().mx_2().h(px(height)).flex_shrink_0().flex().items_center().child(div().w_full().h(px(1.)).bg(color))
 }
 
-/// A section's heading in the sidebar that comes out of the rail: as high as the rail's line there ([`rail_section_line`]).
+/// A section's heading in the sidebar that comes out of the rail: as high as the rail's line there ([`rail_section_line`]). The
+/// thin extra compact one cuts off what is taller than itself: its buttons took the clicks at the edges of the rows beside it.
 fn rail_peek_heading<E: Styled>(heading: E, extra_compact: bool) -> E {
     let height = px(sidebar_section_separator_height(extra_compact));
     let heading = heading.h(height).flex_shrink_0().flex().items_center();
-    if extra_compact { heading.text_size(px(8.)) } else { heading.text_xs() }.line_height(height)
+    if extra_compact { heading.text_size(px(8.)).overflow_hidden() } else { heading.text_xs() }.line_height(height)
 }
 
 #[cfg(test)]
