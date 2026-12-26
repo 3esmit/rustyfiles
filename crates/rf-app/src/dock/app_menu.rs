@@ -568,7 +568,7 @@ impl MenuView {
                     });
                 }
             }
-            RowId::Fixed(Fixed::Open) => super::actions::middle_click_app(&a.app),
+            RowId::Fixed(Fixed::Open) => super::actions::middle_click_app(&a.app, super::open_here::wish(a.mon, &a.app, cx)),
             RowId::Fixed(Fixed::RunAsAdmin) => {
                 if let Some(file) = a.app.launch.as_ref().and_then(|l| l.file()).map(|p| p.to_path_buf()) {
                     // Windows shows its consent prompt: the user asked for it with this row. (A shortcut brings its arguments

@@ -385,6 +385,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_apps_where", Some(Dock), Child),
     p("dock_pins_main_only", Some(Dock), Child),
     p("dock_places_main_only", Some(Dock), Top),
+    p("dock_open_on_clicked_monitor", Some(Dock), Top),
     p("dock_autohide_search", Some(Dock), Child),
     p("dock_thin_when_idle", Some(DockLook), Child),
     p("dock_animation_speed", Some(DockLook), Top),
