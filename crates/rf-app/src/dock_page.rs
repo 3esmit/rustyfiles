@@ -216,6 +216,16 @@ fn dock_rows() -> Vec<Entry> {
             Control::Size(|s| s.dock_size, |s, v| s.dock_size = v),
         ),
         e(
+            "dock-merge-left",
+            "dock_merge_left",
+            Dock,
+            Needs::SeparateIslands,
+            L::Layers,
+            t!("Sol adayı orta adayla birleştir"),
+            Some(t!("Başlat, arama ve diğer sol ada öğelerini uygulamaların önüne taşır. Sağ ada ayrı kalır. Başlat menüsü bu görünümde adadan büyümeden açılır. Tek çubuk tarzında etkisi yoktur.")),
+            Control::Switch(|s| s.dock_merge_left, |s, v| s.dock_merge_left = v),
+        ),
+        e(
             "dock-side-tall",
             "dock_side_tall",
             Dock,
@@ -1945,12 +1955,14 @@ fn preview_choices() -> Vec<(u8, String)> {
 
 /// What the style's dropdown writes: one bar while the backdrop is off also picks the merged glass, so the bar shows at once (the
 /// entry's own setter writes the field alone, which ties the entry to it in the tests).
-/// The Dock's style from the two fields that make it: 0 separate islands, 1 one bar while a window is maximized (the backdrop on),
-/// 2 always one bar (`dock_backdrop_always`). People who picked "Separate islands" after trying one bar kept the backdrop that one
-/// bar had turned on, and saw one bar again at every maximized window ("I set separate but it shows one dock"): the style shows that
-/// case as its own choice now, and "Separate islands" turns the backdrop off.
+/// The Dock's style from the fields that make it: 0 separate islands, 1 one bar while a window is maximized (the backdrop on),
+/// 2 always one bar (`dock_backdrop_always`), 3 the three islands drawn as one Dock (`dock_unified`). People who picked "Separate
+/// islands" after trying one bar kept the backdrop that one bar had turned on, and saw one bar again at every maximized window ("I set
+/// separate but it shows one dock"): the style shows that case as its own choice now, and "Separate islands" turns the backdrop off.
 fn style_of(s: &Settings) -> u8 {
-    if s.dock_backdrop_always {
+    if s.dock_unified {
+        3
+    } else if s.dock_backdrop_always {
         2
     } else if s.dock_maximized_backdrop.is_on() {
         1
@@ -1960,6 +1972,12 @@ fn style_of(s: &Settings) -> u8 {
 }
 
 fn set_style(s: &mut Settings, v: u8) {
+    s.dock_unified = v == 3;
+    if v == 3 {
+        s.set_dock_backdrop_always(false);
+        s.dock_maximized_backdrop = DockMaximizedBackdrop::Off;
+        return;
+    }
     match v {
         0 => {
             s.set_dock_backdrop_always(false);
@@ -1985,15 +2003,15 @@ fn needs_for_one_bar(s: &mut Settings) {
     s.dock_reserve = true;
 }
 
-/// The Dock's three styles, as [`style_of`] numbers them.
+/// The Dock's styles, as [`style_of`] numbers them.
 fn style_choices() -> Vec<(u8, String)> {
-    vec![(0, t!("Üç ada").into()), (1, t!("Pencere büyükken tek çubuk").into()), (2, t!("Her zaman tek çubuk").into())]
+    vec![(0, t!("Üç ada").into()), (1, t!("Pencere büyükken tek çubuk").into()), (2, t!("Her zaman tek çubuk").into()), (3, t!("Tek ada").into())]
 }
 
 /// The rows that read and write more than their entry's own field (design 4.7: the Dock style, "one row, two controls"; and the
 /// merged choices over the switches that fought): the entry's field, then the others.
 const MERGED: &[(&str, &[&str])] = &[
-    ("dock_backdrop_always", &["dock_maximized_backdrop"]),
+    ("dock_backdrop_always", &["dock_maximized_backdrop", "dock_unified"]),
     ("dock_apps_left", &["dock_left_centre"]),
     ("dock_scroll_volume", &["dock_scroll_volume_overall"]),
 ];
@@ -2612,7 +2630,7 @@ mod tests {
         assert_eq!(secs, Section::ALL.to_vec(), "an empty section would be a heading with nothing under it");
         // the sections hold what the page promises
         let ids = |sec: Section| g.iter().find(|(s, _)| *s == sec).map(|(_, v)| v.iter().map(|e| e.field).collect::<Vec<_>>()).unwrap();
-        assert_eq!(ids(Section::Dock), ["dock_enabled", "dock_size", "dock_side_tall", "dock_position", "dock_edge_gap", "dock_all_monitors", "dock_apps_where", "dock_pins_main_only", "dock_places_main_only", "dock_open_on_clicked_monitor", "dock_start_main_only", "dock_autohide", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search", "dock_reserve", "dock_fullscreen_ignored_apps", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_gap_menu"]);
+        assert_eq!(ids(Section::Dock), ["dock_enabled", "dock_size", "dock_merge_left", "dock_side_tall", "dock_position", "dock_edge_gap", "dock_all_monitors", "dock_apps_where", "dock_pins_main_only", "dock_places_main_only", "dock_open_on_clicked_monitor", "dock_start_main_only", "dock_autohide", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search", "dock_reserve", "dock_fullscreen_ignored_apps", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_gap_menu"]);
         assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_weather_city"]);
@@ -2704,7 +2722,7 @@ mod tests {
                 assert!(e.needs.met(&off), "the switch that starts the dock must work while the dock is off");
                 assert_eq!(e.state(&off), RowState::Live);
             } else {
-                assert!(matches!(e.needs, Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::Taskbar | Needs::OwnStart | Needs::WinKey | Needs::Switcher | Needs::TrayHost | Needs::StartBeside), "{}", e.field);
+                assert!(matches!(e.needs, Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::Taskbar | Needs::OwnStart | Needs::WinKey | Needs::Switcher | Needs::TrayHost | Needs::StartBeside | Needs::SeparateIslands), "{}", e.field);
                 assert!(!e.needs.met(&off), "{} must not be usable while the dock is off", e.field);
                 assert!(e.needs.met(&on));
                 assert!(!e.needs.reason().is_empty());
@@ -2803,7 +2821,7 @@ mod tests {
             let changed: Vec<&String> = all.into_iter().filter(|k| before.get(*k) != after.get(*k)).collect();
             // (the Dock's style is made of two fields, see `style_of`: its control may write either)
             if e.field == "dock_backdrop_always" {
-                let its_own = ["dock_backdrop_always", "dock_maximized_backdrop", "dock_reserve", "dock_autohide"];
+                let its_own = ["dock_backdrop_always", "dock_maximized_backdrop", "dock_unified", "dock_reserve", "dock_autohide"];
                 assert!(!changed.is_empty() && changed.iter().all(|k| its_own.contains(&k.as_str())), "the style changed {changed:?}");
                 continue;
             }
@@ -2844,7 +2862,7 @@ mod tests {
     }
 
     /// The fields the Dock's style may write besides its own (see `style_of`, `needs_for_one_bar`).
-    const STYLE_WRITES: [&str; 4] = ["dock_backdrop_always", "dock_maximized_backdrop", "dock_reserve", "dock_autohide"];
+    const STYLE_WRITES: [&str; 5] = ["dock_backdrop_always", "dock_maximized_backdrop", "dock_unified", "dock_reserve", "dock_autohide"];
 
     /// Design 5.2 #11 for the Modified bar and the row's reset (step M9): a changed setting marks its own row and no other, and the
     /// row's "Reset to default" puts that field back and leaves every other row's field as it was.
@@ -2904,7 +2922,7 @@ mod tests {
         let s = Settings { dock_maximized_backdrop: crate::settings::DockMaximizedBackdrop::Blur, ..Default::default() };
         let rows = super::changed_rows(&s);
         assert_eq!(rows.len(), 1, "{:?}", rows.iter().map(|r| r.0).collect::<Vec<_>>());
-        assert_eq!(rows[0].3, ["dock_backdrop_always", IN_TWO_ROWS]);
+        assert_eq!(rows[0].3, ["dock_backdrop_always", IN_TWO_ROWS, "dock_unified"]);
     }
 
     /// The menu of a row: its default in words where a word says it, no reset for the Dock switch the shell holds on, and the path
@@ -2916,7 +2934,7 @@ mod tests {
             let find = |f: &str| *all.iter().find(|e| e.field == f).unwrap();
             let autohide = row_menu(&find("dock_autohide"), false);
             assert_eq!(autohide.fields, ["dock_autohide"]);
-            assert_eq!(row_menu(&find("dock_backdrop_always"), false).fields, ["dock_backdrop_always", "dock_maximized_backdrop"]);
+            assert_eq!(row_menu(&find("dock_backdrop_always"), false).fields, ["dock_backdrop_always", "dock_maximized_backdrop", "dock_unified"]);
             assert_eq!(autohide.default.as_deref(), Some("Kapalı"));
             assert_eq!(reset_label(autohide.default.as_deref()), "Varsayılana döndür (Kapalı)");
             assert_eq!(changed_tip(autohide.default.as_deref()), "Değiştirildi · varsayılan: Kapalı");
@@ -3072,6 +3090,18 @@ mod tests {
             assert_eq!(get(&s), 1);
             set(&mut s, 1);
             assert_eq!((s.dock_backdrop_always, s.dock_maximized_backdrop), (false, crate::settings::DockMaximizedBackdrop::Solid));
+            // the unified Dock behaves like separate islands (clears One bar fields instead of inheriting them)
+            s.dock_backdrop_always = true;
+            s.dock_maximized_backdrop = crate::settings::DockMaximizedBackdrop::Solid;
+            set(&mut s, 3);
+            assert_eq!(get(&s), 3);
+            assert!(s.dock_unified);
+            assert!(!s.dock_backdrop_always);
+            assert_eq!(s.dock_maximized_backdrop, crate::settings::DockMaximizedBackdrop::Off);
+            set(&mut s, 2);
+            assert_eq!(get(&s), 2);
+            assert!(!s.dock_unified);
+            assert!(s.dock_backdrop_always);
         }
         let p = Palette::light();
         let s = Settings { dock_enabled: true, ..Default::default() };

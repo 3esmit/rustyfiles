@@ -521,7 +521,7 @@ impl RightIsland {
             let buttons = self.status_buttons(cx).len();
             let status = plan::status_block(buttons);
             // (the clock's length along the edge is its packed lines' height, never less than the horizontal block's, issue 1932)
-            let clock = plan::vertical_height(&self.lines, plan::vertical_room(super::host::side_height_on(self.mon, cx))).max(plan::CLOCK_H);
+            let clock = plan::vertical_height(&self.lines, self.clock_room(cx)).max(plan::CLOCK_H);
             return 2.0 * plan::SIDE_PAD + status + clock + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
         }
         if self.mon.is_home() {
@@ -534,8 +534,18 @@ impl RightIsland {
     /// The vertical clock block's length along the edge (dock units): its packed lines' height, never less than the horizontal
     /// block's (issue 1932 — the block used to be [`plan::CLOCK_H`] whatever the lines needed, so the wrapped extra lines spilled
     /// out of it).
+    /// Stable vertical clock wrapping width: pinned to `THIN_HEIGHT` in unified thin mode so thin/full transitions never reflow mid-slide.
+    fn clock_room(&self, cx: &App) -> f32 {
+        let h = if cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_unified && s.dock_thin_when_maximized) {
+            rf_win::dock::thin::THIN_HEIGHT
+        } else {
+            super::host::side_height_on(self.mon, cx)
+        };
+        plan::vertical_room(h)
+    }
+
     fn vertical_clock_h(&self, cx: &App) -> f32 {
-        plan::vertical_height(&self.lines, plan::vertical_room(super::host::side_height_on(self.mon, cx))).max(plan::CLOCK_H)
+        plan::vertical_height(&self.lines, self.clock_room(cx)).max(plan::CLOCK_H)
     }
 
     /// The host's layout may have changed what this island holds (the bell, by the monitor's width): true when it did.
@@ -1439,7 +1449,7 @@ impl Render for RightIsland {
         // lines as the column holds — `plan::vertical_lines` — shrunk only when one piece alone is wider than the column; the
         // block takes their height, `vertical_clock_h`)
         let (clock_h, clock_lines): (f32, Vec<gpui::AnyElement>) = if vertical {
-            let room = plan::vertical_room(super::host::side_height_on(self.mon, cx));
+            let room = self.clock_room(cx);
             let scale = plan::vertical_scale(&self.lines, room);
             let lines = plan::vertical_lines(&self.lines, room)
                 .into_iter()
@@ -1542,7 +1552,22 @@ impl Render for RightIsland {
         // the New Year's snow on the island's glass (seasonal.rs; the box is exactly the glass), none while the merged bar has it
         let snow = (grown.is_none() && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx))
             .then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
-        super::host::island_box(pal, fallback, k)
+        let unified_solid = super::host::unified_solid(cx);
+        let box_el = if unified_solid {
+            let r = px(rf_win::dock::layout::radius() * k);
+            div()
+                .size_full()
+                .text_size(px(13. * k))
+                .text_color(pal.text().hsla())
+                .when(fallback, |d| {
+                    d.bg(pal.fallback_fill().hsla())
+                        .when(!vertical, |d| d.rounded_r(r))
+                        .when(vertical, |d| d.rounded_b(r))
+                })
+        } else {
+            super::host::island_box(pal, fallback, k)
+        };
+        box_el
             .children(snow)
             // a right click: the island's menu for what is under the pointer (`island_menu`; Shift+Right-click always opens the full
             // glass menu; the controls are told from the glass by their boxes, `empty.rs::right_controls`, which mirror the row below

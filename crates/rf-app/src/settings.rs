@@ -1601,6 +1601,9 @@ dock_own_notifications = 3
         assert_eq!(back.dock_position.edge(), rf_win::dock::layout::DockEdge::Right);
         assert_eq!(Settings::default().dock_maximized_backdrop, super::DockMaximizedBackdrop::Off);
         assert!(!Settings::default().dock_backdrop_always);
+        assert!(!Settings::default().dock_unified);
+        let unified = Settings { dock_unified: true, ..Default::default() };
+        assert!(Settings::parse_lenient(&toml::to_string_pretty(&unified).unwrap()).unwrap().dock_unified);
         assert!(!super::DockMaximizedBackdrop::Off.is_on());
         assert!(!super::DockMaximizedBackdrop::Off.needs_maximized_watch(false, false));
         assert!(!super::DockMaximizedBackdrop::Off.needs_maximized_watch(true, false));

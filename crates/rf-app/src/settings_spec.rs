@@ -374,6 +374,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     // 1.3 dock/dock
     p("dock_enabled", Some(Dock), Hero),
     p("dock_size", Some(Dock), Top),
+    p("dock_merge_left", Some(Dock), Top),
     p("dock_side_same", Some(Dock), Child),
     p("dock_side_size", Some(Dock), Child),
     p("dock_other_same", Some(Dock), Child),
@@ -405,6 +406,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_gap_menu", Some(Dock), Top),
     // 1.3 dock/look
     p("dock_backdrop_always", Some(DockLook), Top),
+    p("dock_unified", Some(DockLook), Top),
     p("dock_maximized_backdrop", Some(DockLook), Top),
     p("dock_bar_app_theme", Some(DockLook), Child),
     p("dock_window_titles", Some(DockLook), Child),
@@ -892,6 +894,8 @@ pub(crate) enum Needs {
     AsShell,
     /// The same, and our clipboard history (which takes Win+V while it is on) off.
     AsShellNoHistory,
+    /// The dock runs in separate-islands layout (not One island or Always one bar).
+    SeparateIslands,
 }
 
 /// Whether rustyfiles is the Windows shell (never on Linux, which has no Dock).
@@ -923,6 +927,7 @@ impl Needs {
             Needs::StartBeside => s.dock_enabled && (s.dock_apps_left || s.dock_left_centre),
             Needs::AsShell => as_shell(),
             Needs::AsShellNoHistory => as_shell() && !s.shell_clip_panel,
+            Needs::SeparateIslands => s.dock_enabled && !s.dock_unified && !s.dock_backdrop_always,
         }
     }
 
@@ -939,7 +944,7 @@ impl Needs {
             }),
             Needs::Switcher => Some(|s| s.shell_own_switcher = true),
             Needs::TrayHost => Some(|s| s.shell_tray_host = true),
-            Needs::Nothing | Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::StartBeside | Needs::AsShell | Needs::AsShellNoHistory => None,
+            Needs::Nothing | Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::StartBeside | Needs::AsShell | Needs::AsShellNoHistory | Needs::SeparateIslands => None,
         }
     }
 
@@ -959,6 +964,7 @@ impl Needs {
             Needs::WinKey => t!("Windows tuşu rustyfiles Başlat'ını açmıyor: bu ayar yalnızca “rustyfiles Başlat menüsünü kullan” ve “Windows tuşu rustyfiles Başlat'ını açsın” açıkken işe yarar."),
             Needs::Switcher => t!("Alt+Tab Windows'unkini açıyor: bu ayar yalnızca “Alt+Tab rustyfiles'ın pencere değiştiricisini açsın” açıkken işe yarar."),
             Needs::TrayHost => t!("Programların tepsi simgeleri Dock'ta değil: bu ayar yalnızca “Programların tepsi simgeleri Dock'ta” açıkken işe yarar."),
+            Needs::SeparateIslands => t!("Bu ayar yalnızca ayrı adalar düzeninde geçerlidir; Tek ada veya Her zaman tek çubuk seçiliyken kullanılamaz."),
         }
     }
 }
