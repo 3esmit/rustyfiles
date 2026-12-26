@@ -617,6 +617,35 @@ pub fn drop_lone_separator(items: &mut Vec<DockItem>) {
     }
 }
 
+/// The running Task Manager stands where its place stands (`Settings::dock_show_task_manager`): the place only starts it, so while its
+/// window was open the island had two icons of it, the place and the running app. `program` is the file name of the program that place
+/// starts. One the user pinned keeps its pin: both are there because the user asked for both. Pure.
+pub fn task_manager_in_its_place(items: &mut Vec<DockItem>, program: &str) {
+    if !items.iter().any(|i| matches!(i, DockItem::Place(Place::TaskManager))) {
+        return;
+    }
+    let is_it = |a: &DockApp| matches!(&a.launch, Some(Launch::Exe { path, .. }) if path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(program)));
+    let mut open = None;
+    // (not running, it is one of the apps used last, which the place already offers)
+    items.retain(|i| match i {
+        DockItem::App(a) if !a.pinned && is_it(a) => {
+            if open.is_none() && a.running() {
+                open = Some(i.clone());
+            }
+            false
+        }
+        _ => true,
+    });
+    // a line with nothing left before it, or beside another line, parts nothing
+    items.dedup_by(|b, a| matches!(a, DockItem::Separator) && matches!(b, DockItem::Separator));
+    if matches!(items.first(), Some(DockItem::Separator)) {
+        items.remove(0);
+    }
+    if let (Some(app), Some(at)) = (open, items.iter().position(|i| matches!(i, DockItem::Place(Place::TaskManager)))) {
+        items[at] = app;
+    }
+}
+
 /// Puts the running groups in the order they were FIRST SEEN in, whatever order they come in now. The task list comes in Z order
 /// (the active window first), so without this every click on a running app that is not pinned moved it to the front of the
 /// running ones and its neighbours shifted. `seen` is the
@@ -666,6 +695,33 @@ mod shape_tests {
                 DockItem::Place(p) => format!("{p:?}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn an_open_task_manager_takes_the_place_that_starts_it() {
+        let open = |exe: &str, pinned: bool| {
+            let DockItem::App(mut a) = app("Task Manager", exe, pinned) else { unreachable!() };
+            a.windows = vec![7];
+            DockItem::App(a)
+        };
+        let placed = |apps: Vec<DockItem>, hidden: HiddenPlaces, divider: bool, on: bool, program: &str| {
+            let mut items: Vec<DockItem> = apps.into_iter().chain([DockItem::Separator, DockItem::Place(Place::RecycleBin), DockItem::Place(Place::Downloads)]).collect();
+            items = shape(items, hidden, "", divider, on);
+            task_manager_in_its_place(&mut items, program);
+            items
+        };
+        let code = || app("Code", "code.exe", true);
+        let chrome = || app("Chrome", "chrome.exe", false);
+        let items = placed(vec![code(), open("Taskmgr.exe", false), chrome()], HiddenPlaces::NONE, false, true, "taskmgr.exe");
+        assert_eq!(names(&items), ["Code", "Chrome", "|", "RecycleBin", "Downloads", "Task Manager"], "one icon, where the place stood");
+        assert!(matches!(items.last(), Some(DockItem::App(a)) if a.windows == [7]), "and it is the running app: a click brings its window");
+        assert_eq!(names(&placed(vec![code(), open("taskmgr.exe", false)], HiddenPlaces::NONE, true, true, "taskmgr.exe")), ["Code", "|", "RecycleBin", "Downloads", "Task Manager"], "the line between pinned and running apps goes with it");
+        assert_eq!(names(&placed(vec![open("taskmgr.exe", false)], HiddenPlaces::NONE, false, true, "taskmgr.exe")), ["RecycleBin", "Downloads", "Task Manager"], "no line with no app before it");
+        assert_eq!(names(&placed(vec![open("taskmgr.exe", false)], HiddenPlaces::ALL, false, true, "taskmgr.exe")), ["Task Manager"]);
+        assert_eq!(names(&placed(vec![code(), app("Task Manager", "taskmgr.exe", false)], HiddenPlaces::ALL, false, true, "taskmgr.exe")), ["Code", "|", "TaskManager"], "one used last and closed again is not offered twice");
+        assert_eq!(names(&placed(vec![open("taskmgr.exe", true)], HiddenPlaces::ALL, false, true, "taskmgr.exe")), ["Task Manager", "|", "TaskManager"], "a pin stays where the user put it");
+        assert_eq!(names(&placed(vec![open("taskmgr.exe", false)], HiddenPlaces::ALL, false, true, "hypertask.exe")), ["Task Manager", "|", "TaskManager"], "the place starts another program");
+        assert_eq!(names(&placed(vec![code(), open("taskmgr.exe", false)], HiddenPlaces::ALL, false, false, "taskmgr.exe")), ["Code", "Task Manager"], "without the place it is an app like any other");
     }
 
     #[test]

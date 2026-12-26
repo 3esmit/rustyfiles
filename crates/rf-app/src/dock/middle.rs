@@ -547,6 +547,8 @@ impl MiddleIsland {
             }
             items = super::recent_apps::with_recents(items, &skip, cx);
         }
+        // (after the recent apps: their line and their place are found by the places)
+        model::task_manager_in_its_place(&mut items, &super::actions::task_manager_file_name());
         // the pinned apps that are not running go to the left island when the setting says so, on every dock (issue 3072: the other
         // docks kept them in the middle island, so the setting worked on the main monitor only)
         // On the other monitors' docks they are dropped instead when `dock_pins_main_only` is on (issue 1644).

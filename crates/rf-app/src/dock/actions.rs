@@ -164,6 +164,15 @@ fn start_other(launch: &Launch, front: isize) -> anyhow::Result<()> {
 /// HyperTask's id in `addons.json` (issue 1096).
 const HYPERTASK_ADDON: &str = "hypertask";
 
+/// The file name of the program the Dock's Task Manager place starts ([`open_task_manager`]).
+pub fn task_manager_file_name() -> String {
+    match crate::settings::task_manager_program() {
+        Some(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        None if crate::settings::dock_hypertask() => format!("{HYPERTASK_ADDON}.exe"),
+        None => rf_win::dock::taskmgr::PROGRAM.into(),
+    }
+}
+
 /// How HyperTask is started: its program, with the language rustyfiles shows and its light/dark/black choice, so the
 /// add-on's window matches from its first frame. Both are plain codes ("ru-RU", "dark"), never with a space or a quote.
 fn addon_launch(path: std::path::PathBuf, lang: &str, theme: crate::settings::ThemePref) -> Launch {
