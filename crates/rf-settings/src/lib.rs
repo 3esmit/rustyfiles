@@ -1260,7 +1260,8 @@ pub struct Settings {
     /// Where the Open/Save window of other apps opens (issue 1022): centered on the monitor of the app that asked, or at the
     /// top-left of that monitor's work area.
     pub dialog_placement: DialogPlacement,
-    /// Open / Save dialogs start in the active rustyfiles window's folder when the calling app did not explicitly choose one (issue 5544).
+    /// Open / Save dialogs start in the active rustyfiles window's folder ahead of the folder sent by the calling app,
+    /// while still respecting per-app pinned folders (issue 5544).
     /// Off by default to preserve per-app remembered folders.
     pub dialog_auto_jump: bool,
     pub sidebar_open: bool,
