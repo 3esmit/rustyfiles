@@ -3489,7 +3489,7 @@ impl FolderView {
             let heat = heat_now.and_then(|now| entry_heat(e, now, p.dark));
             let picture = self.row_picture(&row_icons, ei, None, cx);
             let overlay = self.overlay_of(ei, row_icons.side, cx);
-            let sync_mark = sync_box(self.sync_icons(ei, vi, false, &p, cx));
+            let sync_mark = sync_box(self.sync_icons(ei, vi, false, true, &p, cx));
             let e = &self.entries[ei as usize];
             let is_dir = e.is_dir();
             let dim = e.is_hidden() || e.is_cloud_placeholder() || (crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
@@ -7913,7 +7913,7 @@ impl FolderView {
         let overlay = self.overlay_of(ei, visual_px, cx);
         let e = &self.entries[ei as usize];
         let visual = download_marked(link_marked(visual, visual_px, e.link, overlay), self.part_frac(ei));
-        let sync_mark = sync_box(self.sync_icons(ei, vi, false, &p, cx));
+        let sync_mark = sync_box(self.sync_icons(ei, vi, false, true, &p, cx));
         let e = &self.entries[ei as usize];
         // Settings › "Colour file names by type": the theme's colour for the name (issue 2324)
         let name_color = crate::themes::name_colors(cx.global::<crate::settings::Settings>().file_type_colors, p.dark).and_then(|c| c.of(e));
@@ -8208,7 +8208,7 @@ impl FolderView {
         let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
         // a picture here has no name to stand beside: the sync icon goes into its bottom-right corner, on a dark disc so that it
         // shows on any picture (issue 2198)
-        let sync_mark = sync_box(self.sync_icons(ei, vi, false, &p, cx));
+        let sync_mark = sync_box(self.sync_icons(ei, vi, false, false, &p, cx));
         let base = div()
             .relative()
             .overflow_hidden()
@@ -11759,7 +11759,7 @@ impl FolderView {
             let name: SharedString = crate::rtl::display_text(&self.row_label(e, ext, renamed.as_ref())).into();
             let picture = self.row_picture(&row_icons, ei, Some(ei as usize), cx);
             let overlay = self.overlay_of(ei, row_icons.side, cx);
-            let mut sync_icons = self.sync_icons(ei, vi, col_sync, &p, cx);
+            let mut sync_icons = self.sync_icons(ei, vi, col_sync, false, &p, cx);
             let e = &self.entries[ei as usize];
             let git_state = self.git.as_ref().and_then(|g| rf_win::git::state_for_child(g, self.parent_of(ei)?, &e.name));
             let git_cell = col_git.then(|| {
@@ -15233,11 +15233,11 @@ fn sync_box(icons: Vec<AnyElement>) -> Option<Div> {
     (!icons.is_empty()).then(|| h_flex().flex_shrink_0().gap_0p5().children(icons))
 }
 
-/// The room the sync icon of `e` takes beside its name, gap included; an item that is simply up to date has none.
+/// The room the sync icon of `e` takes beside its name in the List and Columns views, gap included.
 fn sync_width(e: &Entry) -> f32 {
     use rf_core::syncstate::SyncState;
     match SyncState::of_entry(e) {
-        Some(SyncState::OnlineOnly | SyncState::AlwaysHere) => f32::from(rf_ui::tokens::icon::SM) + 8.,
+        Some(SyncState::OnlineOnly | SyncState::Available | SyncState::AlwaysHere) => f32::from(rf_ui::tokens::icon::SM) + 8.,
         _ => 0.,
     }
 }

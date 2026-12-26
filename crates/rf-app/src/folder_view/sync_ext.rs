@@ -247,8 +247,9 @@ impl FolderView {
     }
 
     /// The icons of item `ei`'s sync status, each with its text in a tooltip. `column`: for the Status column, else for the place
-    /// beside the name, where an item that is simply up to date has no mark.
-    pub(super) fn sync_icons(&mut self, ei: u32, vi: usize, column: bool, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// beside the name. `tick`: an item that is simply up to date has its grey tick beside the name too, as Explorer's views do; the
+    /// column always has it, and the Details name and the photos leave it out (issue 2198).
+    pub(super) fn sync_icons(&mut self, ei: u32, vi: usize, column: bool, tick: bool, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(status) = self.sync_status_of(ei, cx) else { return Vec::new() };
         let name = self.entries[ei as usize].name.clone();
         // (in the column an icon takes the item for a drag, as the text of the other cells does: see `text_hit`)
@@ -260,7 +261,7 @@ impl FolderView {
         let state = match status.state {
             Some(SyncState::OnlineOnly) => Some((L::Cloud, blue, t!("Yalnızca çevrimiçi"))),
             Some(SyncState::AlwaysHere) => Some((L::CircleCheck, green, t!("Her zaman bu cihazda"))),
-            Some(SyncState::Available) if column => Some((L::CircleCheck, p.text_tertiary, t!("Bu cihazda kullanılabilir"))),
+            Some(SyncState::Available) if column || tick => Some((L::CircleCheck, p.text_tertiary, t!("Bu cihazda kullanılabilir"))),
             Some(SyncState::Pending) => Some((L::RefreshCw, blue, t!("Eşitleme bekliyor"))),
             Some(SyncState::Syncing) => Some((L::RefreshCw, blue, t!("Eşitleniyor"))),
             Some(SyncState::Error) => Some((L::CircleX, p.danger, t!("Eşitleme hatası"))),
