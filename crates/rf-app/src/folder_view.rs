@@ -2139,7 +2139,7 @@ pub struct FolderView {
     /// The sideways bar: its track's left edge and width (measured where it is drawn) and where in the thumb the pointer took it.
     hbar_track: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
     hbar_grab: std::rc::Rc<std::cell::Cell<f32>>,
-    /// At the start of a column drag: the Name column's width and the room left over at the right end.
+    /// At the start of a property column's drag: the Name column's width and the room left over at the right end.
     drag_room: (f32, f32),
     /// The columns dragged since the last save, one bit each: only these get a stored width (the others stay automatic).
     col_dragged: u16,
@@ -11118,13 +11118,7 @@ impl FolderView {
             }
             return;
         }
-        // from the first drag on, the Name column keeps its width and the columns stand from the left: a column that
-        // grows then pushes the ones after it instead of eating into the names
         let name = self.name_now(cx).round();
-        // (a Name column that takes the spare room is held for the drag alone, from its first move on)
-        if self.name_fixed(cx).is_none() && !cx.global::<crate::settings::Settings>().name_column_fills {
-            self.name_live = Some(name);
-        }
         let cur = if ix == NAME_COL {
             name
         } else if ix == LOCATION_COL {
@@ -11132,8 +11126,6 @@ impl FolderView {
         } else {
             self.col_widths(cx)[ix]
         };
-        // (not rounded: a held Name column stands exactly where it was)
-        self.drag_room = (self.name_now(cx), self.spare_width(cx));
         self.col_drag = Some((ix, f32::from(ev.position.x), cur));
     }
 
@@ -11232,9 +11224,14 @@ impl FolderView {
                     return;
                 }
                 let dx = crate::rtl::widened(sx, f32::from(e.event.position.x), gpui::layout_rtl());
-                // the edge stays under the pointer while it moves; let go, the Name column takes the spare room again (issue 5977)
-                if ix != NAME_COL && this.name_live.is_none() && cx.global::<crate::settings::Settings>().name_column_fills {
-                    this.name_live = Some(this.drag_room.0);
+                // from the first drag on, the Name column keeps its width and the columns stand from the left: a column that grows then
+                // pushes the ones after it instead of eating into the names. Held from the first move, not from the press: a click or a
+                // double click on an edge left the names at that width for good. (a Name column that takes the spare room is held for
+                // the drag alone, issue 5977)
+                if ix != NAME_COL && this.name_fixed(cx).is_none() {
+                    // (rounded, as it is saved; for the drag alone it stands exactly where it was)
+                    let name = this.name_now(cx);
+                    this.name_live = Some(if cx.global::<crate::settings::Settings>().name_column_fills { name } else { name.round() });
                 }
                 // The columns after Name scroll sideways (issues 342, 372): a column may grow past the pane's edge, and the Name column
                 // may take the pane up to a strip of the others. Nothing is hidden any more for being too wide.
