@@ -9873,7 +9873,7 @@ fn program_key_name(key: &str) -> &'static str {
     match key {
         "git_path" => t!("Git programı"),
         "ide_path" => t!("Kod düzenleyici"),
-        "terminal_path" => t!("Terminal"),
+        "terminal_path" | "terminal_profile" => t!("Terminal"),
         "terminal_arguments" => t!("Windows Terminal bağımsız değişkenleri"),
         "quicklook_path" => t!("QuickLook program yolu"),
         "text_editor_path" => t!("Metin düzenleyici"),
@@ -9884,6 +9884,9 @@ fn program_key_name(key: &str) -> &'static str {
         "background_image" => t!("Arka plan resmi"),
         "dock_start_icon" => t!("Başlat düğmesi simgesi"),
         "ferry_enabled" | "ferry_visibility" | "ferry_auto_accept_trusted" => t!("Ferry"),
+        "dock_task_manager_program" => t!("Dock'ta Görev Yöneticisi"),
+        "state_api" => t!("Betikler açık klasörleri okuyabilsin"),
+        "pinned" | "startup_pages" | "new_tab_folder" | "folder_aliases" => t!("Başka bir bilgisayardaki klasörler"),
         _ => t!("Kurulu tema"),
     }
 }

@@ -896,7 +896,15 @@ fn open_terminal_admin_here(dir: &Path) -> anyhow::Result<()> {
 fn terminal_args(dir: &Path, profile: &str, wt_ps: bool) -> String {
     let d = wt_escaped(&dir.to_string_lossy());
     let tail = if d.ends_with('\\') { "\\" } else { "" };
-    let profile = if profile.is_empty() { String::new() } else { format!("-p \"{}\" ", wt_escaped(&profile.replace('"', ""))) };
+    // (a backslash at its end would take the closing quote with it, and the folder's words would be read as arguments: doubled, like
+    // the folder's)
+    let profile = if profile.is_empty() {
+        String::new()
+    } else {
+        let p = wt_escaped(&profile.replace('"', ""));
+        let slashes = "\\".repeat(p.len() - p.trim_end_matches('\\').len());
+        format!("-p \"{p}{slashes}\" ")
+    };
     let ps = if wt_ps && ps_misreads(&d) { format!(" \"{}\" {}", powershell().display(), wt_escaped(&powershell_args(dir))) } else { String::new() };
     format!("{profile}-d \"{d}{tail}\"{ps}")
 }
@@ -1387,6 +1395,13 @@ mod wt_argument_tests {
             }
         }
         commands
+    }
+
+    #[test]
+    fn a_profile_that_ends_in_a_backslash_stays_one_argument() {
+        for p in ["x\\", "x\\\\", "two words\\", "x"] {
+            assert_eq!(argv(&super::terminal_args(std::path::Path::new(r"C:\My Folder"), p, false)), ["-p", p, "-d", r"C:\My Folder"]);
+        }
     }
 
     fn opened(text: &str, dir: &str) -> Vec<Vec<String>> {
