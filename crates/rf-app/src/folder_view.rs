@@ -50,6 +50,8 @@ pub(crate) use sel_duration::SelectionDuration;
 pub(crate) mod sort_ext;
 /// The sync status of a cloud folder's items.
 mod sync_ext;
+/// The overlays of lately changed items, asked again until they stay the same.
+mod overlay_again;
 /// The marks of a compared split tab ("Panelleri karşılaştır").
 pub(crate) mod compare;
 // (a phone's folder read again by a merge, not from nothing)
@@ -2497,6 +2499,7 @@ pub struct FolderView {
     overlay_want: Vec<Arc<str>>,
     _overlay_task: Option<Task<()>>,
     overlay_soon: Option<Task<()>>,
+    overlay_again: overlay_again::OverlayAgain,
     /// When git status was last asked for, and a later ask waiting (changes coming in fast).
     git_last: Option<Instant>,
     /// The Git program (`Settings::git_path`) the status was read with.
@@ -3011,6 +3014,7 @@ impl FolderView {
             overlay_want: Vec::new(),
             _overlay_task: None,
             overlay_soon: None,
+            overlay_again: Default::default(),
             git_last: None,
             git_path: prefs.git_path.clone(),
             git_soon: None,
@@ -4131,6 +4135,7 @@ impl FolderView {
         self._overlay_task = None;
         self.overlay_asked.clear();
         self.overlay_want.clear();
+        self.overlay_again.asking_all();
         self.overlay_dir = self.location().path().map(|p| p.to_path_buf()).filter(|d| {
             let s = d.to_string_lossy();
             let plain = (s.len() >= 2 && s.as_bytes()[1] == b':') || (s.starts_with(r"\\") && !s.starts_with(r"\\?\"));
@@ -4138,6 +4143,7 @@ impl FolderView {
         }).filter(|_| cx.global::<crate::settings::Settings>().show_overlays);
         if self.overlay_dir.is_none() {
             self.overlays = None;
+            self.overlay_again.forget();
         }
         // the items on screen are drawn again and ask (a change on the disk keeps the marks shown until their new answer)
         cx.notify();
@@ -4177,10 +4183,12 @@ impl FolderView {
                             map.insert(n.clone(), *i);
                         }
                     }
+                    let before = v.overlays.clone();
                     if v.overlays.as_ref().is_none_or(|o| **o != map) {
                         v.overlays = Some(Arc::new(map));
                         cx.notify();
                     }
+                    v.overlays_answered(&asked, before.as_deref(), cx);
                 });
             }
             let _ = this.update(cx, |v, _| v._overlay_task = None);
@@ -4216,6 +4224,7 @@ impl FolderView {
         // links are left out: rustyfiles draws their arrow itself
         if !e.link && !self.overlay_asked.contains(&e.name) {
             let name = e.name.clone();
+            self.overlay_again.asking(e, Instant::now(), now_ms());
             self.overlay_asked.insert(name.clone());
             self.overlay_want.push(name);
             self.ask_overlays(cx);
@@ -4296,6 +4305,7 @@ impl FolderView {
         self.overlay_asked.clear();
         self.overlay_want.clear();
         self.overlay_soon = None;
+        self.overlay_again.forget();
         self.sync_forget();
         self.renaming = None;
         self.tag_paths.clear();
@@ -4554,7 +4564,10 @@ impl FolderView {
             while let Some(patch) = rx.next().await {
                 let r = this.update(cx, |v, cx| match patch {
                     Some(p) if !v.loading && v.soft_pending.is_none() && !v.is_search() => v.apply_patch(p, cx),
-                    _ => v.soft_reload(cx),
+                    _ => {
+                        v.overlay_again.files_changed_unnamed(Instant::now());
+                        v.soft_reload(cx);
+                    }
                 });
                 if r.is_err() {
                     break;
@@ -5617,6 +5630,12 @@ impl FolderView {
     fn apply_patch(&mut self, found: Vec<(String, Option<Entry>)>, cx: &mut Context<Self>) {
         if self.git.is_some() {
             self.refresh_git_soon(cx);
+        }
+        if self.overlay_dir.is_some() {
+            let now = Instant::now();
+            for e in found.iter().filter_map(|(_, e)| e.as_ref()).filter(|e| !e.link) {
+                self.overlay_again.file_changed(e.name.clone(), now);
+            }
         }
         // (a sort by tag keeps the ranks of the changed files, so that a modified tagged file stays where it was)
         let old_ranks = self.sortx_fresh_ranks();
@@ -15663,6 +15682,7 @@ impl Render for FolderView {
         if self.cloud_generation.is_some_and(|g| !crate::hyperdrive::is_current(g)) {
             self.load_inner(false, cx);
         }
+        self.overlay_again.hwnd = crate::look::window::hwnd_of(window);
         self.tc_on = cx.global::<crate::settings::Settings>().tc_keys;
         self.tc_unmark = cx.global::<crate::settings::Settings>().tc_arrows_unmark;
         // (the tiles' height follows the names' lines, which follow the text size: issue 841)
