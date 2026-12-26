@@ -72,6 +72,8 @@ pub struct Foreground {
     /// A `WS_POPUP` window without a sizing frame (`WS_THICKFRAME`): games in borderless full-screen mode (such as SDL / Source 2)
     /// may keep `WS_CAPTION` bits in `GWL_STYLE` while covering the monitor as a borderless popup.
     pub borderless_popup: bool,
+    /// Has the style bits of a title bar but no room for one ([`is_frameless`]).
+    pub frameless: bool,
     /// An `ApplicationFrameWindow`: the frame every UWP app lives in.
     pub uwp_frame: bool,
     /// A screen-capture program's overlay ([`is_capture_overlay`]).
@@ -207,8 +209,9 @@ pub fn is_fullscreen(fg: Option<&Foreground>, monitor: Rect) -> bool {
         return false;
     }
     // a title bar means an ordinary window that happens to reach the edges - except a UWP app's frame fitting the monitor exactly,
-    // or a borderless WS_POPUP without a sizing frame (e.g. SDL / Source 2 games keeping WS_CAPTION in borderless full-screen mode)
-    !fg.caption || (fg.uwp_frame && fg.rect == monitor) || fg.borderless_popup
+    // or a borderless WS_POPUP without a sizing frame (e.g. SDL / Source 2 games keeping WS_CAPTION in borderless full-screen mode),
+    // or a window whose title bar bits take no room, over exactly the monitor (issue 6290)
+    !fg.caption || (fg.uwp_frame && fg.rect == monitor) || fg.borderless_popup || (fg.frameless && fg.rect == monitor)
 }
 
 /// `WS_CAPTION` is `WS_BORDER | WS_DLGFRAME`: both bits make a title bar.
@@ -241,6 +244,23 @@ pub fn is_ordinary_maximized(style: u32, owned: bool) -> bool {
 /// A `WS_POPUP` window without a sizing frame (`WS_THICKFRAME`) (see [`Foreground::borderless_popup`]).
 pub fn is_borderless_popup(style: u32) -> bool {
     (style & WS_POPUP) != 0 && (style & WS_THICKFRAME) == 0
+}
+
+/// A window that can be neither sized nor is maximised, and whose client area is the whole window: nothing is left for a title bar,
+/// whatever its style says. Longshot keeps `WS_CAPTION` without `WS_POPUP` on its full-screen window, on purpose, against a fault of a
+/// graphics driver (issue 6290). A program that paints its own title bar this way keeps the sizing frame.
+pub fn is_frameless(style: u32, window: Rect, client: Rect) -> bool {
+    style & (WS_THICKFRAME | WS_MAXIMIZE) == 0 && client == window
+}
+
+/// The client area on the screen. `None` when it cannot be read.
+fn client_on_screen(h: windows::Win32::Foundation::HWND) -> Option<Rect> {
+    use windows::Win32::Foundation::{POINT, RECT};
+    let (mut r, mut p) = (RECT::default(), POINT::default());
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetClientRect(h, &mut r).ok()?;
+        windows::Win32::Graphics::Gdi::ClientToScreen(h, &mut p).as_bool().then(|| Rect::new(p.x, p.y, p.x + r.right, p.y + r.bottom))
+    }
 }
 
 /// Whether a non-fullscreen window looks like an auxiliary dialog/popup/panel (settings, subtitle picker, context menu)
@@ -337,8 +357,9 @@ pub(crate) fn window_info(h: windows::Win32::Foundation::HWND) -> Option<Foregro
         let n = GetClassNameW(h, &mut class);
         let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
         let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        let rect = Rect::new(r.left, r.top, r.right, r.bottom);
         Some(Foreground {
-            rect: Rect::new(r.left, r.top, r.right, r.bottom),
+            rect,
             ignored: pid != GetCurrentProcessId() && is_ignored_process(pid),
             // (our own desktop's cover windows are the desktop: never a full-screen application, whichever process asks - the first
             // test knows this process's covers, the second reads the mark every cover of a build with this change carries, so that the
@@ -349,6 +370,7 @@ pub(crate) fn window_info(h: windows::Win32::Foundation::HWND) -> Option<Foregro
             caption: has_caption(style),
             maximized_frame: is_ordinary_maximized(style, GetWindow(h, GW_OWNER).is_ok_and(|o| !o.0.is_null())),
             borderless_popup: is_borderless_popup(style),
+            frameless: client_on_screen(h).is_some_and(|c| is_frameless(style, rect, c)),
             uwp_frame: class.eq_ignore_ascii_case(UWP_FRAME_CLASS),
             capture: is_capture_overlay(h.0 as isize),
         })
@@ -700,6 +722,7 @@ mod tests {
             caption: false,
             maximized_frame: false,
             borderless_popup: false,
+            frameless: false,
             uwp_frame: false,
             capture: false,
         }
@@ -743,6 +766,24 @@ mod tests {
         f.caption = false;
         f.shell = is_shell_class("Shell_LightDismissOverlay");
         assert!(!is_fullscreen(Some(&f), Rect::new(0, 0, 2560, 1440)));
+    }
+
+    #[test]
+    fn a_game_with_title_bar_bits_and_no_title_bar_is_full_screen() {
+        // Longshot's window (issue 6290): WS_CAPTION, WS_SYSMENU and WS_MINIMIZEBOX, no WS_POPUP
+        let style = 0x14CA_0000;
+        assert!(has_caption(style) && !is_borderless_popup(style));
+        assert!(is_frameless(style, MON, MON));
+        // a real title bar takes its room from the client area
+        assert!(!is_frameless(style, MON, Rect::new(0, 31, 1920, 1080)));
+        // a program that paints its own title bar can be sized, or is maximised
+        assert!(!is_frameless(style | WS_THICKFRAME, MON, MON));
+        assert!(!is_frameless(style | WS_MAXIMIZE, MON, MON));
+        let game = Foreground { caption: true, frameless: true, ..fg(MON) };
+        assert!(is_fullscreen(Some(&game), MON));
+        assert!(!is_fullscreen(Some(&Foreground { frameless: false, ..game.clone() }), MON));
+        // reaching past the monitor's edges it is a window somebody made large
+        assert!(!is_fullscreen(Some(&Foreground { rect: Rect::new(-8, -8, 1928, 1088), ..game }), MON));
     }
 
     #[test]
