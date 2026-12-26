@@ -1450,6 +1450,7 @@ pub mod tray {
     pub fn set_handler(_f: impl Fn(TrayEvent) + Send + 'static) {}
     pub fn show(_labels: Labels) {}
     pub fn hide() {}
+    pub fn leave() {}
     pub fn set_icon_file(_file: Option<&str>) {}
     pub fn set_icon_resource(_id: u16) {}
     pub fn notify(title: &str, body: &str) {
