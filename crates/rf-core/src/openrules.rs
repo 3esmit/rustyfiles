@@ -54,9 +54,14 @@ pub fn parse_exts(text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// A file's extension as the rules keep it; `None` for a name without one (and for a name that is only an extension, ".gitignore").
+/// A file's extension as the rules keep it; `None` for a name without one. A name that is only a dotfile (".gitignore") is its
+/// own extension, as Windows treats it: it can have its own association and its own list (issue 6187).
 pub fn ext_of(path: &Path) -> Option<String> {
-    path.extension().and_then(|e| clean_ext(&e.to_string_lossy()))
+    if let Some(ext) = path.extension().and_then(|e| clean_ext(&e.to_string_lossy())) {
+        return Some(ext);
+    }
+    let name = path.file_name()?.to_string_lossy();
+    clean_ext(name.strip_prefix('.')?)
 }
 
 /// The list for an extension: the first that names it.
@@ -167,13 +172,23 @@ mod tests {
     }
 
     #[test]
+    fn a_dotfile_name_is_its_own_extension() {
+        assert_eq!(ext_of(Path::new(".gitignore")), Some("gitignore".into()));
+        assert_eq!(ext_of(Path::new(".GITIGNORE")), Some("gitignore".into()));
+        assert_eq!(ext_of(Path::new(".env.local")), Some("local".into()));
+        assert_eq!(ext_of(Path::new("README")), None);
+        assert_eq!(ext_of(Path::new(".")), None);
+        assert_eq!(ext_of(Path::new("..")), None);
+    }
+
+    #[test]
 
     #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
     fn a_files_extension() {
         assert_eq!(ext_of(Path::new(r"C:\a\Lib.DLL")), Some("dll".into()));
         assert_eq!(ext_of(Path::new(r"C:\a\arşiv.tar.gz")), Some("gz".into()));
         assert_eq!(ext_of(Path::new(r"C:\a\README")), None);
-        assert_eq!(ext_of(Path::new(r"C:\a\.gitignore")), None);
+        assert_eq!(ext_of(Path::new(r"C:\a\.gitignore")), Some("gitignore".into()));
     }
 
     #[test]
