@@ -215,7 +215,9 @@ fn write_ini_atomic(ini: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let existed = ini.exists();
     let old_attrs = if existed { attrs_of(ini) } else { None };
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
+        // (a new file, never one that lies there already: under a link of that name the write would go elsewhere)
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::File::create_new(&tmp)?;
         use std::io::Write;
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -268,8 +270,12 @@ pub fn folder_tags(dir: &Path) -> Vec<String> {
 /// ensures the folder keeps `READONLY` so Explorer reads it.
 pub fn set_folder_tags(dir: &Path, tags: &[String]) -> anyhow::Result<()> {
     let ini = dir.join("desktop.ini");
-    let mut lines = read_lines(&ini);
-    let existed = ini.exists();
+    // a file that is there but cannot be read is left alone: written from nothing it would lose the folder's icon and the rest
+    let (mut lines, existed) = match std::fs::read(&ini) {
+        Ok(b) => (decode(&b).lines().map(str::to_string).collect::<Vec<_>>(), true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
+        Err(e) => return Err(e.into()),
+    };
     let clean = normalize_folder_tags(tags);
     if !clean.is_empty() {
         set_key(&mut lines, TAGS_SECTION, "Prop5", &format!("31,{}", clean.join(";")));
@@ -534,6 +540,12 @@ mod tests {
         assert!(attrs_of(&d).unwrap() & ATTR_READONLY != 0);
         let text = decode(&std::fs::read(&ini).unwrap());
         assert!(text.contains("IconResource=x.ico,0") && text.contains("InfoTip=KeepMe"), "{text}");
+
+        // what lies under the temporary name is not written into, and nothing is left there
+        std::fs::write(d.join("desktop.ini.rf-tmp"), "old").unwrap();
+        set_folder_tags(&d, &["Work".into()]).unwrap();
+        assert_eq!(folder_tags(&d), ["Work"]);
+        assert!(!d.join("desktop.ini.rf-tmp").exists());
 
         // Clearing tags removes Prop5 while leaving existing icon & note intact.
         set_folder_tags(&d, &[]).unwrap();

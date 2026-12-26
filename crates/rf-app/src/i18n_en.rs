@@ -4422,7 +4422,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Bağlantı hedefi", "Link target"),
     ("Başka bir bilgisayardaki klasörler", "Folders on another computer"),
     ("Bu dosya adı komut satırı programına verilmedi: program onu komut olarak okurdu.", "The file wasn't passed to the command line program: it would read the name as a command."),
-    ("Tags are saved in desktop.ini, separated by semicolons; File Explorer shows the same tags.", "Tags are saved in desktop.ini, separated by semicolons; File Explorer shows the same tags."),
+    ("Etiket1; Etiket2", "Tag1; Tag2"),
+    ("Etiketler, noktalı virgülle ayrılarak desktop.ini dosyasına yazılır; Dosya Gezgini de aynı etiketleri gösterir.", "Tags are saved in desktop.ini, separated by semicolons; File Explorer shows the same tags."),
 ];
 
 

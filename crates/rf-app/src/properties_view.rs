@@ -673,7 +673,7 @@ impl PropsView {
                         let joined = l.folder_tags.join("; ");
                         v.folder_tags_loaded = joined.clone();
                         v.folder_tags_input = Some(cx.new(|cx| {
-                            let mut i = InputState::new(window, cx).placeholder("Tag1; Tag2");
+                            let mut i = InputState::new(window, cx).placeholder(t!("Etiket1; Etiket2"));
                             i.set_value(joined, window, cx);
                             i
                         }));
@@ -2165,7 +2165,7 @@ impl PropsView {
                         .into_any_element(),
                 ],
             ));
-            cards.push(note(p, t!("Tags are saved in desktop.ini, separated by semicolons; File Explorer shows the same tags.")));
+            cards.push(note(p, t!("Etiketler, noktalı virgülle ayrılarak desktop.ini dosyasına yazılır; Dosya Gezgini de aynı etiketleri gösterir.")));
         }
         cards
     }
