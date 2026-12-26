@@ -2019,6 +2019,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     let cat_name = nav::CATS.iter().find(|c| c.0 == at.cat).map(|c| crate::i18n::t(c.2)).unwrap_or_default();
     let mut path: Option<AnyElement> = None;
     let mut blurb: Option<AnyElement> = None;
+    let mut title_chip: Option<AnyElement> = None;
     let (title, body): (String, Vec<AnyElement>) = if page_shown {
         match at.sub {
             // (a category with no sub-page on this system: the list does not show it, so nothing asks for it but an old link)
@@ -2053,9 +2054,9 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 if let Some(line) = crate::settings_spec::moved_line(sub) {
                     body.push(typography::CAPTION.apply(div()).pb(space::SM).text_color(p.text_secondary).child(line).into_any_element());
                 }
-                // (the page's own "Changed N", design 4.2, M29: the Changed view of this page)
+                // (the page's own "Changed N" sits at the right of its title so it never pushes rows down, issue 6083)
                 if sub != Sub::Overview {
-                    body.extend(crate::settings_changed::page_chip(p, &s, &crate::look::config::get(cx).clone(), sub));
+                    title_chip = crate::settings_changed::page_chip(p, &s, &crate::look::config::get(cx).clone(), sub, false);
                 }
                 if sub == Sub::Overview {
                     // (no setting of its own: nothing to relate or to reset, design 4.10)
@@ -2078,7 +2079,11 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     } else {
         let (all, found) = results.unwrap_or_default();
         let mut rows: Vec<AnyElement> = if box_in_page { vec![crate::text_menu::search(&search, p).w_full().into_any_element()] } else { Vec::new() };
-        if searchable || filter.is_some() {
+        let page_changed = !searchable && filter == Some(crate::settings_changed::Filter::Changed) && filter_page.is_some();
+        if page_changed && let Some(sub) = filter_page {
+            // Keep the page's own chip in the title row instead of replacing it with the Overview/search filter bar (issue 6083).
+            title_chip = crate::settings_changed::page_chip(p, &s, &crate::look::config::get(cx).clone(), sub, true);
+        } else if searchable || filter.is_some() {
             rows.push(crate::settings_changed::chips(p, filter, filter_page));
         }
         rows.extend(if !searchable && filter == Some(crate::settings_changed::Filter::Changed) {
@@ -2167,7 +2172,17 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                                     .size_full(),
                                 )
                                 .children(path)
-                                .child(typography::TITLE.apply(div()).when(crate::i18n::active().is_rtl(), |d| d.flex()).pb(space::SM).child(title))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .pb(space::SM)
+                                        .child(typography::TITLE.apply(div()).min_w_0().when(crate::i18n::active().is_rtl(), |d| d.flex()).child(title))
+                                        .children(title_chip),
+                                )
                                 .children(blurb)
                                 .children(body),
                         )
