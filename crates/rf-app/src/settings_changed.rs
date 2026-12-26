@@ -308,7 +308,10 @@ pub(crate) fn view(p: &Palette, s: &Settings, look: &LookSettings, page: Option<
     let mut subs: Vec<Sub> = rows.iter().map(|c| c.sub).collect();
     subs.dedup();
     for (gi, sub) in subs.into_iter().enumerate() {
-        out.push(typography::CAPTION.apply(div()).pt_2().px_1().text_color(p.text_secondary).child(crate::settings_view::path_text(sub)).into_any_element());
+        // (one page's own list stands under that page's path and title already)
+        if page.is_none() {
+            out.push(typography::CAPTION.apply(div()).pt_2().px_1().text_color(p.text_secondary).child(crate::settings_view::path_text(sub)).into_any_element());
+        }
         let here: Vec<&Changed> = rows.iter().filter(|c| c.sub == sub).collect();
         let unnamed = here.iter().filter(|c| c.title.is_none()).count();
         for c in here.into_iter().filter(|c| c.title.is_some()) {
