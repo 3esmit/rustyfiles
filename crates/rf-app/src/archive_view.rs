@@ -6,6 +6,7 @@
 //! Every function here touches the disk: call them off the UI thread.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -920,14 +921,22 @@ pub(crate) fn mark_on_clipboard(copies: &[PathBuf]) {
     let root = temp_root();
     let folders: std::collections::HashSet<_> = copies.iter().filter_map(|p| p.strip_prefix(&root).ok()?.components().next()).collect();
     for folder in folders {
-        if let Err(e) = std::fs::write(root.join(folder).join(ON_CLIPBOARD), &sequence) {
+        // (a new file only: a member copied out of the archive can have this name)
+        let marked = std::fs::File::create_new(root.join(folder).join(ON_CLIPBOARD)).and_then(|mut f| f.write_all(sequence.as_bytes()));
+        if let Err(e) = marked {
             log::warn!("clipboard: the copies could not be marked: {e}");
         }
     }
 }
 
 fn on_clipboard(folder: &Path) -> bool {
-    std::fs::read_to_string(folder.join(ON_CLIPBOARD)).is_ok_and(|s| s == rf_win::clipboard::sequence().to_string())
+    let mark = folder.join(ON_CLIPBOARD);
+    // (a member of the archive with this name can be a link or any size: only a plain file is read, and no more than a number needs)
+    if !std::fs::symlink_metadata(&mark).is_ok_and(|m| m.is_file() && m.len() <= 10) {
+        return false;
+    }
+    let mut text = String::new();
+    std::fs::File::open(&mark).is_ok_and(|f| f.take(10).read_to_string(&mut text).is_ok()) && text == rf_win::clipboard::sequence().to_string()
 }
 
 fn clean_temp_in(root: &Path, max_bytes: u64) {
