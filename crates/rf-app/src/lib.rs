@@ -183,6 +183,7 @@ mod quick_commands;
 mod quick_jump;
 mod quick_search;
 mod quicklook;
+mod recent_tab_list;
 mod glass_preset;
 mod run_mode;
 #[cfg(windows)]
