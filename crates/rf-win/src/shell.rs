@@ -831,7 +831,8 @@ fn chosen_admin_terminal(chosen: &str, dir: &Path) -> Option<(String, String)> {
     let d = dir.to_string_lossy();
     let args = match name.as_str() {
         "powershell.exe" | "pwsh.exe" => vec!["-NoExit".into(), "-Command".into(), ps_go_to(&d)],
-        "cmd.exe" => vec!["/K".into(), "cd".into(), "/d".into(), d.into_owned()],
+        // (always in quotes: cmd reads its line itself, and an `&` in a folder's name without a space ended the `cd` and began a command)
+        "cmd.exe" => return Some((chosen.to_string(), format!("/K cd /d \"{d}\""))),
         _ => terminal_dir_args(&name, &d, false),
     };
     Some((chosen.to_string(), command_line(&args)))
@@ -1509,6 +1510,7 @@ mod terminal_tests {
             Some((r"C:\Tools\inalterm.exe".into(), r#"--cwd "C:\work dir""#.into()))
         );
         assert_eq!(super::chosen_admin_terminal("cmd.exe", dir).map(|(_, a)| a), Some(r#"/K cd /d "C:\work dir""#.into()));
+        assert_eq!(super::chosen_admin_terminal("cmd", std::path::Path::new(r"C:\a&calc")).map(|(_, a)| a), Some(r#"/K cd /d "C:\a&calc""#.into()), "a name is never a command");
         assert!(super::chosen_admin_terminal("", dir).is_none());
         assert!(super::chosen_admin_terminal("wt.exe", dir).is_none());
     }

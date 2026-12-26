@@ -4397,6 +4397,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Kare genişliği", "Frame width"),
     ("Kare yüksekliği", "Frame height"),
     ("Bağlantı hedefi", "Link target"),
+    ("Bu dosya adı komut satırı programına verilmedi: program onu komut olarak okurdu.", "The file wasn't passed to the command line program: it would read the name as a command."),
 ];
 
 
