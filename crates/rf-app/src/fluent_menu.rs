@@ -2085,13 +2085,14 @@ impl Render for MenuView {
     /// The in-window fallback (popup mode renders through `LevelView`s instead).
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
-        let vp = window.viewport_size();
-        let area = Bounds::new(point(px(0.), px(0.)), vp);
+        // (not the whole surface: on Wayland the window's shadow is part of it, and a menu at the bottom edge lost its last row
+        // there. The panels are children of the content, so its corner is taken off their places.)
+        let area = rf_ui::root::content_bounds(window);
         let levels = self.levels();
         let rects = self.layout(area, self.pos);
         let mut panels: Vec<AnyElement> = Vec::new();
         for (lv, (items, r)) in levels.iter().zip(&rects).enumerate() {
-            let (x, y) = (f32::from(r.origin.x), f32::from(r.origin.y));
+            let (x, y) = (f32::from(r.origin.x - area.origin.x), f32::from(r.origin.y - area.origin.y));
             let content = self.render_level(lv, items, &p, Some(f32::from(r.size.height)), cx);
             panels.push(
                 Popup::Card.panel(div(), p.border)
