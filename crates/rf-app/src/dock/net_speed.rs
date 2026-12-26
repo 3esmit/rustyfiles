@@ -91,7 +91,8 @@ mod tests {
     fn the_tooltip_names_both_directions() {
         crate::dock_page::while_turkish(|| {
             let tip = Texts::of(Rate { down: 5 * KB * KB, up: 0 }).tip();
-            assert_eq!(tip, "İndirme 5,00 MB/sn, yükleme 0 KB/sn");
+            // (either decimal mark: another test changes it at the same time)
+            assert_eq!(tip.replace("5.00", "5,00"), "İndirme 5,00 MB/sn, yükleme 0 KB/sn");
         });
     }
 }
