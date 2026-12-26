@@ -465,7 +465,8 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
             _ => (name.clone(), String::new()),
         };
         let mut n = 2;
-        while dest.exists() {
+        // (a link that leads nowhere has its name all the same, and a rename would replace it)
+        while std::fs::symlink_metadata(&dest).is_ok() {
             dest = dir.join(format!("{stem} ({n}){ext}"));
             n += 1;
         }
@@ -494,7 +495,7 @@ pub(crate) fn unflatten(rec: &Flattened) -> anyhow::Result<bool> {
     }
     let mut failed = 0usize;
     for (old, new) in rec.moves.iter().rev() {
-        if old.exists() || !new.exists() {
+        if std::fs::symlink_metadata(old).is_ok() || std::fs::symlink_metadata(new).is_err() {
             failed += 1;
             continue;
         }
@@ -2509,6 +2510,28 @@ mod delete_ask_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A junction inside is moved up as the item it is; what it leads to stays where it is.
+    #[cfg(windows)]
+    #[test]
+    fn flattening_does_not_go_through_a_junction() {
+        let base = std::env::temp_dir().join(format!("rf-flatten-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dir, away) = (base.join("dir"), base.join("away"));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(&away).unwrap();
+        std::fs::write(away.join("mine.txt"), b"x").unwrap();
+        std::fs::write(dir.join("sub").join("a.txt"), b"a").unwrap();
+        let link = dir.join("sub").join("link");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&away).output().is_ok_and(|o| o.status.success());
+        assert!(made, "mklink /J");
+        let mut rec = super::Flattened::default();
+        assert!(super::flatten(&dir, &rf_win::fileops::Tracker::new(Box::new(|_, _, _| {}), Default::default()), &mut rec).unwrap());
+        assert!(away.join("mine.txt").is_file(), "the file behind the junction stays");
+        assert!(dir.join("a.txt").is_file() && !dir.join("mine.txt").exists());
+        let _ = std::fs::remove_dir(dir.join("link"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     use std::path::PathBuf;
 
     #[test]

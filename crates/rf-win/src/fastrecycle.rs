@@ -220,7 +220,12 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
         return all();
     }
     let bin_lower = PathBuf::from(format!(r"{root}$recycle.bin")).to_string_lossy().to_lowercase();
-    if paths.iter().any(|p| p.to_string_lossy().to_lowercase().starts_with(&bin_lower) || p.parent().is_none()) {
+    // (the same place, however it is written: `\\?\` in front or `/` between the names)
+    let in_bin = |p: &Path| {
+        let p = p.to_string_lossy().to_lowercase().replace('/', "\\");
+        p.strip_prefix(r"\\?\").unwrap_or(&p).starts_with(&bin_lower)
+    };
+    if paths.iter().any(|p| in_bin(p) || p.parent().is_none()) {
         return all();
     }
     // The items' sizes (a walk of every file under them, on a few threads) and what the bin already holds, read from its own

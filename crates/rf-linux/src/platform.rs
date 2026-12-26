@@ -1863,11 +1863,13 @@ pub mod fileops {
     pub fn unique_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         let base = if ext.is_empty() { stem.to_string() } else { format!("{stem}.{ext}") };
         let first = dir.join(&base);
-        if !first.exists() { return first; }
+        // (a link that leads nowhere has its name all the same: `exists` asks where it leads)
+        let free = |p: &Path| std::fs::symlink_metadata(p).is_err();
+        if free(&first) { return first; }
         for n in 2..=9999 {
             let name = if ext.is_empty() { format!("{stem} ({n})") } else { format!("{stem} ({n}).{ext}") };
             let p = dir.join(name);
-            if !p.exists() { return p; }
+            if free(&p) { return p; }
         }
         first
     }
@@ -1882,7 +1884,8 @@ pub mod fileops {
     pub fn new_text_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
         let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
         let p = unique_name(dir, stem, ext);
-        std::fs::write(&p, b"")?;
+        // (never an existing file, whatever took the name meanwhile)
+        std::fs::File::create_new(&p)?;
         Ok(p)
     }
 
@@ -1895,6 +1898,16 @@ pub mod fileops {
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
             d
+        }
+
+        #[test]
+        fn a_new_file_never_goes_through_a_link_that_leads_nowhere() {
+            let d = folder("dangling");
+            let elsewhere = d.join("elsewhere");
+            std::os::unix::fs::symlink(&elsewhere, d.join("new.txt")).unwrap();
+            assert_eq!(super::new_text_file(&d, "new.txt").unwrap(), d.join("new (2).txt"));
+            assert!(!elsewhere.exists());
+            let _ = std::fs::remove_dir_all(&d);
         }
 
         #[test]
