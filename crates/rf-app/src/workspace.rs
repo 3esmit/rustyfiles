@@ -999,6 +999,8 @@ pub struct Workspace {
     /// The full sidebar is out over the content (the state the last frame drew), it is on its way back in, and a number that
     /// changes with every turn (the motions are keyed by it, and a way back in that was overtaken by a new opening ends nothing).
     rail_peek_open: bool,
+    /// In-window dropdown listing all open tabs (with close buttons and "New tab") in very narrow windows.
+    tab_dropdown_open: bool,
     rail_peek_closing: bool,
     rail_peek_serial: u64,
     /// The pointer is on the rail, and where it has been resting: the full sidebar opens only once it rests there (the Dock's rule,
@@ -3524,6 +3526,7 @@ impl Workspace {
             rail_peek: [false; 2],
             rail_peek_bg: None,
             rail_peek_open: false,
+            tab_dropdown_open: false,
             rail_peek_closing: false,
             rail_peek_serial: 0,
             rail_hovering: false,
@@ -6193,6 +6196,154 @@ impl Workspace {
         );
     }
 
+    /// In-window dropdown overlay listing all open tabs (with right-aligned close buttons and middle-click close that keep the list
+    /// open) plus a "New tab" row, shown in very narrow windows when more than one tab is open.
+    fn render_tab_dropdown(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.tab_dropdown_open || self.tabs.len() <= 1 {
+            return None;
+        }
+        let hints = tab_hints(&self.tabs.iter().map(|t| t.view().read(cx).location().path().map(Path::to_path_buf)).collect::<Vec<_>>());
+        let mut list = v_flex().id("tab-dropdown-list").w_full().max_h(px(310.)).overflow_y_scroll().gap_0p5();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let (title, icon) = {
+                let view = tab.view().read(cx);
+                (tab.name.clone().unwrap_or_else(|| view.title(cx)), view.tab_icon())
+            };
+            let label = match hints.get(i).and_then(|h| h.as_deref()).filter(|_| tab.name.is_none()) {
+                Some(h) => format!("{title}  @{h}"),
+                None => title,
+            };
+            let active = i == self.active;
+            let pinned = tab.pinned;
+            let row = h_flex()
+                .id(("tab-dd-row", i))
+                .w_full()
+                .h(px(30.))
+                .px_2()
+                .gap_2()
+                .items_center()
+                .rounded(theme::RADIUS_SM)
+                .cursor_pointer()
+                .when(active, |d| d.bg(p.hover))
+                .when(!active, |d| d.hover(|s| s.bg(p.hover)))
+                .child(Icon::new(icon).size(icon::SM).text_color(if active { p.text } else { p.text_secondary }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                        .text_color(p.text)
+                        .child(label),
+                )
+                .when(active, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.text_secondary)))
+                .when(!pinned, |d| {
+                    d.child(
+                        div()
+                            .id(("tab-dd-close", i))
+                            .size(px(22.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme::RADIUS_SM)
+                            .text_color(p.text_secondary)
+                            .hover(|s| s.bg(p.pressed).text_color(p.text))
+                            .child(Icon::new(L::X).size(icon::XS))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(i, window, cx);
+                                if this.tabs.len() <= 1 {
+                                    this.tab_dropdown_open = false;
+                                }
+                            })),
+                    )
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.tab_dropdown_open = false;
+                    this.activate(i, window, cx);
+                }))
+                .when(!pinned, |d| {
+                    d.on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(i, window, cx);
+                            if this.tabs.len() <= 1 {
+                                this.tab_dropdown_open = false;
+                            }
+                        }),
+                    )
+                });
+            list = list.child(row);
+        }
+        let new_row = h_flex()
+            .id("tab-dd-new")
+            .w_full()
+            .h(px(30.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .rounded(theme::RADIUS_SM)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover))
+            .child(Icon::new(L::Plus).size(icon::SM).text_color(p.text_secondary))
+            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(p.text).child(t!("Yeni sekme")))
+            .child(div().text_xs().text_color(p.text_tertiary).child("Ctrl+T"))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.tab_dropdown_open = false;
+                this.open_new_tab(window, cx);
+            }));
+        let card_w = (self.viewport_w - 16.).clamp(180., 280.);
+        let card_bg = if self.glass_shown { Hsla { a: 0.90, ..p.content_bg } } else { p.card_bg };
+        let card = v_flex()
+            .id("tab-dropdown-menu")
+            .absolute()
+            .top(theme::titlebar_h())
+            .left(px(8.))
+            .w(px(card_w))
+            .p_1()
+            .rounded(theme::RADIUS)
+            .bg(card_bg)
+            .border_1()
+            .border_color(p.border)
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(list)
+            .child(div().h(px(1.)).my_1().mx_1().bg(p.divider))
+            .child(new_row);
+        Some(
+            div()
+                .id("tab-dropdown-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.tab_dropdown_open = false;
+                    cx.notify();
+                }))
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.tab_dropdown_open = false;
+                    cx.notify();
+                }))
+                .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
     fn split_pane(&mut self, side_by_side: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker.is_some() {
             return;
@@ -6733,7 +6884,14 @@ impl Workspace {
         let mut rendered_tab_widths = Vec::with_capacity(self.tabs.len());
         let inactive_tab_style = cx.global::<crate::settings::Settings>().inactive_tab_style;
         let tab_count = self.tabs.len();
+        let compact_dropdown = narrow_tab_dropdown(tab_strip_w, tab_count);
+        if !compact_dropdown {
+            self.tab_dropdown_open = false;
+        }
         for (i, tab) in self.tabs.iter().enumerate() {
+            if compact_dropdown && i != self.active {
+                continue;
+            }
             let (title, icon, location) = {
                 let view = tab.view().read(cx);
                 (view.title(cx), view.tab_icon(), view.location().clone())
@@ -6780,7 +6938,9 @@ impl Workspace {
                 Some((l, r, _)) => format!("{l} | {r}").into(),
                 None => path_title.clone().unwrap_or_else(|| title.clone().into()),
             };
-            let tab_w = if pinned {
+            let tab_w = if compact_dropdown {
+                (tab_strip_w - control_margin).clamp(TAB_MIN_W, TAB_MAX_W)
+            } else if pinned {
                 pinned_ws[i]
             } else if fit_names {
                 let measured = match &hint {
@@ -7125,42 +7285,74 @@ impl Workspace {
         } else {
             Icon::new(L::Plus).size(icon::SM).into_any_element()
         };
-        let new_tab = div()
-            .id("new-tab")
-            .role(Role::Button)
-            .aria_label(t!("Yeni sekme"))
-            .flex_shrink_0()
-            .ml(px(control_margin))
-            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Yeni sekme  (Ctrl+T) · sağ tık: tüm sekmeler"), cx))
-            .size(px(TITLEBAR_NEW_TAB_SIZE))
-            // (level with the tabs and the tab actions button in both looks: issue 168)
-            .mb(px(2.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(!plus_lens, |d| d.rounded(theme::RADIUS_SM))
-            .when(plus_lens, |d| {
-                d.relative().rounded_full().child(crate::glass::lens_probe_shaped(
-                    crate::glass::SLOT_NEW_TAB,
-                    crate::glass::key_of("new-tab"),
-                    crate::glass::LensShape::Circle,
-                ))
-            })
-            .when(
-                plus_lens && crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_NEW_TAB) != crate::glass::LensPhase::Rest,
-                |d| d.bg(p.tab_active),
-            )
-            .text_color(p.text_secondary)
-            .hover(|s| s.bg(p.hover))
-            .child(new_tab_icon)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, window, cx| this.open_new_tab(window, cx)))
-            // a right click lists every tab, to find one among many (discussion 1101): the tab search of Ctrl+Shift+A
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(|this, _, window, cx| this.toggle_palette(crate::command_palette::PaletteMode::Tabs, window, cx)),
-            );
+        let new_tab = if compact_dropdown {
+            div()
+                .id("tab-dropdown")
+                .role(Role::Button)
+                .aria_label(t!("Sekmeler"))
+                .flex_shrink_0()
+                .ml(px(control_margin))
+                .when(!popups_open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Sekmeler"), cx)))
+                .size(px(TITLEBAR_NEW_TAB_SIZE))
+                .mb(px(2.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(theme::RADIUS_SM)
+                .text_color(p.text_secondary)
+                .when(self.tab_dropdown_open, |d| d.bg(p.hover))
+                .hover(|s| s.bg(p.hover))
+                .child(Icon::new(L::ChevronDown).size(icon::SM))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.tab_dropdown_open = !this.tab_dropdown_open;
+                    cx.notify();
+                }))
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.tab_dropdown_open = false;
+                    this.toggle_palette(crate::command_palette::PaletteMode::Tabs, window, cx);
+                }))
+                .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        } else {
+            div()
+                .id("new-tab")
+                .role(Role::Button)
+                .aria_label(t!("Yeni sekme"))
+                .flex_shrink_0()
+                .ml(px(control_margin))
+                .tooltip(|_, cx| rf_ui::tooltip::label(t!("Yeni sekme  (Ctrl+T) · sağ tık: tüm sekmeler"), cx))
+                .size(px(TITLEBAR_NEW_TAB_SIZE))
+                // (level with the tabs and the tab actions button in both looks: issue 168)
+                .mb(px(2.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(!plus_lens, |d| d.rounded(theme::RADIUS_SM))
+                .when(plus_lens, |d| {
+                    d.relative().rounded_full().child(crate::glass::lens_probe_shaped(
+                        crate::glass::SLOT_NEW_TAB,
+                        crate::glass::key_of("new-tab"),
+                        crate::glass::LensShape::Circle,
+                    ))
+                })
+                .when(
+                    plus_lens && crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_NEW_TAB) != crate::glass::LensPhase::Rest,
+                    |d| d.bg(p.tab_active),
+                )
+                .text_color(p.text_secondary)
+                .hover(|s| s.bg(p.hover))
+                .child(new_tab_icon)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| this.open_new_tab(window, cx)))
+                // a right click lists every tab, to find one among many (discussion 1101): the tab search of Ctrl+Shift+A
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(
+                    MouseButton::Right,
+                    cx.listener(|this, _, window, cx| this.toggle_palette(crate::command_palette::PaletteMode::Tabs, window, cx)),
+                )
+        };
         // after the new tab has grown, the next "+" slides out from behind it
         let new_tab: AnyElement = match self.tab_anim.as_ref().map(|(_, s)| *s) {
             Some(serial) => {
@@ -11739,6 +11931,8 @@ const PLUS_ANIM_MS: u64 = 160;
 /// Dragged files held over a tab this long open it (Explorer uses about the same).
 const DRAG_HOVER_MS: u64 = 500;
 const TAB_MIN_W: f32 = 72.;
+/// Below this strip width the top tab strip collapses to the active tab plus a dropdown button listing all tabs and "New tab".
+const TAB_DROPDOWN_MAX_W: f32 = 240.;
 /// A pinned tab: its icon and little else.
 const TAB_PINNED_W: f32 = 36.;
 /// A named pinned tab: its padding, icon and gap beside the name, and the most it may take (issue 1724).
@@ -12291,6 +12485,10 @@ fn titlebar_session_label_max_width(
 
 fn session_label_natural_width(text_width: f32, padding: f32, gap: f32) -> f32 {
     text_width + SESSION_ICON_SIZE + gap + 2. * padding + 2.
+}
+
+fn narrow_tab_dropdown(strip_width: f32, tab_count: usize) -> bool {
+    tab_count > 1 && strip_width < TAB_DROPDOWN_MAX_W
 }
 
 fn equal_tab_width(strip_width: f32, tabs: usize, gap: f32) -> f32 {
@@ -14912,6 +15110,7 @@ impl Render for Workspace {
             .children(crate::status_center::update_toast(&p, self.picker.is_some(), cx.global::<crate::settings::Settings>().dismissed_update.as_deref()))
             .children(quick_look_layer)
             .children(recent_list)
+            .children(self.render_tab_dropdown(&p, cx))
             .children(self.palette.clone())
             .children(self.quick_jump.clone())
             .children(if self.dialog.is_none() { menu.take() } else { None })
@@ -15714,9 +15913,18 @@ mod responsive_chrome_tests {
     use super::{
         CONTENT_BORDER_W, CONTENT_CARD_RIGHT_MARGIN_W, NARROW_PREVIEW_LIST_MIN_W, SESSION_LABEL_MAX_W, SHELF_MIN_W,
         SHELF_W, STATUS_CENTER_BUTTON_W, TAB_MIN_W, TITLEBAR_LEAD, TITLEBAR_NEW_TAB_SIZE, TITLEBAR_WINDOW_BUTTONS_W, VTAB_COLLAPSED_W,
-        PREVIEW_MIN, preview_drag_max, docked_right_preview_width, normal_narrow_preview_fits, session_label_max_width, session_text_width, shelf_width,
-        should_scroll_active_tab, titlebar_content_width, TITLEBAR_DRAG_W, titlebar_session_label_max_width, titlebar_tabs_width, toolbar_chrome,
+        PREVIEW_MIN, preview_drag_max, docked_right_preview_width, narrow_tab_dropdown, normal_narrow_preview_fits, session_label_max_width, session_text_width, shelf_width,
+        should_scroll_active_tab, TAB_DROPDOWN_MAX_W, titlebar_content_width, TITLEBAR_DRAG_W, titlebar_session_label_max_width, titlebar_tabs_width, toolbar_chrome,
     };
+
+    #[test]
+    fn very_narrow_tab_strip_switches_to_single_tab_and_dropdown() {
+        assert!(!narrow_tab_dropdown(TAB_DROPDOWN_MAX_W - 1., 1), "single tab keeps the + button");
+        assert!(narrow_tab_dropdown(TAB_DROPDOWN_MAX_W - 1., 2));
+        assert!(narrow_tab_dropdown(titlebar_tabs_width(400., None, 4.), 3));
+        assert!(!narrow_tab_dropdown(TAB_DROPDOWN_MAX_W, 3));
+        assert!(!narrow_tab_dropdown(titlebar_tabs_width(700., None, 4.), 3));
+    }
 
     #[test]
     fn pressing_preview_when_hidden_opens_it_once_then_closes_it() {
