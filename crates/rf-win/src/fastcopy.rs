@@ -518,8 +518,6 @@ struct Run<'a> {
     tag: String,
     /// Journaled: big copies between local paths can be restarted mid-file.
     restartable: bool,
-    /// Copies are written past the file cache ([`writes_past_cache`]).
-    past_cache: bool,
     total: u64,
     done: AtomicU64,
     /// Turned non-zero to stop CopyFile2 (it removes the partial file).
@@ -615,9 +613,12 @@ fn hold_source(src: &Path) -> Option<std::fs::File> {
 const HOLD_MIN: u64 = 1 << 20;
 
 /// Restartable copies use smaller chunks and are much slower with an SMB source or destination (issue 938).
-/// A network copy cut off by a crash starts that file over; the journal still skips completed files.
+/// A network copy cut off by a crash starts that file over; the journal still skips completed files. So does one that goes past the
+/// cache ([`past_cache`]): a restartable copy writes through the cache whatever else it is asked (measured: as long to write back with
+/// both flags as through the cache alone), and starting over costs an NVMe drive about a second for every 2 GB. The resume asks this
+/// same question, so it never takes such a file's partial copy for one that can be carried on.
 fn copies_restartably(journal: bool, size: u64, src: &Path, dst: &Path) -> bool {
-    journal && size >= RESTARTABLE_MIN && !crate::drives::is_network_path(src) && !crate::drives::is_network_path(dst)
+    journal && size >= RESTARTABLE_MIN && !crate::drives::is_network_path(src) && !crate::drives::is_network_path(dst) && !past_cache(size, src, dst)
 }
 
 /// `restart`: carry on a restartable copy into an existing partial `dst`.
@@ -629,10 +630,10 @@ fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> win
     let _held = (size >= HOLD_MIN).then(|| hold_source(src)).flatten();
     let (s, d) = (long_path(src), long_path(dst));
     let mut flags = if restart { 0 } else { COPY_FILE_FAIL_IF_EXISTS.0 };
-    if run.past_cache {
+    if past_cache(size, src, dst) {
         flags |= COPY_FILE_NO_BUFFERING.0;
     }
-    if copies_restartably(run.restartable, size, src, dst) && !run.past_cache {
+    if copies_restartably(run.restartable, size, src, dst) {
         flags |= COPY_FILE_RESTARTABLE.0;
     }
     let ctx = FileCtx { run, name: src, sent: Cell::new(0) };
@@ -649,22 +650,30 @@ fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> win
     r
 }
 
-/// Whether copies skip the file cache (`COPY_FILE_NO_BUFFERING`): from a local SSD to a local SSD.
+/// A file of at least this size is written past the file cache where the disks allow it ([`past_cache`]).
+const PAST_CACHE_MIN: u64 = 2 << 30;
+
+/// Whether a file of `size` bytes skips the file cache (`COPY_FILE_NO_BUFFERING`): the very big ones, from one internal NVMe drive to
+/// another.
 ///
-/// Through the cache a copy is reported done long before it is on the disk: Windows writes the cache back for up to a minute
-/// afterwards, while the disk stays busy and the cache has pushed out what other programs had in it. Measured, NVMe to NVMe, until
-/// the system's modified cache pages are back at their level before the copy: one 8 GB file 2.3 s done / 66.9 s on disk through the
-/// cache, 2.3 s / 3.3 s past it; 20,000 files of 1–200 KB 2.0 s / 29.8 s, against 3.1 s / 4.1 s. (An earlier measurement found
-/// unbuffered writes twice as slow, 1 GB in 755 ms against 348 ms; that counted until the copy returned, while the buffered copy
-/// was still on its way to the disk.) Spinning disks, USB sticks, network shares and unknown disks keep the cache.
+/// Through the cache such a copy is reported done long before it is on the disk: Windows writes the cache back for up to a minute
+/// afterwards, while the disk stays busy and the cache has pushed out what other programs had in it. Measured 2026-12-26, NVMe to
+/// NVMe, done / on the disk: a 4.3 GB file 1.7 s / 28 s through the cache and 1.7 to 1.8 s / the same past it; four files of 2 GB at
+/// once 1.6 s / 23 to 28 s and 1.5 to 1.7 s / the same.
 ///
-/// Such a copy is not restartable mid-file (`COPY_FILE_RESTARTABLE` writes through the cache again: one 8 GB file 3.5 s done /
-/// 68 s on disk restartable, 5.4 s / 71 s restartable and unbuffered). Between two SSDs that costs little: a file cut off by a
-/// crash is copied again from its start (8 GB in about 3 s), and the journal still skips every file that was finished.
-fn writes_past_cache(src: &Path, dst: &Path) -> bool {
-    use crate::drives::DiskKind::*;
-    let ssd = |p: &Path| matches!(kind_for(p), SataSsd | NvmeSsd | DramlessSsd) && !crate::drives::is_network_path(p);
-    ssd(src) && ssd(dst)
+/// Everything else keeps the cache. A 1 GB file is done in 0.3 s there and takes 0.5 s past it. Inside one drive it made no
+/// difference for the big files (3 to 10 s either way), and 120 files of about 27 MB copied at once took 0.75 s through the cache and
+/// 1.4 s past it. A disk that is not known to be an internal NVMe drive may be slower than the memory and would hold the copy up.
+fn past_cache(size: u64, src: &Path, dst: &Path) -> bool {
+    // (asked of Windows, not of the kind chosen by hand in Settings › Advanced, except that a drive marked as anything else there
+    // is taken at that word)
+    size >= PAST_CACHE_MIN
+        && volume_key(src) != volume_key(dst)
+        && [src, dst].iter().all(|p| is_nvme(crate::drives::disk_kind(p)) && is_nvme(kind_for(p)))
+}
+
+fn is_nvme(kind: crate::drives::DiskKind) -> bool {
+    matches!(kind, crate::drives::DiskKind::NvmeSsd | crate::drives::DiskKind::DramlessSsd)
 }
 
 /// Moves `from` over `to` (replacing it when asked), clearing a read-only flag in the way.
@@ -948,7 +957,6 @@ fn run_jobs_with_mkdir(
         tracker,
         tag,
         restartable: journal.is_some(),
-        past_cache: jobs.first().is_some_and(|j| writes_past_cache(&j.src, &j.dst)),
         total: jobs.iter().map(|j| j.size.max(1)).sum::<u64>().max(1),
         done: AtomicU64::new(0),
         cancel: AtomicI32::new(0),
@@ -1762,11 +1770,21 @@ mod tests {
         let big = super::RESTARTABLE_MIN;
         let local = std::env::temp_dir().join("big.bin");
         assert!(super::copies_restartably(true, big, &local, &local));
+        // (between two NVMe drives such a file goes past the cache instead: never both, so a resume knows which one was cut off)
+        assert!(!super::past_cache(big, &local, &local), "inside one drive: through the cache");
+        for other in ('C'..='Z').map(|l| std::path::PathBuf::from(format!(r"{l}:\big.bin"))) {
+            assert!(!super::past_cache(super::PAST_CACHE_MIN - 1, &local, &other), "under 2 GB: through the cache");
+            assert_ne!(super::copies_restartably(true, big, &local, &other), super::past_cache(big, &local, &other) || crate::drives::is_network_path(&other));
+        }
+        let gone = Path::new(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\big.bin");
+        assert!(!super::past_cache(big, gone, &local) && !super::past_cache(big, &local, gone), "a disk that does not say what it is");
+        assert!(super::copies_restartably(true, big, gone, &local), "stays restartable");
         assert!(!super::copies_restartably(true, big - 1, &local, &local), "under 2 GB: plain");
         assert!(!super::copies_restartably(false, big, &local, &local), "no journal: plain");
         for network in [Path::new(r"\\server\share\big.bin"), Path::new(r"\\?\UNC\server\share\big.bin")] {
             assert!(!super::copies_restartably(true, big, network, &local));
             assert!(!super::copies_restartably(true, big, &local, network));
+            assert!(!super::past_cache(big, network, &local) && !super::past_cache(big, &local, network));
         }
     }
 
@@ -1909,7 +1927,7 @@ mod tests {
         }
         // the "crash": a third of the files done (most recorded), one partial, one torn temp
         let tag = jr.path.file_stem().unwrap().to_string_lossy().into_owned();
-        let run = Run { tracker: &t, tag: tag.clone(), restartable: true, past_cache: false, total: 1, done: AtomicU64::new(0), cancel: AtomicI32::new(0), clock: Mutex::new((Instant::now(), 0)), last_report: Mutex::new(Instant::now()) };
+        let run = Run { tracker: &t, tag: tag.clone(), restartable: true, total: 1, done: AtomicU64::new(0), cancel: AtomicI32::new(0), clock: Mutex::new((Instant::now(), 0)), last_report: Mutex::new(Instant::now()) };
         let n = p.jobs.len();
         for (i, j) in p.jobs.iter().enumerate().take(n / 3) {
             run_job(j, &run).unwrap();
