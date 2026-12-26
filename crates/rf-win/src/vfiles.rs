@@ -1873,11 +1873,14 @@ mod tests {
         let stalled = std::sync::Arc::new(AtomicBool::new(false));
         let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        // (cancelled only once the first file is done: on a busy PC the stall came before it was written)
+        let first_done = std::sync::Arc::new(AtomicBool::new(false));
+        let first_wait = first_done.clone();
         let stalled_wait = stalled.clone();
         let cancel_trigger = cancel.clone();
         let canceller = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !stalled_wait.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            while !(stalled_wait.load(Ordering::Acquire) && first_wait.load(Ordering::Acquire)) && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             assert!(stalled_wait.load(Ordering::Acquire), "mock stream never entered its stalled Read");
@@ -1887,7 +1890,7 @@ mod tests {
         let stalled_src = stalled.clone();
         let gate_src = gate.clone();
         let started = std::time::Instant::now();
-        let got = paste_from_sta_source(&dir, Clash::KeepBoth, &mut |_| {}, &cancel, move || {
+        let got = paste_from_sta_source(&dir, Clash::KeepBoth, &mut |p| first_done.store(p.files.0 >= 1, Ordering::Release), &cancel, move || {
             let told: [Told; 2] = [("done.txt", Some(8), false, None), ("stalled.pptx", Some(200_000), false, None)];
             let src: IDataObject = StallingSource {
                 formats: formats(),
