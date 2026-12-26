@@ -1048,6 +1048,11 @@ pub struct Workspace {
     tab_pane_card: Option<PaneCard>,
     tab_card_wait: Option<u64>,
     tab_card_serial: u64,
+    /// The list of the tabs of "Next / Previous tab in recently used order", from the first press until its keys are let go.
+    recent_list: Option<crate::recent_tab_list::RecentTabList>,
+    /// The last press of the mouse picked a tab in that list. The list is gone then, and the second press of a double click would land on
+    /// what lies under it in the tab picked: on Home it would open a drive or a file.
+    recent_picked: bool,
     /// Files dragged over an inactive tab: (tab, serial). Held still there, the tab opens.
     drag_hover_tab: Option<(usize, u64)>,
     /// Files are being dragged over the window: the sidebar shows its "drop here to pin" row.
@@ -1767,6 +1772,14 @@ fn use_tab(tabs: &mut [&mut TabUse], ix: usize) {
     }
 }
 
+/// The tabs in last-used order, the one used last first.
+fn recent_order(tabs: &[&mut TabUse]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..tabs.len()).collect();
+    // (the sort keeps equals as they are: the tabs nobody has looked at yet, all 0, come last and in the order of the strip)
+    order.sort_by_key(|i| std::cmp::Reverse(tabs[*i].at));
+    order
+}
+
 /// The tab one step from tab `active` in last-used order, `forward` towards the ones used longer ago; past the last one comes the first
 /// again. `held`: a Ctrl, Alt, Shift or Windows key of the shortcut is down.
 ///
@@ -1774,9 +1787,7 @@ fn use_tab(tabs: &mut [&mut TabUse], ix: usize) {
 /// the next step would go straight back to the tab before it, and a third tab could never be reached. With no such key (a shortcut
 /// such as F8, or the command palette) there is nothing to wait for, and each step is a walk of its own.
 fn walk_tabs(tabs: &mut [&mut TabUse], active: usize, forward: bool, held: bool) -> usize {
-    let mut order: Vec<usize> = (0..tabs.len()).collect();
-    // (the sort keeps equals as they are: the tabs nobody has looked at yet, all 0, come last and in the order of the strip)
-    order.sort_by_key(|i| std::cmp::Reverse(tabs[*i].at));
+    let order = recent_order(tabs);
     let n = order.len();
     let Some(place) = order.iter().position(|i| *i == active) else { return active };
     let step = if forward { 1 } else { n - 1 };
@@ -1788,6 +1799,15 @@ fn walk_tabs(tabs: &mut [&mut TabUse], active: usize, forward: bool, held: bool)
         end_tab_walk(tabs);
     }
     ix
+}
+
+/// Tab `ix` was picked in the list of the tabs (issue 6087): the walk ends there, as if the presses had gone on to it, and the tabs it
+/// passed on the way stay where they were in the order.
+fn walk_to_tab(tabs: &mut [&mut TabUse], ix: usize) {
+    for (i, t) in tabs.iter_mut().enumerate() {
+        t.reached = i == ix;
+    }
+    end_tab_walk(tabs);
 }
 
 /// The keys of [`walk_tabs`] were let go (or their release will not come to this window): the tab it reached is the one used last. When
@@ -3372,7 +3392,7 @@ impl Workspace {
             if !window.is_window_active() {
                 // Key-up may be delivered to a different application after switching away.
                 this.parent_backspace.reset();
-                end_tab_walk(&mut this.tab_uses());
+                this.recent_keys_let_go(cx);
                 crate::sound_tiles::stop(cx);
             }
             // (a drag picture left on the screen after a drag goes when rustyfiles comes to the front: issue 80)
@@ -3520,6 +3540,8 @@ impl Workspace {
             tab_pane_card: None,
             tab_card_wait: None,
             tab_card_serial: 0,
+            recent_list: None,
+            recent_picked: false,
             drag_hover_tab: None,
             sidebar_ext_drag: false,
             tabbar_focus: cx.focus_handle(),
@@ -4658,9 +4680,98 @@ impl Workspace {
     /// "Next / Previous tab in recently used order" (issue 5967): one step through the tabs in the order they were last used, the way
     /// Firefox's Ctrl+Tab and Windows' Alt+Tab go.
     fn step_recent_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::recent_tab_list::{Comes, RecentTabList, WAIT_MS, comes};
         let active = self.active;
-        let ix = walk_tabs(&mut self.tab_uses(), active, forward, window.modifiers().modified());
+        let held = window.modifiers().modified();
+        let again = self.tabs.iter().any(|t| t.used.reached);
+        let ix = walk_tabs(&mut self.tab_uses(), active, forward, held);
         self.show_tab(ix, window, cx);
+        // the list of the tabs in that order (issue 6087)
+        let list = |up, wait| RecentTabList { up, scroll: ScrollHandle::new(), scrolled_to: None, _wait: wait };
+        match comes(self.tabs.len(), held, again) {
+            Comes::Never => self.recent_list = None,
+            Comes::Now => self.recent_list.get_or_insert_with(|| list(true, None)).up = true,
+            Comes::Soon => {
+                let wait = cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(WAIT_MS)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(l) = &mut this.recent_list {
+                            l.up = true;
+                            cx.notify();
+                        }
+                    });
+                });
+                self.recent_list = Some(list(false, Some(wait)));
+            }
+        }
+    }
+
+    /// The keys of "Next / Previous tab in recently used order" are not held any more: the tab they reached is the one used last, and
+    /// the list goes.
+    fn recent_keys_let_go(&mut self, cx: &mut Context<Self>) {
+        end_tab_walk(&mut self.tab_uses());
+        if self.recent_list.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The row of tab `ix` was pressed in the list: that tab comes to the front and the list goes, though the keys are still held.
+    fn pick_recent_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.recent_list = None;
+        self.recent_picked = true;
+        walk_to_tab(&mut self.tab_uses(), ix);
+        self.show_tab(ix, window, cx);
+    }
+
+    /// The list of the tabs in last-used order, while it is up. It goes too when the tab it stands on was closed or another one was
+    /// brought forward some other way, and when the keys were let go where this window did not hear it.
+    fn render_recent_list(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::recent_tab_list::{Row, panel, place_room, width};
+        let scroll = self.recent_list.as_ref().filter(|l| l.up)?.scroll.clone();
+        if !window.modifiers().modified() || !self.tabs.iter().any(|t| t.used.reached) {
+            return None;
+        }
+        let order = recent_order(&self.tab_uses());
+        let front = order.iter().position(|i| *i == self.active)?;
+        let s = cx.global::<crate::settings::Settings>();
+        // (the pictures the tabs themselves have: the column of tabs has Windows' only in the Explorer look)
+        let windows_icons = s.windows_file_explorer_theme || s.sidebar_windows_icons && !s.vertical_tabs;
+        let dual_titles = s.dual_pane_tab_titles;
+        let style = window.text_style();
+        let measure = |text: &str, rem: f32| f32::from(window.text_system().layout_line(text, rems(rem).to_pixels(window.rem_size()), &[style.to_run(text.len())], None).width);
+        let panel_w = width(f32::from(window.viewport_size().width));
+        let mut rows = Vec::with_capacity(order.len());
+        for i in order {
+            let tab = &self.tabs[i];
+            let view = tab.view().read(cx);
+            let (location, icon) = (view.location().clone(), view.tab_icon());
+            // the name the tab has in the tab bar: the user's own, both panes' folders, or the folder's
+            let both_panes = tab.right.as_ref().filter(|_| dual_titles && tab.name.is_none());
+            let name = match (&tab.name, both_panes) {
+                (Some(own), _) => own.clone(),
+                (None, Some(right)) => format!("{} | {}", tab.left.read(cx).title(cx), right.read(cx).title(cx)),
+                (None, None) => view.title(cx),
+            };
+            // Where Up would go: for a search that is the folder it looks through, which its name leaves out. None beside two folders'
+            // names, as it could be only one's. (Shortened from the front, as a tab's path is: folders of one name differ in the end.)
+            let up = location.parent().filter(|_| both_panes.is_none());
+            let place = up.as_ref().and_then(Location::path).map(|d| {
+                tab_path_shown(&d.display().to_string(), place_room(panel_w, measure(&name, 0.875)), &|text: &str| measure(text, 0.75))
+            });
+            rows.push(Row {
+                icon,
+                picture: self.tab_folder_icon(&location, windows_icons, cx),
+                windows_home: windows_icons && matches!(&location, Location::Home),
+                name: crate::rtl::display_text(&name).into(),
+                place: crate::rtl::display_path(&place.unwrap_or_default()).into(),
+                pick: Box::new(cx.listener(move |this, _: &MouseDownEvent, window, cx| this.pick_recent_tab(i, window, cx))),
+            });
+        }
+        if let Some(l) = self.recent_list.as_mut().filter(|l| l.scrolled_to != Some(front)) {
+            l.scrolled_to = Some(front);
+            scroll.scroll_to_item(front);
+        }
+        Some(panel(rows, front, &scroll, window.viewport_size(), p))
     }
 
     /// Each tab's [`TabUse`], in the order of the strip.
@@ -14082,7 +14193,8 @@ impl Render for Workspace {
         // the hosted preview handler is a separate window: hide it whenever something of ours
         // could be under it (pane closed, a dialog or the Status Center open, palette, bulk rename)
         let overlay_open = self.dialog.is_some() || crate::prompt::current(window, cx).is_some() || crate::conflict_dialog::current(window, cx).is_some() || self.ops.read(cx).open || self.palette.is_some() || self.quick_jump.is_some() || self.bulk.is_some() || crate::organizer::is_open(window, cx) || crate::prop_chooser::is_open(window, cx) || crate::torrent_choice::is_open(window, cx);
-        let covered = !pane_shown || overlay_open || self.quick_look.is_some();
+        let recent_list = if overlay_open { None } else { self.render_recent_list(&p, window, cx) };
+        let covered = !pane_shown || overlay_open || recent_list.is_some() || self.quick_look.is_some();
         self.preview.update(cx, |pv, _| pv.set_occluded(covered));
         // the window the shell engine's questions belong to (issue 187: they opened behind it)
         if window.is_window_active() {
@@ -14222,19 +14334,28 @@ impl Render for Workspace {
             // Release at the workspace level so navigation, redraws and focus changes
             // between the filter and list do not lose the press state.
             .capture_key_up(cx.listener(|this, ev: &KeyUpEvent, _, _| this.parent_backspace.release(&ev.keystroke)))
-            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, _| {
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
                 if !ev.modifiers.modified() {
-                    end_tab_walk(&mut this.tab_uses());
+                    this.recent_keys_let_go(cx);
                 }
             }))
             // (and on any click in the window: issue 80)
-            .capture_any_mouse_down(|_, _, _| rf_win::dnd::sweep_drag_images())
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                rf_win::dnd::sweep_drag_images();
+                if this.recent_picked && ev.click_count > 1 {
+                    cx.stop_propagation();
+                } else {
+                    this.recent_picked = false;
+                }
+            }))
             // The mouse side buttons step through the history from anywhere in the window. They were heard only on the file
             // list so a press over the sidebar or the status bar did nothing (issue 3588). The list stops its own press so
             // one press there still steps once.
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _: &MouseDownEvent, window, cx| this.nav_history(window, cx, |v, cx| v.back(cx))))
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|this, _: &MouseDownEvent, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx))))
             .child(rf_ui::selection::Selection::for_window(window, cx))
+            // (before the folder: see there)
+            .children(recent_list.as_ref().and(self.recent_list.as_ref()).map(|l| crate::recent_tab_list::wheel(&l.scroll)))
             // a tab let go of outside the window goes into the window under the pointer, or into a new one (issue 305; the capture
             // phase's listeners run only for a pointer over the element, this one for a pointer outside it)
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, window, cx| this.tab_released_outside(ev, window, cx)))
@@ -14687,6 +14808,7 @@ impl Render for Workspace {
             ))
             .children(crate::status_center::update_toast(&p, self.picker.is_some(), cx.global::<crate::settings::Settings>().dismissed_update.as_deref()))
             .children(quick_look_layer)
+            .children(recent_list)
             .children(self.palette.clone())
             .children(self.quick_jump.clone())
             .children(if self.dialog.is_none() { menu.take() } else { None })
@@ -15811,7 +15933,7 @@ pub(crate) fn visible_places(places: Vec<crate::places::Pinned>, hidden: &[Strin
 
 #[cfg(test)]
 mod recent_tab_tests {
-    use super::{TabUse, end_tab_walk, use_tab, walk_tabs};
+    use super::{TabUse, end_tab_walk, recent_order, use_tab, walk_tabs, walk_to_tab};
 
     /// A window's tabs as far as their order goes, driven with what the window itself calls.
     struct Tabs {
@@ -15865,6 +15987,35 @@ mod recent_tab_tests {
             assert_eq!(t.next(), want);
             t.let_go();
         }
+    }
+
+    /// The list of issue 6087: its rows stay where they are while the keys are held, and the presses go down them one by one.
+    #[test]
+    fn the_rows_of_the_list_stand_still_while_the_presses_go_down_them() {
+        let mut t = Tabs::used_in(4, &[3, 1, 0, 2]);
+        let rows = recent_order(&t.uses());
+        assert_eq!(rows, [2, 0, 1, 3]);
+        for want in [0, 1, 3, 2] {
+            assert_eq!(t.next(), want);
+            assert_eq!(recent_order(&t.uses()), rows);
+        }
+        t.previous();
+        t.let_go();
+        assert_eq!(recent_order(&t.uses()), [3, 2, 0, 1], "only then the tab reached comes to the top");
+    }
+
+    #[test]
+    fn a_tab_picked_in_the_list_comes_before_the_one_the_walk_began_on() {
+        let mut t = Tabs::used_in(5, &[3, 1, 4, 0, 2]);
+        t.next();
+        assert_eq!(t.next(), 4, "passed on the way, with the keys still held");
+        walk_to_tab(&mut t.uses(), 3);
+        t.active = 3;
+        assert_eq!(recent_order(&t.uses()), [3, 2, 0, 4, 1]);
+        // the keys were not let go: the next press begins a walk of its own, and letting go then changes no order by itself
+        assert_eq!(t.next(), 2, "back to where the walk began");
+        t.let_go();
+        assert_eq!(recent_order(&t.uses()), [2, 3, 0, 4, 1]);
     }
 
     #[test]
