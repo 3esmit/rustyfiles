@@ -1210,8 +1210,9 @@ pub(crate) fn save_closed_placement(id: WindowId, cx: &mut App) {
 /// A second launch forwarded its argument: open it as a tab in the most recent live window
 /// and bring that window up; with no window left, open a new one.
 /// Asks for the name a pinned folder has in the sidebar (issue 3382: Rename there renames the folder itself). Empty: the folder's own.
-fn name_pin(path: PathBuf, window: &mut Window, cx: &mut Context<Workspace>) {
-    let own = rf_core::history::pin_name(&path);
+/// `own` is the name the pin shows without one, which for a system folder is the localized one: compared with the name on the disk,
+/// "Downloads" typed over "Pobrane" counted as no name (issue 6140).
+fn name_pin(path: PathBuf, own: String, window: &mut Window, cx: &mut Context<Workspace>) {
     let now = cx.global::<crate::settings::Settings>().pinned_names.iter().find(|(p, _)| *p == path).map(|(_, n)| n.clone());
     crate::prompt::show(
         t!("Kenar çubuğundaki adı"),
@@ -8033,7 +8034,10 @@ impl Workspace {
             },
         ];
         if is_pinned {
-            items.push(Item::action(t!("Kenar çubuğundaki adı…"), MenuIcon::Lucide(L::PencilLine), with(|_, p, w, cx| name_pin(p, w, cx))));
+            items.push(Item::action(t!("Kenar çubuğundaki adı…"), MenuIcon::Lucide(L::PencilLine), with(|ws, p, w, cx| {
+                let own = ws.places.read(cx).pinned.iter().find(|f| f.path == p).map_or_else(|| rf_core::history::pin_name(&p), |f| crate::places::pin_title(f, &[]));
+                name_pin(p, own, w, cx)
+            })));
         }
         if cx.global::<crate::settings::Settings>().sidebar_recent > 0 && crate::folder_history::is_listed(&path) {
             items.push(Item::action(t!("Son klasörlerden kaldır"), MenuIcon::Lucide(L::ListX), with(|_, p, _, cx| {
