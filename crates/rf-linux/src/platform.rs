@@ -1306,6 +1306,8 @@ pub mod fastrecycle {
     pub fn bin_names(_item: &Path, _six: &str) -> (String, String) { (String::new(), String::new()) }
     pub fn recycle(paths: &[PathBuf], _tracker: &Arc<Tracker>) -> Vec<PathBuf> { paths.to_vec() }
     pub fn bin_refuses_any(_paths: &[PathBuf]) -> bool { false }
+    /// The trash here has no size to remember between runs.
+    pub fn set_cache_file(_path: PathBuf) {}
 }
 
 pub mod fileactions {

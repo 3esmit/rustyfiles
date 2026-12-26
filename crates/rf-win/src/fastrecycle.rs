@@ -282,11 +282,9 @@ fn bin_held(bin: &Path) -> Option<u64> {
     Some(bytes)
 }
 
-/// Remembers what the bin holds after our renames added `bytes` to `already`.
+/// Remembers what the bin holds after our renames added `bytes` to `already`. Also for items of no size (an empty file or folder):
+/// they change the bin folder's time too, and without this the next delete would measure the whole bin again.
 fn remember_added(bin: &Path, already: u64, bytes: u64) {
-    if bytes == 0 {
-        return;
-    }
     if let Some(stamp) = bin_stamp(bin) {
         remember_size(&bin.to_string_lossy().to_lowercase(), stamp, already + bytes);
     }
@@ -390,8 +388,8 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
     (tracker.on_progress)(paths.len() as u32, (paths.len() - rest.len()) as u32, None);
     if rest.len() < paths.len() {
         notify_bin();
+        remember_added(&bin, already, added);
     }
-    remember_added(&bin, already, added);
     rest
 }
 
@@ -533,6 +531,25 @@ mod tests {
         std::fs::write(&path, "bad line without fields\nd:\\$recycle.bin\\sid\tnotanumber\t5\n").unwrap();
         assert!(super::load_cache(&path).is_empty(), "bad lines are skipped");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A bin's size is taken from memory only while nothing else changed the bin, and an item of no size keeps it.
+    #[test]
+    fn a_remembered_bin_size_holds_until_the_bin_changes() {
+        let bin = std::env::temp_dir().join(format!("rf-bin-memory-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bin);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("$RAAA111.bin"), [0u8; 500]).unwrap();
+        assert_eq!(super::bin_held(&bin), Some(500));
+        // (our own delete of an empty file, told with no bytes: a size no listing gives shows that it comes from memory)
+        std::fs::write(bin.join("$RBBB222.txt"), []).unwrap();
+        super::remember_added(&bin, 501, 0);
+        assert_eq!(super::bin_held(&bin), Some(501), "remembered, not measured again");
+        // someone else's change: the folder's time is another one
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(bin.join("$RCCC333.bin"), [0u8; 40]).unwrap();
+        assert_eq!(super::bin_held(&bin), Some(540), "measured again");
+        let _ = std::fs::remove_dir_all(&bin);
     }
 
     /// Issue 2833: an online only file was downloaded before it reached the bin.
