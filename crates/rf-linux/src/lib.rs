@@ -27,6 +27,7 @@ pub mod tr;
 pub mod mpegts;
 pub mod openwith;
 pub mod platform;
+pub mod propcols;
 pub mod recent;
 pub mod search;
 mod stubs;

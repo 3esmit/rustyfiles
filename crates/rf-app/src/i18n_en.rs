@@ -4389,6 +4389,14 @@ pub const EN: &[(&str, &str)] = &[
     ("Açıkken, seçili tema klasöründeki icons\\folder-empty simgesi boş yerel klasörlerde kullanılır.", "When on, the selected theme folder's icons\\folder-empty icon is used for empty local folders."),
     // Per-folder layout while the layout is the same in all folders (pull request 5798)
     ("Bu klasörün düzenini koru", "Keep layout for this folder"),
+    // Linux Details property column headers (issue 2852)
+    ("Genişlik", "Width"),
+    ("Yükseklik", "Height"),
+    ("Kamera modeli", "Camera model"),
+    ("Kamera üreticisi", "Camera maker"),
+    ("Kare genişliği", "Frame width"),
+    ("Kare yüksekliği", "Frame height"),
+    ("Bağlantı hedefi", "Link target"),
 ];
 
 
