@@ -5459,10 +5459,11 @@ pub mod shell {
             d
         }
 
-        /// A script that writes its arguments, one per line, and the folder it runs in to `out`.
+        /// A script that writes its arguments, one per line, and the folder it runs in to `out` (moved there once it is whole: a test
+        /// that read it between two lines failed on a busy machine).
         fn recorder(dir: &Path, out: &Path) -> PathBuf {
             let p = dir.join("recorder");
-            std::fs::write(&p, format!("#!/bin/sh\npwd > '{}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\n", out.display(), out.display())).unwrap();
+            std::fs::write(&p, format!("#!/bin/sh\n{{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; }} > '{0}.part'\nmv '{0}.part' '{0}'\n", out.display())).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
             p
         }
