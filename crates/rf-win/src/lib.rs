@@ -218,3 +218,29 @@ pub fn process_age_ms() -> u64 {
         t(now).saturating_sub(t(created)) / 10_000
     }
 }
+
+/// Loads one of Windows' own DLLs from System32 and nowhere else. By a bare name Windows looks beside our program first, and a DLL
+/// put there under that name would run inside rustyfiles.
+///
+/// # Safety
+/// As `LoadLibraryW`: the DLL's start code runs.
+pub(crate) unsafe fn load_system_dll(name: windows::core::PCWSTR) -> windows::core::Result<windows::Win32::Foundation::HMODULE> {
+    use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn windows_own_dlls_load_and_their_calls_are_found() {
+        use windows::Win32::System::LibraryLoader::GetProcAddress;
+        use windows::core::{s, w};
+        unsafe {
+            let mpr = super::load_system_dll(w!("mpr.dll")).unwrap();
+            assert!(GetProcAddress(mpr, s!("WNetRestoreSingleConnectionW")).is_some());
+            let power = super::load_system_dll(w!("powrprof.dll")).unwrap();
+            assert!(GetProcAddress(power, s!("PowerGetEffectiveOverlayScheme")).is_some());
+            assert!(super::load_system_dll(w!("rf-no-such-library.dll")).is_err());
+        }
+    }
+}
