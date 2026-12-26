@@ -68,14 +68,19 @@ fn parse(out: &str) -> Vec<Computer> {
     found
 }
 
-/// Waits for `child`, stopping it when `cancel` says so or the time is up.
-fn wait(child: &mut Child, cancel: &dyn Fn() -> bool) {
+/// Waits for `child`, stopping it when `cancel` says so or the time is up. Whether it ended by itself with an error.
+fn wait(child: &mut Child, cancel: &dyn Fn() -> bool) -> bool {
     let began = Instant::now();
-    while matches!(child.try_wait(), Ok(None)) {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return !status.success(),
+            Ok(None) => {}
+            Err(_) => return true,
+        }
         if cancel() || began.elapsed() > BROWSE_LIMIT {
             let _ = child.kill();
             let _ = child.wait();
-            return;
+            return false;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -87,7 +92,7 @@ pub fn computers(cancel: &dyn Fn() -> bool) -> anyhow::Result<Vec<Computer>> {
         .args(["--terminate", "--parsable", "--resolve", "_smb._tcp"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| anyhow::anyhow!("avahi-browse: {e}"))?;
     let Some(mut stdout) = child.stdout.take() else { anyhow::bail!("avahi-browse: no output") };
@@ -97,8 +102,21 @@ pub fn computers(cancel: &dyn Fn() -> bool) -> anyhow::Result<Vec<Computer>> {
         let _ = stdout.read_to_end(&mut text);
         String::from_utf8_lossy(&text).into_owned()
     });
-    wait(&mut child, cancel);
-    Ok(parse(&reader.join().unwrap_or_default()))
+    let said = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = stderr.read_to_end(&mut text);
+            String::from_utf8_lossy(&text).trim().to_string()
+        })
+    });
+    let failed = wait(&mut child, cancel);
+    let found = parse(&reader.join().unwrap_or_default());
+    // (Avahi not running: avahi-browse starts, says so and ends with an error. An empty page would look like an empty network.)
+    if failed && found.is_empty() {
+        let said = said.and_then(|t| t.join().ok()).unwrap_or_default();
+        anyhow::bail!("avahi-browse: {}", if said.is_empty() { "failed" } else { said.as_str() });
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
