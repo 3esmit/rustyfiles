@@ -54,9 +54,8 @@ impl Workspace {
                 .min_w_0()
                 .gap_1p5()
                 .items_center()
-                // (its own padding taken back, and the gap after the heading's empty text: the name stands where "Pinned" stands with
-                // the projects off, and the rows under it do not move, issue 6141)
-                .ml(px(-8.))
+                .ml(px(-4.))
+                // Cancel py_0p5 so the heading keeps the same height and text baseline as when projects are off (issue 6141).
                 .my(px(-2.))
                 // (the heading spreads what it holds: the name stays at its left, the chevron at its right)
                 .mr_auto()
