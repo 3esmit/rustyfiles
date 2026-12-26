@@ -27,6 +27,10 @@ fn root() -> Option<PathBuf> {
 pub fn mount(uri: &str, limit: Duration) -> anyhow::Result<PathBuf> {
     let uri = uri.trim();
     anyhow::ensure!(is_uri(uri), "not a network address: {uri}");
+    // (on KDE, KIO first: the logins KDE already has)
+    if let Some(p) = crate::kio::mount(uri)? {
+        return Ok(p);
+    }
     if let Some(p) = local_path(uri, limit) {
         return Ok(p);
     }

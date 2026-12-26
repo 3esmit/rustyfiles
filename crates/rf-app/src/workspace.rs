@@ -6809,6 +6809,9 @@ impl Workspace {
     fn begin_address_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let loc = self.active_tab().read(cx).location().clone();
         let text = match &loc {
+            // (Linux: a KDE network folder is written as its address)
+            #[cfg(target_os = "linux")]
+            Location::Path(p) if rf_win::kio::address(p).is_some() => rf_win::kio::address(p).unwrap_or_default(),
             Location::Path(p) => p.to_string_lossy().into_owned(),
             Location::Search { root, .. } => root.to_string_lossy().into_owned(),
             // a phone, a router's storage: its names, as Explorer has them (issue 5694: the box was empty)
@@ -13568,6 +13571,11 @@ fn breadcrumbs(path: &Path, real: bool) -> Vec<(String, Location)> {
     }
     if rf_win::ftp::is_remote(path) {
         return remote_breadcrumbs(path);
+    }
+    // Linux: a KDE network folder starts at its server, not at the mount folder that shows it
+    #[cfg(target_os = "linux")]
+    if let Some(crumbs) = rf_win::kio::crumbs(path) {
+        return crumbs.into_iter().map(|(name, at)| (name, Location::Path(at))).collect();
     }
     let mut out = Vec::new();
     let mut acc = PathBuf::new();
