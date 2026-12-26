@@ -957,11 +957,11 @@ impl FolderView {
                 return;
             }
         }
-        // a copy from a phone still pulling its files (issue 475): the paste waits for it (the Status Center shows that copy going on)
-        // and then goes on by itself
-        if crate::shell_view::device_copy_pending() {
+        // a copy from a phone or an archive still fetching its files (issues 475 and 5138): the paste waits for it (the Status
+        // Center shows that copy going on) and then goes on by itself
+        if crate::archive_view::copy_pending() {
             cx.spawn(async move |this, cx| {
-                while crate::shell_view::device_copy_pending() {
+                while crate::archive_view::copy_pending() {
                     cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
                 }
                 let _ = this.update(cx, |v, cx| v.paste_now(dir, origin, cx));

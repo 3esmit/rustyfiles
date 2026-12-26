@@ -1015,6 +1015,30 @@ pub(crate) fn extract_dropped(cx: &mut gpui::App, sources: Vec<PathBuf>, then: i
     .detach();
 }
 
+/// Copies out of an archive, a phone or a server that have not put their files on the clipboard yet (see [`copy_pending`]).
+static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Holds one copy in [`PENDING`] for as long as it runs.
+pub(crate) struct Pending;
+impl Pending {
+    pub(crate) fn begin() -> Pending {
+        PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Pending
+    }
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether a paste must wait: a copy is still fetching its files and the clipboard is empty until it has them. Issue 475: a paste
+/// made while a phone's files were pulled found an empty clipboard and did nothing, without a word. Issue 5138: the same with a
+/// large archive. Something else copied meanwhile is pasted at once.
+pub(crate) fn copy_pending() -> bool {
+    PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0 && !rf_win::clipboard::can_paste()
+}
+
 /// Ctrl+C on items inside an archive: the clipboard is emptied at once (a quick paste must not
 /// paste what was there before), the items are extracted, then the copies go on the clipboard
 /// unless something else was copied meanwhile. Cut copies: the archive is left as it is.
@@ -1030,7 +1054,10 @@ pub fn copy_items(cx: &mut gpui::App, paths: Vec<PathBuf>) {
         let _ = tx.send(rf_win::clipboard::sequence());
     });
     let title = format!("{} {}", t!("Arşivden kopyalanıyor:"), names(&paths));
+    let pending = Pending::begin();
     crate::status_center::start(cx, title, move |t| {
+        // (held until the files are on the clipboard, or the copy gave up)
+        let _pending = pending;
         let seq = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(0);
         let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
