@@ -441,6 +441,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_weather_city", Some(DockStart), Top),
     p("dock_weather_location", Some(DockStart), Child),
     p("dock_weather_fahrenheit", Some(DockStart), Child),
+    p("dock_weather_colors", Some(DockStart), Child),
     // 1.3 dock/apps
     p("dock_hyperisland", Some(DockApps), Top),
     p("dock_hyperisland_lock_keys", Some(DockApps), Child),

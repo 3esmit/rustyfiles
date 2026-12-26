@@ -620,6 +620,53 @@ fn width_to_report(reported: f32, wanted: f32) -> Option<f32> {
     ((wanted - reported).abs() > 0.5).then_some(wanted)
 }
 
+/// Natural colour for each weather icon (warm golden sun, luminous lunar moon, cool rain/snow),
+/// tuned for legibility on both dark and light glass surfaces.
+fn weather_icon_color(p: WeatherPicture, dark: bool) -> Hsla {
+    let hex = match (p, dark) {
+        (WeatherPicture::Sun, true) => 0xFBBF24,
+        (WeatherPicture::Sun, false) => 0xD97706,
+        (WeatherPicture::CloudSun, true) => 0xF59E0B,
+        (WeatherPicture::CloudSun, false) => 0xB45309,
+        (WeatherPicture::Moon, true) => 0xC7DCFF,
+        (WeatherPicture::Moon, false) => 0x4B6399,
+        (WeatherPicture::CloudMoon, true) => 0xA5C0F0,
+        (WeatherPicture::CloudMoon, false) => 0x475E8E,
+        (WeatherPicture::Cloud | WeatherPicture::Fog, true) => 0xCBD5E1,
+        (WeatherPicture::Cloud | WeatherPicture::Fog, false) => 0x64748B,
+        (WeatherPicture::Drizzle | WeatherPicture::Rain, true) => 0x60A5FA,
+        (WeatherPicture::Drizzle | WeatherPicture::Rain, false) => 0x2563EB,
+        (WeatherPicture::Snow | WeatherPicture::Hail, true) => 0xBAE6FD,
+        (WeatherPicture::Snow | WeatherPicture::Hail, false) => 0x0284C7,
+        (WeatherPicture::Thunder, true) => 0xFACC15,
+        (WeatherPicture::Thunder, false) => 0xCA8A04,
+    };
+    rgb(hex).into()
+}
+
+/// Temperature-appropriate colour (freezing icy blue → cold blue → cool teal → mild green →
+/// warm amber → hot orange → extreme red-orange), tuned for dark and light glass surfaces.
+fn temperature_color(temp_c: f32, dark: bool) -> Hsla {
+    let hex = if !temp_c.is_finite() {
+        if dark { 0xE2E8F0 } else { 0x334155 }
+    } else if temp_c <= 0.0 {
+        if dark { 0x7DD3FC } else { 0x0284C7 }
+    } else if temp_c <= 12.0 {
+        if dark { 0x60A5FA } else { 0x2563EB }
+    } else if temp_c <= 19.0 {
+        if dark { 0x5EEAD4 } else { 0x0D9488 }
+    } else if temp_c <= 26.0 {
+        if dark { 0x86EFAC } else { 0x16A34A }
+    } else if temp_c <= 31.0 {
+        if dark { 0xFCD34D } else { 0xD97706 }
+    } else if temp_c <= 36.0 {
+        if dark { 0xFB923C } else { 0xEA580C }
+    } else {
+        if dark { 0xF87171 } else { 0xDC2626 }
+    };
+    rgb(hex).into()
+}
+
 fn picture_icon(p: WeatherPicture) -> L {
     match p {
         WeatherPicture::Sun => L::Sun,
@@ -942,20 +989,25 @@ impl Render for LeftIsland {
 
         // the picture at the left of the temperature and, when the display has room, the condition in words under it
         let words = if vertical { None } else { self.condition_text() };
+        let dark_glass = pal.mix < 0.5;
+        let weather_colors = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_weather_colors);
         let weather = self.weather.map(|o| {
             // the text column is exactly as wide as the plan says (the island's width is the sum), whatever the real font makes of the
             // words: a longer one is cut with an ellipsis inside the column and never pushes into the search field
             let temp = o.text_in(self.fahrenheit);
+            let pic = plan::weather_picture(o.code, o.is_day);
+            let icon_color = if weather_colors { weather_icon_color(pic, dark_glass) } else { pal.text().hsla() };
+            let temp_color = weather_colors.then(|| temperature_color(o.temp_c, dark_glass));
             let column = px(plan::weather_text_width(&temp, words) * k);
             let text = match words {
                 Some(words) => v_flex()
                     .w(column)
                     .flex_shrink_0()
                     .overflow_hidden()
-                    .child(text_14(div(), k).line_height(px(17. * k)).child(temp))
+                    .child(text_14(div(), k).line_height(px(17. * k)).when_some(temp_color, |d, c| d.text_color(c)).child(temp))
                     .child(div().text_size(px(11. * k)).line_height(px(14. * k)).text_color(secondary).truncate().child(words))
                     .into_any_element(),
-                None => text_14(div(), k).child(temp).into_any_element(),
+                None => text_14(div(), k).when_some(temp_color, |d, c| d.text_color(c)).child(temp).into_any_element(),
             };
             h_flex()
                 .when(!vertical, |d| d.ml(px(plan::WEATHER_GAP * k)).gap(px(plan::WEATHER_TEXT_GAP * k)))
@@ -972,7 +1024,7 @@ impl Render for LeftIsland {
                             cx.defer(move |cx| super::panel::start_field_context_menu(pos, cx));
                         })
                 })
-                .child(Icon::new(picture_icon(plan::weather_picture(o.code, o.is_day))).size(px(plan::WEATHER_ICON * k)).text_color(pal.text().hsla()))
+                .child(Icon::new(picture_icon(pic)).size(px(plan::WEATHER_ICON * k)).text_color(icon_color))
                 .child(text)
         });
 
@@ -1166,5 +1218,16 @@ mod tests {
         let all = [Sun, Moon, CloudSun, CloudMoon, Cloud, Fog, Drizzle, Rain, Snow, Thunder, Hail];
         let icons: std::collections::HashSet<_> = all.iter().map(|p| format!("{:?}", picture_icon(*p))).collect();
         assert_eq!(icons.len(), all.len(), "two conditions share a picture");
+    }
+
+    #[test]
+    fn sun_moon_and_temperature_brackets_get_distinct_colors() {
+        use super::{temperature_color, weather_icon_color};
+        assert!(!crate::settings::Settings::default().dock_weather_colors, "colored weather must be off by default");
+        assert_ne!(weather_icon_color(WeatherPicture::Sun, true), weather_icon_color(WeatherPicture::Moon, true));
+        assert_ne!(weather_icon_color(WeatherPicture::Sun, false), weather_icon_color(WeatherPicture::Moon, false));
+        let temps = [-5.0f32, 8.0, 16.0, 23.0, 29.0, 34.0, 40.0];
+        let dark_cols: std::collections::HashSet<_> = temps.iter().map(|&t| format!("{:?}", temperature_color(t, true))).collect();
+        assert_eq!(dark_cols.len(), temps.len(), "every temperature range should map to a distinct color");
     }
 }
