@@ -12505,11 +12505,11 @@ impl FolderView {
                         this.drag_edge = None;
                         this.ring.end();
                         if let Some(dir) = this.current_dir() {
-                            crate::workspace::drop_files(paths, dir, cx);
+                            drop_and_select(cx.entity().downgrade(), paths, dir, cx);
                         } else if let Some(dest) = this.shell_dest() {
                             // a phone's folder: Windows' engine copies onto the device, then the folder is read again (issue 221)
                             let view = cx.entity().downgrade();
-                            crate::workspace::drop_files_then(paths, dest, cx, move |cx| {
+                            crate::workspace::drop_files_then(paths, dest, cx, move |_, cx| {
                                 let _ = view.update(cx, |v, cx| v.refresh(cx));
                             });
                         }
@@ -14892,6 +14892,7 @@ fn static_column(
     let empty_dir = dir.clone();
     let (menu_view, menu_dir) = (view.clone(), dir.clone());
     let middle_view = view.clone();
+    let drop_view = view.clone();
     // files dropped on the column's own space go into the column's folder (issue 2670)
     let (drop_dir, over_dir, hint_dir) = (dir.clone(), dir.clone(), dir.clone());
     let (drop_color, drop_border) = (p.selection, p.accent);
@@ -15029,7 +15030,7 @@ fn static_column(
         .on_drag_move::<ExternalPaths>(drop_effect_over(hint_dir))
         .on_drop(move |paths: &ExternalPaths, _, cx| {
             if valid_item_drop(paths.paths(), &drop_dir, true) {
-                crate::workspace::drop_files(paths, drop_dir.clone(), cx);
+                drop_and_select(drop_view.downgrade(), paths, drop_dir.clone(), cx);
             }
         })
         // the same thin scrollbar as the other layouts (issue 560: "add scroll bar on the column view list")
@@ -17519,6 +17520,20 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
             crate::ops::drop_on_handler(target.clone(), paths.paths().to_vec(), window, cx);
         }
     })
+}
+
+/// Files let go on the folder `view` shows: what arrives is selected, as after a paste (issue 6096), if the view still shows that
+/// folder by then.
+fn drop_and_select(view: WeakEntity<FolderView>, paths: &ExternalPaths, dir: PathBuf, cx: &mut App) {
+    let here = dir.clone();
+    crate::workspace::drop_files_then(paths, dir, cx, move |arrived, cx| {
+        let names: Vec<String> = arrived.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
+        let _ = view.update(cx, |v, cx| {
+            if v.current_dir().as_deref() == Some(here.as_path()) {
+                v.select_when_listed(names, cx);
+            }
+        });
+    });
 }
 
 fn valid_item_drop(sources: &[PathBuf], target: &std::path::Path, is_dir: bool) -> bool {

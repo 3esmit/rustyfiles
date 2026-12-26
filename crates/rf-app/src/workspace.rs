@@ -12583,11 +12583,12 @@ fn crumb_width(text_width: f32) -> f32 {
 }
 
 pub(crate) fn drop_files(paths: &ExternalPaths, dest: PathBuf, cx: &mut App) {
-    drop_files_then(paths, dest, cx, |_| {});
+    drop_files_then(paths, dest, cx, |_, _| {});
 }
 
-/// [`drop_files`], then `after` once the transfer is over (a phone's folder is read again: nothing watches it).
-pub(crate) fn drop_files_then(paths: &ExternalPaths, dest: PathBuf, cx: &mut App, after: impl FnOnce(&mut App) + 'static) {
+/// [`drop_files`], then `after` once the transfer is over, with what arrived (nothing where another program did the work): a phone's
+/// folder is read again, since nothing watches it, and a folder on screen selects the items (issue 6096).
+pub(crate) fn drop_files_then(paths: &ExternalPaths, dest: PathBuf, cx: &mut App, after: impl FnOnce(Vec<PathBuf>, &mut App) + 'static) {
     let sources: Vec<PathBuf> = paths.paths().to_vec();
     if sources.is_empty() {
         return;
@@ -12607,7 +12608,7 @@ pub(crate) fn drop_files_then(paths: &ExternalPaths, dest: PathBuf, cx: &mut App
                 log::warn!("drop from the Recycle Bin: {e:#}");
             }
         });
-        after(cx);
+        after(Vec::new(), cx);
         return;
     }
     // dragged with the right button: asked first, as File Explorer asks (discussion 528)
@@ -12629,7 +12630,7 @@ pub(crate) fn drop_files_then(paths: &ExternalPaths, dest: PathBuf, cx: &mut App
 /// What a right-button drop asks for, File Explorer's choices: Copy here, Move here, Create shortcuts here, Cancel. The menu opens
 /// where the items were let go; the source's allowed effects are kept for the choice (a copy-only source cannot be moved).
 #[cfg(windows)]
-fn ask_drop(sources: Vec<PathBuf>, dest: PathBuf, after: Box<dyn FnOnce(&mut App)>, cx: &mut App) {
+fn ask_drop(sources: Vec<PathBuf>, dest: PathBuf, after: Box<dyn FnOnce(Vec<PathBuf>, &mut App)>, cx: &mut App) {
     use crate::fluent_menu::{self, MenuIcon};
     let allowed = gpui_platform_windows::dnd_hint::allowed();
     let after = std::rc::Rc::new(std::cell::RefCell::new(Some(after)));
@@ -12747,11 +12748,11 @@ fn window_under_cursor(cx: &mut App) -> Option<(AnyWindowHandle, Point<Pixels>)>
 }
 
 /// [`drop_files_then`] with the keys decided: Ctrl copies, Shift moves, Alt (or Ctrl+Shift) makes shortcuts, none: the usual rule.
-fn drop_with_keys(sources: Vec<PathBuf>, dest: PathBuf, ctrl: bool, shift: bool, alt: bool, after: impl FnOnce(&mut App) + 'static, cx: &mut App) {
+fn drop_with_keys(sources: Vec<PathBuf>, dest: PathBuf, ctrl: bool, shift: bool, alt: bool, after: impl FnOnce(Vec<PathBuf>, &mut App) + 'static, cx: &mut App) {
     // (let go before the drag's copies were extracted: extracted now, then the drop goes on with them)
     if crate::archive_view::dropped_from_inside(&sources) {
         // (boxed: the call below would make a new closure type of itself without end)
-        let after: Box<dyn FnOnce(&mut App)> = Box::new(after);
+        let after: Box<dyn FnOnce(Vec<PathBuf>, &mut App)> = Box::new(after);
         crate::archive_view::extract_dropped(cx, sources, move |real, cx| drop_with_keys(real, dest, ctrl, shift, alt, after, cx));
         return;
     }
@@ -12759,7 +12760,7 @@ fn drop_with_keys(sources: Vec<PathBuf>, dest: PathBuf, ctrl: bool, shift: bool,
     if crate::ops::drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed()) && !rf_win::ftp::is_remote(&dest) && dest.is_dir() {
         cx.spawn(async move |cx| {
             cx.background_spawn(async move { crate::ops::make_shortcuts(&sources, &dest) }).await;
-            cx.update(after);
+            cx.update(|cx| after(Vec::new(), cx));
         })
         .detach();
         return;
@@ -12783,7 +12784,7 @@ fn drop_with_keys(sources: Vec<PathBuf>, dest: PathBuf, ctrl: bool, shift: bool,
                 Err(e) => log::warn!("drop staging: could not clean up {}: {e}", here.display()),
             });
         }
-        after(cx)
+        after(arrived, cx)
     });
 }
 
