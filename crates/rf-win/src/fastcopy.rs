@@ -33,8 +33,9 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Storage::FileSystem::{
-    COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_NO_BUFFERING, COPY_FILE_RESTARTABLE, COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_MESSAGE,
+    COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_NO_BUFFERING, COPY_FILE_RESTARTABLE, COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_EXTENDED_PARAMETERS_V2, COPYFILE2_MESSAGE,
     COPYFILE2_MESSAGE_ACTION, COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE, CopyFile2, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MoveFileExW, SetFileAttributesW,
 };
@@ -633,7 +634,8 @@ fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> win
     if past_cache(size, src, dst) {
         flags |= COPY_FILE_NO_BUFFERING.0;
     }
-    if copies_restartably(run.restartable, size, src, dst) {
+    let restartable = copies_restartably(run.restartable, size, src, dst);
+    if restartable {
         flags |= COPY_FILE_RESTARTABLE.0;
     }
     let ctx = FileCtx { run, name: src, sent: Cell::new(0) };
@@ -644,10 +646,38 @@ fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> win
         pProgressRoutine: Some(on_chunk),
         pvCallbackContext: &ctx as *const FileCtx as *mut core::ffi::c_void,
     };
-    let r = unsafe { CopyFile2(PCWSTR(s.as_ptr()), PCWSTR(d.as_ptr()), Some(&params)) };
+    let mut r = Err(windows::core::Error::from(E_INVALIDARG));
+    if !restartable && big_blocks(size, src, dst) {
+        let big = COPYFILE2_EXTENDED_PARAMETERS_V2 {
+            dwSize: std::mem::size_of::<COPYFILE2_EXTENDED_PARAMETERS_V2>() as u32,
+            dwCopyFlags: params.dwCopyFlags,
+            pfCancel: params.pfCancel,
+            pProgressRoutine: params.pProgressRoutine,
+            pvCallbackContext: params.pvCallbackContext,
+            ioDesiredSize: BIG_BLOCK,
+            ..Default::default()
+        };
+        // (the first fields are the older structure's: `dwSize` tells Windows which of the two it was given)
+        r = unsafe { CopyFile2(PCWSTR(s.as_ptr()), PCWSTR(d.as_ptr()), Some((&raw const big).cast())) };
+    }
+    // small files, and Windows 10, which does not know the newer structure and refuses it before it touches a file
+    if r.as_ref().is_err_and(|e| e.code() == E_INVALIDARG) {
+        r = unsafe { CopyFile2(PCWSTR(s.as_ptr()), PCWSTR(d.as_ptr()), Some(&params)) };
+    }
     // whatever the callback didn't count (an empty file reports no chunk)
     run.add(size.max(1).saturating_sub(ctx.sent.get()), None);
     r
+}
+
+/// How much Windows is asked to read and write at a time for a file that is worth it ([`big_blocks`]).
+const BIG_BLOCK: u32 = 16 << 20;
+
+/// Whether a copy is asked for in blocks of [`BIG_BLOCK`] and not in Windows' own, smaller ones: a file of 64 MB or more between
+/// internal NVMe drives, or inside one. Measured 2026-12-26 from one NVMe drive to another, the source in the file cache already, own
+/// blocks / 16 MB: 4.3 GB past the cache 2.3 s / 1.0 s, 1 GB through it 0.24 s / 0.21 s; 8, 32 and 64 MB were no better. On a slow disk
+/// or a network a block that size would take long, and the progress and Cancel wait for it, so there it stays Windows' choice.
+fn big_blocks(size: u64, src: &Path, dst: &Path) -> bool {
+    size >= 64 << 20 && [src, dst].iter().all(|p| is_nvme(crate::drives::disk_kind(p)) && is_nvme(kind_for(p)))
 }
 
 /// A file of at least this size is written past the file cache where the disks allow it ([`past_cache`]).
@@ -1786,6 +1816,27 @@ mod tests {
             assert!(!super::copies_restartably(true, big, &local, network));
             assert!(!super::past_cache(big, network, &local) && !super::past_cache(big, &local, network));
         }
+    }
+
+    /// A file above the size for big blocks arrives whole, whether this disk gets them or not, an odd length included.
+    #[test]
+    fn a_file_copied_in_big_blocks_is_the_same_file() {
+        let dir = std::env::temp_dir().join(format!("rf-bigblock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("to")).unwrap();
+        let (src, dst) = (dir.join("a.bin"), dir.join("to").join("a.bin"));
+        let data: Vec<u8> = (0..(70usize << 20) + 4321).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        std::fs::write(&src, &data).unwrap();
+        assert!(!super::big_blocks((64 << 20) - 1, &src, &dst), "a small file: Windows' own blocks");
+        let network = Path::new(r"\\server\share\a.bin");
+        assert!(!super::big_blocks(1 << 32, network, &dst) && !super::big_blocks(1 << 32, &src, network));
+        let go = || {
+            let tracker = Arc::new(Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false))));
+            super::transfer(Transfer::Copy, &[src.clone()], &dir.join("to"), tracker)
+        };
+        go().unwrap();
+        assert!(std::fs::read(&dst).unwrap() == data);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Issue 608: while a file is copied it can't be deleted or renamed away, and can still be read and copied.
